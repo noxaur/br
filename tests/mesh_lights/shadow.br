@@ -1,0 +1,12 @@
+# mesh_lights shadow: a black blocker halfway between a square emitter and the floor
+camera 0 0 8 0 0 7 0 1 0 39.5977541
+world 0 0 0
+mat floor 0.8 0.8 0.8
+mat lamp 0 0 0 emission 8 8 8
+mat blocker 0 0 0
+tri floor -30 -30 0 30 -30 0 30 30 0
+tri floor -30 -30 0 30 30 0 -30 30 0
+tri lamp -2 -0.2 2 -1.6 0.2 2 -1.6 -0.2 2
+tri lamp -2 -0.2 2 -2 0.2 2 -1.6 0.2 2
+tri blocker -1.2 -0.3 1 -0.6 -0.3 1 -0.6 0.3 1
+tri blocker -1.2 -0.3 1 -0.6 0.3 1 -1.2 0.3 1
