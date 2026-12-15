@@ -167,7 +167,7 @@ impl World<'_> {
             for l in &s.lights {
                 let mut w = l.position - o;
                 let mut intensity = l.power;
-                if l.shape != Shape::Point {
+                if l.shape != Shape::Point && l.shape != Shape::Spot {
                     let (u, v) = st.light(si, dim);
                     dim += 128;
                     let (x, y) = if l.shape == Shape::Ellipse {
@@ -183,8 +183,10 @@ impl World<'_> {
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
                 let mut cosine = n.dot(w) / r;
-                if l.shape != Shape::Point {
-                    cosine *= (l.back.dot(w) / r).max(0.);
+                match l.shape {
+                    Shape::Point => {}
+                    Shape::Spot => cosine *= l.spot(-w),
+                    _ => cosine *= (l.back.dot(w) / r).max(0.),
                 }
                 if r2 <= 0. || cosine <= 0. || smooth && ng.dot(w) <= 0. {
                     continue;
