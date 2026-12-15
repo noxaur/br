@@ -54,6 +54,24 @@ def material(name, kind, **kw):
         tree.links.new(p.outputs[0], out.inputs["Surface"])
         emission(tree, None)
         return mat
+    elif kind == "group":
+        # Surface <- Group <- nested Group <- Emission. An unconnected Emission in the outer group must not count.
+        def group(name, body):
+            g = bpy.data.node_groups.new(name, "ShaderNodeTree")
+            g.interface.new_socket("Shader", in_out="OUTPUT", socket_type="NodeSocketShader")
+            g.links.new(body(g).outputs[0], g.nodes.new("NodeGroupOutput").inputs[0])
+            return g
+        inner = group(name + "_inner", lambda g: emission(g, None, strength=5))
+
+        def outer(g):
+            node = g.nodes.new("ShaderNodeGroup")
+            node.node_tree = inner
+            emission(g, None)
+            return node
+        node = tree.nodes.new("ShaderNodeGroup")
+        node.node_tree = group(name + "_outer", outer)
+        tree.links.new(node.outputs[0], out.inputs["Surface"])
+        return mat
     elif kind == "mix":
         m = tree.nodes.new("ShaderNodeMixShader")
         tree.links.new(emission(tree, None).outputs[0], m.inputs[1])
@@ -76,6 +94,12 @@ def material(name, kind, **kw):
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = bpy.data.images.new(name + "_c", 2, 2)
         tree.links.new(tex.outputs["Color"], shader.inputs["Color" if kind == "emission" else "Emission Color"])
+    elif link == "zero_color":
+        # Strength 0 emits nothing, so a linked Color needs no warning.
+        socket.default_value = 0
+        tex = tree.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.new(name + "_c", 2, 2)
+        tree.links.new(tex.outputs["Color"], shader.inputs["Emission Color"])
     elif link in ("blue", "green", "other", "unclamped"):
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = bpy.data.images.new(name + "_mr", 2, 2)
@@ -87,6 +111,9 @@ def material(name, kind, **kw):
         tree.links.new(sep.outputs["Y"], shader.inputs["Metallic"])
         tree.links.new(sep.outputs["X"], shader.inputs["Roughness"])
         mr = tree.nodes.new("ShaderNodeMapRange")
+        uv = tree.nodes.new("ShaderNodeUVMap")
+        uv.uv_map = kw.get("layer", "UVMap")
+        tree.links.new(uv.outputs["UV"], tex.inputs["Vector"])
         mr.clamp = link != "unclamped"
         for k, v in zip(("From Min", "From Max", "To Min", "To Max"), (.195, .957, 0, 7.2)):
             mr.inputs[k].default_value = v
@@ -125,7 +152,13 @@ CASES = {
               "blue channel of the Metallic/Roughness texture"),
     "other": (("principled", dict(link="other")), (.98, .412, .079), True, None, None,
               "blue channel of the Metallic/Roughness texture"),
+    "zero_color": (("principled", dict(link="zero_color")), (.98, .412, .079), False, None, None, None),
+    # The material keeps its blue emission; this mesh has no such UV layer, so it gets no mr and does not emit.
+    "no_uv": (("principled", dict(link="blue", layer="Missing")), (.98, .412, .079), True, B,
+              (.195, .957, 0, 7.2, 1), "blue-channel Emission Strength is lost"),
     "mix": (("mix",), None, False, None, None, "emission from Emission is not exported"),
+    "group": (("group",), None, False, None, None,
+              "emission from group_outer/group_inner/Emission is not exported"),
     "dangling": (("dangling",), None, False, None, None, None),
 }
 
@@ -174,8 +207,9 @@ def synthetic():
             tail = rec[k + 4:]
             ok = ok and (tail == [] if blue is None else tail[0] == "blue" and close(tail[1:], blue))
         if blue:
-            ok = ok and all("mr" in t for t in tris if t[1] == mid)
-        warned = [l for l in err.splitlines() if ("material %s:" % name) in l]
+            ok = ok and all(("mr" in t) == (name != "no_uv") for t in tris if t[1] == mid)
+        warned = [l for l in err.splitlines() if ("material %s:" % name) in l or l.endswith(" for %s" % mid) or
+                  (" for %s," % mid) in l or (" for %s;" % mid) in l]
         ok = ok and (any(warning in l for l in warned) if warning else not warned)
         failed += not ok
         print("%-10s mat %-60s warnings %d %s" % (name, " ".join(rec), len(warned), "ok" if ok else "FAIL"))

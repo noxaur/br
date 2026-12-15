@@ -55,6 +55,9 @@ BUMP_MAX = 1e12
 # The loader accepts emission radiance and Map Range values up to 1e12.
 EMISSION_MAX = 1e12
 
+# Appended to Metallic/Roughness UV warnings when the material's Emission Strength reads that texture's blue channel.
+BLUE_LOST = "; its blue-channel Emission Strength is lost, so those faces do not emit"
+
 # Isotropic radiant power is distributed over 4*pi steradians.
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
 
@@ -653,9 +656,8 @@ def emission_params(shader, surface, mr):
     principled = shader.type == "BSDF_PRINCIPLED"
     color = shader.inputs["Emission Color"] if principled else shader.inputs["Color"]
     strength = shader.inputs["Emission Strength" if principled else "Strength"]
-    if principled and not color.is_linked and not strength.is_linked and (
-            strength.default_value == 0 or not any(color.default_value[:3])):
-        return "", []
+    if not emits(shader):
+        return "", []  # a zero Strength or black Color emits nothing, whatever the other socket is linked to
     try:
         direct = surface is not None and active_link(surface).from_node == shader
     except ValueError:
@@ -686,22 +688,36 @@ def emission_params(shader, surface, mr):
     return " emission " + f(*rgb) + (" blue " + f(*blue) if blue else ""), []
 
 
+def emits(node):
+    """True when an Emission or Principled BSDF node can emit: a linked or nonzero Strength and Color."""
+    if node.type not in {"EMISSION", "BSDF_PRINCIPLED"}:
+        return False
+    principled = node.type == "BSDF_PRINCIPLED"
+    color = node.inputs["Emission Color" if principled else "Color"]
+    strength = node.inputs["Emission Strength" if principled else "Strength"]
+    return ((strength.is_linked or strength.default_value != 0) and
+            (color.is_linked or any(color.default_value[:3])))
+
+
 def unexported_emission(surface):
-    """Names of emitting nodes upstream of the Surface that are not the Surface shader itself (for example inside
-    Mix or Add shaders), which the export cannot represent."""
-    found, seen, stack = [], set(), [surface]
+    """Names of emitting nodes upstream of the Surface that are not the Surface shader itself, for example inside
+    Mix or Add shaders or node groups, which the export cannot represent. Nodes inside a group are reached through
+    its active Group Output and named "node group/node"; unconnected nodes are never reported."""
+    found, seen, stack = [], set(), [(surface, "")]
     while stack:
-        for link in stack.pop().links:
+        socket, prefix = stack.pop()
+        for link in socket.links:
             n = link.from_node
-            if not link.is_valid or link.is_muted or n.mute or n.name in seen:
+            if not link.is_valid or link.is_muted or n.mute or n.as_pointer() in seen:
                 continue
-            seen.add(n.name)
-            stack.extend(i for i in n.inputs if i.is_linked)
-            if link.to_socket == surface:
-                continue
-            if n.type == "EMISSION" or n.type == "BSDF_PRINCIPLED" and (
-                    n.inputs["Emission Strength"].is_linked or n.inputs["Emission Strength"].default_value != 0):
-                found.append(n.name)
+            seen.add(n.as_pointer())
+            stack.extend((i, prefix) for i in n.inputs if i.is_linked)
+            if n.type == "GROUP" and n.node_tree:
+                inner = prefix + n.node_tree.name + "/"
+                stack.extend((i, inner) for o in n.node_tree.nodes
+                             if o.type == "GROUP_OUTPUT" and o.is_active_output for i in o.inputs if i.is_linked)
+            if link.to_socket != surface and emits(n):
+                found.append(prefix + n.name)
     return sorted(found)
 
 
@@ -930,7 +946,8 @@ def collect(dg):
                 if uv:
                     mr_layers[n] = (texture, mode, uv.name)
                 else:
-                    warn("mesh %s: missing Metallic/Roughness UV layer for %s, using default values" % (me.name, n))
+                    warn("mesh %s: missing Metallic/Roughness UV layer for %s, using default values%s"
+                         % (me.name, n, BLUE_LOST if " blue " in mats[n] else ""))
             if normals.get(n):
                 normal_layers[n] = normal_layer(me, n, active, normals[n])
             names.append(n)
@@ -1000,8 +1017,8 @@ def collect(dg):
                 if all(abs(c) <= COORD_MAX for c in uv):
                     line += " mr %s %s " % (texture, mode) + f(*uv)
                 elif n not in invalid_mr:
-                    warn("mesh %s: invalid Metallic/Roughness UVs for %s, using default values on affected faces"
-                         % (me.name, n))
+                    warn("mesh %s: invalid Metallic/Roughness UVs for %s, using default values on affected faces%s"
+                         % (me.name, n, BLUE_LOST if " blue " in mats[n] else ""))
                     invalid_mr.add(n)
             if n in normal_layers and columns is not None:
                 suffix = normal_suffix(me, t, normal_layers[n], frames, corners, columns)
