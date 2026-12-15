@@ -139,8 +139,9 @@ def synthetic(exporter_path):
             ok = got == want
             if want and ok:
                 mid = next(m for m in counts if m.split("_", 1)[-1] == suffix)
-                color = [float(x) for x in mats[mid][:3]] if isinstance(mats[mid], tuple) else None
-                if color is not None and any(abs(a - b) > 1e-6 for a, b in zip(color, RGB)):
+                # Each mats entry is the rest of the mat record, starting with the RGB color.
+                color = [float(x) for x in mats[mid].split()[:3]]
+                if len(color) != 3 or any(abs(a - b) > 1e-6 for a, b in zip(color, RGB)):
                     ok = False
                     print("  %s exported color %s, expected %s" % (suffix, color, RGB))
             failed += not ok

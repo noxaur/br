@@ -5,8 +5,10 @@ Usage: blender -b file.blend -P tools/export_blender.py -- out.br
 Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
-  mat name r g b [principled metallic roughness [multiscatter]]  (before use; metallic, roughness finite in
-      [0, 1]; multiscatter when the Principled BSDF distribution is Multiscatter GGX, absent for GGX)
+  mat name r g b [principled metallic roughness [multiscatter]] [emission Er Eg Eb [blue from_min from_max to_min
+      to_max clamp]]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled BSDF
+      distribution is Multiscatter GGX, absent for GGX; emission is two-sided radiance Color x Strength, or with
+      blue the Emission Color times a Map Range of the blue channel of each triangle's mr texel)
   tex name width height encoding (follow with height rows of hex RGB32F)
   tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
       [mr texture filter au av bu bv cu cv]  (principled materials only: green = metallic, red = roughness,
@@ -30,7 +32,9 @@ Surfaces are two-sided Lambertian unless their material is principled. A Princip
 principled only when its constant Metallic is above zero or Metallic and Roughness read the green and red
 channels of one Non-Color Image Texture (Separate XYZ Y and X or Separate Color Green and Red); every other
 Principled BSDF keeps the legacy diffuse export. Unsupported Metallic/Roughness links warn and use the
-socket values. Units: Blender units, linear RGB.
+socket values. An Emission Surface exports base 0 0 0 and Color x Strength. A Principled Surface adds
+Emission Color x Emission Strength, or a Map Range of the blue channel of its Metallic/Roughness texture as
+the strength. Other emission links warn and drop the emission. Units: Blender units, linear RGB.
 Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted with a warning.
 """
 import math
@@ -47,6 +51,12 @@ STRENGTH_MAX = 1e12
 # Bump records share the loader's limits: |p| and |rows| <= 1e30, strength (0, 1e12], |distance| <= 1e12.
 COORD_MAX = 1e30
 BUMP_MAX = 1e12
+
+# The loader accepts emission radiance and Map Range values up to 1e12.
+EMISSION_MAX = 1e12
+
+# Appended to Metallic/Roughness UV warnings when the material's Emission Strength reads that texture's blue channel.
+BLUE_LOST = "; its blue-channel Emission Strength is lost, so those faces do not emit"
 
 # Isotropic radiant power is distributed over 4*pi steradians.
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
@@ -610,6 +620,107 @@ def principled_params(shader, surface, images):
     return values, mr, notes
 
 
+def map_range_blue(socket, shader):
+    """Return (from_min, from_max, to_min, to_max, clamp) when socket <- Map Range (Float, Linear) of the blue
+    channel (Separate XYZ Z or Separate Color Blue) of the Image Texture that also feeds shader's Metallic."""
+    link = active_link(socket)
+    node = link.from_node
+    if (node.type != "MAP_RANGE" or link.from_socket.identifier != "Result" or node.data_type != "FLOAT" or
+            node.interpolation_type != "LINEAR"):
+        raise ValueError("unsupported link (%s)" % node.type)
+    inputs = [node.inputs[name] for name in ("From Min", "From Max", "To Min", "To Max")]
+    if any(i.is_linked for i in inputs):
+        raise ValueError("linked Map Range range")
+    source, channel = packed_channel(node.inputs["Value"])
+    metal, _ = packed_channel(shader.inputs["Metallic"])
+    if channel != 2 or active_link(source).from_node != active_link(metal).from_node:
+        raise ValueError("Map Range must read the blue channel of the Metallic/Roughness texture")
+    a, b, c, d = (i.default_value for i in inputs)
+    ends = [c + (x - a) / (b - a) * (d - c) if abs(b - a) >= 1e-6 else math.nan for x in (0.0, 1.0)]
+    if node.clamp:
+        ends = [min(max(e, min(c, d)), max(c, d)) for e in ends]
+    # Repeat the loader's checks so an unrepresentable map drops the emission instead of the scene.
+    if not all(math.isfinite(x) and abs(x) <= EMISSION_MAX for x in (a, b, c, d)) or abs(b - a) < 1e-6:
+        raise ValueError("unsupported Map Range range")
+    if not all(0 <= e <= EMISSION_MAX for e in ends):
+        raise ValueError("Map Range can produce a negative or huge strength")
+    return a, b, c, d, int(node.clamp)
+
+
+def emission_params(shader, surface, mr):
+    """Return (emission suffix or "", notes) of an Emission or Principled BSDF connected to the Surface.
+
+    Constant Color and Strength export Color x Strength. A Principled Emission Strength may also be a Map Range of
+    the blue channel of its exported Metallic/Roughness texture. Any other link, a negative or non-finite value,
+    or a shader that is not the Surface drops the emission with a note; socket defaults are never used."""
+    principled = shader.type == "BSDF_PRINCIPLED"
+    color = shader.inputs["Emission Color"] if principled else shader.inputs["Color"]
+    strength = shader.inputs["Emission Strength" if principled else "Strength"]
+    if not emits(shader):
+        return "", []  # a zero Strength or black Color emits nothing, whatever the other socket is linked to
+    try:
+        direct = surface is not None and active_link(surface).from_node == shader
+    except ValueError:
+        direct = False
+    if not direct:
+        return "", ["Principled BSDF is not the Surface shader, ignoring emission"]
+    if color.is_linked:
+        return "", ["Emission Color is linked (%s), ignoring emission" % color.links[0].from_node.type]
+    rgb = tuple(color.default_value[:3])
+    blue = None
+    if strength.is_linked:
+        try:
+            if not (principled and mr):
+                raise ValueError("unsupported link (%s)" % strength.links[0].from_node.type)
+            blue = map_range_blue(strength, shader)
+        except ValueError as e:
+            return "", ["Emission Strength: %s, ignoring emission" % e]
+        value = 1.0
+    else:
+        value = strength.default_value
+    if not all(math.isfinite(x) and x >= 0 for x in (*rgb, value)):
+        return "", ["negative or non-finite emission, ignoring emission"]
+    rgb = tuple(x * value + 0.0 for x in rgb)
+    if max(rgb) > EMISSION_MAX:
+        return "", ["emission above %g, ignoring emission" % EMISSION_MAX]
+    if not any(rgb):
+        return "", []
+    return " emission " + f(*rgb) + (" blue " + f(*blue) if blue else ""), []
+
+
+def emits(node):
+    """True when an Emission or Principled BSDF node can emit: a linked or nonzero Strength and Color."""
+    if node.type not in {"EMISSION", "BSDF_PRINCIPLED"}:
+        return False
+    principled = node.type == "BSDF_PRINCIPLED"
+    color = node.inputs["Emission Color" if principled else "Color"]
+    strength = node.inputs["Emission Strength" if principled else "Strength"]
+    return ((strength.is_linked or strength.default_value != 0) and
+            (color.is_linked or any(color.default_value[:3])))
+
+
+def unexported_emission(surface):
+    """Names of emitting nodes upstream of the Surface that are not the Surface shader itself, for example inside
+    Mix or Add shaders or node groups, which the export cannot represent. Nodes inside a group are reached through
+    its active Group Output and named "node group/node"; unconnected nodes are never reported."""
+    found, seen, stack = [], set(), [(surface, "")]
+    while stack:
+        socket, prefix = stack.pop()
+        for link in socket.links:
+            n = link.from_node
+            if not link.is_valid or link.is_muted or n.mute or n.as_pointer() in seen:
+                continue
+            seen.add(n.as_pointer())
+            stack.extend((i, prefix) for i in n.inputs if i.is_linked)
+            if n.type == "GROUP" and n.node_tree:
+                inner = prefix + n.node_tree.name + "/"
+                stack.extend((i, inner) for o in n.node_tree.nodes
+                             if o.type == "GROUP_OUTPUT" and o.is_active_output for i in o.inputs if i.is_linked)
+            if link.to_socket != surface and emits(n):
+                found.append(prefix + n.name)
+    return sorted(found)
+
+
 def volume_only(mat):
     """True when Cycles renders mat as a volume with no surface: an active Volume link and no Surface link.
 
@@ -633,17 +744,29 @@ def material(mat, images):
 
 
 def material_params(mat, images):
-    """Return (color, base mapping, normal map, bump, principled) where principled is None for the legacy
+    """Return (color, base mapping, normal map, bump, principled, emission) where principled is None for the legacy
     diffuse export or ((metallic, roughness), (texture, mode, layer) or None, multiscatter); see
-    principled_params. multiscatter is True only for an authored Multiscatter GGX distribution."""
+    principled_params. multiscatter is True only for an authored Multiscatter GGX distribution. Emission is the
+    material record's emission suffix or ""; see emission_params."""
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
         output = mat.node_tree.get_output_node("CYCLES")
         surface = output.inputs["Surface"] if output else None
+        shader = None
         if surface and surface.is_linked:
             shader = surface.links[0].from_node
             if shader.type in {"BSDF_PRINCIPLED", "BSDF_DIFFUSE"}:
                 nodes = [shader]
+            elif shader.type == "EMISSION" and not shader.mute:
+                # A pure Emission surface reflects nothing.
+                emission, notes = emission_params(shader, surface, None)
+                for note in notes:
+                    warn("material %s: %s" % (mat.name, note))
+                return (0.0, 0.0, 0.0), None, None, None, None, emission
+        dropped = unexported_emission(surface) if shader else []
+        if dropped:
+            warn("material %s: emission from %s is not exported (only an Emission or Principled BSDF connected to "
+                 "the Surface emits)" % (mat.name, ", ".join(dropped)))
         for n in nodes:
             if n.type in {"BSDF_PRINCIPLED", "BSDF_DIFFUSE"}:
                 s = n.inputs["Base Color" if n.type == "BSDF_PRINCIPLED" else "Color"]
@@ -665,13 +788,18 @@ def material_params(mat, images):
                     except ValueError as e:
                         warn("material %s: %s, ignoring normal input" % (mat.name, e))
                 principled = None
+                emission = ""
                 if n.type == "BSDF_PRINCIPLED":
                     values, mr, notes = principled_params(n, surface, images)
                     for note in notes:
                         warn("material %s: %s" % (mat.name, note))
                     principled = (values, mr, n.distribution == "MULTI_GGX") if values else None
-                return tuple(s.default_value[:3]), mapping, normal, bump, principled
-    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None, None, None
+                    if n == shader:
+                        emission, notes = emission_params(n, surface, mr if values else None)
+                        for note in notes:
+                            warn("material %s: %s" % (mat.name, note))
+                return tuple(s.default_value[:3]), mapping, normal, bump, principled, emission
+    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None, None, None, ""
 
 
 def warn(m):
@@ -798,12 +926,13 @@ def collect(dg):
             else:
                 n = "default"
             if n not in mats:
-                mats[n], mappings[n], normals[n], bumps[n], principled = material_params(mt, images)
-                # A principled material's entry is (r, g, b, metallic, roughness[, "multiscatter"]); legacy
-                # entries stay (r, g, b).
+                color, mappings[n], normals[n], bumps[n], principled, emission = material_params(mt, images)
+                # Each entry is the rest of the mat record: color, then any principled and emission suffixes.
+                mats[n] = f(*color)
                 if principled:
-                    mats[n] += principled[0] + (("multiscatter",) if principled[2] else ())
+                    mats[n] += " principled " + f(*principled[0]) + (" multiscatter" if principled[2] else "")
                     packed[n] = principled[1]
+                mats[n] += emission
             if mappings.get(n):
                 texture, mode, layer, overlay, screen = mappings[n]
                 uv = me.uv_layers.get(layer) if layer else active
@@ -817,12 +946,13 @@ def collect(dg):
                 if uv:
                     mr_layers[n] = (texture, mode, uv.name)
                 else:
-                    warn("mesh %s: missing Metallic/Roughness UV layer for %s, using default values" % (me.name, n))
+                    warn("mesh %s: missing Metallic/Roughness UV layer for %s, using default values%s"
+                         % (me.name, n, BLUE_LOST if " blue " in mats[n] else ""))
             if normals.get(n):
                 normal_layers[n] = normal_layer(me, n, active, normals[n])
             names.append(n)
         if not names:
-            mats.setdefault("default", (0.8, 0.8, 0.8))
+            mats.setdefault("default", f(0.8, 0.8, 0.8))
             names = ["default"]
         co = [mw @ v.co for v in me.vertices]
         if hasattr(me, "calc_normals_split"):
@@ -887,8 +1017,8 @@ def collect(dg):
                 if all(abs(c) <= COORD_MAX for c in uv):
                     line += " mr %s %s " % (texture, mode) + f(*uv)
                 elif n not in invalid_mr:
-                    warn("mesh %s: invalid Metallic/Roughness UVs for %s, using default values on affected faces"
-                         % (me.name, n))
+                    warn("mesh %s: invalid Metallic/Roughness UVs for %s, using default values on affected faces%s"
+                         % (me.name, n, BLUE_LOST if " blue " in mats[n] else ""))
                     invalid_mr.add(n)
             if n in normal_layers and columns is not None:
                 suffix = normal_suffix(me, t, normal_layers[n], frames, corners, columns)
@@ -984,8 +1114,7 @@ def main(out):
     cam_line = camera_line(scene)
     mats, tris, lights, images = collect_for_render(scene)
     lines = ["# exported by export_blender.py", cam_line, "world " + f(*world_rgb(scene))]
-    lines += ["mat %s %s" % (n, f(*c[:3])) + (" principled " + " ".join([f(*c[3:5]), *c[5:]]) if len(c) > 3 else "")
-              for n, c in mats.items()]
+    lines += ["mat %s %s" % (n, c) for n, c in mats.items()]
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
         fh.write("\n".join(lines) + "\n")
