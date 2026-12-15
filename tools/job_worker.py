@@ -44,6 +44,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import compute_queue, contention  # noqa: E402
+if os.environ.pop("BR_JOB_SCRATCH", None) == "1":
+    ROOT = Path.cwd().resolve()  # job_transport runs this copy beside the commit, from its root
 
 PY = sys.executable
 TAIL = 30

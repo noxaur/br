@@ -23,10 +23,26 @@ from tools import job_transport as jt  # noqa: E402
 WORKER = '''
 import json, os, pathlib, sys, time
 VERSION = %r
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import compute_queue
+if os.environ.pop("BR_JOB_SCRATCH", None) == "1":
+    ROOT = pathlib.Path.cwd().resolve()
+pinned = ROOT / "tools" / "job_worker.py"
 with open(os.environ["FAKE_WORKER_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
-                          "path": os.environ["PATH"], "version": VERSION}) + "\\n")
+                          "path": os.environ["PATH"], "version": VERSION, "root": str(ROOT),
+                          "queue": compute_queue.__file__,
+                          "pinned": pinned.read_text() if pinned.exists() else None}) + "\\n")
 behave = os.environ.get("FAKE_WORKER", "ok")
+if sys.argv[1:2] == ["run"] and sys.argv[4:5] == ["--fixture"]:
+    name = sys.argv[5]
+    if VERSION == "commit" and name not in ("inputs", "dense"):
+        print("unknown fixture %%r" %% name, file=sys.stderr)  # a fixed allowlist, as in c20543f
+        sys.exit(2)
+    if not (ROOT / "tests" / (name + ".py")).is_file():
+        print("fixture %%s needs tests/%%s.py" %% (name, name), file=sys.stderr)
+        sys.exit(1)
 if sys.argv[1] == "probe":
     if pathlib.Path("scenes").exists():
         sys.exit(9)  # probes must not need the archive
@@ -92,11 +108,14 @@ class Transport(unittest.TestCase):
         for name in ("compute_queue.py", "contention.py"):
             shutil.copy(ROOT / "tools" / name, repo / "tools" / name)
         (repo / "scenes" / "a.br").write_text("one")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "inputs.py").write_text("")
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "before the worker")
         cls.old = git(repo, "rev-parse", "HEAD")
         (repo / "tools" / "job_worker.py").write_text(WORKER % "commit")
         (repo / "scenes" / "a.br").write_text("two")
+        (repo / "tests" / "brand_new.py").write_text("")
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "worker")
         cls.sha = git(repo, "rev-parse", "HEAD")
@@ -238,16 +257,39 @@ class Transport(unittest.TestCase):
 
     def test_check_and_fixture_args_reach_the_worker(self):
         jt.run(None, self.sha, "cpu", [], 30)
-        jt.run("mac", self.sha, "metal", ["--fixture", "smoke_1"], 30)
-        jt.local_run(jt.archive_commit(self.sha), self.sha, "cuda", ["--fixture", "x"], 30)
-        argv = [w["argv"] for w in self.workers()]
-        self.assertEqual([a[:2] + a[3:] for a in argv],
-                         [["run", "cpu"], ["run", "metal", "--fixture", "smoke_1"],
-                          ["run", "cuda", "--fixture", "x"]])
-        for name in ("a-b", "1x", "", "x y", "../x"):
+        jt.run("mac", self.sha, "metal", ["--fixture", "brand_new"], 30)
+        jt.local_run(jt.archive_commit(self.sha), self.sha, "cuda", ["--fixture", "inputs"], 30)
+        log = self.workers()
+        self.assertEqual([w["argv"][:2] + w["argv"][3:] for w in log],
+                         [["run", "cpu"], ["run", "metal", "--fixture", "brand_new"],
+                          ["run", "cuda", "--fixture", "inputs"]])
+        self.assertEqual([w["version"] for w in log], ["commit", "tree", "tree"])
+        for name in ("a-b", "1x", "", "x y", "../x", "x\n", "\u00e9", "a" * 65, "-x"):
             with self.assertRaisesRegex(RuntimeError, "fixture"):
                 jt.run(None, self.sha, "cpu", ["--fixture", name], 30)
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_fixture_runs_the_controllers_worker_beside_the_pinned_commit(self):
+        # The commit's worker allows only a fixed list; brand_new is a test it has but never named.
+        for host, backend in ((None, "cpu"), ("mac", "metal")):
+            jt.run(host, self.sha, backend, ["--fixture", "brand_new"], 30)
+        # A commit with no worker at all still runs its own tests/inputs.py.
+        jt.run(None, self.old, "cpu", ["--fixture", "inputs"], 30)
+        with self.assertRaisesRegex(RuntimeError, "needs tests/brand_new.py"):
+            jt.run(None, self.old, "cpu", ["--fixture", "brand_new"], 30)
+        log = self.workers()
+        self.assertEqual([w["version"] for w in log], ["tree"] * 4)
+        for worker, pinned in zip(log, [WORKER % "commit"] * 2 + [None] * 2):
+            root = Path(worker["root"])
+            self.assertEqual(Path(worker["cwd"]).resolve(), root)
+            self.assertEqual(root.name, "root")
+            self.assertEqual(worker["pinned"], pinned)  # the commit's tools are never overwritten
+            queue = Path(worker["queue"])
+            self.assertEqual(queue.parent, root.parent / "worker" / "tools")
+        self.assertEqual(self.scratch(), [])
+        # Other jobs keep using the commit's own worker.
+        jt.run(None, self.sha, "cpu", [], 30)
+        self.assertEqual(self.workers()[-1]["version"], "commit")
 
     def test_commit_older_than_the_worker_gets_the_controllers_worker(self):
         args = self.render_args()

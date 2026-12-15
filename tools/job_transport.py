@@ -28,6 +28,10 @@ in this checkout can neither leak into a job nor be touched by one. tools/job_wo
 `python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`. Probes ship only the worker and the
 tools/compute_queue.py and tools/contention.py it needs. A commit that predates the worker gets
 those three files from the controller's checkout; a commit that has a worker uses its own.
+A --fixture job always runs the controller's three files, which accept any NAME and run the
+commit's tests/NAME.py, so fixtures work on commits whose worker predates NAME or that have no
+worker. They go to a separate private directory next to the commit, never over its files, and the
+worker runs from there with the commit as its working directory and BR_JOB_SCRATCH=1.
 
 The scratch side is the BOOTSTRAP program below, fed over stdin by python3 -c locally or over SSH.
 It holds a lock for the job's life, runs the worker in its own process group with a deadline, and
@@ -65,7 +69,7 @@ SSH_OPTIONS = (
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=3",
 )
-FIXTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+FIXTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 KILL_GRACE = 3.0
 CHUNK = 1 << 16
 
@@ -186,6 +190,17 @@ def receive(stream, root, sha):
         raise Failure("the archive is commit %s, expected %s" % (comment, sha))
 
 
+def place(files, dest, flags):
+    for name, data in files:
+        parts = name.split("/")
+        if os.path.isabs(name) or any(p in ("", ".", "..") for p in parts):
+            raise Failure("unsafe worker file: " + name)
+        path = os.path.join(dest, *parts)
+        os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
+            f.write(data)
+
+
 def mac_path(env):
     parts = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(os.pathsep)
     extra = [os.path.expanduser(p) for p in EXTRA_PATH]
@@ -247,14 +262,15 @@ def main():
         os.mkdir(out, 0o700)
         if header.get("sha"):
             receive(stdin, root, header["sha"])
-        if not header.get("sha") or not os.path.exists(os.path.join(root, header["worker"])):
-            for name, data in files:
-                path = os.path.join(root, name)
-                if os.path.isabs(name) or ".." in name.split("/"):
-                    raise Failure("unsafe worker file: " + name)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as f:
-                    f.write(data)
+        command, env = [sys.executable, header["worker"]], dict(os.environ, PATH=mac_path(os.environ))
+        if header["mode"] == "run" and header["args"][:1] == ["--fixture"]:
+            supplied = os.path.join(job, "worker")
+            os.mkdir(supplied, 0o700)
+            place(files, supplied, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
+            command = [sys.executable, os.path.join(supplied, header["worker"])]
+            env["BR_JOB_SCRATCH"] = "1"
+        elif not header.get("sha") or not os.path.exists(os.path.join(root, header["worker"])):
+            place(files, root, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
 
         def watch():
             # EOF means the controller exited or the connection dropped.
@@ -264,7 +280,7 @@ def main():
             stop(worker)
 
         threading.Thread(target=watch, daemon=True).start()
-        argv = [sys.executable, header["worker"], header["mode"]]
+        argv = command + [header["mode"]]
         if header["mode"] == "run":
             left = deadline - time.monotonic()
             seconds = left - min(0.5, left * 0.04)
@@ -274,7 +290,6 @@ def main():
             if header.get("artifact"):
                 args[1] = os.path.join(out, header["artifact"])
             argv += [header["backend"], str(seconds)] + args
-        env = dict(os.environ, PATH=mac_path(os.environ))
         # The worker's own messages travel only in the error reply, never on a side channel.
         probing = header["mode"] == "probe"
         worker = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
