@@ -92,7 +92,7 @@ impl Light {
     pub fn spot(&self, ray: V) -> f64 {
         let local = V(ray.dot(self.u), ray.dot(self.v), ray.dot(self.back));
         let t = (local.2 / local.length() - self.cone) * self.smooth;
-        if !(t > 0.) {
+        if t.is_nan() || t <= 0. {
             0.
         } else if t >= 1. {
             1.
@@ -666,7 +666,8 @@ impl Parser {
                 let det = axes[0].cross(axes[1]).dot(axes[2]);
                 if f.bad
                     || !(angle > 0. && angle <= 180. && (0. ..=1.).contains(&blend))
-                    || !(det.abs() >= 1e-12)
+                    || det.is_nan()
+                    || det.abs() < 1e-12
                 {
                     return Err(error("invalid spot light"));
                 }
