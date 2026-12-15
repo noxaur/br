@@ -10,6 +10,9 @@ Format (whitespace separated, one record per line, '#' comments):
   tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
       [normal texture filter au av bu bv cu cv strength (tx ty tz sign)*3 (nx ny nz)*3 (inverse transpose columns)*3
        | object_normal texture filter au av bu bv cu cv sa sb sc (nx ny nz)*3 (inverse transpose columns)*3]
+      [bump strength distance filter_width detail rough (px py pz)*3 (r0x r0y r0z) (r1x r1y r1z) (r2x r2y r2z)]
+      (bump: world-space Blender Bump of 3D fBM Noise Fac; p = object corner * noise Scale, rows = Scale *
+       inverse world 3x3 so dp = rows @ dP_world; distance is signed, negative when inverted)
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
@@ -24,6 +27,10 @@ from mathutils import Vector
 
 # The loader rejects values beyond 1e12; strengths that large already saturate the map.
 STRENGTH_MAX = 1e12
+
+# Bump records share the loader's limits: |p| and |rows| <= 1e30, strength (0, 1e12], |distance| <= 1e12.
+COORD_MAX = 1e30
+BUMP_MAX = 1e12
 
 # Isotropic radiant power is distributed over 4*pi steradians.
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
@@ -112,41 +119,98 @@ def base_link(socket, images):
     if (mix.use_clamp or mix.blend_type != "OVERLAY" or mix.use_alpha or factor.is_linked or
             not first.is_linked or not second.is_linked):
         raise ValueError("unsupported legacy Mix")
-    link = active_link(second)
+    if not 0 <= factor.default_value <= 1:
+        raise ValueError("unsupported Overlay parameters")
+    scale, detail, rough = noise_link(active_link(second), "Overlay")
+    texture, mode, layer = image_link(first, images)
+    return texture, "overlay_" + mode, layer, (scale, factor.default_value, detail, rough)
+
+
+def noise_link(link, role):
+    """Return (scale, detail, roughness) of a normalized 3D fBM Noise Fac on default Object coordinates."""
     noise = link.from_node
     if (noise.type != "TEX_NOISE" or link.from_socket.identifier != "Fac" or
             not default_mapping(noise) or
             noise.noise_dimensions != "3D" or getattr(noise, "noise_type", None) != "FBM" or
             not noise.normalize or
             any(s.is_linked for s in noise.inputs if s.name != "Vector")):
-        raise ValueError("unsupported Overlay noise")
+        raise ValueError("unsupported %s noise" % role)
+    # An unlinked Vector reads Generated coordinates, which are not exported.
+    if not noise.inputs["Vector"].is_linked:
+        raise ValueError("unsupported %s coordinates" % role)
     coords = active_link(noise.inputs["Vector"])
     if (coords.from_node.type != "TEX_COORD" or coords.from_node.object or
             coords.from_socket.name != "Object"):
-        raise ValueError("unsupported Overlay coordinates")
+        raise ValueError("unsupported %s coordinates" % role)
     scale, detail, rough, lacunarity, distortion = (
         noise.inputs[k].default_value for k in ("Scale", "Detail", "Roughness", "Lacunarity", "Distortion"))
     if (not math.isfinite(scale) or distortion or lacunarity != 2 or not 0 <= detail <= 8 or not detail.is_integer() or
-            not 0 <= rough <= 1 or not 0 <= factor.default_value <= 1):
-        raise ValueError("unsupported Overlay parameters")
-    texture, mode, layer = image_link(first, images)
-    return texture, "overlay_" + mode, layer, (scale, factor.default_value, detail, rough)
+            not 0 <= rough <= 1):
+        raise ValueError("unsupported %s parameters" % role)
+    return scale, int(detail), rough
+
+
+def bump_link(node):
+    """Return (strength, signed distance, filter width, scale, detail, roughness) or None when Bump is inert."""
+    inputs = node.inputs
+    names = ("Strength", "Distance", "Filter Width")
+    if any(k in inputs and inputs[k].is_linked for k in names):
+        raise ValueError("unsupported Bump parameter link")
+    strength, distance = inputs["Strength"].default_value, inputs["Distance"].default_value
+    # Blender versions without the socket use Cycles' fixed 0.1 filter width.
+    width = inputs["Filter Width"].default_value if "Filter Width" in inputs else .1
+    if not all(math.isfinite(x) for x in (strength, distance, width)):
+        raise ValueError("invalid Bump parameters")
+    height = inputs["Height"]
+    # Cycles clamps strength at zero and blends normalize(s*bumped + (1-s)*input); zero strength, zero
+    # distance or a constant (unlinked or muted) Height all return the Normal input unchanged.
+    if strength <= 0 or not distance or not height.is_linked or height.links[0].is_muted:
+        return None
+    if not width > 0:
+        raise ValueError("unsupported Bump filter width")
+    scale, detail, rough = noise_link(active_link(height), "Bump height")
+    distance = max(min(distance, BUMP_MAX), -BUMP_MAX)
+    return min(strength, BUMP_MAX), -distance if node.invert else distance, width, scale, detail, rough
 
 
 def normal_link(shader, surface, images):
-    """Return a tangent or object-space Normal Map reached through the shader Normal chain."""
+    """Return (normal map, bump, notes) reached through the shader Normal chain.
+
+    The outermost Bump (through any Bevels) is kept; Bevel and deeper Bump effects are dropped while their
+    Normal inputs are followed. notes are warnings about omitted effects and unsupported sources."""
     if not surface or active_link(surface).from_node != shader:
         raise ValueError("unsupported normal surface")
     socket = shader.inputs["Normal"]
     node = active_link(socket).from_node
-    omitted = []
-    # Bump and Bevel perturb their Normal input; keep the input and drop only their own effect.
+    bump, seen, notes = None, False, []
     while node.type in {"BUMP", "BEVEL"}:
-        omitted.append(node.name)
+        if node.type == "BUMP" and not seen:
+            seen = True
+            try:
+                bump = bump_link(node)
+            except ValueError as e:
+                notes.append("%s: %s, effect omitted, following its Normal input" % (node.name, e))
+        else:
+            notes.append("%s effect omitted, following its Normal input" % node.name)
         socket = node.inputs["Normal"]
         if not socket.is_linked:
-            return None, omitted
-        node = active_link(socket).from_node
+            return None, bump, notes
+        try:
+            node = active_link(socket).from_node
+        except ValueError as e:
+            notes.append("%s, ignoring normal map" % e)
+            return None, bump, notes
+    try:
+        return normal_map(node, images), bump, notes
+    except ValueError as e:
+        if not seen:
+            raise
+        notes.append("%s, ignoring normal map" % e)
+        return None, bump, notes
+
+
+def normal_map(node, images):
+    """Return a tangent or object-space Normal Map description, or None when it is inert."""
     if node.type != "NORMAL_MAP" or node.space not in {"TANGENT", "OBJECT"}:
         raise ValueError("unsupported normal map")
     flip = getattr(node, "convention", "OPENGL") == "DIRECTX"
@@ -161,11 +225,11 @@ def normal_link(shader, surface, images):
             if (attr.type != "ATTRIBUTE" or attr.attribute_type != "GEOMETRY" or
                     link.from_socket.identifier != "Fac" or not attr.attribute_name):
                 raise ValueError("unsupported normal strength link")
-            return ("object", *texture, attr.attribute_name), omitted
+            return ("object", *texture, attr.attribute_name)
         value = strength.default_value
         if not math.isfinite(value):
             raise ValueError("invalid normal strength")
-        return (("object", *texture, min(value, STRENGTH_MAX)) if value > 0 else None), omitted
+        return ("object", *texture, min(value, STRENGTH_MAX)) if value > 0 else None
     if strength.is_linked:
         raise ValueError("unsupported tangent normal strength link")
     value = strength.default_value
@@ -173,8 +237,8 @@ def normal_link(shader, surface, images):
         raise ValueError("invalid normal strength")
     # Cycles clamps strength at zero, and zero strength leaves the shading normal unchanged.
     if value <= 0:
-        return None, omitted
-    return ("tangent", *texture, node.uv_map, min(value, STRENGTH_MAX), flip), omitted
+        return None
+    return ("tangent", *texture, node.uv_map, min(value, STRENGTH_MAX), flip)
 
 
 def normal_layer(me, name, active, normal):
@@ -207,6 +271,16 @@ def normal_layer(me, name, active, normal):
     if attr.domain == "POINT":
         return kind, texture, mode, uv.name, lambda t: [values[i] for i in t.vertices]
     return kind, texture, mode, uv.name, lambda t: (values[t.polygon_index],) * 3
+
+
+def bump_rows(matrix):
+    """Return the rows of the inverse world 3x3, mapping world offsets to object offsets, or None."""
+    try:
+        inverse = matrix.to_3x3().inverted()
+    except ValueError:
+        return None
+    values = [c for row in inverse.row for c in row]
+    return values if all(math.isfinite(c) for c in values) else None
 
 
 def unit(v):
@@ -348,16 +422,16 @@ def material(mat, images):
                         mapping = base_link(s, images)
                     except ValueError as e:
                         warn("material %s: %s, using default value" % (mat.name, e))
-                normal = None
+                normal = bump = None
                 if n.inputs["Normal"].is_linked:
                     try:
-                        normal, omitted = normal_link(n, surface, images)
-                        for name in omitted:
-                            warn("material %s: %s effect omitted, following its Normal input" % (mat.name, name))
+                        normal, bump, notes = normal_link(n, surface, images)
+                        for note in notes:
+                            warn("material %s: %s" % (mat.name, note))
                     except ValueError as e:
                         warn("material %s: %s, ignoring normal input" % (mat.name, e))
-                return tuple(s.default_value[:3]), mapping, normal
-    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None
+                return tuple(s.default_value[:3]), mapping, normal, bump
+    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None, None
 
 
 def warn(m):
@@ -399,7 +473,7 @@ def camera_line(scene):
 def collect(dg):
     """Collect materials, triangles and point and area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
-    material_ids, images, mappings, normals = {}, {}, {}, {}
+    material_ids, images, mappings, normals, bumps = {}, {}, {}, {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -464,7 +538,7 @@ def collect(dg):
             else:
                 n = "default"
             if n not in mats:
-                mats[n], mappings[n], normals[n] = material(mt, images)
+                mats[n], mappings[n], normals[n], bumps[n] = material(mt, images)
             if mappings.get(n):
                 texture, mode, layer, overlay = mappings[n]
                 uv = me.uv_layers.get(layer) if layer else active
@@ -493,7 +567,10 @@ def collect(dg):
         columns = normal_columns(normal_matrix) if normal_layers and normal_matrix is not None else None
         if normal_layers and normal_matrix is not None and columns is None:
             warn("object %s: invalid normal transform, ignoring normal inputs" % ob.name)
-        invalid_noise, invalid_frames = set(), set()
+        rows = bump_rows(mw) if any(bumps.get(n) for n in names) else None
+        if any(bumps.get(n) for n in names) and rows is None:
+            warn("object %s: invalid bump transform, ignoring bump" % ob.name)
+        invalid_noise, invalid_frames, invalid_bumps = set(), set(), set()
         for t in me.loop_triangles:
             n = names[min(t.material_index, len(names) - 1)]
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
@@ -526,6 +603,14 @@ def collect(dg):
                     warn("mesh %s: invalid normal frame for %s, ignoring normal input on affected faces" % (me.name, n))
                     invalid_frames.add(n)
                 line += suffix or ""
+            if bumps.get(n) and rows is not None:
+                strength, distance, width, scale, detail, rough = bumps[n]
+                pos = [scale * c for i in t.vertices for c in me.vertices[i].co] + [scale * c for c in rows]
+                if all(abs(c) <= COORD_MAX for c in pos):
+                    line += " bump " + f(strength, distance, width, detail, rough, *pos)
+                elif n not in invalid_bumps:
+                    warn("mesh %s: invalid bump coordinates for %s, ignoring bump on affected faces" % (me.name, n))
+                    invalid_bumps.add(n)
             tris.append(line)
         ob.to_mesh_clear()
     return mats, tris, lights, list(images.values())

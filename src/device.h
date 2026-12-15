@@ -67,9 +67,10 @@ std::vector<V> load(const char *path,Job& job) {
         } else if (op=="tri" && row>>name && mats.count(name)) {
             V a=vec(), b=vec(), c=vec();
             V albedo=mats.at(name);
-            // One-based triplet indices in unused lanes preserve the traversal stride.
+            // One-based triplet indices in unused lanes preserve the traversal stride:
+            // a.w base color, e1.w normal map, e2.w bump, albedo.w smooth normals.
             std::string marker;
-            V e1=sub(b,a);
+            V e1=sub(b,a), e2=sub(c,a);
             if (row>>marker) {
                 if (marker=="n") {
                     albedo.w=bits(int(corners.size()/3)+1);
@@ -94,7 +95,7 @@ std::vector<V> load(const char *path,Job& job) {
                     marker.clear();
                     row>>marker;
                 }
-                if (!marker.empty()) {
+                if (!marker.empty() && marker!="bump") {
                     if (marker!="normal" && marker!="object_normal") throw std::runtime_error("unexpected triangle suffix");
                     Mapping m=textures.mapping(row);
                     NormalMap map(m,row,marker=="object_normal");
@@ -106,9 +107,24 @@ std::vector<V> load(const char *path,Job& job) {
                         const FrameVector& v=map.frame[i];
                         corners.push_back({v.x,v.y,v.z,v.w});
                     }
+                    marker.clear();
+                    row>>marker;
                 }
+                if (marker=="bump") {
+                    // Strength, signed distance, filter width, detail and roughness, then
+                    // three noise-space corners and three rows (bump.inc), as br.cpp checks them.
+                    double x[23];
+                    for (double& v:x) row>>v;
+                    bool ok=!!row && x[0]>0 && x[0]<=1e12 && std::abs(x[1])<=1e12 && x[2]>0 && std::isfinite(x[2]) &&
+                            x[2]<=1e30 && x[3]>=0 && x[3]<=8 && x[3]==int(x[3]) && x[4]>=0 && x[4]<=1;
+                    for (int i=5;i<23;i++) ok=ok && std::abs(x[i])<=1e30;
+                    if (!ok) throw std::runtime_error("invalid bump in "+line);
+                    e2.w=bits(int(corners.size()/3)+1);
+                    for (int i=0;i<6;i++)
+                        corners.push_back({float(x[5+3*i]),float(x[6+3*i]),float(x[7+3*i]),float(i<5 ? x[i] : 0)});
+                } else if (!marker.empty()) throw std::runtime_error("unexpected triangle suffix");
             }
-            data.insert(data.end(),{a,e1,sub(c,a),albedo});
+            data.insert(data.end(),{a,e1,e2,albedo});
             ++job.ntri;
         } else if (op=="point" || op=="area" || op=="ellipse") {
             // Fixed stride before the corner normals. Center.w is 0 for points, 1 for rectangles, 2 for ellipses.

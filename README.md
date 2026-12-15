@@ -79,7 +79,9 @@ Diffuse Color and Principled Base Color accept constants or a direct Image Textu
 
 Legacy MixRGB in Overlay mode can also drive either color socket. Connect Image Texture Color to Color1 and normalized 3D fBM Noise Factor to Color2. Use Texture Coordinate Object (self), a constant mix factor, integer detail 0–8, roughness 0–1, lacunarity 2 and zero distortion. The renderer evaluates noise at each hit and applies Overlay in scene-linear RGB after texture filtering and decoding.
 
-A Normal Map node can drive the Diffuse or Principled Normal input. Its Color input takes the same direct Image Texture links, with its own UV layer and filter. Tangent space uses the node's UV map (render UV by default) to compute MikkTSpace tangents. It handles smooth, flat, split and mirrored faces, OpenGL and DirectX conventions, and a constant strength. Blender's own tangent computation rejects meshes with n-gons, so those meshes get tangents from a triangulated copy of the evaluated loop triangles. The copy keeps vertex positions, per-corner UVs and seams, and split normals, as Cycles does when it computes tangents over triangles. Object space accepts a constant strength or a Geometry Attribute Factor naming a float point, face or corner mesh attribute. Attribute values are exported unclamped. Triangles whose three strengths are all zero or negative, and constant strengths of zero or less, export no map. A triangle whose tangent, base normal, UV or strength is not finite, or cannot be normalized, keeps its unmapped shading normal. The exporter warns once per mesh and material, and the rest of the scene still loads. Bump and Bevel nodes between the Normal Map and the shader are skipped with a warning naming each omitted effect, and the renderer follows their Normal input. A missing attribute or UV layer, linked tangent strength or other node warns and ignores the normal input, matching an unmapped export.
+A Normal Map node can drive the Diffuse or Principled Normal input. Its Color input takes the same direct Image Texture links, with its own UV layer and filter. Tangent space uses the node's UV map (render UV by default) to compute MikkTSpace tangents. It handles smooth, flat, split and mirrored faces, OpenGL and DirectX conventions, and a constant strength. Blender's own tangent computation rejects meshes with n-gons, so those meshes get tangents from a triangulated copy of the evaluated loop triangles. The copy keeps vertex positions, per-corner UVs and seams, and split normals, as Cycles does when it computes tangents over triangles. Object space accepts a constant strength or a Geometry Attribute Factor naming a float point, face or corner mesh attribute. Attribute values are exported unclamped. Triangles whose three strengths are all zero or negative, and constant strengths of zero or less, export no map. A triangle whose tangent, base normal, UV or strength is not finite, or cannot be normalized, keeps its unmapped shading normal. The exporter warns once per mesh and material, and the rest of the scene still loads. Bevel nodes between the Normal Map and the shader are skipped with a warning naming each omitted effect, and the renderer follows their Normal input. Bump nodes follow the rules below. A missing attribute or UV layer, linked tangent strength or other node warns and ignores the normal input, matching an unmapped export.
+
+A Bump node can also drive the Normal input, alone or over a Normal Map, through any Bevels. Only the outermost Bump is exported. Its Height must be a normalized 3D fBM Noise Fac on Texture Coordinate Object with the same Noise limits as Overlay. Strength, Distance and Filter Width must be unlinked. Invert is supported. Zero or negative strength, zero distance and an unlinked or muted Height leave the normal unchanged without a warning. Deeper Bumps, other Height sources and linked parameters warn, and the renderer follows their Normal input. An unsupported Normal Map under a supported Bump keeps the Bump. Coordinates out of range or a singular object transform drop only the Bump. On every backend the renderer applies the Bump after any normal map. Like Cycles, it takes finite differences of the noise height in object coordinates and blends normalize(s·bumped + (1 − s)·input).
 
 OBJ reads positions, signed vertex indices and MTL Kd, fan-triangulates convex faces and frames from +Z by default. Use `--help` for camera overrides.
 
@@ -94,6 +96,7 @@ row hexRGB32F
 tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz] [uv id filter Au Av Bu Bv Cu Cv]
     [normal id filter Au Av Bu Bv Cu Cv strength (Tx Ty Tz sign)×3 (Nx Ny Nz)×3 (Mx My Mz)×3
      | object_normal id filter Au Av Bu Bv Cu Cv strengthA strengthB strengthC (Nx Ny Nz)×3 (Mx My Mz)×3]
+    [bump strength distance filterWidth detail roughness (Px Py Pz)×3 (Rx Ry Rz)×3]
 point X Y Z intensityR intensityG intensityB
 area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
 ellipse X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
@@ -111,6 +114,8 @@ A triangle can end with at most one normal-map suffix, after `n` and `uv` if pre
 
 `object_normal` is object space and has no tangents. It gives three corner strengths in place of one, so a per-corner, per-point or per-face attribute interpolates as Cycles reads it. Strengths may be negative. Renderers interpolate them first and then clamp the result at zero, so a triangle whose corners change sign fades out partway across. The decoded texel is an object-space normal. Like Cycles, renderers transform it to world space, normalize it and flip it to the front side, giving N. The base normals only choose that side. With S the unmapped shading normal at the hit (the interpolated `n` normal, or the geometric normal on flat faces) and clamped strength s, the result is normalize(S + s·(N − S)).
 
+The optional `bump` suffix comes last, after any normal-map suffix. Strength is in (0, 10¹²]. Distance is signed and negative when Invert is on. Detail and roughness are the Noise inputs. P gives the object-space corner positions multiplied by Noise Scale. R gives the rows of Scale times the inverse world 3×3, mapping a world-space offset to a noise-space offset. Positions and rows are limited to 10³⁰ in magnitude.
+
 Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport, emissive geometry, volumetrics or denoising.
 
 ## Verify and profile
@@ -121,6 +126,8 @@ python3 tests/exporter_regression.py
 python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
 python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Extend, noise Overlay and tangent normal maps
 python3 tests/normal_map_exports.py build/br build/br-metal  # n-gon tangents, mixed-sign object strengths, invalid frames
+python3 tests/bump_exports.py  # Bump record layout, guards and warnings
+python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
 

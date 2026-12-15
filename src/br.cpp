@@ -41,7 +41,8 @@ double at(V a, int i) { return i == 0 ? a.x : i == 1 ? a.y : a.z; }
 V vmin(V a, V b) { return {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
 V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
-struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1, normalMap = -1; };
+// bump is a 1-based index into Scene::bumps, 0 when the triangle has no Bump.
+struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1, normalMap = -1, bump = 0; };
 struct Corners { V a, b, c; };
 struct Light {
   V p, I, u{}, v{}, back{};
@@ -72,6 +73,10 @@ struct Scene {
   Textures<RGB> textures;
   vector<Mapping> mappings;
   vector<NormalMap> normalMaps;
+  // Cycles Bump over a 3D fBM Noise Fac on Object coordinates; bump.inc
+  // documents the layout. Same frame type as NormalMap::frame.
+  using Bump = array<FrameVector, 6>;
+  vector<Bump> bumps;
   vector<Light> lights;
   vector<Node, NoInit<Node>> nodes;
 };
@@ -292,8 +297,26 @@ Scene parse(const string& path, int nt) {
         }
         V a = rv(is), b = rv(is), c = rv(is);
         Tri t{a, b - a, c - a, norm(cross(b - a, c - a)), last.second};
+        // Optional bump record. Like the normal map it ends the triangle.
+        auto bump = [&]() {
+          double x[23];
+          for (double& v : x) is >> v;
+          bool ok = !!is && x[0] > 0 && x[0] <= 1e12 && fabs(x[1]) <= 1e12 && x[2] > 0 && isfinite(x[2]) &&
+                    x[2] <= 1e30 && x[3] >= 0 && x[3] <= 8 && x[3] == int(x[3]) && x[4] >= 0 && x[4] <= 1;
+          for (int i = 5; i < 23; ++i) ok = ok && fabs(x[i]) <= 1e30;
+          if (!ok) throw runtime_error("line " + to_string(ln) + ": invalid bump");
+          Scene::Bump f;
+          for (int i = 0; i < 6; ++i) {
+            const double* c = x + 5 + 3 * i;
+            f[i] = {float(c[0]), float(c[1]), float(c[2]), float(i < 5 ? x[i] : 0)};
+          }
+          s.bumps.push_back(f);
+          t.bump = (int)s.bumps.size();
+        };
         while (is && is.skip()) {
           is >> name;
+          if (t.normalMap >= 0 && name != "bump") throw runtime_error("line " + to_string(ln) + ": trailing data");
+          if (name == "bump") { bump(); break; }
           if (name == "uv" && t.mapping < 0) {
             t.mapping = (int)s.mappings.size();
             s.mappings.push_back(s.textures.mapping(is));
@@ -303,7 +326,7 @@ Scene parse(const string& path, int nt) {
             t.normalMap = (int)s.normalMaps.size();
             Mapping m = s.textures.mapping(is);
             s.normalMaps.emplace_back(m, is, name == "object_normal");
-            break;
+            continue;
           }
           if (name != "n" || t.normals >= 0 || t.mapping >= 0) throw runtime_error("line " + to_string(ln) + ": trailing data");
           auto normal = [&]() {
@@ -676,6 +699,7 @@ struct Strata {
 #define BR_GET(v) V{(v).x,(v).y,(v).z}
 #define BR_NORM norm
 #include "normal.inc"
+#include "bump.inc"
 #undef BR_NORM
 #undef BR_GET
 #undef BR_FRAME
@@ -715,12 +739,16 @@ V sampleTexture(const Scene& s, const Mapping& m, Hit h) {
   return rgb;
 }
 
-V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
+// dD is the compact camera ray direction differential (Cycles' cone width);
+// dP accumulates t * dD along the path and is only read by Bump.
+V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si, double dD) {
   V L, T{1, 1, 1};
+  double dP = 0;
   for (int b = 0;; ++b) {
     Hit h = trace(s, o, d, 1e300, false);
     if (h.i < 0) return L + T * s.world;
     if (b >= depth) return L;
+    dP += h.t * dD;
     const Tri& t = s.tris[h.i];
     V p = o + d * h.t, n = dot(t.n, d) < 0 ? t.n : t.n * -1, alb = s.mats[t.m];
     if (t.mapping >= 0) alb = sampleTexture(s, s.mappings[t.mapping], h);
@@ -736,6 +764,9 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
       V rgb = sampleTexture(s, map.mapping, h);
       n = map.object ? objectNormal(map.frame, rgb, h.u, h.v, n, ng) : tangentNormal(map.frame, rgb, h.u, h.v, n, ng);
     }
+    if (t.bump) n = bumpNormal(s.bumps[t.bump - 1].data(), h.u, h.v, n, ng, dP);
+    // Smooth, mapped or bumped normals can face away from ng.
+    bool smooth = t.normals >= 0 || t.normalMap >= 0 || t.bump, mapped = t.normalMap >= 0 || t.bump;
     double sc = max({fabs(p.x), fabs(p.y), fabs(p.z), 1.0});
     V po = p + ng * (1e-7 * sc);
     uint64_t dim = 129 + b;
@@ -756,9 +787,9 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
       double r2 = dot(w, w), r = sqrt(r2), c = dot(n, w) / r;
       // Uniform area sampling cancels the inverse area in power / (pi * area).
       if (l.shape != Light::Point) c *= max(0.0, dot(l.back, w) / r);
-      if (r2 <= 0 || c <= 0 || ((t.normals >= 0 || t.normalMap >= 0) && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
+      if (r2 <= 0 || c <= 0 || (smooth && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
       // Unmapped triangles have n == ns, where the term is exactly 1.
-      if (t.normalMap >= 0) c *= bumpShadowing(ns, n, w * (1 / r));
+      if (mapped) c *= bumpShadowing(ns, n, w * (1 / r));
       L = L + T * alb * l.I * (c / (r2 * PI));
     }
     T = T * alb;
@@ -774,11 +805,12 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     double sr = sqrt(r2);
     V a = fabs(n.x) > 0.5 ? V{0, 1, 0} : V{1, 0, 0}, u = norm(cross(a, n)), v = cross(n, u);
     d = norm(u * (cos(r1) * sr) + v * (sin(r1) * sr) + n * sqrt(max(0.0, 1 - r2)));
-    if ((t.normals >= 0 || t.normalMap >= 0) && dot(ng, d) <= 0) return L;
-    if (t.normalMap >= 0) {
+    if (smooth && dot(ng, d) <= 0) return L;
+    if (mapped) {
       T = T * bumpShadowing(ns, n, d);
       if (T.x <= 0 && T.y <= 0 && T.z <= 0) return L;
     }
+    dD = max(dD, double(bumpWiden()));
     o = po;
   }
 }
@@ -828,7 +860,12 @@ int main(int argc, char** argv) {
             double jx, jy;
             st.get((uint32_t)i, 0, jx, jy);
             double px = (2 * (x + jx) / W - 1) * tw, py = (1 - 2 * (y + jy) / H) * th;
-            c = c + radiance(s, s.eye, norm(fw + rt * px + up * py), depth, st, (uint32_t)i);
+            V dir = fw + rt * px + up * py, n = norm(dir);
+            // Cycles camera dD: mean length of the normalized direction changes
+            // for one pixel step in x and y. Without Bump it is never read.
+            auto step = [&](V e) { V q = norm(dir + e) - n; return sqrt(dot(q, q)); };
+            double dD = s.bumps.empty() ? 0 : .5 * (step(rt * (2 * tw / W)) + step(up * (2 * th / H)));
+            c = c + radiance(s, s.eye, n, depth, st, (uint32_t)i, dD);
           }
           float* o = &img[((size_t)y * W + x) * 3];
           o[0] = (float)(c.x / spp); o[1] = (float)(c.y / spp); o[2] = (float)(c.z / spp);
