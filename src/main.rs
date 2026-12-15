@@ -1,4 +1,5 @@
 mod bvh;
+mod principled;
 mod render;
 mod sampling;
 mod texture;
