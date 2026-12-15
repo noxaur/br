@@ -88,6 +88,24 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_GET(v) (v).xyz
 #define BR_NORM normalize
 #include "normal.inc"
+// Bump gets a private copy of the noise. A second caller of the shared one
+// changes how sampleImage's overlay compiles and moves textured renders by an ulp.
+#define noiseStep bumpNoiseStep
+#define gradient3 bumpGradient3
+#define fade3 bumpFade3
+#define noiseCoord bumpNoiseCoord
+#define perlin3 bumpPerlin3
+#define overlayAmount bumpOverlayAmount
+#define overlayChannel bumpOverlayChannel
+#include "overlay.inc"
+#include "bump.inc"
+#undef overlayChannel
+#undef overlayAmount
+#undef perlin3
+#undef noiseCoord
+#undef fade3
+#undef gradient3
+#undef noiseStep
 #undef BR_NORM
 #undef BR_GET
 #undef BR_FRAME
@@ -234,6 +252,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float x=(id%j.width+jx)*2.f/j.width-1.f;
         float y=(id/j.width+jy)*2.f/j.height-1.f;
         float3 o=data[0].xyz,d=normalize(data[1].xyz+x*data[2].xyz+y*data[3].xyz);
+        // Cycles compact differentials: dP starts at 0 and dD averages the
+        // normalized direction changes over one pixel step in x and y.
+        float3 c=data[1].xyz+x*data[2].xyz+y*data[3].xyz;
+        float rayDD=.5f*(length(normalize(c+data[2].xyz*(2.f/j.width))-d)+length(normalize(c+data[3].xyz*(2.f/j.height))-d));
+        float rayDP=0;
         float3 weight=1;
         for(int bounce=0;bounce<=last;bounce++) {
             float dist=INFINITY;
@@ -241,6 +264,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             int i=HIT(o,d,dist,false);
             if(i<0) { sum+=weight*data[4].xyz; break; }
             if(bounce==j.depth) break;
+            rayDP+=dist*rayDD;
             device const float4 *tri=tris+4*i;
             float3 n=normalize(cross(tri[1].xyz,tri[2].xyz));
             if(dot(d,n)>0) n=-n;
@@ -259,6 +283,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 rgb=sampleImage(data+as_type<int>(data[4].w),m,uv);
                 n=normalMap>0 ? tangentNormal(m+3,rgb,uv.x,uv.y,n,ng) : objectNormal(m+3,rgb,uv.x,uv.y,n,ng);
             }
+            int bump=as_type<int>(tri[2].w);
+            if(bump) n=bumpNormal(corners+3*(bump-1),uv.x,uv.y,n,ng,rayDP);
+            bool mapped=normalMap || bump;
             int mapping=as_type<int>(tri[0].w);
             weight*=mapping ? sampleImage(data+as_type<int>(data[4].w),
                                           corners+3*(mapping-1),uv) : tri[3].xyz;
@@ -282,8 +309,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 l/=r;
                 float cosine=dot(n,l);
                 if(light[0].w) cosine*=max(0.f,dot(light[4].xyz,l));
-                if(normalMap && cosine>0) cosine*=bumpShadowing(ns,n,l);
-                if(cosine>0 && (!(index || normalMap) || dot(ng,l)>0) && HIT(o,l,r,true)<0)
+                if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0)
                     sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
             }
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
@@ -291,11 +318,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             strata(key,mask,uint(s),uint(1+bounce),az,u);
             float a=2*M_PI_F*az;
             d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
-            if((index || normalMap) && dot(ng,d)<=0) break;
-            if(normalMap) {
+            if((index || mapped) && dot(ng,d)<=0) break;
+            if(mapped) {
                 weight*=bumpShadowing(ns,n,d);
                 if(all(weight<=0)) break;
             }
+            rayDD=max(rayDD,bumpWiden());
         }
     }
     // One slice: final pixel. Otherwise a raw partial sum for resolve.

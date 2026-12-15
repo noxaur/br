@@ -85,6 +85,24 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_GET(v) mk(v)
 #define BR_NORM norm
 #include "normal.inc"
+// Bump gets a private copy of the noise, as in trace.metal.inc, so the overlay
+// in sampleImage keeps its single caller and its codegen.
+#define noiseStep bumpNoiseStep
+#define gradient3 bumpGradient3
+#define fade3 bumpFade3
+#define noiseCoord bumpNoiseCoord
+#define perlin3 bumpPerlin3
+#define overlayAmount bumpOverlayAmount
+#define overlayChannel bumpOverlayChannel
+#include "overlay.inc"
+#include "bump.inc"
+#undef overlayChannel
+#undef overlayAmount
+#undef perlin3
+#undef noiseCoord
+#undef fade3
+#undef gradient3
+#undef noiseStep
 #undef BR_NORM
 #undef BR_GET
 #undef BR_FRAME
@@ -141,6 +159,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   P3 eye = mk(data[0]), fw = mk(data[1]), rt = mk(data[2]), up = mk(data[3]), world = mk(data[4]);
   float sx = 2.0f * (x + jx) / job.width - 1.0f, sy = 2.0f * (y + jy) / job.height - 1.0f;
   P3 o = eye, d = norm(fw + rt * sx + up * sy), T = mk(1, 1, 1), L = mk(0, 0, 0);
+  // Cycles compact differentials: dP starts at 0 and dD averages the
+  // normalized direction changes over one pixel step in x and y.
+  P3 c = fw + rt * sx + up * sy, ex = norm(c + rt * (2.0f / job.width)) - d, ey = norm(c + up * (2.0f / job.height)) - d;
+  float rayDP = 0, rayDD = .5f * (sqrtf(dot(ex, ex)) + sqrtf(dot(ey, ey)));
   const float invPi = 0.31830988618f;
   for (int b = 0;; ++b) {
     float t;
@@ -148,6 +170,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
     if (b >= job.depth) break;
+    rayDP += t * rayDD;
     P3 n = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));
     if (dot(n, d) > 0.0f) n = n * -1.0f;  // two-sided: face the incoming ray
     int mapping = __float_as_int(tri[4 * h].w);
@@ -169,6 +192,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 rgb = sampleImage(data + __float_as_int(data[4].w), m, uv);
       n = normalMap > 0 ? tangentNormal(m + 3, rgb, uv.x, uv.y, n, ng) : objectNormal(m + 3, rgb, uv.x, uv.y, n, ng);
     }
+    int bump = __float_as_int(tri[4 * h + 2].w);
+    if (bump) n = bumpNormal(corners + 3 * (bump - 1), uv.x, uv.y, n, ng, rayDP);
+    bool mapped = normalMap || bump;
     unsigned dim = 129u + b;
     for (int l = 0; l < job.nlight; ++l) {
       const V* light = lit + 5 * l;
@@ -189,8 +215,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 wl = tl * (1.0f / dist);
       float c = dot(n, wl), ts;
       if (light[0].w) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
-      if (c <= 0.0f || d2 <= 0.0f || ((index || normalMap) && dot(ng, wl) <= 0)) continue;
-      if (normalMap && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
+      if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
+      if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
       L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
@@ -202,11 +228,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
     d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
-    if ((index || normalMap) && dot(ng, d) <= 0) break;
-    if (normalMap) {
+    if ((index || mapped) && dot(ng, d) <= 0) break;
+    if (mapped) {
       T = T * bumpShadowingOnce(ns, n, d);
       if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
     }
+    rayDD = fmaxf(rayDD, bumpWiden());
     o = p;
   }
   acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;

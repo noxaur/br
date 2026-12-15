@@ -1,10 +1,10 @@
 CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra
 NVCCFLAGS ?= -O3 -std=c++17
-build/br: src/br.cpp src/textures.h src/overlay.inc src/normal.inc | build
+build/br: src/br.cpp src/textures.h src/overlay.inc src/normal.inc src/bump.inc | build
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
-build/br-metal: src/metal.mm src/device.h src/textures.h src/overlay.inc src/normal.inc src/device_types.h src/gpu_bvh.h src/trace.metal.inc | build
+build/br-metal: src/metal.mm src/device.h src/textures.h src/overlay.inc src/normal.inc src/bump.inc src/device_types.h src/gpu_bvh.h src/trace.metal.inc | build
 	$(CXX) $(CXXFLAGS) -fobjc-arc -framework Foundation -framework Metal $< -o $@
-build/br-cuda: src/cuda.cu src/cuda_bvh.cu src/cuda_trace.cuh src/device.h src/textures.h src/overlay.inc src/normal.inc src/device_types.h src/gpu_bvh.h | build
+build/br-cuda: src/cuda.cu src/cuda_bvh.cu src/cuda_trace.cuh src/device.h src/textures.h src/overlay.inc src/normal.inc src/bump.inc src/device_types.h src/gpu_bvh.h | build
 	nvcc $(NVCCFLAGS) $(filter %.cu,$^) -o $@
 build:
 	mkdir -p $@
@@ -16,3 +16,4 @@ references: | build
 check: build/br references
 	python3 tests/verify.py build/br
 	python3 tests/inputs.py build/br
+	python3 tests/bump_exports.py
