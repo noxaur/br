@@ -1,4 +1,4 @@
-"""Blender headless exporter -> .br scene (evaluated meshes, diffuse, point and area lights).
+"""Blender headless exporter -> .br scene (evaluated meshes, diffuse, point, spot and area lights).
 
 Usage: blender -b file.blend -P tools/export_blender.py -- out.br
 
@@ -19,6 +19,8 @@ Format (whitespace separated, one record per line, '#' comments):
       (bump: world-space Blender Bump of 3D fBM Noise Fac; p = object corner * noise Scale, rows = Scale *
        inverse world 3x3 so dp = rows @ dP_world; distance is signed, negative when inverted)
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
+  spot x y z ux uy uz vx vy vz dx dy dz angle_deg blend Ir Ig Ib  (point intensity masked by a cone
+       around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
 All surfaces are two-sided Lambertian. Units: Blender units, linear RGB.
@@ -606,7 +608,7 @@ def camera_line(scene):
 
 
 def collect(dg):
-    """Collect materials, triangles and point and area lights from an evaluated depsgraph."""
+    """Collect materials, triangles and point, spot and area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
     objects = 0
     material_ids, images, mappings, normals, bumps = {}, {}, {}, {}, {}
@@ -632,6 +634,19 @@ def collect(dg):
                 c = ob.data.color
                 e = ob.data.energy * 2 ** getattr(ob.data, "exposure", 0) * POINT_W_TO_SR
                 lights.append("point " + f(*mw.translation, c[0] * e, c[1] * e, c[2] * e))
+            elif ob.data.type == "SPOT":
+                # Cycles masks a point light by a smoothstep cone in the light's unscaled local frame,
+                # so pass the scaled object axes. Spot Size and Blend do not change the intensity.
+                light = ob.data
+                axes = mw.to_3x3()
+                if not axes.determinant():
+                    warn("degenerate spot light %s ignored" % ob.name)
+                    continue
+                e = light.energy * 2 ** getattr(light, "exposure", 0) * POINT_W_TO_SR
+                lights.append("spot " + f(*mw.translation, *axes.col[0], *axes.col[1], *-axes.col[2],
+                                          # The float32 maximum of pi converts to just over 180 degrees.
+                                          min(math.degrees(light.spot_size), 180), light.spot_blend,
+                                          *(c * e for c in light.color)))
             elif ob.data.type == "AREA" and ob.data.shape in {"SQUARE", "RECTANGLE", "DISK", "ELLIPSE"}:
                 light = ob.data
                 axes = mw.to_3x3()

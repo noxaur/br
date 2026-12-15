@@ -76,7 +76,7 @@ python3 tools/obj.py model.obj build/model.br --world .1 .1 .1 --light 2 4 3 20 
 
 Use the Blender frame aspect ratio and an active perspective camera. The exporter evaluates the current frame using Blender's render settings for visibility, instances, subdivision, modifiers and curve resolution. A temporary render engine collects geometry and restores the scene settings afterward. If render evaluation is unavailable, stderr reports `render evaluation unavailable` and the exporter uses the viewport instead. Check for that warning when triangle counts, lights or silhouettes differ.
 
-The format supports a constant background, point lights and one-sided square, rectangular, disk and elliptical area lights. Blender point power is divided by 4π after exposure. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area, including the π/4 factor for disks and ellipses. The exporter warns for narrower spreads (approximated as 180°).
+The format supports a constant background, point and spot lights and one-sided square, rectangular, disk and elliptical area lights. Blender point and spot power is divided by 4π after exposure. Spot Size and Blend mask that intensity without changing it. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area, including the π/4 factor for disks and ellipses. The exporter warns for narrower spreads (approximated as 180°).
 
 Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat or Extend extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
 
@@ -103,11 +103,14 @@ tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz] [uv 
      | object_normal id filter Au Av Bu Bv Cu Cv strengthA strengthB strengthC (Nx Ny Nz)×3 (Mx My Mz)×3]
     [bump strength distance filterWidth detail roughness (Px Py Pz)×3 (Rx Ry Rz)×3]
 point X Y Z intensityR intensityG intensityB
+spot X Y Z Ux Uy Uz Vx Vy Vz Dx Dy Dz angle blend intensityR intensityG intensityB
 area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
 ellipse X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
 ```
 
 An `area` record gives the center, two full edge vectors U and V, and nonnegative RGB power in watts. An `ellipse` record uses the same fields with U and V giving full diameters. A disk with nonuniform object scale can therefore become an ellipse. Emission faces along −(U × V), matching Blender’s local −Z for ordinary transforms. Uniform sampling cancels the area term in the radiance, leaving power × emitter cosine × receiver cosine / (π² × distance²) before albedo and visibility. The light itself is invisible to camera rays.
+
+A `spot` record is a point light masked by a cone, as in Cycles. U, V and D are the light object's world-space X, Y and −Z axes, including scale. The angle is the full cone in degrees, in (0, 180], and blend is in [0, 1]. For a ray r leaving the light, renderers form the local direction q = normalize(r·U/|U|², r·V/|V|², r·D/|D|²), so nonuniform scale stretches the cone. With c = cos(angle/2), the intensity is multiplied by smoothstep((q.z − c) / ((1 − c) · blend)), with no extra cosine factor. Blend zero gives a hard edge. The exporter skips spot lights whose transform is singular and ignores their radius.
 
 A `tex` record precedes use and has one `row` per image row, bottom to top. Each pixel contains three float32 bit patterns in RGB order, eight hexadecimal digits per channel, most significant digit first, without separators. Values are in [0,1]. The `uv` suffix replaces the constant material color with a texture sample using barycentrically interpolated corner coordinates. Shared vertices can have different UVs across seams. The filter is `closest` or `linear` (bilinear with pixel centers at half-integers). Append `_extend` to clamp to edge texels instead of repeating. Prefix the filter with `overlay_` to append 12 numbers after the six UV components, in order of mix factor, detail, roughness and the XYZ positions of A, B and C in object space multiplied by Noise Scale. For `srgb` encoding, the renderer decodes after filtering to match Cycles byte textures. The `linear` encoding passes samples through unchanged, including Non-Color data.
 
@@ -121,7 +124,7 @@ A triangle can end with at most one normal-map suffix, after `n` and `uv` if pre
 
 The optional `bump` suffix comes last, after any normal-map suffix. Strength is in (0, 10¹²]. Distance is signed and negative when Invert is on. Detail and roughness are the Noise inputs. P gives the object-space corner positions multiplied by Noise Scale. R gives the rows of Scale times the inverse world 3×3, mapping a world-space offset to a noise-space offset. Positions and rows are limited to 10³⁰ in magnitude.
 
-Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport, emissive geometry, volumetrics or denoising.
+Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative radiant intensities in W/sr for point and spot lights. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport, emissive geometry, volumetrics or denoising.
 
 ## Verify and profile
 
@@ -140,6 +143,8 @@ python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Ex
 python3 tests/normal_map_exports.py build/br build/br-metal  # n-gon tangents, mixed-sign object strengths, invalid frames
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings
 python3 tests/volume_exports.py  # volume-only faces omitted with a warning
+python3 tests/spot_exports.py  # spot record layout, clamped angle and singular transforms
+cargo test --release --locked --lib  # spot record parsing and cone attenuation
 python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
