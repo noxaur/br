@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check that this machine can build and run the CUDA backend before testing.
 
-    python3 tools/cuda_preflight.py   # or: make cuda-preflight
+    python3 tools/cuda_preflight.py             # or: make cuda-preflight
+    python3 tools/cuda_preflight.py --verbose   # also print passes and skips
 
 Checks, in order:
   nvcc     NVCC or nvcc on PATH runs and reports its release
@@ -11,9 +12,10 @@ Checks, in order:
 
 Like cc-rs, nvcc gets -ccbin=<CXX, or c++>, which overrides NVCC_CCBIN.
 
-Prints one line per check and a fix for each failure. Exits 1 if any check
-fails. Stdlib only. The CPU backend needs none of this.
+Silent when every check passes. Prints each failure with a fix to stderr and
+exits 1. --verbose prints every check. Stdlib only. The CPU backend needs none of this.
 """
+import argparse
 import os
 import functools
 import platform
@@ -202,36 +204,97 @@ def gpu_hint(code, driver=None, env=os.environ, dev=Path('/dev')):
     return 'check nvidia-smi and the driver log (journalctl -k | grep -i nvrm)'
 
 
-def main():
+class Abort(Exception):
+    """A failure that stops the remaining checks; args are (check, message)."""
+
+
+def run(argv, timeout, check):
+    """subprocess.run that turns a missing program or a timeout into Abort."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Abort(check, f'{shlex.join(argv[:2])} did not finish in {timeout} s. '
+                           f'Check that nvcc and the GPU are not hung (nvidia-smi), then retry')
+    except OSError as e:
+        raise Abort(check, f'cannot run {argv[0]}: {e.strerror or e}. '
+                           f'Fix the path, or set NVCC to a working nvcc')
+
+
+def env_words(name, check):
+    try:
+        return shlex.split(os.environ.get(name, ''))
+    except ValueError as e:
+        raise Abort(check, f'{name} is not valid shell syntax ({e}): {os.environ[name]!r}. Fix its quoting')
+
+
+def main(argv=()):
+    ap = argparse.ArgumentParser(description='Check that this machine can build and run the CUDA backend.')
+    ap.add_argument('-v', '--verbose', action='store_true', help='print passing and skipped checks too')
+    verbose = ap.parse_args(argv).verbose
     failed = False
 
     def report(name, ok, text):
         nonlocal failed
         failed |= ok is False
-        mark = 'ok  ' if ok else 'skip' if ok is None else 'FAIL'
-        print(f'{mark} {name:8} {text}', flush=True)
+        if ok is False:
+            print(f'FAIL {name:8} {text}', file=sys.stderr, flush=True)
+        elif verbose:
+            print(f'{"ok  " if ok else "skip"} {name:8} {text}', flush=True)
 
+    try:
+        checks(report)
+    except Abort as e:
+        check, text = e.args
+        report(check, False, text)
+    except KeyboardInterrupt:
+        print('cuda preflight interrupted', file=sys.stderr)
+        return 130
+    except Exception as e:  # never show a traceback for a broken environment
+        if verbose:
+            raise
+        report('preflight', False, f'unexpected {type(e).__name__}: {e}. Rerun with --verbose for details')
+    if failed:
+        if not verbose:
+            print('cuda preflight failed. Rerun with --verbose to see every check', file=sys.stderr)
+        return 1
+    if verbose:
+        print('CUDA preflight passed')
+    return 0
+
+
+def checks(report):
     nvcc, reason = find_nvcc()
     if not nvcc:
         report('nvcc', False, reason)
         for name in ('headers', 'cudart', 'gpu'):
             report(name, None, 'needs nvcc')
-        return 1
-    r = subprocess.run([nvcc, '--version'], capture_output=True, text=True, timeout=60)
+        return
+    r = run([nvcc, '--version'], 60, 'nvcc')
     release = re.search(r'release ([\d.]+), V([\d.]+)', r.stdout)
     if r.returncode or not release:
-        report('nvcc', False, f'{nvcc} --version failed: {first_error(r.stdout + r.stderr)}')
-        return 1
+        report('nvcc', False, f'{nvcc} --version failed: {first_error(r.stdout + r.stderr)}. '
+                              f'Reinstall the CUDA toolkit or point NVCC at a working nvcc')
+        return
     report('nvcc', True, f'{release.group(2)} at {nvcc}')
-
-    with tempfile.TemporaryDirectory(prefix='br-cuda-preflight-') as tmp:
-        src = Path(tmp) / 'probe.cu'
-        src.write_text(PROBE)
+    try:
         cxx, origin = host_cxx()
+    except ValueError as e:
+        raise Abort('headers', f'CXX is not valid shell syntax ({e}). Fix its quoting')
+    flags = env_words('NVCCFLAGS', 'gpu')
+
+    try:
+        workdir = tempfile.TemporaryDirectory(prefix='br-cuda-preflight-')
+        src = Path(workdir.name) / 'probe.cu'
+        src.write_text(PROBE)
+    except OSError as e:
+        raise Abort('headers', f'cannot write a probe to the temp directory: {e}. Set TMPDIR to a writable directory')
+    with workdir as tmp:
         ccbin = f'-ccbin={cxx}'
-        includes, libs = dryrun_dirs(nvcc, ccbin, src)
-        r = subprocess.run([nvcc, ccbin, '-std=c++17', '-E', str(src), '-o', os.devnull],
-                           capture_output=True, text=True, timeout=120)
+        try:
+            includes, libs = dryrun_dirs(nvcc, ccbin, src)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            includes, libs = [], []  # only used to explain failures below
+        r = run([nvcc, ccbin, '-std=c++17', '-E', str(src), '-o', os.devnull], 120, 'headers')
         headers = r.returncode == 0
         report('headers', headers, f'cuda_runtime.h with {ccbin}' if headers else
                f'nvcc cannot preprocess cuda_runtime.h ({first_error(r.stderr)}). ' + (
@@ -245,20 +308,22 @@ def main():
 
         if not headers:
             report('gpu', None, 'needs cuda_runtime.h')
-            return 1
+            return
         exe = Path(tmp) / 'probe'
-        flags = shlex.split(os.environ.get('NVCCFLAGS', ''))
-        r = subprocess.run([nvcc, ccbin, '-std=c++17', *flags, str(src), '-o', str(exe)],
-                           capture_output=True, text=True, timeout=300)
+        r = run([nvcc, ccbin, '-std=c++17', *flags, str(src), '-o', str(exe)], 300, 'gpu')
         if r.returncode:
-            hint = host_hint(r.stderr, cxx, origin)
-            report('gpu', False, f'nvcc could not build the probe: {first_error(r.stderr)}' + (f'. {hint}' if hint else ''))
-            return 1
+            hint = host_hint(r.stderr, cxx, origin) or 'Check NVCCFLAGS and the host compiler'
+            report('gpu', False, f'nvcc could not build the probe: {first_error(r.stderr)}. {hint}')
+            return
         try:
-            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, errors='replace', timeout=120)
         except subprocess.TimeoutExpired:
             report('gpu', False, 'the probe did not finish in 120 s. Check nvidia-smi for a hung GPU')
-            return 1
+            return
+        except OSError as e:
+            report('gpu', False, f'cannot run the probe from {tmp}: {e.strerror or e}. '
+                                 f'If the temp directory is mounted noexec, set TMPDIR to one that is not')
+            return
         out = r.stdout
         versions = re.search(r'^versions (\d+) (\d+)$', out, re.M)
         drv = f'driver CUDA {version(int(versions.group(1)))}, runtime {version(int(versions.group(2)))}' if versions else ''
@@ -271,11 +336,9 @@ def main():
             report('gpu', False, f'{err.group(1)} failed with {err.group(3)} ({err.group(4)}); {drv}. '
                                  f'{gpu_hint(int(err.group(2)), int(versions.group(1)) if versions else None)}')
         else:
-            report('gpu', False, f'probe exited {r.returncode}: {first_error(out + r.stderr)}')
-    if not failed:
-        print('CUDA preflight passed')
-    return 1 if failed else 0
+            report('gpu', False, f'probe exited {r.returncode}: {first_error(out + r.stderr)}. '
+                                 f'{gpu_hint(None, int(versions.group(1)) if versions else None)}')
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

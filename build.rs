@@ -1,3 +1,169 @@
+/// Turns a failed CUDA compile into one Cargo error that says what to fix.
+#[cfg(feature = "cuda")]
+mod cuda_errors {
+    /// Stop the build with `message` as Cargo's headline error rather than a panic
+    /// buried under cc's log.
+    pub fn cuda_error(message: &str) -> ! {
+        println!(
+            "cargo::error=CUDA build failed: {message}. `make cuda-preflight` checks the whole \
+             toolchain; `make build/br` builds the CPU renderer without CUDA"
+        );
+        std::process::exit(1);
+    }
+
+    /// Work out why cc could not compile `src/{name}.cu`. Runs only after a failure,
+    /// so successful builds pay nothing: one `nvcc --version` and one preprocess of
+    /// `cuda_runtime.h` with the exact command cc used, ccbin and NVCCFLAGS included.
+    pub fn cuda_diagnosis(build: &cc::Build, name: &str, cc_error: &str) -> String {
+        use std::{env, io::ErrorKind, process::Command};
+        let tool = match build.try_get_compiler() {
+            Ok(tool) => tool,
+            Err(e) => return format!("cc could not set up nvcc: {e}"),
+        };
+        let nvcc = tool.path().display().to_string();
+        let key = super::nvcc_override().map_or_else(|| "NVCC".into(), |(key, _)| key);
+        match Command::new(tool.path()).arg("--version").output() {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return if nvcc.is_empty() {
+                    format!("{key} is set but empty. Unset it or set it to /path/to/nvcc")
+                } else if tool.path().components().count() > 1 {
+                    format!("{nvcc} does not exist. Point {key} at the toolkit's bin/nvcc")
+                } else if nvcc == "nvcc" {
+                    "nvcc is not on PATH. Install the CUDA toolkit (on Arch: pacman -S cuda) and add \
+                     its bin directory to PATH (/opt/cuda/bin), or set NVCC=/path/to/nvcc"
+                        .into()
+                } else {
+                    format!(
+                        "{key}={nvcc} is not on PATH. Set {key} to an nvcc on PATH or to \
+                         /path/to/nvcc, or unset it to use nvcc"
+                    )
+                };
+            }
+            Err(e) => return format!("cannot run {nvcc}: {e}"),
+            Ok(out) if !out.status.success() => {
+                return format!(
+                    "{nvcc} --version failed: {}. Reinstall the CUDA toolkit or set NVCC",
+                    excerpt(&out.stderr)
+                );
+            }
+            Ok(_) => {}
+        }
+
+        let out_dir = env::var("OUT_DIR").unwrap_or_else(|_| ".".into());
+        let probe = std::path::Path::new(&out_dir).join("br_cuda_header_probe.cu");
+        let output = std::fs::write(&probe, "#include <cuda_runtime.h>\n").and_then(|()| {
+            tool.to_command()
+                .args(["-E", "-x", "cu"])
+                .arg(&probe)
+                .args(["-o", "/dev/null"])
+                .output()
+        });
+        let Ok(output) = output else {
+            return format!(
+                "nvcc could not compile src/{name}.cu ({cc_error}); see its output above"
+            );
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_lowercase();
+        let ccbin = tool
+            .args()
+            .iter()
+            .filter_map(|a| a.to_str()?.strip_prefix("-ccbin="))
+            .next_back()
+            .unwrap_or("the default host compiler")
+            .to_string();
+        let flags = env::var("NVCCFLAGS").ok().filter(|f| !f.trim().is_empty());
+
+        if [
+            "host compiler",
+            "unsupported gnu",
+            "unsupported clang",
+            "ccbin",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        {
+            format!(
+                "nvcc rejected host compiler {ccbin} ({}). Cargo passes CXX (default c++) to nvcc \
+                 as -ccbin, so set CXX to a version this nvcc supports, for example CXX=g++-14",
+                excerpt(&output.stderr)
+            )
+        } else if missing_runtime_header(&stderr) {
+            format!(
+                "{nvcc} cannot find cuda_runtime.h ({}). Install the CUDA runtime headers that \
+                 match this nvcc, or point NVCC at a complete toolkit",
+                excerpt(&output.stderr)
+            )
+        } else if let (false, Some(flags)) = (output.status.success(), &flags) {
+            format!(
+                "nvcc rejects NVCCFLAGS=\"{flags}\" ({}). Fix or unset NVCCFLAGS",
+                excerpt(&output.stderr)
+            )
+        } else if !output.status.success() {
+            format!(
+                "nvcc cannot preprocess cuda_runtime.h: {}",
+                excerpt(&output.stderr)
+            )
+        } else if let Some(flags) = flags {
+            format!(
+                "nvcc failed on src/{name}.cu with NVCCFLAGS=\"{flags}\"; its errors are above. \
+                 Check that the flags suit this nvcc (nvcc --list-gpu-arch), or unset NVCCFLAGS"
+            )
+        } else {
+            format!(
+                "nvcc failed on src/{name}.cu although the toolkit and host compiler work; its \
+                 errors are above"
+            )
+        }
+    }
+
+    /// Whether the compiler says cuda_runtime.h itself is missing. A missing header
+    /// that cuda_runtime.h includes also prints cuda_runtime.h, in the include chain
+    /// and as the location, so look only at the file each error names.
+    fn missing_runtime_header(stderr: &str) -> bool {
+        stderr.lines().any(|line| {
+            let Some((_, message)) = line.split_once("error:") else {
+                return false;
+            };
+            // gcc: `cuda_runtime.h: No such file`; clang: `'cuda_runtime.h' file not
+            // found`; nvcc's front end: `cannot open source file "cuda_runtime.h"`.
+            let message = message.trim();
+            let file = message
+                .strip_prefix("cannot open source file")
+                .unwrap_or(message)
+                .trim_start()
+                .trim_start_matches(['\'', '"', '<']);
+            file.strip_prefix("cuda_runtime.h")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    }
+
+    /// The lines of compiler output most likely to name the problem, on one line.
+    fn excerpt(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let hits: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| {
+                let l = l.to_lowercase();
+                l.contains("error") || l.contains("fatal") || l.contains("unsupported")
+            })
+            .collect();
+        let pick = if hits.is_empty() { &lines } else { &hits };
+        let joined = pick.iter().take(2).copied().collect::<Vec<_>>().join(" | ");
+        if joined.is_empty() {
+            "no output".into()
+        } else {
+            joined
+        }
+    }
+}
+
 fn main() {
     #[cfg(any(feature = "cuda", feature = "metal"))]
     {
@@ -9,10 +175,20 @@ fn main() {
             for name in ["cuda", "cuda_bvh"] {
                 let mut build = cc::Build::new();
                 build.cuda(true).std("c++17").file(format!("src/{name}.cu"));
-                if std::env::var_os("NVCCFLAGS").is_some() {
-                    build.try_flags_from_environment("NVCCFLAGS").unwrap();
+                if std::env::var_os("NVCCFLAGS").is_some()
+                    && let Err(e) = build.try_flags_from_environment("NVCCFLAGS")
+                {
+                    cuda_errors::cuda_error(&format!(
+                        "cannot read NVCCFLAGS ({e}). Set it to space-separated nvcc flags, or unset it"
+                    ));
                 }
-                build.compile(name);
+                if let Err(e) = build.try_compile(name) {
+                    cuda_errors::cuda_error(&cuda_errors::cuda_diagnosis(
+                        &build,
+                        name,
+                        &e.to_string(),
+                    ));
+                }
             }
             cudart_search();
         }
@@ -36,6 +212,15 @@ fn main() {
 /// tools/cuda_preflight.py resolves it the same way.
 #[cfg(feature = "cuda")]
 fn nvcc() -> std::ffi::OsString {
+    for key in nvcc_keys() {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
+    nvcc_override().map_or_else(|| "nvcc".into(), |(_, value)| value)
+}
+
+/// The NVCC variables in the order cc-rs reads them.
+#[cfg(feature = "cuda")]
+fn nvcc_keys() -> [String; 4] {
     use std::env;
     let target = env::var("TARGET").unwrap_or_default();
     let kind = if env::var("HOST").ok().as_deref() == Some(&target) {
@@ -43,18 +228,20 @@ fn nvcc() -> std::ffi::OsString {
     } else {
         "TARGET"
     };
-    let keys = [
+    [
         format!("NVCC_{target}"),
         format!("NVCC_{}", target.replace(['-', '.'], "_")),
         format!("{kind}_NVCC"),
         "NVCC".to_string(),
-    ];
-    for key in &keys {
-        println!("cargo::rerun-if-env-changed={key}");
-    }
-    keys.iter()
-        .find_map(env::var_os)
-        .unwrap_or_else(|| "nvcc".into())
+    ]
+}
+
+/// The first NVCC variable that is set, even to an empty value, as cc-rs takes it.
+#[cfg(feature = "cuda")]
+fn nvcc_override() -> Option<(String, std::ffi::OsString)> {
+    nvcc_keys()
+        .into_iter()
+        .find_map(|key| std::env::var_os(&key).map(|value| (key, value)))
 }
 
 /// cc-rs links cudart_static but only searches <nvcc>/../targets/<arch>-linux/lib.

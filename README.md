@@ -125,8 +125,15 @@ Use one camera, optional constant world (default black), two-sided Lambertian re
 
 ## Verify and profile
 
+Run `make test` before committing. It builds `build/br`, then runs formatting, Clippy, CLI and parser, queue, preflight, regression-tool, silhouette and Blender exporter checks in parallel. It never needs a GPU, CUDA or Metal. Like `make check` and `make check-cuda`, it prints nothing when everything passes. A failing step prints its command, the end of its output and a fix. Checks that need NumPy or Blender are skipped when those are missing, and the skips are listed only when another check fails or with `CHECK_FLAGS=--verbose`. `python3 tools/check.py --list` shows each step, and `python3 tools/check.py NAME` runs one check after the build. Set `BR_CHECK_JOBS` to a positive integer to limit parallel checks, and `BLENDER` to choose the Blender executable. Pushes and pull requests run `make test` in GitHub Actions without Blender.
+
+`make hooks` makes `git push` run `make test` first, for every worktree of this clone, by setting `core.hooksPath` to `tools/hooks`. That setting replaces `.git/hooks`, so `make hooks` changes nothing and explains what to do if the clone already sets `core.hooksPath` or has active hooks in `.git/hooks`. Skip the hook once with `git push --no-verify`, and remove it with `git config --unset core.hooksPath`.
+
+`make check` is `make test` plus the Cycles references and `tests/verify.py`, and it fails, rather than skips, when NumPy or Blender is missing. `make check-cuda` is `make check` plus `build/br-cuda` and runs `tests/inputs.py`, `tests/verify.py` and `tests/cuda_dense.py` on it. Each target runs its stages in this order and stops after the first failing stage: the CUDA preflight (`make check-cuda` only), the NumPy and Blender check (`make check` and `make check-cuda`), `build/br`, `build/br-cuda`, the references, then the remaining checks in parallel. The preflight and prerequisite checks therefore fail before anything is built, even under `make -j`. When the preflight fails, only its `FAIL` lines are printed. `python3 tools/check.py --cuda --list` shows every step. The commands below cover other GPU backends, optional fixtures and benchmarks.
+
 ```sh
 make check
+make check-cuda  # NVIDIA: CUDA preflight, then make check plus the CUDA backend
 python3 tests/exporter_regression.py
 python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
 python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Extend, noise Overlay and tangent normal maps
@@ -149,7 +156,7 @@ python3 tests/bench_cpu.py
 python3 tests/bench.py
 ```
 
-Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, `make cuda-preflight` first checks nvcc, the runtime headers, the `libcudart_static.a` that Cargo links and GPU access, and prints a fix for each failure. Then run `python3 tests/inputs.py build/br-cuda` and `python3 tests/verify.py build/br-cuda` after `make references` and the CUDA build. Run `python3 tests/cuda_dense.py` for byte comparisons across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
+Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, `make cuda-preflight` checks nvcc, the runtime headers, the `libcudart_static.a` that Cargo links and GPU access. It is silent when all pass and otherwise prints one `FAIL` line with a fix for each problem. `python3 tools/cuda_preflight.py --verbose` also shows passing and skipped checks. `tests/cuda_dense.py` compares bytes across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
 
 To inspect geometric coverage independently of lighting, run `python3 tests/silhouette/brcov.py pixel build/room.br 174 320` after generating references. The arguments are row and column, with row zero at the bottom. Run `python3 -m unittest discover -s tests/silhouette/tests` for the coverage tests.
 
