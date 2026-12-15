@@ -10,7 +10,7 @@ is missing, slow or unparsable is skipped, so an unknown machine reads as
 quiet rather than blocking admission.
 
 Thresholds (environment overrides):
-  BR_CONTENTION_CPU   busy CPU cores used by other processes (default 0.5)
+  BR_CONTENTION_CPU   busy CPU cores used by other processes (default 20% of cores, minimum 0.5)
   BR_CONTENTION_GPU   GPU utilisation percent (default 15)
   BR_CONTENTION_WINDOW sampling window in seconds (default 0.25)
 
@@ -35,7 +35,7 @@ def _env_float(name, default):
 def _run(argv):
     """Return stdout of argv, or None if the tool is absent or fails."""
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True,
+        proc = subprocess.run(argv, capture_output=True, text=True, errors='replace',
                               timeout=TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -44,7 +44,7 @@ def _run(argv):
 
 def _read(path):
     try:
-        with open(path) as f:
+        with open(path, errors='replace') as f:
             return f.read()
     except OSError:
         return None
@@ -151,7 +151,7 @@ def _cpu_ps(limit, ignore):
 
 
 def _cpu(window, ignore):
-    limit = _env_float('BR_CONTENTION_CPU', 0.5)
+    limit = _env_float('BR_CONTENTION_CPU', max(0.5, (os.cpu_count() or 1) * 0.2))
     if os.path.exists('/proc/stat'):
         try:
             return _cpu_linux(window, limit, ignore)
