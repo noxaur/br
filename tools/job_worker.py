@@ -13,12 +13,12 @@ It needs only tools/job_worker.py, tools/compute_queue.py and tools/contention.p
 run builds the backend in the checkout that contains this file (the exact commit the transport
 prepared) and renders through the shared compute queue. With no render arguments after TIMEOUT it
 runs the backend's regression checks instead (--check), using the commit's own test scripts.
---fixture NAME runs one named check with no input or output file. NAME is one of
-  inputs      tests/inputs.py: OBJ conversion, CLI validation and shading
-  dense       traversal: tests/metal_dense.py (Metal; --cpu on CPU) or tests/cuda_dense.py (CUDA)
-  spotlights  tests/spotlights.py
-  principled  tests/principled.py
-each given the built renderer path, and fails with a fix if this commit lacks the script.
+--fixture NAME runs one check from this commit with no input or output file: python3 tests/NAME.py
+with the built renderer path, for example inputs, spotlights, principled, principled_spot or
+emission. NAME is ASCII letters, digits and underscores, starts with a letter or underscore and is at
+most 64 characters. dense is special: tests/metal_dense.py (Metal; --cpu on CPU) or
+tests/cuda_dense.py (CUDA). The script must be a regular file, not a symlink, in a real tests
+directory. A bad or missing name fails with a fix before anything is built.
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
@@ -33,8 +33,10 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -59,12 +61,9 @@ CHECKS = {
 }
 DENSE = {"cpu": ("tests/metal_dense.py", ["--cpu"]), "cuda": ("tests/cuda_dense.py", []),
          "metal": ("tests/metal_dense.py", [])}
-FIXTURES = {
-    "inputs": lambda backend: ("tests/inputs.py", []),
-    "dense": lambda backend: DENSE[backend],
-    "spotlights": lambda backend: ("tests/spotlights.py", []),
-    "principled": lambda backend: ("tests/principled.py", []),
-}
+# --fixture NAME runs tests/NAME.py; these are only the names hints suggest.
+FIXTURES = ("inputs", "dense", "spotlights", "principled")
+FIXTURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 FIXES = {
     "tests/inputs.py": "the backend changed scene parsing, CLI validation or shading; see the assertion",
     "tests/cpu_boundaries.py": "the CPU renderer's thread count, size limits or seed range changed behavior",
@@ -74,6 +73,47 @@ FIXES = {
     "tests/spotlights.py": "spot light export or shading changed; see the assertion",
     "tests/principled.py": "Principled BSDF export or shading changed; see the assertion",
 }
+
+
+def fixture_script(name, backend):
+    """(script, extra args) for --fixture NAME, or Failure(status 2) for a name that is not one."""
+    if not (isinstance(name, str) and FIXTURE_NAME.match(name)):
+        raise Failure("bad fixture name %r: use ASCII letters, digits and underscores, starting with a letter "
+                      "or underscore, at most 64 characters, naming tests/NAME.py (for example %s)"
+                      % (name, ", ".join(FIXTURES)), 2)
+    return DENSE[backend] if name == "dense" else ("tests/%s.py" % name, [])
+
+
+def available_fixtures():
+    """Fixture names this commit offers: dense plus every regular tests/NAME.py with a valid NAME."""
+    names = {"dense"}
+    tests = ROOT / "tests"
+    if tests.is_dir() and not tests.is_symlink():
+        for path in tests.iterdir():
+            if (path.suffix == ".py" and FIXTURE_NAME.match(path.stem) and not path.is_symlink()
+                    and path.is_file()):
+                names.add(path.stem)
+    return sorted(names)
+
+
+def require_script(name, script):
+    """Fail before building unless ROOT/script is a regular file reached through no symlink."""
+    tests, path = ROOT / "tests", ROOT / script
+    try:
+        mode = os.lstat(tests).st_mode
+        if not stat.S_ISDIR(mode):
+            why = "tests is %s in this commit" % ("a symlink" if stat.S_ISLNK(mode) else "not a directory")
+        else:
+            mode = os.lstat(path).st_mode
+            why = None if stat.S_ISREG(mode) else "%s is %s" % (
+                script, "a symlink" if stat.S_ISLNK(mode) else "not a regular file")
+    except FileNotFoundError:
+        shown = ", ".join(available_fixtures())
+        raise Failure("fixture %s needs %s, which this commit does not have; pick a commit that has it "
+                      "(--commit) or one of this commit's fixtures: %s" % (name, script, shown)) from None
+    if why:
+        raise Failure("fixture %s refused: %s; commit the script itself as tests/%s" % (
+            name, why, Path(script).name))
 
 
 class Stop(BaseException):
@@ -314,10 +354,8 @@ class Job:
                   "the renderer rejected the scene or arguments, or crashed; see its message above")
 
     def fixture(self, name):
-        script, extra = FIXTURES[name](self.backend)
-        if not (ROOT / script).is_file():
-            raise Failure("fixture %s needs %s, which this commit does not have; pick a commit that has it "
-                          "(--commit) or another fixture (%s)" % (name, script, ", ".join(FIXTURES)))
+        script, extra = fixture_script(name, self.backend)
+        require_script(name, script)
         exe = self.build()
         self.run_script(script, extra, exe)
 
@@ -352,10 +390,10 @@ def run(args):
     rest, fixture, render_args = args[2:], None, None
     if rest[:1] == ["--fixture"]:
         if len(rest) != 2:
-            raise Failure("--fixture takes one name: %s" % ", ".join(FIXTURES), 2)
+            raise Failure("--fixture takes one name, as in tests/NAME.py (for example %s)"
+                          % ", ".join(FIXTURES), 2)
         fixture = rest[1]
-        if fixture not in FIXTURES:  # also rejects paths and option-like names
-            raise Failure("unknown fixture %r; use one of %s" % (fixture, ", ".join(FIXTURES)), 2)
+        fixture_script(fixture, "cpu")  # rejects paths, option-like and non-ASCII names before anything runs
     check_backend(backend)
     if rest and not fixture:
         render_args = parse_render(rest)
