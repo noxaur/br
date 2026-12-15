@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 
 from .contention import contention
 
@@ -119,9 +120,32 @@ def admitted(resource, interactive):
             cancel.unlink(missing_ok=True)
 
 
-def run_job(resource, cmd, *, interactive=False, check=False, on_start=None, **kwargs):
-    """Return the process result and wall seconds excluding queue and probe time."""
+def stop_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_job(resource, cmd, *, interactive=False, check=False, on_start=None,
+            rusage=False, **kwargs):
+    """Return CompletedProcess, wall seconds and optionally wait4 resource usage.
+
+    The RSS benchmark captures stderr only. Drain it before wait4 so a full
+    pipe cannot stall the renderer, and avoid communicate reaping it first.
+    """
+    if rusage and (kwargs.get("stderr") != subprocess.PIPE or
+                   kwargs.get("stdout") == subprocess.PIPE):
+        raise ValueError("rusage requires only stderr piped")
     with admitted(resource, interactive) as (ticket, cancel):
+        done = threading.Event()
+
+        def watch():
+            while not done.wait(0.1):
+                if cancel.exists():
+                    stop_group(proc)
+                    return
+
         if on_start:
             on_start()
         start = time.perf_counter()
@@ -129,24 +153,29 @@ def run_job(resource, cmd, *, interactive=False, check=False, on_start=None, **k
         # cannot admit a second job while its orphan is still computing.
         with subprocess.Popen(cmd, start_new_session=True, pass_fds=(ticket.fileno(),),
                               **kwargs) as proc:
+            watcher = threading.Thread(target=watch, daemon=True)
             try:
-                while True:
-                    if cancel.exists():
-                        raise SystemExit(130)
-                    try:
-                        out, err = proc.communicate(timeout=0.15)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
+                watcher.start()
+                if rusage:
+                    out, err = None, proc.stderr.read()
+                    _, status, usage = os.wait4(proc.pid, 0)
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                else:
+                    out, err = proc.communicate()
+                elapsed = time.perf_counter() - start
             except BaseException:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                stop_group(proc)
                 proc.wait()
                 raise
-            elapsed = time.perf_counter() - start
+            finally:
+                done.set()
+                if watcher.ident is not None:
+                    watcher.join()
+            if cancel.exists():
+                raise SystemExit(130)
             result = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
             if check:
                 result.check_returncode()
+            if rusage:
+                return result, elapsed, usage
             return result, elapsed

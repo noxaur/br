@@ -25,7 +25,7 @@ def probe(resource):
     if busy.exists():
         busy.with_name('checked').touch()
         return 'external load'
-with patch('tools.contention.contention', probe):
+with patch('tools.compute_queue.contention', probe):
     result, elapsed = run_job(resource, cmd, interactive=kind=='interactive')
 print(elapsed)
 sys.exit(result.returncode)
