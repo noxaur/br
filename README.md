@@ -131,6 +131,7 @@ python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select
 python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Extend, noise Overlay and tangent normal maps
 python3 tests/normal_map_exports.py build/br build/br-metal  # n-gon tangents, mixed-sign object strengths, invalid frames
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings
+python3 tests/volume_exports.py  # volume-only faces omitted with a warning
 python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br

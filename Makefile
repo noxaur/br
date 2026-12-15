@@ -27,3 +27,4 @@ check: build/br references
 	python3 tests/verify.py build/br
 	python3 tests/inputs.py build/br
 	python3 tests/bump_exports.py
+	python3 tests/volume_exports.py
