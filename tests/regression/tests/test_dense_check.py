@@ -324,7 +324,7 @@ class TestSyntheticControls(unittest.TestCase):
         ok = ["--allow-degenerate", "--stderr"]
         self.assertEqual(e.run([s], *ok, log("triangles=129 total_ms=1.0\n"))[0], 0)
         self.assertEqual(e.run([s], *ok, log("tris 128 lights 1 nodes 9 threads 4\nparse 0 ms\n"))[0], 0)
-        rc, out, _ = e.run([s], *ok, log("triangles=128 total_ms=1.0\n"))  # device.h counts degenerate records, so 128 is wrong
+        rc, out, _ = e.run([s], *ok, log("triangles=128 total_ms=1.0\n"))  # GPU counts degenerate records, so 128 is wrong
         self.assertEqual(rc, 3, out)
         self.assertEqual(e.run([s], *ok, log("tris 129 lights 1 nodes 9 threads 4\n"))[0], 3)
         self.assertEqual(e.run([s], *ok, log("nothing useful\n"))[0], 3)

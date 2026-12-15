@@ -6,7 +6,7 @@ struct Job { int width,height,spp,depth,seed,ntri,nlight; };
 struct Split { uint slices,npix; };
 
 // BEGIN STRATA (host tests extract this block verbatim: keep it plain C++ apart from `thread`)
-// Scrambled Sobol V3, the CPU sampler (br.cpp Strata) on 32-bit hashes shared with the CUDA port.
+// Scrambled Sobol V3, the CPU sampler (sampling.rs Sampler) on 32-bit hashes shared with the CUDA port.
 // Dimension pair d (0: pixel jitter, 1+b: bounce b) of global sample s: s is shuffled by a nested
 // permutation of its low bits and masked to the per-job power-of-two range, so the first 2^k samples
 // stay on an aligned block; both Sobol coordinates are then Owen-scrambled and digitally shifted.
@@ -36,7 +36,7 @@ uint strataLk(uint x,uint seed) {
     return x;
 }
 uint strataOwen(uint x,uint seed) { return strataRev(strataLk(strataRev(x),seed)); }
-// Smallest 2^k-1 >= spp-1, starting at 1 (as br.cpp): fixed by the total spp, never by the slice.
+// Smallest 2^k-1 >= spp-1, starting at 1 (as sampling.rs): fixed by the total spp, never by the slice.
 uint strataMask(uint spp) {
     uint mask=1;
     while(mask<spp-1) mask=mask<<1|1;
@@ -359,7 +359,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             device const float4 *mp=mapping ? corners+3*(mapping-1) : corners;
             float3 albedo=mapping ? sampleImage(data+as_type<int>(data[4].w),mp,uv) : tri[3].xyz;
             if(mapping && (int(mp[1].w)&4)) {
-                // Screen base color (textures.h Screen). o is the surface point lifted 1e-4 along ng.
+                // Screen base color (scene.rs Screen). o is the surface point lifted 1e-4 along ng.
                 device const float4 *c=mp+((int(mp[1].w)&2) ? 6 : 3);
                 device const int *objects=(device const int *)(data+as_type<int>(data[3].w));
                 int object=objects[i];

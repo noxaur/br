@@ -1,0 +1,25 @@
+cargo-features = ["unstable-editions"]
+
+[package]
+name = "br"
+version = "0.1.0"
+edition = "future"
+publish = false
+default-run = "br"
+
+[dependencies]
+rayon = "1.12"
+
+[features]
+trace-black = []
+gpu = []
+cuda = ["gpu", "dep:cc"]
+metal = ["gpu", "dep:cc"]
+
+[[bin]]
+name = "br-gpu"
+path = "src/gpu.rs"
+required-features = ["gpu"]
+
+[build-dependencies]
+cc = { version = "1.2", optional = true }

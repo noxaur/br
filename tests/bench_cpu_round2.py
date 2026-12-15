@@ -1,15 +1,15 @@
-"""Paired full-job CPU benchmark for competing br.cpp variants (Linux and macOS).
+"""Paired full-job CPU benchmark (Linux and macOS).
 
 Usage (project root):
-  python3 tests/bench_cpu_round2.py OUT REFS SCENES SPP SEEDS THREADS name=src.cpp ...
+  python3 tests/bench_cpu_round2.py OUT REFS SCENES SPP SEEDS THREADS name=executable ...
 
   OUT      new directory for executables, raw frames and trials.csv
   REFS     directory holding SCENE.br and SCENE.pfm (independent Cycles references)
   SCENES   comma list, e.g. room,offset,dense
   SPP      samples per pixel, or name:spp,... to give variants different counts
   SEEDS    first:count, e.g. 101:8
-Each variant is compiled three times with the Makefile flags; compile_ms is the
-median. For every scene and seed all variants render back to back, in an order
+Pass compiled executables or legacy .cpp sources. Only the latter report compile_ms.
+For every scene and seed all variants render back to back, in an order
 that rotates with the seed. Every row is one process launch: wall_ms covers
 launch, parse, BVH, render and PFM write; peak_rss_kib comes from wait4. Frames
 are kept as OUT/frames/VARIANT-SCENE-SEED.pfm.
@@ -44,6 +44,10 @@ def main():
     (out / 'frames').mkdir(parents=True)
     exe, compile_ms = {}, {}
     for name, src in variants.items():
+        if Path(src).suffix != '.cpp':
+            exe[name] = Path(src).resolve()
+            compile_ms[name] = ''
+            continue
         exe[name] = out / ('br-' + name)
         times = []
         for _ in range(3):

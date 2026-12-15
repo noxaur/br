@@ -1,0 +1,235 @@
+//! Host for the CUDA and Metal kernels. All ownership stays on the Rust side
+//! of the synchronous device call. Integer lanes are bit casts, not floats.
+mod gpu_bvh;
+use br::{Frame, Mapping, Options, Result, Scene, Shape, Vec3};
+use gpu_bvh::Tree;
+use std::{env, process, time::Instant};
+
+#[repr(C)]
+struct Job {
+    width: i32,
+    height: i32,
+    spp: i32,
+    depth: i32,
+    seed: i32,
+    ntri: i32,
+    nlight: i32,
+}
+#[repr(C)]
+struct Buffers {
+    data: *const Frame,
+    count: usize,
+    pixels: *mut Frame,
+    nodes: *const Frame,
+    node_count: usize,
+    triangles: *const Frame,
+}
+unsafe extern "C" {
+    fn br_render(job: Job, buffers: Buffers) -> i32;
+}
+
+fn frame(v: Vec3) -> Frame {
+    [v.0 as f32, v.1 as f32, v.2 as f32, 0.]
+}
+fn cross([a, b, c, _]: Frame, [x, y, z, _]: Frame) -> Frame {
+    [b * z - c * y, c * x - a * z, a * y - b * x, 0.]
+}
+fn scale([x, y, z, _]: Frame, k: f32) -> Frame {
+    [x * k, y * k, z * k, 0.]
+}
+fn unit(v: Frame) -> Result<Frame> {
+    let [x, y, z, _] = v;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len == 0. || !len.is_finite() {
+        return Err("invalid vector".into());
+    }
+    Ok(scale(v, len.recip()))
+}
+fn bits(n: i32) -> f32 {
+    f32::from_bits(n as u32)
+}
+fn count(n: usize) -> Result<i32> {
+    n.try_into().map_err(|_| "scene too large".into())
+}
+fn mapping(out: &mut Vec<Frame>, m: &Mapping, screen: bool) {
+    let im = m.image;
+    let flags = m.extend as u8 + 2 * m.overlay.is_some() as u8 + 4 * screen as u8;
+    out.extend([
+        [m.uv[0], m.uv[1], im.width as f32, bits(im.offset as i32)],
+        [m.uv[2], m.uv[3], im.height as f32, flags as f32],
+        [
+            m.uv[4],
+            m.uv[5],
+            m.closest as u8 as f32,
+            im.srgb as u8 as f32,
+        ],
+    ]);
+    if let Some(rows) = m.overlay {
+        out.extend(rows);
+    }
+}
+fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
+    let eye = frame(scene.eye);
+    let target = frame(scene.target);
+    let fw = unit(std::array::from_fn(|i| target[i] - eye[i]))?;
+    let right = unit(cross(fw, frame(scene.up)))?;
+    let angle = scene.fov as f32;
+    if !(angle > 0. && angle < 180.) {
+        return Err("bad fov".into());
+    }
+    let h = (angle * 0.008726646).tan();
+    let mut data = vec![
+        eye,
+        fw,
+        scale(right, h * job.width as f32 / job.height as f32),
+        scale(cross(right, fw), h),
+        frame(scene.world),
+    ];
+    let mut corners = Vec::new();
+    let index = |c: &[Frame]| count(c.len() / 3 + 1);
+    let mut objects = Vec::new();
+    data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len());
+    for t in scene.triangles {
+        let (mut a, mut e1, mut e2) = (frame(t.a), frame(t.e1), frame(t.e2));
+        let mut color = frame(scene.materials[t.material]);
+        // One-based triplet indices keep the four-vector traversal stride.
+        if let Some(i) = t.smooth {
+            color[3] = bits(index(&corners)?);
+            for n in scene.normals[i] {
+                corners.push(unit(frame(n))?);
+            }
+        }
+        if let Some(i) = t.mapping {
+            a[3] = bits(index(&corners)?);
+            mapping(&mut corners, &scene.mappings[i], t.screen.is_some());
+            if let Some(i) = t.screen {
+                let c = &scene.screens[i];
+                corners.extend([
+                    [c.factor, c.offset, c.sign, c.length],
+                    c.range,
+                    c.stops[0],
+                    c.stops[1],
+                    [c.distance, c.samples as f32, c.clamp as u8 as f32, 0.],
+                    [0.; 4],
+                ]);
+            }
+        }
+        if let Some(i) = t.normal_map {
+            let m = &scene.normal_maps[i];
+            let id = index(&corners)?;
+            e1[3] = bits(if m.object { -id } else { id });
+            mapping(&mut corners, &m.mapping, false);
+            corners.extend_from_slice(&m.frame[..if m.object { 6 } else { 9 }]);
+        }
+        if let Some(i) = t.bump {
+            e2[3] = bits(index(&corners)?);
+            corners.extend(scene.bumps[i]);
+        }
+        data.extend([a, e1, e2, color]);
+        if !scene.screens.is_empty() {
+            objects.push(bits(t.object));
+        }
+    }
+    for l in scene.lights {
+        let mut center = frame(l.position);
+        let (mut power, u, v) = (frame(l.power), frame(l.u), frame(l.v));
+        let mut back = [0.; 4];
+        if l.shape != Shape::Point {
+            center[3] = if l.shape == Shape::Ellipse { 2. } else { 1. };
+            back = unit(cross(u, v))?;
+            power = scale(power, std::f32::consts::FRAC_1_PI);
+        }
+        data.extend([center, power, u, v, back]);
+    }
+    data.extend(corners);
+    if !objects.is_empty() {
+        data[3][3] = bits(count(data.len())?);
+        objects.resize(objects.len().next_multiple_of(4), bits(-1));
+        data.extend_from_slice(objects.as_chunks::<4>().0);
+    }
+    if !scene.pixels.is_empty() {
+        data[4][3] = bits(count(data.len())?);
+        data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
+    }
+    count(data.len())?;
+    Ok(data)
+}
+
+fn use_bvh(n: i32) -> Result<bool> {
+    if !(1..1 << 27).contains(&n) {
+        return Ok(false);
+    }
+    let (key, threshold) = if cfg!(feature = "cuda") {
+        ("BR_CUDA_ACCEL", 96)
+    } else {
+        ("BR_ACCEL", 128)
+    };
+    match env::var(key).as_deref() {
+        Ok("linear") => Ok(false),
+        Ok("bvh") => Ok(true),
+        Err(env::VarError::NotPresent) => Ok(n >= threshold),
+        _ => Err(format!("{key} must be linear or bvh")),
+    }
+}
+fn run() -> Result<()> {
+    let start = Instant::now();
+    let opts = Options::parse(false)?;
+    let scene = Scene::load(&opts.scene, true)?;
+    let job = Job {
+        width: opts.width as i32,
+        height: opts.height as i32,
+        spp: opts.spp as i32,
+        depth: opts.depth as i32,
+        seed: opts.seed as i32,
+        ntri: count(scene.triangles.len())?,
+        nlight: count(scene.lights.len())?,
+    };
+    let data = pack(scene, &job)?;
+    let n = job.ntri as usize;
+    let tree = if use_bvh(job.ntri)? {
+        let t = Instant::now();
+        let cap = if cfg!(feature = "metal") && job.nlight >= 9 {
+            2
+        } else {
+            4
+        };
+        let tree = Tree::new(data[5..5 + 4 * n].as_chunks::<4>().0, cap);
+        if cfg!(feature = "metal") {
+            eprint!(
+                "bvh_nodes={} bvh_depth={} bvh_build_ms={:.3} ",
+                tree.nodes.len() / 4,
+                tree.depth,
+                t.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        tree
+    } else {
+        Tree::default()
+    };
+    let mut pixels = vec![[0.; 4]; opts.width * opts.height];
+    let buffers = Buffers {
+        data: data.as_ptr(),
+        count: data.len(),
+        pixels: pixels.as_mut_ptr(),
+        nodes: tree.nodes.as_ptr(),
+        node_count: tree.nodes.len(),
+        triangles: tree.triangles.as_ptr(),
+    };
+    // SAFETY: Job and Buffers match device_types.h. pack and Tree provide
+    // all referenced lanes, and the backend synchronizes before returning.
+    if unsafe { br_render(job, buffers) } != 0 {
+        return Err("device render failed".into());
+    }
+    opts.write(pixels.into_iter().map(|[r, g, b, _]| [r, g, b]))?;
+    eprintln!(
+        "triangles={n} total_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        process::exit(1)
+    }
+}

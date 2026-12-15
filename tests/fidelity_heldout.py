@@ -775,7 +775,7 @@ def parse_br(path):
 
 
 def br_triangle_check(path):
-    """Exact check of the serialized triangles: parse the text the way br.cpp does (strtod, double), recompute
+    """Exact check of the serialized triangles: parse the text with the CPU renderer’s f64 precision, recompute
     cross(b-a, c-a) in float64 (CPU reader drops |cross|^2 == 0) and float32 (GPU readers), count records."""
     import numpy as np
 

@@ -3,6 +3,7 @@ import csv
 from pathlib import Path
 import re
 import statistics
+import shutil
 import subprocess
 import sys
 from verify import read, error
@@ -12,8 +13,9 @@ from tools.compute_queue import run_job
 
 build = Path('build')
 compile_ms = {}
-for name,flags in [('base',['-DBR_TRACE_BLACK']),('skip',[])]:
-    _,elapsed = run_job('cpu',['c++','-std=c++17','-pthread','-O3',*flags,'src/br.cpp','-o',build/name],check=True)
+for name,flags in [('base',['--features','trace-black']),('skip',[])]:
+    _,elapsed = run_job('cpu',['cargo','build','--release','--locked','--bin','br','--target-dir','target',*flags],check=True)
+    shutil.copy2('target/release/br',build/name)
     compile_ms[name] = round(elapsed*1000,2)
 with open(build/'cpu.csv','w') as f:
     table = csv.writer(f,lineterminator='\n')

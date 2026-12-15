@@ -1,0 +1,80 @@
+//! Scene interchange and file I/O shared by the CPU and device launchers.
+mod math;
+mod scene;
+pub use math::Vec3;
+pub use scene::*;
+use std::{
+    env,
+    fs::File,
+    io::{BufWriter, Write},
+    path::PathBuf,
+    process,
+};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+pub struct Options {
+    pub scene: PathBuf,
+    pub output: PathBuf,
+    pub width: usize,
+    pub height: usize,
+    pub spp: u32,
+    pub depth: usize,
+    pub seed: u64,
+    pub threads: usize,
+}
+
+impl Options {
+    pub fn parse(cpu: bool) -> Result<Self> {
+        let args: Vec<_> = env::args_os().collect();
+        if !(args.len() == 8 || cpu && args.len() == 9) {
+            eprintln!(
+                "usage: {} scene.br output.pfm width height spp depth seed{}",
+                args[0].display(),
+                if cpu { " [threads]" } else { "" }
+            );
+            process::exit(2);
+        }
+        let number = |i: usize, min, max| {
+            let s = args[i].to_string_lossy();
+            s.trim_start()
+                .parse::<usize>()
+                .ok()
+                .filter(|v| (min..=max).contains(v))
+                .ok_or_else(|| format!("bad argument: {s}"))
+        };
+        Ok(Self {
+            scene: args[1].clone().into(),
+            output: args[2].clone().into(),
+            width: number(3, 1, 16384)?,
+            height: number(4, 1, 16384)?,
+            spp: number(5, 1, 1_000_000)? as u32,
+            depth: number(6, 1, 128)?,
+            seed: number(7, 0, i32::MAX as usize)? as u64,
+            threads: if args.len() == 9 {
+                number(8, 1, 256)?
+            } else {
+                std::thread::available_parallelism().map_or(1, usize::from)
+            },
+        })
+    }
+
+    // Both renderers provide pixels in PFM order, starting on the bottom row.
+    pub fn write(&self, rgb: impl Iterator<Item = [f32; 3]>) -> Result<()> {
+        let mut out = BufWriter::with_capacity(
+            65536,
+            File::create(&self.output)
+                .map_err(|_| format!("cannot open output {}", self.output.display()))?,
+        );
+        (|| -> std::io::Result<()> {
+            writeln!(out, "PF\n{} {}\n-1.0", self.width, self.height)?;
+            for pixel in rgb {
+                for c in pixel {
+                    out.write_all(&c.to_le_bytes())?;
+                }
+            }
+            out.flush()
+        })()
+        .map_err(|_| "write failed".into())
+    }
+}
