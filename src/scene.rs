@@ -66,7 +66,12 @@ pub enum Shape {
     Point,
     Rectangle,
     Ellipse,
+    Spot,
 }
+/// Area lights keep full edges or diameters in u and v and the emitting side in back.
+/// Spot lights keep each object axis divided by its squared length in u, v and back
+/// (back follows local -Z), so dot products give unscaled local coordinates up to a
+/// common factor that makes the longest axis unit length.
 pub struct Light {
     pub position: V,
     pub power: V,
@@ -74,6 +79,27 @@ pub struct Light {
     pub v: V,
     pub back: V,
     pub shape: Shape,
+    /// Spot: cosine of half the cone angle.
+    pub cone: f64,
+    /// Spot: 1 / ((1 - cone) * blend), capped at SPOT_HARD for a hard edge.
+    pub smooth: f64,
+}
+/// Smoothing factor for a zero blend. Stays finite in float after multiplying by a difference of cosines.
+pub const SPOT_HARD: f64 = 1e30;
+impl Light {
+    /// Cycles spot_attenuation for a ray leaving the light: smoothstep of the
+    /// local cone cosine, without an extra cosine factor.
+    pub fn spot(&self, ray: V) -> f64 {
+        let local = V(ray.dot(self.u), ray.dot(self.v), ray.dot(self.back));
+        let t = (local.2 / local.length() - self.cone) * self.smooth;
+        if t.is_nan() || t <= 0. {
+            0.
+        } else if t >= 1. {
+            1.
+        } else {
+            (3. - 2. * t) * t * t
+        }
+    }
 }
 #[derive(Default)]
 pub struct Scene {
@@ -624,6 +650,38 @@ impl Parser {
                     v,
                     back: back.unit(),
                     shape,
+                    cone: 0.,
+                    smooth: 0.,
+                });
+            }
+            "spot" => {
+                let position = f.vec();
+                let axes = [f.vec(), f.vec(), f.vec()].map(|a| a * a.dot(a).recip());
+                // Only the direction of the local ray matters. A common scale keeps
+                // float dot products and their squares in range on the devices.
+                let big = axes.iter().map(|a| a.length()).fold(0., f64::max);
+                let axes = axes.map(|a| a * big.recip());
+                let [angle, blend] = f.numbers();
+                let power = f.vec();
+                let det = axes[0].cross(axes[1]).dot(axes[2]);
+                if f.bad
+                    || !(angle > 0. && angle <= 180. && (0. ..=1.).contains(&blend))
+                    || det.is_nan()
+                    || det.abs() < 1e-12
+                {
+                    return Err(error("invalid spot light"));
+                }
+                let cone = (angle.to_radians() * 0.5).cos();
+                let smooth = ((1. - cone) * blend).recip().min(SPOT_HARD);
+                s.lights.push(Light {
+                    position,
+                    power,
+                    u: axes[0],
+                    v: axes[1],
+                    back: axes[2],
+                    shape: Shape::Spot,
+                    cone,
+                    smooth,
                 });
             }
             _ => return Err(format!("line {ln}: unknown record {kind}")),
@@ -701,5 +759,131 @@ impl Scene {
             return Err("negative intensity".into());
         }
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAMERA: &str = "camera 0 0 5 0 0 0 0 1 0 40\n";
+
+    fn load(lights: &str, gpu: bool) -> Result<Scene> {
+        let path = std::env::temp_dir().join(format!(
+            "br-spot-{}-{:?}.br",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, format!("{CAMERA}{lights}\n")).unwrap();
+        let scene = Scene::load(&path, gpu);
+        std::fs::remove_file(&path).unwrap();
+        scene
+    }
+
+    fn spot(record: &str) -> Light {
+        let mut s = load(record, false).unwrap_or_else(|e| panic!("{record}: {e}"));
+        assert_eq!(s.lights.len(), 1);
+        s.lights.pop().unwrap()
+    }
+
+    // Unit spot at the origin aiming down -Z: 60 degree cone, blend 0.25.
+    const DOWN: &str = "spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 0.25 1 2 3";
+
+    fn ray(theta_degrees: f64, phi_degrees: f64) -> V {
+        let (t, p) = (theta_degrees.to_radians(), phi_degrees.to_radians());
+        V(t.sin() * p.cos(), t.sin() * p.sin(), -t.cos())
+    }
+
+    #[test]
+    fn parses_spot_fields() {
+        let l = spot(DOWN);
+        assert!(l.shape == Shape::Spot);
+        assert_eq!(l.power, V(1., 2., 3.));
+        assert!((l.cone - 30f64.to_radians().cos()).abs() < 1e-15);
+        assert!((l.smooth - 1. / ((1. - l.cone) * 0.25)).abs() < 1e-9);
+        assert_eq!(l.back, V(0., 0., -1.));
+    }
+
+    #[test]
+    fn tiny_and_huge_scales_keep_unit_axes() {
+        for k in ["1e-30", "1e30"] {
+            let l = spot(&format!("spot 0 0 0 {k} 0 0 0 {k} 0 0 0 -{k} 60 0 1 1 1"));
+            assert!((l.u.length().max(l.v.length()).max(l.back.length()) - 1.).abs() < 1e-15);
+            assert_eq!(l.spot(ray(29.9, 10.)), 1.);
+            assert_eq!(l.spot(ray(30.1, 10.)), 0.);
+        }
+    }
+
+    #[test]
+    fn smoothstep_cone_without_extra_cosine() {
+        let l = spot(DOWN);
+        assert_eq!(l.spot(ray(0., 0.)), 1.);
+        // The blend region spans cosines in (cone, cone + 0.25 (1 - cone)).
+        let inner = (l.cone + 0.25 * (1. - l.cone)).acos().to_degrees();
+        assert_eq!(l.spot(ray(inner - 0.01, 40.)), 1.);
+        assert_eq!(l.spot(ray(30.01, 0.)), 0.);
+        assert_eq!(l.spot(ray(120., 0.)), 0.);
+        let mid = (l.cone + 0.125 * (1. - l.cone)).acos().to_degrees();
+        assert!((l.spot(ray(mid, 70.)) - 0.5).abs() < 1e-12);
+        // Rotationally symmetric for uniform scale, and independent of ray length.
+        assert!((l.spot(ray(28., 0.)) - l.spot(ray(28., 200.) * 7.)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_blend_is_a_hard_edge() {
+        let l = spot("spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 0 1 1 1");
+        assert_eq!(l.smooth, SPOT_HARD);
+        assert_eq!(l.spot(ray(29.99, 0.)), 1.);
+        assert_eq!(l.spot(ray(30.01, 0.)), 0.);
+        assert_eq!(l.spot(ray(30.01, 0.) * 1e-3), 0.);
+    }
+
+    #[test]
+    fn nonuniform_scale_stretches_the_cone() {
+        // Local X scaled by 2 widens the cone along world X only, as in Cycles.
+        let l = spot("spot 0 0 0 2 0 0 0 1 0 0 0 -1 60 0 1 1 1");
+        let edge = (2. * 30f64.to_radians().tan()).atan().to_degrees();
+        assert_eq!(l.spot(ray(edge - 0.01, 0.)), 1.);
+        assert_eq!(l.spot(ray(edge + 0.01, 0.)), 0.);
+        assert_eq!(l.spot(ray(30.01, 90.)), 0.);
+        // Mirroring an axis leaves the cone unchanged.
+        let m = spot("spot 0 0 0 -2 0 0 0 1 0 0 0 -1 60 0 1 1 1");
+        assert_eq!(m.spot(ray(edge - 0.01, 180.)), 1.);
+        // Scaling along the axis narrows it.
+        let z = spot("spot 0 0 0 1 0 0 0 1 0 0 0 -3 60 0 1 1 1");
+        let edge = (30f64.to_radians().tan() / 3.).atan().to_degrees();
+        assert_eq!(z.spot(ray(edge - 0.01, 0.)), 1.);
+        assert_eq!(z.spot(ray(edge + 0.01, 0.)), 0.);
+    }
+
+    #[test]
+    fn full_cone_reaches_the_side() {
+        let l = spot("spot 0 0 0 1 0 0 0 1 0 0 0 -1 180 1 1 1 1");
+        assert!(l.spot(ray(89., 0.)) > 0.);
+        assert_eq!(l.spot(ray(91., 0.)), 0.);
+    }
+
+    #[test]
+    fn rejects_invalid_spots() {
+        for record in [
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1 0 0.5 1 1 1",
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1 180.5 0.5 1 1 1",
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 -0.1 1 1 1",
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 1.5 1 1 1",
+            "spot 0 0 0 0 0 0 0 1 0 0 0 -1 60 0.5 1 1 1",
+            "spot 0 0 0 1 0 0 2 0 0 0 0 -1 60 0.5 1 1 1",
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1e-7 60 0.5 1 1 1",
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 0.5 1 1",
+            "spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 0.5 1 1 1 9",
+        ] {
+            assert!(load(record, false).is_err(), "{record}");
+            assert!(load(record, true).is_err(), "{record}");
+        }
+        assert_eq!(
+            load("spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 0.5 -1 1 1", false)
+                .err()
+                .as_deref(),
+            Some("negative intensity")
+        );
     }
 }

@@ -13,6 +13,24 @@ Run `python3 tests/smooth_normals.py build/br build/br-metal` with Blender 5.3 a
 
 Foundry uses 82 pixels within 0.02 of object index 14 at 160×120 and the mean of two 1024 spp Cycles CPU renders. The torus uses the entire 128×96 frame and one 1024 spp Cycles CPU render. The CUDA change compiled for SM 120 but these comparisons cover only CPU and Metal.
 
+## Spot lights
+
+`python3 tests/spotlights.py --blender -v build/br build/br-cuda` with Blender 5.3 rebuilt the nine fixtures in `tests/spotlights` and matched them byte for byte. It compared 64×64 frames at 256 spp, depth 1 and seed 37 with the closed form from each exported record. Relative errors are on fully lit pixels away from steep edges. Every case left the closed-form dark pixels black.
+
+| Case | Checks | Cycles mean / max | CPU mean / max | CUDA mean / max |
+| --- | --- | ---: | ---: | ---: |
+| cone | 60°, blend 0 | 0.00005 / 0.00026 | 0.00002 / 0.00003 | 0.00006 / 0.00007 |
+| blend | 90°, blend 1 | 0.00011 / 0.00058 | 0.00005 / 0.00007 | 0.00002 / 0.00007 |
+| wide | 150°, blend 0.3 | 0.00021 / 0.00065 | 0.00014 / 0.00025 | 0.00006 / 0.00012 |
+| tilt | rotation and offset | 0.00009 / 0.00142 | 0.00003 / 0.00140 | 0.00006 / 0.00123 |
+| ellipse | mirrored nonuniform scale | 0.00007 / 0.00095 | 0.00003 / 0.00097 | 0.00007 / 0.00093 |
+| flip | Z scale −1 under a 180° turn | 0.00006 / 0.00023 | 0.00002 / 0.00020 | 0.00006 / 0.00011 |
+| near | height 1.5, color, exposure | 0.00010 / 0.00045 | 0.00001 / 0.00006 | 0.00003 / 0.00008 |
+| far | height 3 | 0.00005 / 0.00026 | 0.00000 / 0.00001 | 0.00003 / 0.00005 |
+| shadow | box blocker | 0.00006 / 0.00080 | 0.00002 / 0.00067 | 0.00006 / 0.00067 |
+
+CPU and CUDA ran on Linux with an RTX 5060. Against the Cycles frames, CPU energy ratios were 0.99993–1.00001, with relative L2 up to 0.0035 on the shadow case. In Cycles, the central 2×2 pixels were 3.9893 times brighter at height 1.5 than at height 3, against 3.9894 in the closed form. Metal has not been measured. On a Mac, run `make build/br-metal && python3 tests/spotlights.py -v build/br-metal`.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.

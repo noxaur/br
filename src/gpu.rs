@@ -147,12 +147,22 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     }
     for l in scene.lights {
         let mut center = frame(l.position);
-        let (mut power, u, v) = (frame(l.power), frame(l.u), frame(l.v));
+        let (mut power, mut u, v) = (frame(l.power), frame(l.u), frame(l.v));
         let mut back = [0.; 4];
-        if l.shape != Shape::Point {
-            center[3] = if l.shape == Shape::Ellipse { 2. } else { 1. };
-            back = unit(cross(u, v))?;
-            power = scale(power, std::f32::consts::FRAC_1_PI);
+        match l.shape {
+            Shape::Point => {}
+            // Scaled axes in u, v and back; cone cosine in power.w, smoothing in u.w.
+            Shape::Spot => {
+                center[3] = 3.;
+                power[3] = l.cone as f32;
+                u[3] = l.smooth as f32;
+                back = frame(l.back);
+            }
+            _ => {
+                center[3] = if l.shape == Shape::Ellipse { 2. } else { 1. };
+                back = unit(cross(u, v))?;
+                power = scale(power, std::f32::consts::FRAC_1_PI);
+            }
         }
         data.extend([center, power, u, v, back]);
     }

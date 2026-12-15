@@ -89,6 +89,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_GET(v) (v).xyz
 #define BR_NORM normalize
 #include "normal.inc"
+#include "spot.inc"
 #include "principled.inc"
 // Bump gets a private copy of the noise. A second caller of the shared one
 // changes how sampleImage's overlay compiles and moves textured renders by an ulp.
@@ -426,7 +427,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
                 float3 l=light[0].xyz-o;
-                if(light[0].w) {
+                bool spot=light[0].w==3, area=light[0].w && !spot;
+                if(area) {
                     float u,v;
                     strata(key,mask,uint(s),dim,u,v);
                     dim+=128u;
@@ -441,9 +443,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(r<=1e-5f) continue;
                 l/=r;
                 float cosine=dot(n,l);
-                if(light[0].w) cosine*=max(0.f,dot(light[4].xyz,l));
+                if(area) cosine*=max(0.f,dot(light[4].xyz,l));
+                if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                 if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
-                // cosine holds every geometric factor (n.l, emitter facing, bump shadowing);
+                // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
                     if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l).f*light[1].xyz*(cosine/(r*r));

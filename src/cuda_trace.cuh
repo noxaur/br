@@ -100,6 +100,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_GET(v) mk(v)
 #define BR_NORM norm
 #include "normal.inc"
+#include "spot.inc"
 #include "principled.inc"
 // Bump gets a private copy of the noise, as in trace.metal.inc, so the overlay
 // in sampleImage keeps its single caller and its codegen.
@@ -127,6 +128,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 // Inlined into both kernels, the term contracted into different FMAs, so linear
 // and BVH renders differed in the last bit. One out-of-line body keeps them equal.
 static __device__ __noinline__ float bumpShadowingOnce(P3 ns, P3 n, P3 i) { return bumpShadowing(ns, n, i); }
+static __device__ __noinline__ float spotOnce(const V* light, P3 ray) { return spotAttenuation(light, ray); }
 #undef BR_SHADER
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit) {
   int w = int(m[0].z), h = int(m[1].z);
@@ -277,7 +279,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     for (int l = 0; l < job.nlight; ++l) {
       const V* light = lit + 5 * l;
       P3 tl = mk(light[0]) - p;
-      if (light[0].w) {
+      bool spot = light[0].w == 3, area = light[0].w && !spot;
+      if (area) {
         float u, v;
         sobol2(key, mask, s, dim, u, v);
         dim += 128u;
@@ -292,11 +295,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float d2 = dot(tl, tl), dist = sqrtf(d2);
       P3 wl = tl * (1.0f / dist);
       float c = dot(n, wl), ts;
-      if (light[0].w) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+      if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+      if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
       if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
       if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
-      // c holds every geometric factor (n.wl, emitter facing, bump shadowing); the
+      // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
       // surface supplies f(wo, wl) without the cosine.
       if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl).f * mk(light[1]) * (c / d2);
       else L = L + T * alb * mk(light[1]) * (c * invPi / d2);
