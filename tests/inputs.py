@@ -87,8 +87,77 @@ def check(exe):
                     header + row + tri + uv.replace('linear', 'bad')):
             scene.write_text(camera + bad)
             assert subprocess.run(command,capture_output=True).returncode > 0
+        check_normal_maps(exe, root, command, tri)
         obj.write_text('v 0 0 0\nf 1 2 3\n')
         assert subprocess.run(convert,capture_output=True).returncode>0
+
+
+def check_normal_maps(exe, root, command, tri):
+    """Shade the center hit (origin, barycentrics 1/4 1/4 1/2) of a mapped
+    triangle in z=0. A 1x1 map of (.5, .8, 1) encodes (0, .6, 1), and a point
+    light of power 2*sqrt(2)*pi at (0, 1, side) returns dot(n, (0, 1, side))."""
+    scene, frame = root/'n.br', root/'n.pfm'
+    tex = 'tex m 1 1 linear\nrow 3f0000003f4ccccd3f800000\n'
+    uv = ' m linear 0 0 1 0 0 1'
+    identity = ' 1 0 0 0 1 0 0 0 1'
+    up = ' 0 0 1' * 3
+    tangent = lambda sign: ' 1 0 0 %s' % sign
+    normal = lambda strength=1, sign=1, columns=identity, first=None, bases=up, filter='linear': (
+        ' normal m ' + filter + uv[9:] + ' %s' % strength + (first or tangent(sign)) + tangent(sign) * 2
+        + bases + columns)
+    obj = lambda strengths=' 1 1 1', columns=identity, bases=up, filter='linear': (
+        ' object_normal m ' + filter + uv[9:] + strengths + bases + columns)
+
+    def shade(suffix, side=1):
+        camera = f'camera 0 0 {side} 0 0 0 0 1 0 0.01\n'
+        scene.write_text(camera + tex + tri + suffix + f'\npoint 0 1 {side} 8.8857659 0 0\n')
+        subprocess.run([exe, scene, frame, '33', '33', '8', '1', '9'], check=True, capture_output=True)
+        return read(frame, 33, 33)[544*3]
+
+    m = 1/(1.36**.5)
+    cases = [
+        ('', 1, 1),
+        (normal(), 1, m*1.6),
+        # Mirrored UVs flip the bitangent, and back faces flip the whole frame.
+        (normal(sign=-1), 1, m*.4),
+        (normal(), -1, m*.4),
+        # Below unit strength only the tangent offsets scale; z keeps (1+(2b-2)s).
+        (normal(strength=.5), 1, (.3 + 1)/(1.09**.5)),
+        (normal(strength=0), 1, 1),
+        # Object space applies the inverse transpose before normalizing.
+        (obj(), 1, m*1.6),
+        (obj(columns=' 1 0 0 0 -1 0 0 0 3'), 1, 2.4/(9.36**.5)),
+        (obj(), -1, m*.4),
+        # Corner strengths 0 0 1 interpolate to 1/2 and blend in world space.
+        (obj(' 0 0 1'), 1, (.5*m*.6 + .5 + .5*m)/((.5*m*.6)**2 + (.5 + .5*m)**2)**.5),
+        (obj(' 0 0 0'), 1, 1),
+        # Cycles clamps negative strengths to zero.
+        (obj(' -1 -2 -1'), 1, 1),
+    ]
+    for suffix, side, want in cases:
+        got = shade(suffix, side)
+        assert abs(got - want) < .002, (exe, suffix, side, got, want)
+    # The draft tangent contract is unchanged when combined with a base color map.
+    base = ' uv' + uv
+    assert abs(shade(base + normal()) - m*1.6*.5) < .002
+    assert abs(shade(base + obj()) - m*1.6*.5) < .002
+
+    bad = [
+        normal()[:-2], normal() + ' 0', normal(strength='nan'),
+        normal(strength='1e13'), normal(sign=0), normal(sign=.5),
+        normal(first=' 2 0 0 1'), normal(bases=' 0 0 0' + up[6:]), normal(bases=' 0 0 2' + up[6:]),
+        normal(columns=' 0 0 0 0 1 0 0 0 1'), normal(columns=identity[:-2] + ' inf'),
+        normal(filter='overlay_linear'), normal().replace(' m ', ' missing '), normal(filter='bad'), normal() + normal(), normal() + obj(), normal() + base,
+        obj()[:-2], obj() + ' 0', obj(' 1 nan 1'), obj(' 1 1e13 1'),
+        obj(bases=' 0 0 0' + up[6:]), obj(bases=' 0 0 2' + up[6:]),
+        obj(columns=' 1 0 0 0 1 0 0 0 0'), obj(columns=identity[:-2] + ' nan'),
+        obj(filter='overlay_linear'), obj(filter='bad'), obj().replace(' m ', ' missing '),
+        obj() + obj(), obj() + normal(), ' object_normal',
+    ]
+    for suffix in bad:
+        scene.write_text('camera 0 0 1 0 0 0 0 1 0 0.01\n' + tex + tri + suffix + '\n')
+        result = subprocess.run(command[:1] + [scene] + command[2:], capture_output=True)
+        assert result.returncode > 0, (exe, suffix)
 
 
 for exe in sys.argv[1:] or ['build/br']:
