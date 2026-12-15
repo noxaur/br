@@ -356,9 +356,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(bump) n=bumpNormal(corners+3*(bump-1),uv.x,uv.y,n,ng,rayDP);
             bool mapped=normalMap || bump;
             int mapping=as_type<int>(tri[0].w);
-            float3 albedo=mapping ? sampleImage(data+as_type<int>(data[4].w),
-                                                corners+3*(mapping-1),uv) : tri[3].xyz;
-            device const float4 *mp=corners+3*(mapping-1);
+            device const float4 *mp=mapping ? corners+3*(mapping-1) : corners;
+            float3 albedo=mapping ? sampleImage(data+as_type<int>(data[4].w),mp,uv) : tri[3].xyz;
             if(mapping && (int(mp[1].w)&4)) {
                 // Screen base color (textures.h Screen). o is the surface point lifted 1e-4 along ng.
                 device const float4 *c=mp+((int(mp[1].w)&2) ? 6 : 3);

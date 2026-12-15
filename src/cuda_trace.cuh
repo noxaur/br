@@ -189,10 +189,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 n = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));
     if (dot(n, d) > 0.0f) n = n * -1.0f;  // two-sided: face the incoming ray
     int mapping = __float_as_int(tri[4 * h].w);
-    P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w),
-                                   corners + 3 * (mapping - 1), uv)
+    const V* mp = mapping ? corners + 3 * (mapping - 1) : corners;
+    P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w), mp, uv)
                      : mk(tri[4 * h + 3]);
-    const V* mp = corners + 3 * (mapping - 1);
     bool screen = mapping && (int(mp[1].w) & 4);
     P3 p = o + d * t + n * 1e-4f;
     P3 ng = n;
