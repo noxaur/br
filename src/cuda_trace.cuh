@@ -100,6 +100,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_GET(v) mk(v)
 #define BR_NORM norm
 #include "normal.inc"
+#include "principled.inc"
 // Bump gets a private copy of the noise, as in trace.metal.inc, so the overlay
 // in sampleImage keeps its single caller and its codegen.
 #define noiseStep bumpNoiseStep
@@ -251,6 +252,27 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     int bump = __float_as_int(tri[4 * h + 2].w);
     if (bump) n = bumpNormal(corners + 3 * (bump - 1), uv.x, uv.y, n, ng, rayDP);
     bool mapped = normalMap || bump;
+    // Principled metallic-roughness (data[0].w: one float4 per triangle). metallic < 0 is
+    // the legacy diffuse path. Read before the light loop, whose shadow rays clobber uv.
+    float metallic = -1, a2 = 0;
+    if (int po = __float_as_int(data[0].w)) {
+      V pr = data[po + h];
+      metallic = pr.x;
+      if (metallic >= 0) {
+        float rough = pr.y;
+        if (int pm = __float_as_int(pr.z)) {
+          P3 mr = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (pm - 1), uv);
+          metallic = mr.y;
+          rough = mr.x;
+        }
+        metallic = fminf(fmaxf(metallic, 0.0f), 1.0f);
+        rough = fminf(fmaxf(rough, 0.0f), 1.0f);
+        float alpha = fmaxf(.01f, rough * rough);
+        a2 = alpha * alpha;
+      }
+    }
+    bool principled = metallic >= 0;
+    P3 wo = d * -1.0f;
     unsigned dim = 129u + b;
     for (int l = 0; l < job.nlight; ++l) {
       const V* light = lit + 5 * l;
@@ -274,17 +296,31 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
       if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
-      L = L + T * alb * mk(light[1]) * (c * invPi / d2);
+      // c holds every geometric factor (n.wl, emitter facing, bump shadowing); the
+      // surface supplies f(wo, wl) without the cosine.
+      if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl).f * mk(light[1]) * (c / d2);
+      else L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
-    T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
-    if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
-    float r1, r2;  // r1: azimuth, r2: radius squared
+    if (!principled) {
+      T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
+      if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
+    }
+    float r1, r2;  // r1: azimuth (principled: lobe, then azimuth), r2: radius squared or GGX polar
     sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, r1, r2);
-    float r = sqrtf(r2), ph = 6.28318530718f * r1;
     P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
-    d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
-    if ((index || mapped) && dot(ng, d) <= 0) break;
+    if (principled) {
+      d = principledSample(metallic, a2, n, tu, tv, wo, r1, r2);
+      Principled e = principledEval(alb, metallic, a2, n, wo, d);
+      if (!(e.pdf > 0.0f)) break;
+      if ((index || mapped) && dot(ng, d) <= 0) break;
+      T = T * e.f * (dot(n, d) / e.pdf);
+      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+    } else {
+      float r = sqrtf(r2), ph = 6.28318530718f * r1;
+      d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
+      if ((index || mapped) && dot(ng, d) <= 0) break;
+    }
     if (mapped) {
       T = T * bumpShadowingOnce(ns, n, d);
       if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;

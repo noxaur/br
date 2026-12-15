@@ -88,6 +88,8 @@ A Normal Map node can drive the Diffuse or Principled Normal input. Its Color in
 
 A Bump node can also drive the Normal input, alone or over a Normal Map, through any Bevels. Only the outermost Bump is exported. Its Height must be a normalized 3D fBM Noise Fac on Texture Coordinate Object with the same Noise limits as Overlay. Strength, Distance and Filter Width must be unlinked. Invert is supported. Zero or negative strength, zero distance and an unlinked or muted Height leave the normal unchanged without a warning. Deeper Bumps, other Height sources and linked parameters warn, and the renderer follows their Normal input. An unsupported Normal Map under a supported Bump keeps the Bump. Coordinates out of range or a singular object transform drop only the Bump. On every backend the renderer applies the Bump after any normal map. Like Cycles, it takes finite differences of the noise height in object coordinates and blends normalize(s·bumped + (1 − s)·input).
 
+Principled Metallic and Roughness are opt-in. A Principled BSDF connected directly to the material Surface exports as `principled` when its constant Metallic is above zero, or when Metallic and Roughness read the green and red channels of one Non-Color Image Texture through Separate XYZ (Y and X) or Separate Color (Green and Red). The packed texture uses the same UV, extension and filter rules as Base Color and becomes an `mr` suffix. Constants are clamped to [0, 1]. Every other Principled BSDF, including the default Metallic of zero, keeps the old diffuse export of its Base Color. Unsupported Metallic or Roughness links warn and use the socket values.
+
 OBJ reads positions, signed vertex indices and MTL Kd, fan-triangulates convex faces and frames from +Z by default. Use `--help` for camera overrides.
 
 The text format uses whitespace, one record per line, and # for comments. Coordinates are Cartesian, with the camera up vector setting the orientation. Declare named materials before triangles.
@@ -95,10 +97,11 @@ The text format uses whitespace, one record per line, and # for comments. Coordi
 ```text
 camera eyeX eyeY eyeZ targetX targetY targetZ upX upY upZ verticalFovDegrees
 world R G B
-mat name R G B
+mat name R G B [principled metallic roughness]
 tex id width height encoding
 row hexRGB32F
 tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz] [uv id filter Au Av Bu Bv Cu Cv]
+    [mr id filter Au Av Bu Bv Cu Cv]
     [normal id filter Au Av Bu Bv Cu Cv strength (Tx Ty Tz sign)×3 (Nx Ny Nz)×3 (Mx My Mz)×3
      | object_normal id filter Au Av Bu Bv Cu Cv strengthA strengthB strengthC (Nx Ny Nz)×3 (Mx My Mz)×3]
     [bump strength distance filterWidth detail roughness (Px Py Pz)×3 (Rx Ry Rz)×3]
@@ -119,9 +122,13 @@ A triangle can end with at most one normal-map suffix, after `n` and `uv` if pre
 
 `object_normal` is object space and has no tangents. It gives three corner strengths in place of one, so a per-corner, per-point or per-face attribute interpolates as Cycles reads it. Strengths may be negative. Renderers interpolate them first and then clamp the result at zero, so a triangle whose corners change sign fades out partway across. The decoded texel is an object-space normal. Like Cycles, renderers transform it to world space, normalize it and flip it to the front side, giving N. The base normals only choose that side. With S the unmapped shading normal at the hit (the interpolated `n` normal, or the geometric normal on flat faces) and clamped strength s, the result is normalize(S + s·(N − S)).
 
+The optional `principled` material suffix gives metallic and roughness in [0, 1]. Materials without it keep the Lambertian BSDF and render as before. Principled materials use single-scatter isotropic GGX with alpha = max(roughness², 0.01) and Schlick Fresnel with F0 = mix(0.04, base, metallic), plus a diffuse lobe of (1 − metallic)·base·(1 − F)/π, where F is the dielectric Schlick Fresnel with F0 = 0.04 evaluated at v·h, whatever the metallic value. There is no coat, sheen, transmission, emission or multiple-scattering compensation.
+
+The optional `mr` suffix is allowed only on triangles with a principled material. It follows `n`, `uv` and any `screen`, precedes normal-map and `bump` suffixes, and takes the `uv` syntax without the `overlay_` prefix. The texture is read raw, without sRGB decoding. Red is roughness and green is metallic, both clamped to [0, 1], replacing the material's constants.
+
 The optional `bump` suffix comes last, after any normal-map suffix. Strength is in (0, 10¹²]. Distance is signed and negative when Invert is on. Detail and roughness are the Noise inputs. P gives the object-space corner positions multiplied by Noise Scale. R gives the rows of Scale times the inverse world 3×3, mapping a world-space offset to a noise-space offset. Positions and rows are limited to 10³⁰ in magnitude.
 
-Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport, emissive geometry, volumetrics or denoising.
+Use one camera, optional constant world (default black), two-sided Lambertian or principled reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport beyond the principled GGX lobe, emissive geometry, volumetrics or denoising.
 
 ## Verify and profile
 
@@ -140,6 +147,8 @@ python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Ex
 python3 tests/normal_map_exports.py build/br build/br-metal  # n-gon tangents, mixed-sign object strengths, invalid frames
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings
 python3 tests/volume_exports.py  # volume-only faces omitted with a warning
+python3 tests/principled.py build/br  # principled and mr records against Lambertian controls
+python3 tests/principled_exports.py  # Principled Metallic/Roughness opt-in, clamping and mr export
 python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
