@@ -257,6 +257,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     // Principled metallic-roughness (data[0].w: one float4 per triangle). metallic < 0 is
     // the legacy diffuse path. Read before the light loop, whose shadow rays clobber uv.
     float metallic = -1, a2 = 0;
+    PrincipledMs ms;
+    ms.conductor = mk(0, 0, 0); ms.dielectric = 0; ms.diffuse = 0; ms.on = false;
     if (int po = __float_as_int(data[0].w)) {
       V pr = data[po + h];
       metallic = pr.x;
@@ -271,6 +273,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         rough = fminf(fmaxf(rough, 0.0f), 1.0f);
         float alpha = fmaxf(.01f, rough * rough);
         a2 = alpha * alpha;
+        // pr.w = 1: multiscatter, with the energy LUT just before the frames.
+        if (pr.w != 0) ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f));
       }
     }
     bool principled = metallic >= 0;
@@ -302,7 +306,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
       // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
       // surface supplies f(wo, wl) without the cosine.
-      if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl).f * mk(light[1]) * (c / d2);
+      if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2);
       else L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
     if (!principled) {
@@ -315,7 +319,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
     if (principled) {
       d = principledSample(metallic, a2, n, tu, tv, wo, r1, r2);
-      Principled e = principledEval(alb, metallic, a2, n, wo, d);
+      Principled e = principledEval(alb, metallic, a2, n, wo, d, ms);
       if (!(e.pdf > 0.0f)) break;
       if ((index || mapped) && dot(ng, d) <= 0) break;
       T = T * e.f * (dot(n, d) / e.pdf);

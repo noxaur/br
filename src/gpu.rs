@@ -89,8 +89,10 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     let index = |c: &[Frame]| count(c.len() / 3 + 1);
     let mut objects = Vec::new();
     // One frame per triangle when any material is principled: metallic
-    // (−1 for legacy diffuse), roughness, one-based mr mapping index or 0.
+    // (−1 for legacy diffuse), roughness, one-based mr mapping index or 0,
+    // and 1 for multiscatter or 0 for single scattering.
     let principled = scene.principled.iter().any(Option::is_some);
+    let multiscatter = scene.principled.iter().flatten().any(|p| p.multiscatter);
     let mut surfaces = Vec::new();
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len());
     for t in scene.triangles {
@@ -133,6 +135,7 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             let mut surface = [-1., 0., bits(0), 0.];
             if let Some(p) = scene.principled[t.material] {
                 surface[..2].copy_from_slice(&[p.metallic, p.roughness]);
+                surface[3] = if p.multiscatter { 1. } else { 0. };
                 if let Some(i) = t.mr {
                     surface[2] = bits(index(&corners)?);
                     mapping(&mut corners, &scene.mappings[i], false);
@@ -177,6 +180,10 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
         data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
     }
     if principled {
+        // Multiscatter reads the GGX energy LUT at data[0].w − 289.
+        if multiscatter {
+            data.extend(br::ggx_energy::ENERGY);
+        }
         data[0][3] = bits(count(data.len())?);
         data.extend(surfaces);
     }

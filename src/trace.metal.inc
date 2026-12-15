@@ -404,6 +404,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             // Principled metallic-roughness (data[0].w: one float4 per triangle). metallic<0 is the
             // legacy diffuse path. Read before the light loop, whose shadow rays clobber uv.
             float metallic=-1,a2=0;
+            PrincipledMs ms;
+            ms.conductor=float3(0); ms.dielectric=0; ms.diffuse=0; ms.on=false;
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
                 metallic=pr.x;
@@ -418,6 +420,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     rough=clamp(rough,0.f,1.f);
                     float alpha=max(.01f,rough*rough);
                     a2=alpha*alpha;
+                    // pr.w=1: multiscatter, with the energy LUT just before the frames.
+                    if(pr.w!=0) ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d));
                 }
             }
             bool principled=metallic>=0;
@@ -449,7 +453,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
-                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l).f*light[1].xyz*(cosine/(r*r));
+                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                 }
             }
@@ -459,7 +463,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(principled) {
                 // az picks the lobe and is remapped to the azimuth; u drives the polar angle.
                 d=principledSample(metallic,a2,n,tangent,cross(n,tangent),wo,az,u);
-                Principled e=principledEval(albedo,metallic,a2,n,wo,d);
+                Principled e=principledEval(albedo,metallic,a2,n,wo,d,ms);
                 if(!(e.pdf>0)) break;
                 if((index || mapped) && dot(ng,d)<=0) break;
                 weight*=e.f*(dot(n,d)/e.pdf);
