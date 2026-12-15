@@ -29,28 +29,28 @@ The [Metal silhouette measurements](quality/metal-silhouette.json) compare seed 
 
 ### RTX 5060 CUDA traversal
 
-[Paired wall times](rtx/cuda-dense.csv) compare `efdcb61` with the split-module BVH on Linux, driver 620.85.02 and NVCC 13.5.79. Both used `make build/br-cuda` with default flags. Launch order alternated by seed. Each pair used matching inputs at depth 4. Times include the full renderer process through PFM output. Every timed pair matched byte for byte. The separate `tests/cuda_dense.py` run also matched the baseline across 18 cases in automatic, forced linear and forced BVH modes.
+[Paired wall times](rtx/cuda-dense.csv) compare `5bec49c` with the split-module BVH on Linux, driver 620.85.02 and NVCC 13.5.79. Both used `make build/br-cuda` with default flags. Launch order alternated by seed. Each pair used matching inputs at depth 4. Times include the full renderer process through PFM output. Every timed pair matched byte for byte. The separate `tests/cuda_dense.py` run also matched the baseline across 19 cases including split normals in automatic, forced linear and forced BVH modes.
 
 Dense scenes used 1920×1080, 1 spp, seeds 5101 and 5102 and primed CUDA caches. Times are medians in milliseconds. Speedup is the median of the two paired ratios. These two seeds give a spot check on one GPU.
 
 | Scene | Triangles | Linear ms | Auto ms | Speedup |
 | --- | ---: | ---: | ---: | ---: |
-| Atrium | 992 | 459 | 239 | 1.92× |
-| Gallery | 1,334 | 304 | 211 | 1.44× |
-| Plaza | 43,720 | 6,656 | 351 | 18.97× |
-| Heldout | 71,768 | 26,214 | 417 | 62.90× |
-| Heldout2 | 114,008 | 50,118 | 531 | 94.33× |
+| Atrium | 992 | 458 | 241 | 1.90× |
+| Gallery | 1,334 | 303 | 214 | 1.42× |
+| Plaza | 43,720 | 6,569 | 351 | 18.70× |
+| Heldout | 71,768 | 27,210 | 406 | 67.09× |
+| Heldout2 | 114,008 | 49,631 | 539 | 92.15× |
 
 Both 48-triangle scenes kept the linear kernel. Each row uses 24 pairs (seeds 5101–5124). Each executable had a private CUDA cache, primed for warm runs and freshly emptied for each cold run. Ratios are geometric means of auto / baseline wall time with 95% bootstrap intervals from 10,000 paired resamples. All runs are included, without filtering for desktop activity.
 
 | Scene | Cache | Linear ms | Auto ms | Wall ratio [95% interval] |
 | --- | --- | ---: | ---: | ---: |
-| Room 640×480, 128 spp | Cold | 339.3 | 341.7 | 1.008 [1.000, 1.017] |
-| Room 640×480, 128 spp | Warm | 275.2 | 277.8 | 1.011 [1.003, 1.020] |
-| Offset 96×72, 512 spp | Cold | 262.7 | 263.9 | 0.999 [0.989, 1.008] |
-| Offset 96×72, 512 spp | Warm | 193.5 | 194.1 | 0.999 [0.991, 1.007] |
+| Room 640×480, 128 spp | Cold | 344.2 | 349.7 | 1.020 [1.013, 1.029] |
+| Room 640×480, 128 spp | Warm | 273.8 | 278.8 | 1.017 [1.011, 1.025] |
+| Offset 96×72, 512 spp | Cold | 272.7 | 272.9 | 0.998 [0.989, 1.007] |
+| Offset 96×72, 512 spp | Warm | 199.4 | 199.0 | 0.997 [0.983, 1.012] |
 
-Building the second CUDA module increased median compile time from 3.04 to 5.67 seconds over three forced rebuilds per revision (`make -B build/br-cuda`).
+Building the second CUDA module increased median compile time from 3.14 to 5.72 seconds over three forced rebuilds per revision (`make -B build/br-cuda`).
 
 ### M4 dense scenes at 1080p
 
