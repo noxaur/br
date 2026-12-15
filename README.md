@@ -155,6 +155,7 @@ python3 tests/spotlights.py build/br build/br-metal  # spot cone, blend, directi
 cargo test --release --locked --lib  # spot record parsing and cone attenuation
 python3 tests/principled.py build/br  # principled and mr records against Lambertian controls
 python3 tests/principled_exports.py  # Principled Metallic/Roughness opt-in, clamping and mr export
+python3 tests/principled_spot.py build/br build/br-metal  # metallic GGX lit by a spot: matches a point on axis, black outside the cone
 python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
