@@ -4,15 +4,17 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
-import time
+import sys
 from verify import read, error
+
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from tools.compute_queue import run_job
 
 build = Path('build')
 compile_ms = {}
 for name,flags in [('base',['-DBR_TRACE_BLACK']),('skip',[])]:
-    start = time.perf_counter()
-    subprocess.run(['c++','-std=c++17','-pthread','-O3',*flags,'src/br.cpp','-o',build/name],check=True)
-    compile_ms[name] = round((time.perf_counter()-start)*1000,2)
+    _,elapsed = run_job('cpu',['c++','-std=c++17','-pthread','-O3',*flags,'src/br.cpp','-o',build/name],check=True)
+    compile_ms[name] = round(elapsed*1000,2)
 with open(build/'cpu.csv','w') as f:
     table = csv.writer(f,lineterminator='\n')
     table.writerow('scene variant seed compile_ms wall_ms render_ms peak_rss_bytes relative_l2'.split())
@@ -22,11 +24,10 @@ with open(build/'cpu.csv','w') as f:
             pair = []
             for name in (['base','skip'] if seed%2 else ['skip','base']):
                 frame = build/'cpu.pfm'
-                start = time.perf_counter()
-                proc = subprocess.run(['/usr/bin/time','-l',build/name,build/(scene+'.br'),frame,
-                                       '96','72','256','1',str(seed),'4'],check=True,
-                                      stderr=subprocess.PIPE,text=True)
-                ms = round((time.perf_counter()-start)*1000,3)
+                proc,elapsed = run_job('cpu',['/usr/bin/time','-l',build/name,build/(scene+'.br'),frame,
+                                              '96','72','256','1',str(seed),'4'],check=True,
+                                       stderr=subprocess.PIPE,text=True)
+                ms = round(elapsed*1000,3)
                 times[name].append(ms)
                 pixels = read(frame)
                 pair.append(pixels)
