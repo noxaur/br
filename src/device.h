@@ -73,9 +73,18 @@ std::vector<V> load(const char *path,Job& job) {
             }
             data.insert(data.end(),{a,sub(b,a),sub(c,a),albedo});
             ++job.ntri;
-        } else if (op=="point") {
-            lights.push_back(vec());
-            lights.push_back(vec(true));
+        } else if (op=="point" || op=="area") {
+            // Fixed stride before the corner normals. Center.w tags area lights.
+            V center=vec(), u{}, v{}, back{};
+            if (op=="area") {
+                center.w=1;
+                u=vec();
+                v=vec();
+                back=unit(cross(u,v));
+            }
+            V intensity=vec(true);
+            if (center.w) intensity=scale(intensity,0.31830988618f);
+            lights.insert(lights.end(),{center,intensity,u,v,back});
             ++job.nlight;
         } else throw std::runtime_error("invalid record "+line);
         if (row>>name) throw std::runtime_error("extra fields in "+line);

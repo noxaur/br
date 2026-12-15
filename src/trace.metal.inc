@@ -202,19 +202,28 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 ng=n;
             int index=as_type<int>(tri[3].w);
             if(index) {
-                device const float4 *ns=lights+2*j.nlight+3*(index-1);
+                device const float4 *ns=lights+5*j.nlight+3*(index-1);
                 float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
             weight*=tri[3].xyz;
+            uint dim=129u+uint(bounce);
             for(int k=0;k<j.nlight;k++) {
-                float3 l=lights[2*k].xyz-o;
+                device const float4 *light=lights+5*k;
+                float3 l=light[0].xyz-o;
+                if(light[0].w) {
+                    float u,v;
+                    strata(key,mask,uint(s),dim,u,v);
+                    dim+=128u;
+                    l+=light[2].xyz*(u-.5f)+light[3].xyz*(v-.5f);
+                }
                 float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
                 float cosine=dot(n,l);
+                if(light[0].w) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(cosine>0 && (!index || dot(ng,l)>0) && HIT(o,l,r,true)<0)
-                    sum+=weight*lights[2*k+1].xyz*(cosine/(M_PI_F*r*r));
+                    sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
             }
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
             float az,u;
