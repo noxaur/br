@@ -73,6 +73,32 @@ __device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& u
   return dot(e2, q) * inv;
 }
 
+__device__ __forceinline__ float decodeSRGB(float c) {
+  return c <= .04045f ? c/12.92f : powf((c+.055f)/1.055f, 2.4f);
+}
+
+__device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit) {
+  int w = int(m[0].z), h = int(m[1].z);
+  bool closest = m[2].z != 0;
+  float u = m[0].x + (m[1].x-m[0].x)*hit.x + (m[2].x-m[0].x)*hit.y;
+  float v = m[0].y + (m[1].y-m[0].y)*hit.x + (m[2].y-m[0].y)*hit.y;
+  float x = (u-floorf(u))*w - (closest ? 0.f : .5f);
+  float y = (v-floorf(v))*h - (closest ? 0.f : .5f);
+  int i = int(floorf(x)), j = int(floorf(y));
+  x -= i;
+  y -= j;
+  i = i < 0 ? w-1 : i == w ? 0 : i;
+  j = j < 0 ? h-1 : j == h ? 0 : j;
+  pixels += __float_as_int(m[0].w);
+  P3 a = mk(pixels[j*w+i]);
+  if (!closest) {
+    int k = i+1 == w ? 0 : i+1, l = j+1 == h ? 0 : j+1;
+    a = (a*(1-x) + mk(pixels[j*w+k])*x)*(1-y) +
+        (mk(pixels[l*w+i])*(1-x) + mk(pixels[l*w+k])*x)*y;
+  }
+  return m[2].w ? mk(decodeSRGB(a.x),decodeSRGB(a.y),decodeSRGB(a.z)) : a;
+}
+
 template<class Scene>
 __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float* acc, int s, unsigned mask) {
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -83,6 +109,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   sobol2(key, mask, (unsigned)s, 0u, jx, jy);
   const V* tri = data + 5;
   const V* lit = data + 5 + 4 * job.ntri;
+  const V* corners = lit + 5 * job.nlight;
   P3 eye = mk(data[0]), fw = mk(data[1]), rt = mk(data[2]), up = mk(data[3]), world = mk(data[4]);
   float sx = 2.0f * (x + jx) / job.width - 1.0f, sy = 2.0f * (y + jy) / job.height - 1.0f;
   P3 o = eye, d = norm(fw + rt * sx + up * sy), T = mk(1, 1, 1), L = mk(0, 0, 0);
@@ -95,12 +122,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if (b >= job.depth) break;
     P3 n = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));
     if (dot(n, d) > 0.0f) n = n * -1.0f;  // two-sided: face the incoming ray
-    P3 alb = mk(tri[4 * h + 3]);
+    int mapping = __float_as_int(tri[4 * h].w);
+    P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w),
+                                   corners + 3 * (mapping - 1), uv)
+                     : mk(tri[4 * h + 3]);
     P3 p = o + d * t + n * 1e-4f;
     P3 ng = n;
     int index = __float_as_int(tri[4 * h + 3].w);
     if (index) {
-      const V* ns = lit + 5 * job.nlight + 3 * (index - 1);
+      const V* ns = corners + 3 * (index - 1);
       P3 q = mk(ns[0]) * (1 - uv.x - uv.y) + mk(ns[1]) * uv.x + mk(ns[2]) * uv.y;
       if (dot(q, q) > 1e-12f) n = norm(dot(q, ng) < 0 ? q * -1.0f : q);
     }

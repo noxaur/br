@@ -67,6 +67,20 @@ def check(exe):
         for suffix in (' n', ' n 0 0 0 0 0 1 0 0 1', normals + ' 1', ' n 0 0 1 0 0 1 0 1 nan'):
             scene.write_text(camera + tri + suffix)
             assert subprocess.run(command,capture_output=True).returncode > 0
+        # Repeat straddles the horizontal boundary at u=-1. Filter the
+        # encoded black/white pair first, then decode for world throughput.
+        header = 'tex t 2 1 srgb\n'
+        row = 'row ' + '00000000'*3 + '3f800000'*3 + '\n'
+        uv = ' uv t linear -1 .5 -1 .5 -1 .5'
+        scene.write_text(camera + header + row + tri + uv + '\nworld 1 1 1\n')
+        subprocess.run(command,check=True)
+        assert all(abs(c-.21404114) < 1e-5 for c in read(frame,33,33))
+        for bad in (header, row, header + row + header, header + row[:-2],
+                    header + row.replace('3f800000', '7fc00000'),
+                    header + row + tri + uv[:-3], tri + uv,
+                    header + row + tri + uv.replace('linear', 'bad')):
+            scene.write_text(camera + bad)
+            assert subprocess.run(command,capture_output=True).returncode > 0
         obj.write_text('v 0 0 0\nf 1 2 3\n')
         assert subprocess.run(convert,capture_output=True).returncode>0
 

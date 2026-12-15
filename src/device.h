@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "device_types.h"
+#include "textures.h"
 void render(Job job, const V *data, size_t count, V *pixels);
 
 namespace host {
@@ -30,7 +31,9 @@ int number(const char *arg,int min,int max) {
 std::vector<V> load(const char *path,Job& job) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open scene");
-    std::vector<V> data(5), lights, normals;
+    std::vector<V> data(5), lights, corners;
+    Textures<V> textures;
+    auto bits=[](int i) { float f; std::memcpy(&f,&i,sizeof(i)); return f; };
     std::unordered_map<std::string,V> mats;
     bool camera=false;
     std::string line,op;
@@ -55,6 +58,8 @@ std::vector<V> load(const char *path,Job& job) {
             data[2]=scale(right,h*job.width/job.height);
             data[3]=scale(cross(right,data[1]),h);
         } else if (op=="world") data[4]=vec(true);
+        else if (op=="tex") textures.header(row);
+        else if (op=="row") textures.scanline(row);
         else if (op=="mat" && row>>name) {
             V c=vec(true);
             if (c.x>1 || c.y>1 || c.z>1 || !mats.emplace(name,c).second)
@@ -62,14 +67,23 @@ std::vector<V> load(const char *path,Job& job) {
         } else if (op=="tri" && row>>name && mats.count(name)) {
             V a=vec(), b=vec(), c=vec();
             V albedo=mats.at(name);
-            if (row>>std::ws && !row.eof()) {
-                std::string marker;
-                if (!(row>>marker) || marker!="n") throw std::runtime_error("expected n in "+line);
-                // Keep the traversal stride unchanged. Albedo.w stores a one-based
-                // corner triplet index as raw bits, with zero reserved for flat faces.
-                int index=int(normals.size()/3)+1;
-                std::memcpy(&albedo.w,&index,sizeof(index));
-                for (int i=0;i<3;i++) normals.push_back(unit(vec()));
+            // One-based triplet indices in unused lanes preserve the traversal stride.
+            std::string marker;
+            if (row>>marker) {
+                if (marker=="n") {
+                    albedo.w=bits(int(corners.size()/3)+1);
+                    for (int i=0;i<3;i++) corners.push_back(unit(vec()));
+                    marker.clear();
+                    row>>marker;
+                }
+                if (!marker.empty()) {
+                    if (marker!="uv") throw std::runtime_error("unexpected triangle suffix");
+                    Mapping m=textures.mapping(row);
+                    a.w=bits(int(corners.size()/3)+1);
+                    corners.push_back({m.uv[0],m.uv[1],float(m.image.width),bits(m.image.offset)});
+                    corners.push_back({m.uv[2],m.uv[3],float(m.image.height),0});
+                    corners.push_back({m.uv[4],m.uv[5],float(m.closest),float(m.image.srgb)});
+                }
             }
             data.insert(data.end(),{a,sub(b,a),sub(c,a),albedo});
             ++job.ntri;
@@ -91,7 +105,13 @@ std::vector<V> load(const char *path,Job& job) {
     }
     if (!camera) throw std::runtime_error("missing camera");
     data.insert(data.end(),lights.begin(),lights.end());
-    data.insert(data.end(),normals.begin(),normals.end());
+    if (textures.remaining) throw std::runtime_error("incomplete texture");
+    data.insert(data.end(),corners.begin(),corners.end());
+    if (!textures.pixels.empty()) {
+        if (data.size()>INT32_MAX) throw std::runtime_error("scene too large");
+        data[4].w=bits(int(data.size()));
+        data.insert(data.end(),textures.pixels.begin(),textures.pixels.end());
+    }
     return data;
 }
 }

@@ -73,7 +73,9 @@ python3 tools/obj.py model.obj build/model.br --world .1 .1 .1 --light 2 4 3 20 
 
 Use the Blender frame aspect ratio and an active perspective camera. The exporter evaluates the current frame using Blender's render settings for visibility, instances, subdivision, modifiers and curve resolution. A temporary render engine collects geometry and restores the scene settings afterward. If render evaluation is unavailable, stderr reports `render evaluation unavailable` and the exporter uses the viewport instead. Check for that warning when triangle counts, lights or silhouettes differ.
 
-The format supports a constant background, point lights and one-sided square or rectangular area lights. Blender point power is divided by 4π after exposure. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area. The exporter warns for narrower spreads (approximated as 180°) and skips disks and ellipses. Only constant diffuse or Principled base colors are approximated. Linked colors fall back to defaults. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
+The format supports a constant background, point lights and one-sided square or rectangular area lights. Blender point power is divided by 4π after exposure. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area. The exporter warns for narrower spreads (approximated as 180°) and skips disks and ellipses.
+
+Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
 
 OBJ reads positions, signed vertex indices and MTL Kd, fan-triangulates convex faces and frames from +Z by default. Use `--help` for camera overrides.
 
@@ -83,16 +85,20 @@ The text format uses whitespace, one record per line, and # for comments. Coordi
 camera eyeX eyeY eyeZ targetX targetY targetZ upX upY upZ verticalFovDegrees
 world R G B
 mat name R G B
-tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz]
+tex id width height encoding
+row hexRGB32F
+tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz] [uv id filter Au Av Bu Bv Cu Cv]
 point X Y Z intensityR intensityG intensityB
 area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
 ```
 
 An `area` record gives the center, two full edge vectors U and V, and nonnegative RGB power in watts. Emission faces along −(U × V), matching Blender’s local −Z for ordinary transforms. Uniform sampling cancels the area term in the radiance, leaving power × emitter cosine × receiver cosine / (π² × distance²) before albedo and visibility. The light itself is invisible to camera rays.
 
-The optional `n` suffix gives three nonzero world-space shading normals in corner order. Blender exports evaluated split normals on smooth faces, including sharp edges and custom normals, using the inverse transpose of each instance transform. Flat faces and singular transforms use the original triangle record. Renderers normalize the three vectors, interpolate them at the hit, and normalize again for diffuse lighting and sampling. The geometric normal determines the visible side, ray offset and which directions can leave the surface.
+A `tex` record precedes use and has one `row` per image row, bottom to top. Each pixel contains three float32 bit patterns in RGB order, eight hexadecimal digits per channel, most significant digit first, without separators. Values are in [0,1]. The `uv` suffix replaces the constant material color with a texture sample using barycentrically interpolated corner coordinates. Shared vertices can have different UVs across seams. The filter is `closest` or `linear` (bilinear with pixel centers at half-integers). For `srgb` encoding, the renderer decodes after filtering to match Cycles byte textures. The `linear` encoding passes samples through unchanged, including Non-Color data.
 
-Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, texture mapping, specular transport, emissive geometry, volumetrics or denoising.
+The optional `n` suffix gives three nonzero world-space shading normals in corner order. Blender exports evaluated split normals on smooth faces, including sharp edges and custom normals, using the inverse transpose of each instance transform. Flat faces and singular transforms omit the normals. Renderers normalize the three vectors, interpolate them at the hit, and normalize again for diffuse lighting and sampling. The geometric normal determines the visible side, ray offset and which directions can leave the surface.
+
+Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport, emissive geometry, volumetrics or denoising.
 
 ## Verify and profile
 
@@ -100,6 +106,7 @@ Use one camera, optional constant world (default black), two-sided Lambertian re
 make check
 python3 tests/exporter_regression.py
 python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
+python3 tests/textures.py build/br build/br-metal  # packed images, UV seams and mirrored transforms
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
 

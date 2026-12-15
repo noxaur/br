@@ -78,6 +78,26 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
     return best;
 }
 
+float3 sampleImage(device const float4 *pixels,device const float4 *m,float2 hit) {
+    float2 uv=m[0].xy+(m[1].xy-m[0].xy)*hit.x+(m[2].xy-m[0].xy)*hit.y;
+    int2 size=int2(m[0].z,m[1].z);
+    bool closest=m[2].z!=0;
+    float2 p=fract(uv)*float2(size)-(closest?0.f:.5f);
+    int2 a=int2(floor(p));
+    a=select(a,size-1,a<0);
+    a=select(a,int2(0),a>=size);
+    pixels+=as_type<int>(m[0].w);
+    float3 c=pixels[a.y*size.x+a.x].xyz;
+    if(!closest) {
+        int2 b=select(a+1,int2(0),a+1>=size);
+        float2 f=fract(p);
+        c=mix(mix(c,pixels[a.y*size.x+b.x].xyz,f.x),
+               mix(pixels[b.y*size.x+a.x].xyz,pixels[b.y*size.x+b.x].xyz,f.x),f.y);
+    }
+    if(m[2].w!=0) c=select(pow((c+.055f)/1.055f,float3(2.4f)),c/12.92f,c<=.04045f);
+    return c;
+}
+
 #ifdef BR_BVH
 // Host-built BVH2 (BR_BVH builds only). Node = 4 float4: {lo0,ref0}{hi0,ref1}{lo1,-}{hi1,-}; ref>=0 inner
 // node index, ref<0 leaf with ~ref = first<<4|count. Leaf triangles are copies {a,original index}{e}{f}.
@@ -176,6 +196,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     }
 #endif
     device const float4 *tris=data+5, *lights=tris+4*j.ntri;
+    device const float4 *corners=lights+5*j.nlight;
     int last=j.depth-int(skipBlack && all(data[4].xyz==0));
     float3 sum=0;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
@@ -202,11 +223,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 ng=n;
             int index=as_type<int>(tri[3].w);
             if(index) {
-                device const float4 *ns=lights+5*j.nlight+3*(index-1);
+                device const float4 *ns=corners+3*(index-1);
                 float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
-            weight*=tri[3].xyz;
+            int mapping=as_type<int>(tri[0].w);
+            weight*=mapping ? sampleImage(data+as_type<int>(data[4].w),
+                                          corners+3*(mapping-1),uv) : tri[3].xyz;
             uint dim=129u+uint(bounce);
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
