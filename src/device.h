@@ -87,11 +87,11 @@ std::vector<V> load(const char *path,Job& job) {
             }
             data.insert(data.end(),{a,sub(b,a),sub(c,a),albedo});
             ++job.ntri;
-        } else if (op=="point" || op=="area") {
-            // Fixed stride before the corner normals. Center.w tags area lights.
+        } else if (op=="point" || op=="area" || op=="ellipse") {
+            // Fixed stride before the corner normals. Center.w is 0 for points, 1 for rectangles, 2 for ellipses.
             V center=vec(), u{}, v{}, back{};
-            if (op=="area") {
-                center.w=1;
+            if (op!="point") {
+                center.w=op=="ellipse" ? 2 : 1;
                 u=vec();
                 v=vec();
                 back=unit(cross(u,v));

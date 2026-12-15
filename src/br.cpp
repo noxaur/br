@@ -43,7 +43,10 @@ V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
 struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1; };
 struct Corners { V a, b, c; };
-struct Light { V p, I, u{}, v{}, back{}; bool area = false; };
+struct Light {
+  V p, I, u{}, v{}, back{};
+  enum { Point, Rectangle, Ellipse } shape = Point;
+};
 struct Node { V lo, hi; int l, r, s, c; };  // c>0: leaf with tris [s,s+c); else children l,r
 struct Hit { double t; int i; double u = 0, v = 0; };
 
@@ -308,12 +311,12 @@ Scene parse(const string& path, int nt) {
         }
         if (is && dot(cross(t.e1, t.e2), cross(t.e1, t.e2)) > 0) s.tris.push_back(t);
       } else if (k == "point") { V p = rv(is); s.lights.push_back({p, rv(is)}); }
-      else if (k == "area") {
+      else if (k == "area" || k == "ellipse") {
         V p = rv(is), u = rv(is), v = rv(is), power = rv(is);
         V back = cross(u, v);
         double len2 = dot(back, back);
         if (!(len2 > 0 && isfinite(len2))) throw runtime_error("invalid area light");
-        s.lights.push_back({p, power * (1 / PI), u, v, norm(back), true});
+        s.lights.push_back({p, power * (1 / PI), u, v, norm(back), k == "ellipse" ? Light::Ellipse : Light::Rectangle});
       }
       else throw runtime_error("line " + to_string(ln) + ": unknown record " + k);
       if (is.fail()) throw runtime_error("line " + to_string(ln) + ": malformed " + k);
@@ -701,15 +704,21 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     uint64_t dim = 129 + b;
     for (const Light& l : s.lights) {
       V w = l.p - po;
-      if (l.area) {
+      if (l.shape != Light::Point) {
         double u, v;
         st.light(si, dim, u, v);
         dim += 128;
-        w = w + l.u * (u - .5) + l.v * (v - .5);
+        if (l.shape == Light::Ellipse) {
+          // Uniform disk area requires a uniform squared radius. U and V are diameters.
+          double radius = .5 * sqrt(u), angle = 2 * PI * v;
+          w = w + l.u * (radius * cos(angle)) + l.v * (radius * sin(angle));
+        } else {
+          w = w + l.u * (u - .5) + l.v * (v - .5);
+        }
       }
       double r2 = dot(w, w), r = sqrt(r2), c = dot(n, w) / r;
       // Uniform area sampling cancels the inverse area in power / (pi * area).
-      if (l.area) c *= max(0.0, dot(l.back, w) / r);
+      if (l.shape != Light::Point) c *= max(0.0, dot(l.back, w) / r);
       if (r2 <= 0 || c <= 0 || (t.normals >= 0 && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
       L = L + T * alb * l.I * (c / (r2 * PI));
     }

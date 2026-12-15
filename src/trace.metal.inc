@@ -238,7 +238,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float u,v;
                     strata(key,mask,uint(s),dim,u,v);
                     dim+=128u;
-                    l+=light[2].xyz*(u-.5f)+light[3].xyz*(v-.5f);
+                    float2 offset=float2(u,v)-.5f;
+                    if(light[0].w==2) {
+                        float radius=.5f*sqrt(u), angle=2*M_PI_F*v;
+                        offset=radius*float2(cos(angle),sin(angle));
+                    }
+                    l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                 }
                 float r=length(l);
                 if(r<=1e-5f) continue;

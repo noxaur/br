@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path("build/area").resolve()
 W, H = 80, 60
-CASES = ("rectangle", "square")
+CASES = ("rectangle", "square", "ellipse", "disk")
 
 
 def references():
@@ -49,15 +49,14 @@ def references():
     lamp.data.color = (.9, .65, .35)
     lamp.data.exposure = .75
     for name in CASES:
-        if name == "rectangle":
-            lamp.data.shape = "RECTANGLE"
+        lamp.data.shape = name.upper()
+        lamp.data.normalize = name in ("rectangle", "disk")
+        if name in ("rectangle", "ellipse"):
             lamp.data.size, lamp.data.size_y = 1.7, .65
             lamp.rotation_euler = (.13, -.46, .32)
             lamp.scale = (-1.2, .8, 1)
         else:
-            lamp.data.shape = "SQUARE"
             lamp.data.size = 1.25
-            lamp.data.normalize = False
             lamp.rotation_euler = (-.18, -.28, -.72)
             lamp.scale = (1.1, 1.4, 1)
         for blocked in (False, True):
