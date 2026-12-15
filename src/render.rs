@@ -4,13 +4,14 @@ use crate::{
     sampling::Sampler,
     texture,
 };
-use br::{Options, Result, Scene, Screen, Shape, Vec3 as V};
+use br::{Emission, Options, Result, Scene, Screen, Shape, Triangle, Vec3 as V};
 use rayon::prelude::*;
 use std::f64::consts::{PI, TAU};
 
 struct World<'a> {
     scene: &'a Scene,
     bvh: &'a Bvh,
+    emissive: bool,
 }
 struct Surface {
     hit: Hit,
@@ -29,6 +30,16 @@ fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     (u * (angle.cos() * r) + n.cross(u) * (angle.sin() * r) + n * (1. - r2).max(0.).sqrt()).unit()
 }
 impl World<'_> {
+    /// Radiance leaving a hit on an emissive material, the same on both sides.
+    fn emitted(&self, e: &Emission, tri: &Triangle, h: Hit) -> V {
+        let Some(map) = &e.blue else {
+            return e.color;
+        };
+        tri.mr.map_or(V::ZERO, |i| {
+            let blue = texture::sample(&self.scene.pixels, &self.scene.mappings[i], h).2;
+            e.color * map.eval(blue)
+        })
+    }
     fn smooth(&self, h: Hit, ng: V) -> V {
         let Some(i) = self.scene.triangles[h.index].smooth else {
             return ng;
@@ -126,11 +137,15 @@ impl World<'_> {
             let Some(h) = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true) else {
                 return light + throughput * s.world;
             };
+            let tri = &s.triangles[h.index];
+            // Emitters are found only by camera and BSDF rays, like the world.
+            if let Some(e) = &s.emission[tri.material] {
+                light = light + throughput * self.emitted(e, tri, h);
+            }
             if bounce == depth {
                 break;
             }
             dp += h.t * spread;
-            let tri = &s.triangles[h.index];
             let p = o + d * h.t;
             let ng = if tri.normal.dot(d) < 0. {
                 tri.normal
@@ -229,7 +244,10 @@ impl World<'_> {
                     };
             }
             if throughput.largest() <= 0.
-                || !cfg!(feature = "trace-black") && bounce + 1 == depth && s.world == V::ZERO
+                || !cfg!(feature = "trace-black")
+                    && bounce + 1 == depth
+                    && s.world == V::ZERO
+                    && !self.emissive
             {
                 break;
             }
@@ -258,7 +276,11 @@ impl World<'_> {
     }
 }
 pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
-    let world = World { scene: s, bvh };
+    let world = World {
+        scene: s,
+        bvh,
+        emissive: s.emission.iter().any(Option::is_some),
+    };
     let fw = (s.target - s.eye).unit();
     let right = fw.cross(s.up).unit();
     if right.dot(right) == 0. {

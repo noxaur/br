@@ -64,6 +64,32 @@ pub struct Principled {
     /// scattering otherwise.
     pub multiscatter: bool,
 }
+/// Constant surface emission of a material: radiance `color`, or, with `blue`,
+/// Emission Color times a Map Range of the triangle's `mr` texel blue channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Emission {
+    pub color: V,
+    pub blue: Option<MapRange>,
+}
+/// Blender Map Range (Float, Linear): from and to ranges, optional clamp to the to-range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapRange {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub clamp: bool,
+}
+impl MapRange {
+    pub fn eval(&self, x: f64) -> f64 {
+        let [a, b] = self.from;
+        let [c, d] = self.to;
+        let y = c + (x - a) / (b - a) * (d - c);
+        if self.clamp {
+            y.clamp(c.min(d), c.max(d))
+        } else {
+            y
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 pub enum Shape {
     Point,
@@ -114,6 +140,8 @@ pub struct Scene {
     pub materials: Vec<V>,
     /// Parallel to `materials`; `None` keeps the legacy diffuse BSDF.
     pub principled: Vec<Option<Principled>>,
+    /// Parallel to `materials`; `None` emits nothing.
+    pub emission: Vec<Option<Emission>>,
     pub triangles: Vec<Triangle>,
     pub lights: Vec<Light>,
     pub pixels: Vec<[f32; 3]>,
@@ -383,6 +411,39 @@ impl<'a> Fields<'a> {
             stops: [four(11), four(15)],
         })
     }
+    /// `Er Eg Eb [blue fromMin fromMax toMin toMax clamp]`. The blue form needs a
+    /// principled material and a strength that stays nonnegative for blue in [0, 1].
+    fn emission(&mut self, principled: bool) -> Option<Emission> {
+        let color = self.vec();
+        if self.bad || color.smallest() < 0. || color.largest() > 1e12 {
+            return None;
+        }
+        let rest = self.rest;
+        if self.word() != "blue" {
+            self.rest = rest;
+            return Some(Emission { color, blue: None });
+        }
+        let [a, b, c, d, clamp] = self.numbers();
+        let map = MapRange {
+            from: [a, b],
+            to: [c, d],
+            clamp: clamp == 1.,
+        };
+        if self.bad
+            || !principled
+            || [a, b, c, d].iter().any(|v| v.abs() > 1e12)
+            || (b - a).abs() < 1e-6
+            || !integer(clamp, 0., 1.)
+            || !(0. ..=1e12).contains(&map.eval(0.))
+            || !(0. ..=1e12).contains(&map.eval(1.))
+        {
+            return None;
+        }
+        Some(Emission {
+            color,
+            blue: Some(map),
+        })
+    }
     fn bump(&mut self) -> Option<[Frame; 6]> {
         let x = self.numbers::<23>();
         if self.bad
@@ -555,28 +616,38 @@ impl Parser {
                 {
                     return Err(format!("invalid material {name}"));
                 }
-                let principled = match f.word() {
-                    "" => None,
-                    "principled" => {
-                        let [m, r] = f.numbers();
-                        if f.bad || !(0. ..=1.).contains(&m) || !(0. ..=1.).contains(&r) {
-                            return Err(format!("invalid principled material {name}"));
-                        }
-                        let multiscatter = match f.word() {
-                            "" => false,
-                            "multiscatter" => true,
-                            _ => return Err(format!("invalid principled material {name}")),
-                        };
-                        Some(Principled {
-                            metallic: m as f32,
-                            roughness: r as f32,
-                            multiscatter,
-                        })
+                let mut word = f.word();
+                let principled = if word == "principled" {
+                    let [m, r] = f.numbers();
+                    if f.bad || !(0. ..=1.).contains(&m) || !(0. ..=1.).contains(&r) {
+                        return Err(format!("invalid principled material {name}"));
                     }
+                    word = f.word();
+                    let multiscatter = word == "multiscatter";
+                    if multiscatter {
+                        word = f.word();
+                    }
+                    if !matches!(word, "" | "emission") {
+                        return Err(format!("invalid principled material {name}"));
+                    }
+                    Some(Principled {
+                        metallic: m as f32,
+                        roughness: r as f32,
+                        multiscatter,
+                    })
+                } else {
+                    None
+                };
+                let emission = match word {
+                    "" => None,
+                    "emission" => Some(f.emission(principled.is_some()).ok_or_else(|| {
+                        format!("line {ln}: invalid emission for material {name}")
+                    })?),
                     _ => return Err(error("trailing data")),
                 };
                 s.materials.push(c);
                 s.principled.push(principled);
+                s.emission.push(emission);
             }
             "tri" => {
                 let name = f.word();
@@ -893,6 +964,82 @@ mod tests {
                 .err()
                 .as_deref(),
             Some("negative intensity")
+        );
+    }
+
+    fn emission(record: &str) -> Result<Option<Emission>> {
+        let mut s = load(record, false)?;
+        assert!(load(record, true).is_ok(), "{record}");
+        Ok(s.emission.pop().unwrap())
+    }
+
+    #[test]
+    fn parses_emission_suffixes() {
+        assert_eq!(emission("mat a 1 1 1").unwrap(), None);
+        assert_eq!(
+            emission("mat a 0 0 0 emission 7.7 0 2.5").unwrap(),
+            Some(Emission {
+                color: V(7.7, 0., 2.5),
+                blue: None
+            })
+        );
+        let e = emission("mat a .5 .5 .5 principled 0 .3 emission 6.2 1.9 .2")
+            .unwrap()
+            .unwrap();
+        assert_eq!((e.color, e.blue), (V(6.2, 1.9, 0.2), None));
+        let e = emission("mat a .8 .8 .8 principled 1 .5 emission .09 .8 1 blue .195 .957 0 7.2 1")
+            .unwrap()
+            .unwrap();
+        let m = e.blue.unwrap();
+        assert!(m.clamp);
+        assert_eq!(m.eval(0.), 0.);
+        assert_eq!(m.eval(1.), 7.2);
+        assert!((m.eval(0.576) - 3.6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn map_range_clamps_only_when_asked() {
+        let m = MapRange {
+            from: [0.25, 0.75],
+            to: [4., 2.],
+            clamp: false,
+        };
+        assert_eq!(m.eval(0.), 5.);
+        assert_eq!(m.eval(0.5), 3.);
+        assert_eq!(MapRange { clamp: true, ..m }.eval(0.), 4.);
+        assert_eq!(MapRange { clamp: true, ..m }.eval(1.), 2.);
+    }
+
+    #[test]
+    fn rejects_invalid_emission() {
+        for record in [
+            "mat a 1 1 1 emission",
+            "mat a 1 1 1 emission 1 1",
+            "mat a 1 1 1 emission -1 1 1",
+            "mat a 1 1 1 emission 1 1 1e13",
+            "mat a 1 1 1 emission 1 1 1 9",
+            "mat a 1 1 1 emission 1 1 1 emission 1 1 1",
+            "mat a 1 1 1 emission 1 1 1 principled 0 .5",
+            // The blue form needs a principled material and a well-formed nonnegative map.
+            "mat a 1 1 1 emission 1 1 1 blue 0 1 0 1 1",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue 0 1 0 1",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue .5 .5 0 1 1",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue 0 1 0 1 .5",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue .5 1 0 1 0",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue 0 1 -1 1 1",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue 0 1e-9 0 1e12 0",
+            "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue 0 1 0 1 1 7",
+        ] {
+            assert!(load(record, false).is_err(), "{record}");
+            assert!(load(record, true).is_err(), "{record}");
+        }
+        // Clamped to a nonnegative to-range, extrapolation below From Min is harmless.
+        assert!(
+            load(
+                "mat a 1 1 1 principled 1 .5 emission 1 1 1 blue .5 1 0 1 1",
+                false
+            )
+            .is_ok()
         );
     }
 }

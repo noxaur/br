@@ -311,7 +311,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #endif
     device const float4 *tris=data+5, *lights=tris+4*j.ntri;
     device const float4 *corners=lights+5*j.nlight;
-    int last=j.depth-int(skipBlack && all(data[4].xyz==0));
+    // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
+    int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
     float3 sum=0;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
     // so the sample set is the unsplit one for any slice count.
@@ -334,6 +335,21 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float2 uv;
             int i=HIT(o,d,dist,false);
             if(i<0) { sum+=weight*data[4].xyz; break; }
+            // Emission (data[1].w: one float4 per triangle), found like the world by camera and BSDF rays.
+            // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
+            if(int eo=as_type<int>(data[1].w)) {
+                float4 e=data[eo+i];
+                float3 le=e.xyz;
+                if(int k=as_type<int>(e.w)) {
+                    float4 m=corners[3*(abs(k)-1)];
+                    int pm=as_type<int>(data[as_type<int>(data[0].w)+i].z);
+                    float blue=sampleImage(data+as_type<int>(data[4].w),corners+3*(pm-1),uv).z;
+                    float strength=m.z+(blue-m.x)/(m.y-m.x)*(m.w-m.z);
+                    if(k>0) strength=clamp(strength,min(m.z,m.w),max(m.z,m.w));
+                    le*=strength;
+                }
+                sum+=weight*le;
+            }
             if(bounce==j.depth) break;
             rayDP+=dist*rayDD;
             device const float4 *tri=tris+4*i;

@@ -141,7 +141,7 @@ The text format uses whitespace, one record per line, and # for comments. Coordi
 ```text
 camera eyeX eyeY eyeZ targetX targetY targetZ upX upY upZ verticalFovDegrees
 world R G B
-mat name R G B [principled metallic roughness [multiscatter]]
+mat name R G B [principled metallic roughness [multiscatter]] [emission Er Eg Eb [blue fromMin fromMax toMin toMax clamp]]
 tex id width height encoding
 row hexRGB32F
 tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz] [uv id filter Au Av Bu Bv Cu Cv]
@@ -169,15 +169,17 @@ A triangle can end with at most one normal-map suffix, after `n` and `uv` if pre
 
 `object_normal` is object space and has no tangents. It gives three corner strengths in place of one, so a per-corner, per-point or per-face attribute interpolates as Cycles reads it. Strengths may be negative. Renderers interpolate them first and then clamp the result at zero, so a triangle whose corners change sign fades out partway across. The decoded texel is an object-space normal. Like Cycles, renderers transform it to world space, normalize it and flip it to the front side, giving N. The base normals only choose that side. With S the unmapped shading normal at the hit (the interpolated `n` normal, or the geometric normal on flat faces) and clamped strength s, the result is normalize(S + s·(N − S)).
 
-The optional `principled` material suffix gives metallic and roughness in [0, 1]. Materials without it keep the Lambertian BSDF and render as before. Principled materials use single-scatter isotropic GGX with alpha = max(roughness², 0.01) and Schlick Fresnel with F0 = mix(0.04, base, metallic), plus a diffuse lobe of (1 − metallic)·base·(1 − F)/π, where F is the dielectric Schlick Fresnel with F0 = 0.04 evaluated at v·h, whatever the metallic value. There is no coat, sheen, transmission or emission.
+The optional `principled` material suffix gives metallic and roughness in [0, 1]. Materials without it keep the Lambertian BSDF and render as before. Principled materials use single-scatter isotropic GGX with alpha = max(roughness², 0.01) and Schlick Fresnel with F0 = mix(0.04, base, metallic), plus a diffuse lobe of (1 − metallic)·base·(1 − F)/π, where F is the dielectric Schlick Fresnel with F0 = 0.04 evaluated at v·h, whatever the metallic value. There is no coat, sheen or transmission.
 
 The optional `multiscatter` word after roughness turns on view-dependent energy compensation. Records without it, including older files, stay single-scatter, and legacy Lambertian materials are unchanged. Multiscatter principled materials switch to the height-correlated Smith visibility term and scale the metallic and dielectric Fresnel by a Kulla–Conty style factor C = 1 + (1 − E)/E · F_avg·E_avg/(1 − F_avg·(1 − E_avg)). E is the GGX directional albedo at the hit's roughness and view cosine, E_avg its cosine-weighted average, and E1 the same albedo weighted by Schlick's (1 − v·h)⁵. All three are read from a 17×17 table shared by the CPU and GPU renderers and integrated independently of the renderer's own sampling. F_avg is base + (1 − base)/21 for the metallic lobe and 0.04 + 0.96/21, the average of Schlick Fresnel with F0 = 0.04, for the dielectric lobe. As in Cycles, the diffuse lobe sits under the compensated dielectric layer: its 1 − F factor becomes clamp(1 − (0.04·E + 0.96·E1)·C_d, 0, 1), one value per hit, so a white dielectric reflects close to all incoming light. This approximates the energy that multiple microfacet bounces return. It does not trace those bounces explicitly.
+
+The optional `emission` material suffix comes last and gives emitted radiance in scene-linear RGB, in [0, 10¹²], as Cycles defines it. A white surface of strength one that fills the view renders as one. Emission is two-sided and constant across directions. It adds to the surface's reflection without replacing it. Renderers add throughput × radiance whenever a camera or BSDF-sampled ray hits the triangle, including the ray after the last shaded surface, where the world is added on escape. Emissive triangles are not sampled as lights. Only BSDF-sampled rays find them, so small, bright emitters converge slowly, but the estimate is unbiased. `blue` is allowed only on principled materials. E is then the Emission Color, and the strength is a Blender Map Range (Linear) of the blue channel of the triangle's `mr` texel after filtering. The strength is toMin + (b − fromMin) / (fromMax − fromMin) × (toMax − toMin), limited to the To range when clamp is 1. Clamp is 0 or 1, and |fromMax − fromMin| must be at least 10⁻⁶. The strength at b = 0 and b = 1 must lie in [0, 10¹²]. Triangles of that material without an `mr` suffix do not emit.
 
 The optional `mr` suffix is allowed only on triangles with a principled material. It follows `n`, `uv` and any `screen`, precedes normal-map and `bump` suffixes, and takes the `uv` syntax without the `overlay_` prefix. The texture is read raw, without sRGB decoding. Red is roughness and green is metallic, both clamped to [0, 1], replacing the material's constants.
 
 The optional `bump` suffix comes last, after any normal-map suffix. Strength is in (0, 10¹²]. Distance is signed and negative when Invert is on. Detail and roughness are the Noise inputs. P gives the object-space corner positions multiplied by Noise Scale. R gives the rows of Scale times the inverse world 3×3, mapping a world-space offset to a noise-space offset. Positions and rows are limited to 10³⁰ in magnitude.
 
-Use one camera, optional constant world (default black), two-sided Lambertian or principled reflectances in [0,1], and nonnegative radiant intensities in W/sr for point and spot lights. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport beyond the principled GGX lobe, emissive geometry, volumetrics or denoising.
+Use one camera, optional constant world (default black), two-sided Lambertian or principled reflectances in [0,1], and nonnegative radiant intensities in W/sr for point and spot lights, and optional constant surface emission. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, specular transport beyond the principled GGX lobe, light sampling of emissive triangles, textured emission colors, volumetrics or denoising.
 
 ## Verify and profile
 
@@ -201,7 +203,7 @@ python3 tests/bump_exports.py  # Bump record layout, guards and warnings
 python3 tests/volume_exports.py  # volume-only faces omitted with a warning
 python3 tests/spot_exports.py build/br  # spot record layout, clamped angle, near-singular transforms, Radius warning
 python3 tests/spotlights.py build/br build/br-metal  # spot cone, blend, direction and falloff fixtures; --blender rechecks Cycles
-cargo test --release --locked --lib  # spot record parsing and cone attenuation
+cargo test --release --locked --lib  # spot and emission record parsing, cone attenuation, Map Range
 python3 tests/principled.py build/br  # principled and mr records against Lambertian controls
 python3 tests/principled_exports.py  # Principled Metallic/Roughness opt-in, clamping and mr export
 python3 tests/principled_spot.py build/br build/br-metal  # metallic GGX lit by a spot: matches a point on axis, black outside the cone

@@ -187,6 +187,21 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
+    // Emission (data[1].w: one float4 per triangle), found like the world by camera and BSDF rays.
+    // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
+    if (int eo = __float_as_int(data[1].w)) {
+      V e = data[eo + h];
+      P3 le = mk(e);
+      if (int k = __float_as_int(e.w)) {
+        V m = corners[3 * (abs(k) - 1)];
+        int pm = __float_as_int(data[__float_as_int(data[0].w) + h].z);
+        float blue = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (pm - 1), uv).z;
+        float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
+        if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
+        le = le * strength;
+      }
+      L = L + T * le;
+    }
     if (b >= job.depth) break;
     rayDP += t * rayDD;
     P3 n = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));

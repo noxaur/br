@@ -94,6 +94,11 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     let principled = scene.principled.iter().any(Option::is_some);
     let multiscatter = scene.principled.iter().flatten().any(|p| p.multiscatter);
     let mut surfaces = Vec::new();
+    // One frame per triangle when any material emits: radiance, or Emission Color
+    // with a one-based Map Range index (negative without clamp) for the mr blue channel.
+    let emissive = scene.emission.iter().any(Option::is_some);
+    let mut emitted = Vec::new();
+    let mut ranges = std::collections::HashMap::new();
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len());
     for t in scene.triangles {
         let (mut a, mut e1, mut e2) = (frame(t.a), frame(t.e1), frame(t.e2));
@@ -143,6 +148,34 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             }
             surfaces.push(surface);
         }
+        if emissive {
+            emitted.push(match scene.emission[t.material] {
+                None => [0.; 4],
+                Some(e) => match (e.blue, t.mr) {
+                    (None, _) => frame(e.color),
+                    (Some(_), None) => [0.; 4],
+                    (Some(m), Some(_)) => {
+                        // Corner indices count triplets, so the range is padded to three frames.
+                        let mut f = frame(e.color);
+                        let id = match ranges.get(&t.material) {
+                            Some(&id) => id,
+                            None => {
+                                let id = index(&corners)?;
+                                corners.extend([
+                                    [m.from[0], m.from[1], m.to[0], m.to[1]].map(|x| x as f32),
+                                    [0.; 4],
+                                    [0.; 4],
+                                ]);
+                                ranges.insert(t.material, id);
+                                id
+                            }
+                        };
+                        f[3] = bits(if m.clamp { id } else { -id });
+                        f
+                    }
+                },
+            });
+        }
         data.extend([a, e1, e2, color]);
         if !scene.screens.is_empty() {
             objects.push(bits(t.object));
@@ -186,6 +219,10 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
         }
         data[0][3] = bits(count(data.len())?);
         data.extend(surfaces);
+    }
+    if emissive {
+        data[1][3] = bits(count(data.len())?);
+        data.extend(emitted);
     }
     count(data.len())?;
     Ok(data)
