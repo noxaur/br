@@ -124,9 +124,17 @@ class WorkerTests(Checkout):
                  (("run", "cpu", "-1"), "TIMEOUT"), (("run", "cpu", "soon"), "TIMEOUT"),
                  (("run", "cpu", "5", "a.br"), "expected 7 render arguments"),
                  (("run", "cpu", "5", "--fixture"), "--fixture takes one name"),
-                 (("run", "cpu", "5", "--fixture", "../x"), "unknown fixture '../x'; use one of inputs, dense"),
-                 (("run", "cpu", "5", "--fixture", "-v"), "unknown fixture"),
-                 (("run", "cpu", "5", "--fixture", "nope"), "unknown fixture"),
+                 (("run", "cpu", "5", "--fixture", "../x"), "bad fixture name '../x': use ASCII letters"),
+                 (("run", "cpu", "5", "--fixture", "-v"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "tests/inputs"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "inputs.py"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "9lives"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", ""), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "inputs\n"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "caf\u00e9"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "\u0661"), "bad fixture name"),
+                 (("run", "cpu", "5", "--fixture", "a" * 65), "at most 64 characters"),
+                 (("run", "vulkan", "5", "--fixture", "x;rm"), "bad fixture name"),
                  (("run", "cpu", "5", "--fixture", "inputs", "x"), "--fixture takes one name")]
         if LINUX:
             cases += [(("run", "metal", "5"), "use --device mac"),
@@ -240,6 +248,52 @@ class RunTests(Checkout):
         missing = self.worker("run", "cpu", "30", "--fixture", "spotlights")
         self.assertEqual(missing.returncode, 1)
         self.assertIn("needs tests/spotlights.py", missing.stderr)
+        self.assertIn("one of this commit's fixtures: dense, inputs, metal_dense", missing.stderr)
+
+    def test_any_committed_test_script_is_a_fixture(self):
+        for name in ("principled_spot", "emission", "_Private9", "a" * 64):
+            self.script(name + ".py")
+            with self.subTest(name=name):
+                self.tmp.joinpath("log").unlink(missing_ok=True)
+                result = self.worker("run", "cpu", "30", "--fixture", name)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(self.tmp.joinpath("log").read_text(),
+                                 "tests/%s.py %s\n" % (name, self.root / "build/br"))
+
+    def test_dense_name_wins_over_a_dense_script(self):
+        self.script("dense.py", "raise SystemExit('ran tests/dense.py')\n")
+        self.script("metal_dense.py")
+        result = self.worker("run", "cpu", "30", "--fixture", "dense")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn("tests/metal_dense.py %s --cpu" % (self.root / "build/br"), self.tmp.joinpath("log").read_text())
+
+    def test_symlinks_and_non_files_are_refused_before_building(self):
+        outside = self.tmp / "outside.py"
+        outside.write_text("raise SystemExit('ran a script outside the commit')\n")
+        self.script("inputs.py")
+        (self.root / "tests/linked.py").symlink_to(outside)
+        (self.root / "tests/inside.py").symlink_to(self.root / "tests/inputs.py")
+        (self.root / "tests/folder.py").mkdir()
+        (self.root / "tests/metal_dense.py").symlink_to(outside)
+        for name, text in (("linked", "tests/linked.py is a symlink"), ("inside", "tests/inside.py is a symlink"),
+                           ("folder", "tests/folder.py is not a regular file"), ("dense", "tests/metal_dense.py is a symlink")):
+            with self.subTest(name=name):
+                result = self.worker("run", "cpu", "30", "--fixture", name)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("fixture %s refused: %s" % (name, text), result.stderr)
+                self.assertNotIn("outside the commit", result.stderr)
+        self.assertFalse((self.root / "build").exists(), "a refused fixture must not build")
+        self.assertNotIn("linked", self.worker("run", "cpu", "30", "--fixture", "nope").stderr)
+
+    def test_symlinked_tests_directory_is_refused(self):
+        real = self.tmp / "elsewhere"
+        real.mkdir()
+        (real / "inputs.py").write_text("raise SystemExit('ran a script outside the commit')\n")
+        (self.root / "tests").symlink_to(real)
+        result = self.worker("run", "cpu", "30", "--fixture", "inputs")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("fixture inputs refused: tests is a symlink in this commit", result.stderr)
+        self.assertFalse((self.root / "build").exists())
 
 
 class NvccTests(unittest.TestCase):

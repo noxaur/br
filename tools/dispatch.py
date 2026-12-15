@@ -21,7 +21,10 @@ The job builds the given commit (default HEAD) resolved to a SHA, so
 uncommitted edits are never shipped and never touched. A scene inside this
 checkout is read from that commit, even if it is edited, deleted or a symlink
 in the working tree; a scene outside the checkout is shipped as a file.
---fixture NAME is one of inputs, dense, spotlights, principled. Success prints
+--fixture NAME runs tests/NAME.py from that commit, so a fixture needs only its
+script committed; NAME is a simple identifier (letters, digits, _; at most 64)
+and the script must be a regular file there, not a symlink. dense instead runs
+tests/metal_dense.py (Metal, and CPU) or tests/cuda_dense.py (CUDA). Success prints
 nothing; failures print one actionable line and exit nonzero
 (2 usage, 1 failure, 124 deadline). The output frame must not exist yet.
 """
@@ -44,8 +47,11 @@ DEFAULT_TIMEOUT = 3600.0
 PROBE_TIMEOUT = 10.0
 # A slot whose load fraction reaches this is busy even with an empty queue.
 BUSY_LOAD = 0.5
-# The fixtures tools/job_worker.py runs (its FIXTURES); tests keep the two in step.
-FIXTURES = ("inputs", "dense", "spotlights", "principled")
+# --fixture NAME runs tests/NAME.py of the job's commit; the name is never a path.
+FIXTURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# Fixtures that do not map to tests/NAME.py: dense picks its script by backend
+# (tools/job_worker.py DENSE), so it needs one of these.
+ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
 # Committed symlinks followed inside the commit before giving up.
 MAX_LINKS = 16
 
@@ -321,6 +327,21 @@ def committed_scene(root, sha, rel, shown):
     raise DispatchError(f"scene {shown}: too many symlinks in commit {sha[:12]}", 2)
 
 
+def fixture_args(name, sha, root=ROOT):
+    """['--fixture', name] once its script is a regular file in commit sha."""
+    scripts = ALIASES.get(name, (f"tests/{name}.py",))
+    found = [_tree_entry(root, sha, script) for script in scripts]
+    if any(entry and entry[0] in ("100644", "100755") for entry in found):
+        return ["--fixture", name]
+    shown = " or ".join(scripts)
+    if any(found):
+        raise DispatchError(f"fixture {name}: {shown} is not a regular file in commit "
+                            f"{sha[:12]} (symlinks and directories are refused); "
+                            f"commit the script itself", 2)
+    raise DispatchError(f"fixture {name}: {shown} is not in commit {sha[:12]}; commit it, "
+                        f"pick a --commit that has it, or check the name", 2)
+
+
 def scene_path(value, sha, root=ROOT):
     """Absolute path to send for the scene operand.
 
@@ -392,8 +413,10 @@ def parse(argv):
             or opt.job and len(opt.job) != 7):
         parser.error("give one of --check, --fixture NAME, or exactly: "
                      "scene.br frame.pfm width height spp depth seed")
-    if opt.fixture is not None and opt.fixture not in FIXTURES:
-        parser.error(f"unknown --fixture {opt.fixture!r}; use one of {', '.join(FIXTURES)}")
+    if opt.fixture is not None and not FIXTURE_NAME.fullmatch(opt.fixture):
+        parser.error(f"--fixture {opt.fixture!r} is not a fixture name; give the NAME of "
+                     f"tests/NAME.py (letters, digits and _, not starting with a digit, "
+                     f"at most 64)")
     if not (math.isfinite(opt.timeout) and opt.timeout > 0):
         parser.error("--timeout must be a positive finite number of seconds")
     mac = opt.device == "mac" or opt.device == "local" and is_mac()
@@ -416,7 +439,7 @@ def dispatch(opt, *, log, root=ROOT, env=None):
     if opt.check:
         args = []
     elif opt.fixture is not None:
-        args = ["--fixture", opt.fixture]
+        args = fixture_args(opt.fixture, sha, root)
     else:
         args = render_args(opt.job, sha, root)
     if opt.commit == "HEAD" and dirty(root):
