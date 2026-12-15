@@ -1,0 +1,228 @@
+@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct Job { int width,height,spp,depth,seed,ntri,nlight; };
+// Sample-space split: thread t handles pixel t%npix, samples [k*spp/slices,(k+1)*spp/slices) with k=t/npix.
+struct Split { uint slices,npix; };
+
+// BEGIN STRATA (host tests extract this block verbatim: keep it plain C++ apart from `thread`)
+// Scrambled Sobol V3, the CPU sampler (br.cpp Strata) on 32-bit hashes shared with the CUDA port.
+// Dimension pair d (0: pixel jitter, 1+b: bounce b) of global sample s: s is shuffled by a nested
+// permutation of its low bits and masked to the per-job power-of-two range, so the first 2^k samples
+// stay on an aligned block; both Sobol coordinates are then Owen-scrambled and digitally shifted.
+uint strataHash(uint x) {
+    x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; x^=x>>16;
+    return x;
+}
+uint strataRev(uint x) {
+    x=(x<<16)|(x>>16);
+    x=((x&0x00ff00ffu)<<8)|((x&0xff00ff00u)>>8);
+    x=((x&0x0f0f0f0fu)<<4)|((x&0xf0f0f0f0u)>>4);
+    x=((x&0x33333333u)<<2)|((x&0xccccccccu)>>2);
+    return ((x&0x55555555u)<<1)|((x&0xaaaaaaaau)>>1);
+}
+uint strataSobol1(uint i) {
+    uint r=0;
+    for(uint v=1u<<31;i;i>>=1,v^=v>>1)
+        if(i&1u) r^=v;
+    return r;
+}
+uint strataLk(uint x,uint seed) {
+    x+=seed;
+    x^=x*0x6c50b47cu;
+    x^=x*0xb82f1e52u;
+    x^=x*0xc7afe638u;
+    x^=x*0x8d22f6e6u;
+    return x;
+}
+uint strataOwen(uint x,uint seed) { return strataRev(strataLk(strataRev(x),seed)); }
+// Smallest 2^k-1 >= spp-1, starting at 1 (as br.cpp): fixed by the total spp, never by the slice.
+uint strataMask(uint spp) {
+    uint mask=1;
+    while(mask<spp-1) mask=mask<<1|1;
+    return mask;
+}
+uint strataKey(uint seed,uint pix) { return strataHash(seed^strataHash(pix)); }
+// u, v in [0,1): u drives camera x and bounce azimuth, v camera y and bounce radius squared.
+void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
+    uint q0=strataHash(key^strataHash(5*d+1)),q1=strataHash(key^strataHash(5*d+2)),
+         q2=strataHash(key^strataHash(5*d+3)),q3=strataHash(key^strataHash(5*d+4)),
+         q4=strataHash(key^strataHash(5*d+5));
+    uint i=strataOwen(s,q2)&mask;
+    uint a=strataOwen(strataRev(i),q3)^q0,b=strataOwen(strataSobol1(i),q4)^q1;
+    u=float(a>>8)*0x1p-24f;
+    v=float(b>>8)*0x1p-24f;
+}
+// END STRATA
+
+int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow) {
+    int best=-1;
+    for(int i=0;i<count;i++,tris+=4) {
+        float3 e=tris[1].xyz,f=tris[2].xyz,p=cross(d,f);
+        float det=dot(e,p);
+        if(abs(det)<1e-9f) continue;
+        float3 t=o-tris[0].xyz;
+        float u=dot(t,p)/det;
+        if(u<0 || u>1) continue;
+        float3 q=cross(t,e);
+        float v=dot(d,q)/det;
+        if(v<0 || u+v>1) continue;
+        float dist=dot(f,q)/det;
+        if(dist>1e-5f && dist<limit) {
+            if(shadow) return i;
+            best=i;
+            limit=dist;
+        }
+    }
+    return best;
+}
+
+#ifdef BR_BVH
+// Host-built BVH2 (BR_BVH builds only). Node = 4 float4: {lo0,ref0}{hi0,ref1}{lo1,-}{hi1,-}; ref>=0 inner
+// node index, ref<0 leaf with ~ref = first<<4|count. Leaf triangles are copies {a,original index}{e}{f}.
+// The triangle test repeats hit() exactly and keeps the (distance, lowest index) winner, so results match
+// the linear scan; host-padded boxes and a relaxed slab test only skip triangles that cannot be hit.
+bool slab(float4 lo,float4 hi,float3 o,float3 inv,float limit,thread float &tn) {
+    float3 a=(lo.xyz-o)*inv,b=(hi.xyz-o)*inv,mn=fmin(a,b),mx=fmax(a,b);
+    tn=fmax(fmax(mn.x,mn.y),fmax(mn.z,0.f));
+    return tn<=fmin(fmin(mx.x,mx.y),mx.z) && tn<=limit*1.00001f;
+}
+
+bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow) {
+    int r=~ref;
+    for(int k=r>>4,end=k+(r&15);k<end;k++) {
+        device const float4 *tri=tris+3*k;
+        float3 e=tri[1].xyz,f=tri[2].xyz,p=cross(d,f);
+        float det=dot(e,p);
+        if(abs(det)<1e-9f) continue;
+        float3 t=o-tri[0].xyz;
+        float u=dot(t,p)/det;
+        if(u<0 || u>1) continue;
+        float3 q=cross(t,e);
+        float v=dot(d,q)/det;
+        if(v<0 || u+v>1) continue;
+        float dist=dot(f,q)/det;
+        int i=as_type<int>(tri[0].w);
+        if(dist>1e-5f && (dist<limit || (dist==limit && i<best))) {
+            if(shadow) { best=i; return true; }
+            best=i;
+            limit=dist;
+        }
+    }
+    return false;
+}
+
+float invDir(float x) { return 1/(abs(x)<1e-30f ? copysign(1e-30f,x) : x); }
+
+int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow) {
+    int best=-1,stack[64],sp=0,node=0;
+    float3 inv=float3(invDir(d.x),invDir(d.y),invDir(d.z));
+    for(;;) {
+        device const float4 *n=nodes+4*node;
+        float4 n0=n[0],n1=n[1];
+        int r0=as_type<int>(n0.w),r1=as_type<int>(n1.w);
+        float t0,t1;
+        bool h0=slab(n0,n1,o,inv,limit,t0),h1=slab(n[2],n[3],o,inv,limit,t1);
+#ifdef BR_MANY
+        // Lanes reaching opposite leaves can run their first triangle tests
+        // together. When both are leaves, visit the left one first as usual.
+        bool l0=h0 && r0<0,l1=h1 && r1<0;
+        if(l0 || l1) {
+            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow)) break;
+            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow)) break;
+            h0=h0 && !l0;
+            h1=h1 && !l1;
+        }
+#else
+        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow)) break; h0=false; }
+        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow)) break; h1=false; }
+#endif
+        if(h0 && h1) {
+            if(t1<t0) { int x=r0; r0=r1; r1=x; }
+            stack[sp++]=r1;
+            node=r0;
+        } else if(h0) node=r0;
+        else if(h1) node=r1;
+        else if(sp) node=stack[--sp];
+        else break;
+    }
+    return best;
+}
+#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow)
+#else
+#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow)
+#endif
+
+kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
+                  device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
+                  constant Split &split [[buffer(4)]],
+#ifdef BR_BVH
+                  device const float4 *nodes [[buffer(5)]],device const float4 *bvhTris [[buffer(6)]],
+#endif
+                  uint tid [[thread_position_in_grid]]) {
+    uint id=tid%split.npix, slice=tid/split.npix;
+#ifdef BR_BVH
+    // Issue each SIMD group as an 8x4 tile. The pixel index still determines
+    // the sampler and output location. Keep raster order if tiles would be incomplete.
+    if (j.width%8==0 && j.height%4==0) {
+        uint tilesAcross=uint(j.width)/8;
+        uint tile=id/32;
+        uint x=tile%tilesAcross*8+id%8;
+        uint y=tile/tilesAcross*4+id%32/8;
+        id=y*uint(j.width)+x;
+        tid=slice*split.npix+id;
+    }
+#endif
+    device const float4 *tris=data+5, *lights=tris+4*j.ntri;
+    int last=j.depth-int(skipBlack && all(data[4].xyz==0));
+    float3 sum=0;
+    // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
+    // so the sample set is the unsplit one for any slice count.
+    uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.spp));
+    int begin=int(slice*uint(j.spp)/split.slices), end=int((slice+1)*uint(j.spp)/split.slices);
+    for(int s=begin;s<end;s++) {
+        float jx,jy;
+        strata(key,mask,uint(s),0,jx,jy);
+        float x=(id%j.width+jx)*2.f/j.width-1.f;
+        float y=(id/j.width+jy)*2.f/j.height-1.f;
+        float3 o=data[0].xyz,d=normalize(data[1].xyz+x*data[2].xyz+y*data[3].xyz);
+        float3 weight=1;
+        for(int bounce=0;bounce<=last;bounce++) {
+            float dist=INFINITY;
+            int i=HIT(o,d,dist,false);
+            if(i<0) { sum+=weight*data[4].xyz; break; }
+            if(bounce==j.depth) break;
+            device const float4 *tri=tris+4*i;
+            float3 n=normalize(cross(tri[1].xyz,tri[2].xyz));
+            if(dot(d,n)>0) n=-n;
+            o+=dist*d+n*1e-4f;
+            weight*=tri[3].xyz;
+            for(int k=0;k<j.nlight;k++) {
+                float3 l=lights[2*k].xyz-o;
+                float r=length(l);
+                if(r<=1e-5f) continue;
+                l/=r;
+                float cosine=dot(n,l);
+                if(cosine>0 && HIT(o,l,r,true)<0)
+                    sum+=weight*lights[2*k+1].xyz*(cosine/(M_PI_F*r*r));
+            }
+            float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
+            float az,u;
+            strata(key,mask,uint(s),uint(1+bounce),az,u);
+            float a=2*M_PI_F*az;
+            d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
+        }
+    }
+    // One slice: final pixel. Otherwise a raw partial sum for resolve.
+    pixels[tid]=split.slices==1 ? float4(sum/j.spp,1) : float4(sum,0);
+}
+
+// Fixed-order reduction keeps output independent of threadgroup size and scheduling.
+kernel void resolve(constant Job &j [[buffer(0)]],device const float4 *partial [[buffer(1)]],
+                    device float4 *pixels [[buffer(2)]],constant Split &split [[buffer(4)]],
+                    uint id [[thread_position_in_grid]]) {
+    float3 sum=partial[id].xyz;
+    for(uint k=1;k<split.slices;k++) sum+=partial[k*split.npix+id].xyz;
+    pixels[id]=float4(sum/j.spp,1);
+}
+)MSL"

@@ -1,0 +1,110 @@
+#pragma once
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+struct V { float x,y,z,w; };
+struct Job { int width,height,spp,depth,seed,ntri,nlight; };
+void render(Job job, const V *data, V *pixels);
+
+namespace host {
+V sub(V a,V b) { return {a.x-b.x,a.y-b.y,a.z-b.z,0}; }
+V scale(V a,float s) { return {a.x*s,a.y*s,a.z*s,0}; }
+V cross(V a,V b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x,0}; }
+V unit(V a) {
+    float len=std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z);
+    if (!(len>0 && std::isfinite(len))) throw std::runtime_error("invalid vector");
+    return scale(a,1/len);
+}
+int number(const char *arg,int min,int max) {
+    size_t end;
+    int n=std::stoi(arg,&end);
+    if (arg[end] || n<min || n>max) throw std::runtime_error("invalid numeric argument");
+    return n;
+}
+std::vector<V> load(const char *path,Job& job) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open scene");
+    std::vector<V> data(5), lights;
+    std::unordered_map<std::string,V> mats;
+    bool camera=false;
+    std::string line,op;
+    while(std::getline(input,line)) {
+        std::istringstream row(line.substr(0,line.find('#')));
+        if (!(row>>op)) continue;
+        auto vec=[&](bool color=false) {
+            V v{};
+            if (!(row>>v.x>>v.y>>v.z) || (color && (v.x<0 || v.y<0 || v.z<0)))
+                throw std::runtime_error("bad vector in "+line);
+            return v;
+        };
+        std::string name;
+        if (op=="camera" && !camera) {
+            camera=true;
+            data[0]=vec();
+            data[1]=unit(sub(vec(),data[0]));
+            V right=unit(cross(data[1],vec()));
+            float angle;
+            if (!(row>>angle) || angle<=0 || angle>=180) throw std::runtime_error("bad fov");
+            float h=std::tan(angle*0.00872664626f);
+            data[2]=scale(right,h*job.width/job.height);
+            data[3]=scale(cross(right,data[1]),h);
+        } else if (op=="world") data[4]=vec(true);
+        else if (op=="mat" && row>>name) {
+            V c=vec(true);
+            if (c.x>1 || c.y>1 || c.z>1 || !mats.emplace(name,c).second)
+                throw std::runtime_error("invalid material "+name);
+        } else if (op=="tri" && row>>name && mats.count(name)) {
+            V a=vec(), b=vec(), c=vec();
+            data.insert(data.end(),{a,sub(b,a),sub(c,a),mats.at(name)});
+            ++job.ntri;
+        } else if (op=="point") {
+            lights.push_back(vec());
+            lights.push_back(vec(true));
+            ++job.nlight;
+        } else throw std::runtime_error("invalid record "+line);
+        if (row>>name) throw std::runtime_error("extra fields in "+line);
+    }
+    if (!camera) throw std::runtime_error("missing camera");
+    data.insert(data.end(),lights.begin(),lights.end());
+    return data;
+}
+}
+
+int main(int argc,char **argv) try {
+    auto start=std::chrono::steady_clock::now();
+    if(argc!=8) throw std::runtime_error("scene.br out.pfm width height spp depth seed");
+    using host::number;
+    Job job{number(argv[3],1,16384),number(argv[4],1,16384),number(argv[5],1,1000000),
+            number(argv[6],1,128),number(argv[7],0,2147483647),0,0};
+    auto data=host::load(argv[1],job);
+    std::vector<V> pixels(job.width*job.height);
+    render(job,data.data(),pixels.data());
+    std::ofstream file(argv[2],std::ios::binary);
+    file.exceptions(std::ios::badbit | std::ios::failbit);
+    file<<"PF\n"<<job.width<<" "<<job.height<<"\n-1.0\n";
+    // Pack RGB in blocks so a large frame needs hundreds of writes instead of millions.
+    float rgb[3*4096];
+    size_t used=0;
+    for(const V& p:pixels) {
+        rgb[used++]=p.x;
+        rgb[used++]=p.y;
+        rgb[used++]=p.z;
+        if (used==3*4096) {
+            file.write(reinterpret_cast<const char*>(rgb),sizeof(rgb));
+            used=0;
+        }
+    }
+    if (used) file.write(reinterpret_cast<const char*>(rgb),used*sizeof(float));
+    file.close();
+    std::cerr<<"triangles="<<job.ntri<<" total_ms="
+             <<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+} catch(const std::exception& e) {
+    std::cerr<<e.what()<<"\n";
+    return 1;
+}

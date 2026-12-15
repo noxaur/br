@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""br - render and benchmark linear RGB frames.
+
+  br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
+  br [cpu|cuda|metal] scene.br frame.pfm width height spp depth seed
+  br export scene.blend scene.br
+  br obj model.obj scene.br
+  br preview frame.pfm frame.png [exposure]
+
+Rendering defaults to CPU. Bench compares all installed backends.
+Run br bench --help for benchmark options.
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parent
+BACKENDS = {name: ROOT / "build" / exe for name, exe in
+            (("cpu", "br"), ("cuda", "br-cuda"), ("metal", "br-metal"))}
+
+# Accent per backend: (256-colour, 16-colour fallback).
+ACCENT = {"cpu": (215, 33), "cuda": (114, 32), "metal": (141, 35)}
+
+
+class Style:
+    """Colour and glyph choices for one output stream."""
+
+    def __init__(self, stream):
+        self.tty = stream.isatty()
+        env = os.environ
+        self.color = (not env.get("NO_COLOR") and
+                      (bool(env.get("FORCE_COLOR")) or
+                       (self.tty and env.get("TERM", "") != "dumb")))
+        self.rich = ("256color" in env.get("TERM", "")
+                     or env.get("COLORTERM") in ("truecolor", "24bit"))
+        try:
+            "█▉▊▋▌▍▎▏×·━╺⠋–≈±".encode(stream.encoding or "ascii")
+            self.unicode = True
+        except (UnicodeEncodeError, LookupError):
+            self.unicode = False
+        u = self.unicode
+        self.eighths = " ▏▎▍▌▋▊▉█" if u else None
+        self.times, self.dot, self.dash = ("×", "·", "–") if u else ("x", "|", "-")
+        self.approx, self.pm = ("≈", "±") if u else ("~", "+/-")
+        self.spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if u else "|/-\\"
+        self.rule = ("━", "╺", "─") if u else ("=", ">", "-")
+
+    def __call__(self, text, *codes):
+        if not self.color or not codes or not text:
+            return text
+        return f"\033[{';'.join(map(str, codes))}m{text}\033[0m"
+
+    def accent(self, name):
+        rich, basic = ACCENT.get(name, (252, 37))
+        return (38, 5, rich) if self.rich else (basic,)
+
+    def bar(self, fraction, width):
+        """Proportional bar with 1/8-cell resolution; never empty."""
+        if self.eighths is None:
+            return "#" * max(1, round(fraction * width))
+        cells = max(1, round(fraction * width * 8))
+        return "█" * (cells // 8) + (self.eighths[cells % 8] if cells % 8 else "")
+
+
+def columns(stream):
+    if stream.isatty():
+        return shutil.get_terminal_size().columns
+    try:
+        return int(os.environ["COLUMNS"])
+    except (KeyError, ValueError):
+        return 80
+
+
+def show(text, width, unicode=True):
+    """Truncate plain text to a display width."""
+    if len(text) <= width:
+        return text
+    return text[:max(0, width - 1)] + ("…" if unicode else "")
+
+
+def flow(parts, sep, width):
+    """Join parts with sep, wrapping between parts to fit width."""
+    lines, line = [], ""
+    pieces = []
+    for part in parts:  # split any part that alone is too wide at its spaces
+        pieces += textwrap.wrap(part, max(1, width), break_long_words=True) or [part]
+    for part in pieces:
+        trial = line + sep + part if line else part
+        if line and len(trial) > width:
+            lines.append(line)
+            line = part
+        else:
+            line = trial
+    return lines + [line] if line else lines
+
+
+def rate(per_second):
+    for scale, unit in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
+        if per_second >= scale:
+            value = per_second / scale
+            return f"{value:.3g}{unit} samples/s" if value < 1000 else f"{value:.0f}{unit} samples/s"
+    return f"{per_second:.3g} samples/s"
+
+
+def duration(ms):
+    if ms < 10:
+        return f"{ms:.2f} ms"
+    if ms < 1000:
+        return f"{ms:.1f} ms"
+    if ms < 60000:
+        return f"{ms / 1000:.2f} s"
+    return f"{int(ms // 60000)}m {ms % 60000 / 1000:04.1f}s"
+
+
+def ratio(x, s):
+    if x < 10:
+        return f"{x:.2f}{s.times}"
+    if x < 100:
+        return f"{x:.1f}{s.times}"
+    return f"{x:,.0f}{s.times}"
+
+
+class Progress:
+    """One live status line on stderr; silent unless stderr is a terminal."""
+
+    def __init__(self, names, runs):
+        self.s = Style(sys.stderr)
+        self.on = self.s.tty and os.environ.get("TERM", "") != "dumb"
+        self.total = (runs + 1) * len(names)
+        self.runs = runs
+        self.label = max(len(n) for n in names)
+        self.done = 0
+        self.state = None
+        self.last = None
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def __enter__(self):
+        if self.on:
+            self.thread = threading.Thread(target=self.loop, daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.thread:
+            self.stop_event.set()
+            self.thread.join()
+            self.thread = None
+            sys.stderr.write("\r\033[2K")
+            sys.stderr.flush()
+
+    def start(self, name, i):
+        with self.lock:
+            self.state = (name, i, time.monotonic())
+
+    def finish(self, ms):
+        with self.lock:
+            self.done += 1
+            self.last = ms
+
+    def loop(self):
+        tick = 0
+        while not self.stop_event.wait(0.1 if tick else 0):
+            with self.lock:
+                line = self.render(tick)
+            sys.stderr.write("\r" + line + "\033[K")
+            sys.stderr.flush()
+            tick += 1
+
+    def render(self, tick):
+        s = self.s
+        width = max(10, columns(sys.stderr) - 1)
+        if not self.state:
+            return ""
+        name, i, t0 = self.state
+        step = "warmup" if i < 0 else f"run {i + 1}/{self.runs}"
+        elapsed = time.monotonic() - t0
+        spin = s.spin[tick % len(s.spin)]
+        head = f"  {spin} {name.upper():<{self.label}}  {step:<10}"
+        count = f"{self.done}/{self.total}"
+        clock = f"{elapsed:5.1f}s"
+        last = f"  last {duration(self.last)}" if self.last is not None else ""
+        room = width - len(head) - len(count) - len(clock) - 6
+        if room >= 8:
+            bw = min(24, room - len(last) if room - len(last) >= 8 else room)
+            if room - bw < len(last):
+                last = ""
+            filled = self.done * bw // self.total
+            full, tip, empty = s.rule
+            track = (s(full * filled, *s.accent(name)) +
+                     s((tip if filled < bw else "") + empty * max(0, bw - filled - 1), 2))
+            return (s(head[:4], *s.accent(name)) + s(head[4:], 1) + "  " + track +
+                    "  " + s(count, 2) + "  " + clock + s(last, 2))
+        return s(show(f"{head.strip()}  {count}  {clock}", width, s.unicode))
+
+
+def header(opt, w, h):
+    s = Style(sys.stdout)
+    width = max(24, columns(sys.stdout))
+    parts = [show(opt.scene.name, width - 12, s.unicode), f"{w}{s.times}{h}",
+             f"{opt.spp} spp", f"depth {opt.depth}"]
+    lines = flow(parts, f" {s.dot} ", width - 12)
+    text = "\n".join(("  br bench  " if n == 0 else " " * 12) + s(line, 2)
+                     for n, line in enumerate(lines))
+    print("\n" + text.replace("  br bench", s("  br bench", 1), 1) + "\n", flush=True)
+
+
+def report(samples, opt, w, h):
+    s = Style(sys.stdout)
+    width = max(24, columns(sys.stdout))
+    stats = {}
+    for name, values in samples.items():
+        med = statistics.median(values)
+        half = (max(values) - min(values)) / 2
+        stats[name] = (med, min(values), max(values), half / med if med else 0.0)
+    order = sorted(stats, key=lambda n: stats[n][0])
+    best = order[0]
+    slowest = stats[order[-1]][0]
+    multi = len(order) > 1
+    label = max(5, max(len(n) for n in order))
+    pixels = w * h * opt.spp
+
+    def noise(a, b):
+        # Ranges overlap: the ordering is not resolved by these runs.
+        return stats[a][1] <= stats[b][2] and stats[b][1] <= stats[a][2]
+
+    cells = []
+    for name in order:
+        med, lo, hi, spread = stats[name]
+        rel = ""
+        if multi:
+            if name == best:
+                rel = "fastest"
+            else:
+                tie = noise(best, name)
+                rel = (s.approx if tie else "") + ratio(med / stats[best][0], s)
+        tput = rate(pixels / med * 1000) if med > 0 else ""
+        sp = f"{s.pm}{spread * 100:.1f}%" if opt.runs > 1 else ""
+        cells.append((name, med, duration(med), sp, rel, tput))
+
+    tw = max(len(c[2]) for c in cells)
+    sw = max(len(c[3]) for c in cells)
+    rw = max(len(c[4]) for c in cells)
+    pw = max(len(c[5]) for c in cells)
+    fixed = 2 + label + 2 + 2 + tw
+    extras = [("sp", sw + 2), ("rel", rw + 2), ("tput", pw + 2)]
+    keep = set()
+    for key, need in (extras[1], extras[0], extras[2]):
+        if need > 2 and width - fixed - sum(n for k, n in extras if k in keep) - need >= 16:
+            keep.add(key)
+    fixed += sum(n for k, n in extras if k in keep)
+    barw = min(40, width - fixed)
+    stacked = barw < 8
+
+    out = []
+    seeds = (f"seed {opt.seed}" if opt.runs == 1 else
+             f"seeds {opt.seed}{s.dash}{opt.seed + opt.runs - 1}")
+    for name, med, med_text, sp, rel, tput in cells:
+        accent = s.accent(name)
+        lead = name == best
+        tag = s(f"{name.upper():<{label}}", 1, *accent)
+        if stacked:
+            out.append(f"  {tag}  {s(med_text, 1)}" + (f"  {s(rel, 2)}" if rel else ""))
+            bw = max(4, width - 4)
+            out.append("  " + s(s.bar(med / slowest, bw), *accent))
+            continue
+        bar = s.bar(med / slowest, barw)
+        line = f"  {tag}  {s(bar, *accent)}{' ' * (barw - len(bar))}  "
+        line += s(f"{med_text:>{tw}}", 1)
+        if "sp" in keep:
+            line += "  " + s(f"{sp:<{sw}}", 2)
+        if "rel" in keep:
+            line += "  " + (s(f"{rel:<{rw}}", 1, *accent) if lead else s(f"{rel:<{rw}}", 2))
+        if "tput" in keep:
+            line += "  " + s(f"{tput:>{pw}}", 2)
+        out.append(line.rstrip())
+    out.append("")
+
+    if multi:
+        parts = []
+        for name in order[1:]:
+            if noise(best, name):
+                parts.append(f"tied with {name.upper()} within run-to-run noise")
+            else:
+                parts.append(f"{ratio(stats[name][0] / stats[best][0], s)} faster than {name.upper()}")
+        for line in flow([f"{best.upper()} leads"] + parts, f" {s.dot} ", width - 2):
+            out.append("  " + s(line, 1))
+    runs = f"{opt.runs} timed run{'s' if opt.runs != 1 else ''} after 1 warmup"
+    what = ["process start to frame written", "lower is better"]
+    what[1:1] = [f"{s.pm} half range"] if "sp" in keep else []
+    for group in (["median wall time", runs, seeds], what):
+        for line in flow(group, f" {s.dot} ", min(width, 80) - 2):
+            out.append("  " + s(line, 2))
+    out.append("")
+    print("\n".join(out), flush=True)
+
+
+def bench(args):
+    parser = argparse.ArgumentParser(prog="br bench",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Median process time including frame output. Shorter bars are faster.",
+        epilog="examples:\n"
+               "  br bench                          all installed backends, room.br\n"
+               "  br bench scene.br --backend cpu   CPU only: use for large scenes,\n"
+               "                                    where production CUDA scans every\n"
+               "                                    triangle and is slow\n"
+               "  br bench --backend cpu --backend cuda --runs 5")
+    parser.add_argument("scene", nargs="?", type=Path, default=ROOT / "scenes/room.br")
+    parser.add_argument("--backend", choices=list(BACKENDS), action="append",
+                        help="benchmark only this backend; repeat to compare several "
+                             "(default: every installed backend)")
+    parser.add_argument("--size", default="640x480", metavar="WxH")
+    parser.add_argument("--spp", type=int, default=32)
+    parser.add_argument("--depth", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=37)
+    parser.add_argument("--runs", type=int, default=3, help="timed runs after one warmup")
+    opt = parser.parse_args(args)
+    try:
+        w, h = map(int, opt.size.lower().split("x"))
+    except ValueError:
+        parser.error("expected --size WIDTHxHEIGHT")
+    if not (1 <= w <= 16384 and 1 <= h <= 16384 and 1 <= opt.spp <= 1000000
+            and 1 <= opt.depth <= 128 and opt.runs >= 1
+            and 0 <= opt.seed <= 2147483648 - opt.runs):
+        parser.error("invalid dimensions, samples, depth, run count or seed range")
+    if not opt.scene.is_file():
+        parser.error(f"scene not found: {opt.scene}")
+    names = list(dict.fromkeys(opt.backend or
+                 [n for n, path in BACKENDS.items() if os.access(path, os.X_OK)]))
+    if not names:
+        parser.error("no renderer built; run make first")
+    samples = {name: [] for name in names}
+    failure = None
+    header(opt, w, h)
+    with tempfile.TemporaryDirectory(prefix="br-bench-") as folder, \
+            Progress(names, opt.runs) as progress:
+        frame = Path(folder) / "frame.pfm"
+        for i in range(-1, opt.runs):
+            order = names if i % 2 == 0 else names[::-1]
+            for name in order:
+                cmd = [BACKENDS[name], opt.scene, frame, str(w), str(h),
+                       str(opt.spp), str(opt.depth), str(opt.seed + max(i, 0))]
+                progress.start(name, i)
+                start = time.perf_counter()
+                run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                ms = (time.perf_counter() - start) * 1000
+                if run.returncode:
+                    failure = (name, i, cmd[-1], run)
+                    break
+                progress.finish(ms)
+                if i >= 0:
+                    samples[name].append(ms)
+            if failure:
+                break
+    if failure:
+        name, i, seed, run = failure
+        s = Style(sys.stderr)
+        step = "warmup" if i < 0 else f"run {i + 1}/{opt.runs}"
+        code = run.returncode
+        why = f"signal {-code}" if code < 0 else f"exit {code}"
+        detail = (run.stderr + run.stdout).decode(errors="replace").strip().splitlines()
+        lines = [s("br bench: ", 1) + s(f"{name.upper()} failed", 1, 31) +
+                 s(f"  {why} {s.dot} {step} {s.dot} seed {seed}", 2)]
+        lines += ["  " + s(line, 2) for line in detail[-8:]]
+        sys.exit("\n".join(lines))
+    report(samples, opt, w, h)
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    command = args[0]
+    if command == "bench":
+        return bench(args[1:])
+    if command == "export":
+        if len(args) != 3:
+            sys.exit("usage: br export scene.blend scene.br")
+        os.execvp("blender", ["blender", "-b", args[1], "--python-exit-code", "1",
+                              "-P", str(ROOT / "tools/export_blender.py"), "--", args[2]])
+    if command in ("obj", "preview"):
+        if command == "preview" and len(args) not in (3, 4):
+            sys.exit("usage: br preview frame.pfm frame.png [exposure]")
+        os.execv(sys.executable, [sys.executable, str(ROOT / "tools" / (command + ".py")), *args[1:]])
+    exe = BACKENDS[args.pop(0)] if command in BACKENDS else BACKENDS["cpu"]
+    os.execv(exe, [str(exe), *args])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except OSError as exc:
+        sys.exit(f"br: {exc}")
+    except KeyboardInterrupt:
+        sys.exit(130)
