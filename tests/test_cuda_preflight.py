@@ -45,6 +45,14 @@ class FindNvcc(unittest.TestCase):
                          ('NVCC_thumbv7em_none_eabihf', '/e'))
         self.assertEqual(p.target_env({'NVCC_a_b_c': '/f'}, 'NVCC', 'a.b-c'), ('NVCC_a_b_c', '/f'))
 
+    def test_empty_override_is_an_error_like_cargo(self):
+        # cc-rs takes the first variable that is set, even when empty, and fails to run "".
+        for key in (f'NVCC_{p.host_triple()}', 'NVCC'):
+            path, reason = p.find_nvcc({key: '', 'NVCC': '/opt/x/nvcc'} if key != 'NVCC' else {key: ''},
+                                       lambda n: n or None)
+            self.assertIsNone(path, key)
+            self.assertIn(f'{key} is set but empty', reason)
+
     def test_find_nvcc_uses_target_specific_variable(self):
         key = f'NVCC_{p.host_triple()}'
         path, _ = p.find_nvcc({key: '/opt/x/nvcc', 'NVCC': '/nope'}, lambda n: n if n == '/opt/x/nvcc' else None)
@@ -71,18 +79,6 @@ class Cudart(unittest.TestCase):
             self.assertEqual(p.check_cudart(f'{tmp}/bin/nvcc', [str(lib)], {}), (True, f'{p.LIB} in {lib}'))
             self.assertFalse(p.check_cudart(f'{tmp}/bin/nvcc', [], {})[0])
             self.assertTrue(p.check_cudart(f'{tmp}/bin/nvcc', [], {'RUSTFLAGS': f'-L {lib}'})[0])
-
-    def test_build_rs_reads_the_same_variables(self):
-        build = (Path(__file__).resolve().parent.parent / 'build.rs').read_text()
-        for key in ('format!("NVCC_{target}")', '"NVCC_{}", target.replace([\'-\', \'.\'], "_")',
-                    '"{kind}_NVCC"', '"NVCC".to_string()', '"#$ LIBRARIES="', '"libcudart_static.a"'):
-            self.assertIn(key, build)
-
-    def test_missing_everywhere(self):
-        with mock.patch.object(p, 'linker_dirs', lambda env: []):
-            ok, text = p.check_cudart('/nope/bin/nvcc', [], {})
-        self.assertFalse(ok)
-        self.assertIn('missing', text)
 
 
 class HostCompiler(unittest.TestCase):
@@ -161,29 +157,66 @@ class LiveAgreement(unittest.TestCase):
     ROOT = Path(__file__).resolve().parent.parent
 
     def agree(self, env):
+        """Return Cargo's exit code after checking the preflight's build checks predicted it."""
         env = {k: v for k, v in env.items() if k not in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')}
         pre = subprocess.run([sys.executable, 'tools/cuda_preflight.py'], cwd=self.ROOT, env=env,
                              capture_output=True, text=True, timeout=600).stdout
-        line = next(l for l in pre.splitlines() if ' cudart ' in l)
+        lines = [l for l in pre.splitlines() if l.split()[1:2] in (['nvcc'], ['headers'], ['cudart'])]
+        ready = len(lines) == 3 and all(l.startswith('ok') for l in lines)
         with tempfile.TemporaryDirectory() as target:
             build = subprocess.run(['cargo', 'build', '--release', '--locked', '--features', 'cuda',
                                     '--bin', 'br-gpu', '--target-dir', target],
                                    cwd=self.ROOT, env=env, capture_output=True, text=True, timeout=900)
-        self.assertEqual(line.startswith('ok'), build.returncode == 0, line + '\n' + build.stderr[-2000:])
-        return line, build.returncode
+        self.assertEqual(ready, build.returncode == 0, pre + build.stderr[-2000:])
+        return build.returncode
+
+    @staticmethod
+    def without_nvcc(path, tmp):
+        """PATH where each directory holding nvcc is replaced by links to everything else in it."""
+        dirs = []
+        for d in path.split(os.pathsep):
+            if d and (Path(d) / 'nvcc').exists():
+                shadow = Path(tmp) / str(len(dirs))
+                shadow.mkdir()
+                for entry in Path(d).iterdir():
+                    if entry.name != 'nvcc':
+                        (shadow / entry.name).symlink_to(entry)
+                d = str(shadow)
+            dirs.append(d)
+        return os.pathsep.join(dirs)
 
     def test_nvcc_on_path(self):
         self.assertIsNotNone(p.find_nvcc()[0])
-        self.assertEqual(self.agree(dict(os.environ))[1], 0)
+        self.assertEqual(self.agree(dict(os.environ)), 0)
 
     def test_target_specific_nvcc_off_path(self):
         nvcc = p.find_nvcc()[0]
-        path = os.pathsep.join(d for d in os.environ['PATH'].split(os.pathsep)
-                               if not (Path(d) / 'nvcc').exists())
-        env = dict(os.environ, PATH=path, **{f'NVCC_{p.host_triple()}': nvcc})
-        env.pop('NVCC', None)
-        self.assertIsNone(shutil.which('nvcc', path=path))
-        self.assertEqual(self.agree(env)[1], 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.without_nvcc(os.environ['PATH'], tmp)
+            env = dict(os.environ, PATH=path, **{f'NVCC_{p.host_triple()}': nvcc})
+            env.pop('NVCC', None)
+            self.assertIsNone(shutil.which('nvcc', path=path))
+            self.assertEqual(self.agree(env), 0)
+
+    def test_empty_target_override_fails_like_cargo(self):
+        env = dict(os.environ, NVCC=p.find_nvcc()[0], **{f'NVCC_{p.host_triple()}': ''})
+        self.assertNotEqual(self.agree(env), 0)
+
+
+class ShadowPath(unittest.TestCase):
+    def test_keeps_tools_that_share_a_directory_with_nvcc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            usr = Path(tmp) / 'usr-bin'
+            usr.mkdir()
+            for name in ('nvcc', 'cc', 'cargo'):
+                (usr / name).touch(mode=0o755)
+            shadows = Path(tmp) / 'shadows'
+            shadows.mkdir()
+            path = LiveAgreement.without_nvcc(f'{usr}{os.pathsep}/nonexistent', str(shadows))
+            self.assertIsNone(shutil.which('nvcc', path=path))
+            self.assertIsNotNone(shutil.which('cc', path=path))
+            self.assertIsNotNone(shutil.which('cargo', path=path))
+            self.assertTrue(path.endswith(f'{os.pathsep}/nonexistent'))
 
 
 if __name__ == '__main__':

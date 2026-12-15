@@ -106,7 +106,9 @@ def host_hint(text, cxx, origin):
 def find_nvcc(env=os.environ, which=shutil.which):
     """Return (path, None) or (None, reason) the way cc-rs resolves nvcc."""
     key, value = target_env(env, 'NVCC')
-    if value:
+    if value == '':
+        return None, f'{key} is set but empty, so Cargo cannot find nvcc. Unset it or set it to the nvcc path'
+    if value is not None:
         path = which(value)
         return (path, None) if path else (None, f'{key}={value} is not an executable')
     path = which('nvcc')
