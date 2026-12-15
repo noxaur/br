@@ -268,7 +268,9 @@ def read(path):
 def render(exe, scene, out):
     frames = []
     for mode in ("linear", "bvh"):
-        path = out.with_suffix("." + mode + ".pfm")
+        # Append rather than replace the suffix: out ends in the executable name (cone.br, cone.br-cuda),
+        # so with_suffix would give every backend the same file and overwrite earlier failures.
+        path = out.with_name(out.name + "." + mode + ".pfm")
         result = subprocess.run([exe, scene, path, str(W), str(H), str(SPP), "1", "37"], capture_output=True,
                                 text=True, env=dict(os.environ, BR_ACCEL=mode, BR_CUDA_ACCEL=mode))
         if result.returncode:
