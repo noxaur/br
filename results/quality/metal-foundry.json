@@ -1,0 +1,799 @@
+{
+ "status": "pass",
+ "scene": {
+  "path": "../foundry/foundry.br",
+  "sha256": "4d94264edf084b588850ffb67dc3c31e9924773974eefeaf957d25270996f01a",
+  "tri_records": 2856,
+  "tri_nondegenerate": 2856,
+  "degenerate_lines": [],
+  "materials": 28,
+  "materials_used": 27,
+  "lights": 9
+ },
+ "refs": {
+  "A": {
+   "path": "dense/A.pfm",
+   "sha256": "726641d5918731c19fcf41b9b207c39ba5ecda5ef2b6e5c0d1d3e4999e087c7f",
+   "seed": 1701
+  },
+  "B": {
+   "path": "dense/B.pfm",
+   "sha256": "0644f2eee9d332d1616b48d2562488c333f9954f73065f80086222dbe332482a",
+   "seed": 2701
+  },
+  "spp": 512,
+  "l2_AB": 0.028440738918062387
+ },
+ "settings": {
+  "width": 640,
+  "height": 480,
+  "test_spp": 4,
+  "depth": 4,
+  "seed": 37,
+  "noise_factor": 4.0,
+  "note": "asserted by flags; PFM carries no metadata. Use --cmd to cross-check recorded command lines."
+ },
+ "sets": {
+  "metal": {
+   "frames": {
+    "linear": {
+     "path": "../blind/4d94264edf08/linear.pfm",
+     "sha256": "da36ce06c1325fc591e8471faec0b038a42044f58cd17f5c807a45be75e171d9",
+     "stats": {
+      "l2": 0.17311978514696963,
+      "l2_expected_noise": 0.4554041778671441,
+      "l2_over_noise": 0.38014536001352667,
+      "bias_rgby": [
+       0.0006219501174082987,
+       0.0004851213379945048,
+       0.00035428796993328647,
+       0.000506918933619199
+      ],
+      "bias_sd_model": [
+       0.0015137593417743594,
+       0.0014642472798448145,
+       0.0014518415411959949,
+       0.0011078060398653456
+      ],
+      "bias_z_rgby": [
+       0.41086459402409187,
+       0.33131107339049964,
+       0.24402661026039515,
+       0.4575881655969444
+      ],
+      "tiles": {
+       "size": 32,
+       "n": 300,
+       "max_abs_z": 3.050541213936549,
+       "max_sumsq_ratio": 3.3398192290606468,
+       "flagged": 0,
+       "worst": [
+        {
+         "tile": [
+          2,
+          2
+         ],
+         "bbox_xyxy": [
+          64,
+          64,
+          96,
+          96
+         ],
+         "z_rgb": [
+          1.8915472769129114,
+          2.319507151964822,
+          3.050541213936549
+         ],
+         "sumsq_ratio": 3.3398192290606468,
+         "rel_signed_dev": 0.00031813505278080906,
+         "flagged": false
+        },
+        {
+         "tile": [
+          16,
+          9
+         ],
+         "bbox_xyxy": [
+          512,
+          288,
+          544,
+          320
+         ],
+         "z_rgb": [
+          -1.2336952260333447,
+          -1.3181832366229789,
+          -1.4894302490545663
+         ],
+         "sumsq_ratio": 0.18117739679255912,
+         "rel_signed_dev": -0.04655174763249035,
+         "flagged": false
+        },
+        {
+         "tile": [
+          18,
+          9
+         ],
+         "bbox_xyxy": [
+          576,
+          288,
+          608,
+          320
+         ],
+         "z_rgb": [
+          0.950655771095885,
+          0.5515860165177852,
+          1.4213836430567877
+         ],
+         "sumsq_ratio": 0.6385767641823659,
+         "rel_signed_dev": 0.017757346542120852,
+         "flagged": false
+        },
+        {
+         "tile": [
+          12,
+          9
+         ],
+         "bbox_xyxy": [
+          384,
+          288,
+          416,
+          320
+         ],
+         "z_rgb": [
+          1.1242907165319231,
+          1.2504051416147806,
+          1.186890693462912
+         ],
+         "sumsq_ratio": 0.1623997756100294,
+         "rel_signed_dev": 0.020411553590591994,
+         "flagged": false
+        },
+        {
+         "tile": [
+          3,
+          1
+         ],
+         "bbox_xyxy": [
+          96,
+          32,
+          128,
+          64
+         ],
+         "z_rgb": [
+          -0.8653888003599922,
+          -0.9081326457971174,
+          -1.2311352266425033
+         ],
+         "sumsq_ratio": 0.37135778830290794,
+         "rel_signed_dev": -0.002423260700213169,
+         "flagged": false
+        },
+        {
+         "tile": [
+          2,
+          5
+         ],
+         "bbox_xyxy": [
+          64,
+          160,
+          96,
+          192
+         ],
+         "z_rgb": [
+          -1.1219683635318398,
+          -1.0732624355922067,
+          -1.0238114721007336
+         ],
+         "sumsq_ratio": 0.19585802170763827,
+         "rel_signed_dev": -0.007958566153616791,
+         "flagged": false
+        },
+        {
+         "tile": [
+          17,
+          9
+         ],
+         "bbox_xyxy": [
+          544,
+          288,
+          576,
+          320
+         ],
+         "z_rgb": [
+          0.7754701928203849,
+          0.8643179447235287,
+          0.9655871293168916
+         ],
+         "sumsq_ratio": 0.05731016372137496,
+         "rel_signed_dev": 0.021855409605456174,
+         "flagged": false
+        },
+        {
+         "tile": [
+          4,
+          0
+         ],
+         "bbox_xyxy": [
+          128,
+          0,
+          160,
+          32
+         ],
+         "z_rgb": [
+          -0.6771953904994251,
+          -0.5949646997075849,
+          -0.9507788285447386
+         ],
+         "sumsq_ratio": 0.20926559708849332,
+         "rel_signed_dev": -0.0040886282676411345,
+         "flagged": false
+        }
+       ]
+      }
+     },
+     "stderr": null,
+     "cmd": null
+    },
+    "auto": {
+     "path": "../blind/4d94264edf08/bvh.pfm",
+     "sha256": "da36ce06c1325fc591e8471faec0b038a42044f58cd17f5c807a45be75e171d9",
+     "stats": {
+      "l2": 0.17311978514696963,
+      "l2_expected_noise": 0.4554041778671441,
+      "l2_over_noise": 0.38014536001352667,
+      "bias_rgby": [
+       0.0006219501174082987,
+       0.0004851213379945048,
+       0.00035428796993328647,
+       0.000506918933619199
+      ],
+      "bias_sd_model": [
+       0.0015137593417743594,
+       0.0014642472798448145,
+       0.0014518415411959949,
+       0.0011078060398653456
+      ],
+      "bias_z_rgby": [
+       0.41086459402409187,
+       0.33131107339049964,
+       0.24402661026039515,
+       0.4575881655969444
+      ],
+      "tiles": {
+       "size": 32,
+       "n": 300,
+       "max_abs_z": 3.050541213936549,
+       "max_sumsq_ratio": 3.3398192290606468,
+       "flagged": 0,
+       "worst": [
+        {
+         "tile": [
+          2,
+          2
+         ],
+         "bbox_xyxy": [
+          64,
+          64,
+          96,
+          96
+         ],
+         "z_rgb": [
+          1.8915472769129114,
+          2.319507151964822,
+          3.050541213936549
+         ],
+         "sumsq_ratio": 3.3398192290606468,
+         "rel_signed_dev": 0.00031813505278080906,
+         "flagged": false
+        },
+        {
+         "tile": [
+          16,
+          9
+         ],
+         "bbox_xyxy": [
+          512,
+          288,
+          544,
+          320
+         ],
+         "z_rgb": [
+          -1.2336952260333447,
+          -1.3181832366229789,
+          -1.4894302490545663
+         ],
+         "sumsq_ratio": 0.18117739679255912,
+         "rel_signed_dev": -0.04655174763249035,
+         "flagged": false
+        },
+        {
+         "tile": [
+          18,
+          9
+         ],
+         "bbox_xyxy": [
+          576,
+          288,
+          608,
+          320
+         ],
+         "z_rgb": [
+          0.950655771095885,
+          0.5515860165177852,
+          1.4213836430567877
+         ],
+         "sumsq_ratio": 0.6385767641823659,
+         "rel_signed_dev": 0.017757346542120852,
+         "flagged": false
+        },
+        {
+         "tile": [
+          12,
+          9
+         ],
+         "bbox_xyxy": [
+          384,
+          288,
+          416,
+          320
+         ],
+         "z_rgb": [
+          1.1242907165319231,
+          1.2504051416147806,
+          1.186890693462912
+         ],
+         "sumsq_ratio": 0.1623997756100294,
+         "rel_signed_dev": 0.020411553590591994,
+         "flagged": false
+        },
+        {
+         "tile": [
+          3,
+          1
+         ],
+         "bbox_xyxy": [
+          96,
+          32,
+          128,
+          64
+         ],
+         "z_rgb": [
+          -0.8653888003599922,
+          -0.9081326457971174,
+          -1.2311352266425033
+         ],
+         "sumsq_ratio": 0.37135778830290794,
+         "rel_signed_dev": -0.002423260700213169,
+         "flagged": false
+        },
+        {
+         "tile": [
+          2,
+          5
+         ],
+         "bbox_xyxy": [
+          64,
+          160,
+          96,
+          192
+         ],
+         "z_rgb": [
+          -1.1219683635318398,
+          -1.0732624355922067,
+          -1.0238114721007336
+         ],
+         "sumsq_ratio": 0.19585802170763827,
+         "rel_signed_dev": -0.007958566153616791,
+         "flagged": false
+        },
+        {
+         "tile": [
+          17,
+          9
+         ],
+         "bbox_xyxy": [
+          544,
+          288,
+          576,
+          320
+         ],
+         "z_rgb": [
+          0.7754701928203849,
+          0.8643179447235287,
+          0.9655871293168916
+         ],
+         "sumsq_ratio": 0.05731016372137496,
+         "rel_signed_dev": 0.021855409605456174,
+         "flagged": false
+        },
+        {
+         "tile": [
+          4,
+          0
+         ],
+         "bbox_xyxy": [
+          128,
+          0,
+          160,
+          32
+         ],
+         "z_rgb": [
+          -0.6771953904994251,
+          -0.5949646997075849,
+          -0.9507788285447386
+         ],
+         "sumsq_ratio": 0.20926559708849332,
+         "rel_signed_dev": -0.0040886282676411345,
+         "flagged": false
+        }
+       ]
+      }
+     },
+     "stderr": null,
+     "cmd": null
+    },
+    "forced": {
+     "path": "../blind/4d94264edf08/forced.pfm",
+     "sha256": "da36ce06c1325fc591e8471faec0b038a42044f58cd17f5c807a45be75e171d9",
+     "stats": {
+      "l2": 0.17311978514696963,
+      "l2_expected_noise": 0.4554041778671441,
+      "l2_over_noise": 0.38014536001352667,
+      "bias_rgby": [
+       0.0006219501174082987,
+       0.0004851213379945048,
+       0.00035428796993328647,
+       0.000506918933619199
+      ],
+      "bias_sd_model": [
+       0.0015137593417743594,
+       0.0014642472798448145,
+       0.0014518415411959949,
+       0.0011078060398653456
+      ],
+      "bias_z_rgby": [
+       0.41086459402409187,
+       0.33131107339049964,
+       0.24402661026039515,
+       0.4575881655969444
+      ],
+      "tiles": {
+       "size": 32,
+       "n": 300,
+       "max_abs_z": 3.050541213936549,
+       "max_sumsq_ratio": 3.3398192290606468,
+       "flagged": 0,
+       "worst": [
+        {
+         "tile": [
+          2,
+          2
+         ],
+         "bbox_xyxy": [
+          64,
+          64,
+          96,
+          96
+         ],
+         "z_rgb": [
+          1.8915472769129114,
+          2.319507151964822,
+          3.050541213936549
+         ],
+         "sumsq_ratio": 3.3398192290606468,
+         "rel_signed_dev": 0.00031813505278080906,
+         "flagged": false
+        },
+        {
+         "tile": [
+          16,
+          9
+         ],
+         "bbox_xyxy": [
+          512,
+          288,
+          544,
+          320
+         ],
+         "z_rgb": [
+          -1.2336952260333447,
+          -1.3181832366229789,
+          -1.4894302490545663
+         ],
+         "sumsq_ratio": 0.18117739679255912,
+         "rel_signed_dev": -0.04655174763249035,
+         "flagged": false
+        },
+        {
+         "tile": [
+          18,
+          9
+         ],
+         "bbox_xyxy": [
+          576,
+          288,
+          608,
+          320
+         ],
+         "z_rgb": [
+          0.950655771095885,
+          0.5515860165177852,
+          1.4213836430567877
+         ],
+         "sumsq_ratio": 0.6385767641823659,
+         "rel_signed_dev": 0.017757346542120852,
+         "flagged": false
+        },
+        {
+         "tile": [
+          12,
+          9
+         ],
+         "bbox_xyxy": [
+          384,
+          288,
+          416,
+          320
+         ],
+         "z_rgb": [
+          1.1242907165319231,
+          1.2504051416147806,
+          1.186890693462912
+         ],
+         "sumsq_ratio": 0.1623997756100294,
+         "rel_signed_dev": 0.020411553590591994,
+         "flagged": false
+        },
+        {
+         "tile": [
+          3,
+          1
+         ],
+         "bbox_xyxy": [
+          96,
+          32,
+          128,
+          64
+         ],
+         "z_rgb": [
+          -0.8653888003599922,
+          -0.9081326457971174,
+          -1.2311352266425033
+         ],
+         "sumsq_ratio": 0.37135778830290794,
+         "rel_signed_dev": -0.002423260700213169,
+         "flagged": false
+        },
+        {
+         "tile": [
+          2,
+          5
+         ],
+         "bbox_xyxy": [
+          64,
+          160,
+          96,
+          192
+         ],
+         "z_rgb": [
+          -1.1219683635318398,
+          -1.0732624355922067,
+          -1.0238114721007336
+         ],
+         "sumsq_ratio": 0.19585802170763827,
+         "rel_signed_dev": -0.007958566153616791,
+         "flagged": false
+        },
+        {
+         "tile": [
+          17,
+          9
+         ],
+         "bbox_xyxy": [
+          544,
+          288,
+          576,
+          320
+         ],
+         "z_rgb": [
+          0.7754701928203849,
+          0.8643179447235287,
+          0.9655871293168916
+         ],
+         "sumsq_ratio": 0.05731016372137496,
+         "rel_signed_dev": 0.021855409605456174,
+         "flagged": false
+        },
+        {
+         "tile": [
+          4,
+          0
+         ],
+         "bbox_xyxy": [
+          128,
+          0,
+          160,
+          32
+         ],
+         "z_rgb": [
+          -0.6771953904994251,
+          -0.5949646997075849,
+          -0.9507788285447386
+         ],
+         "sumsq_ratio": 0.20926559708849332,
+         "rel_signed_dev": -0.0040886282676411345,
+         "flagged": false
+        }
+       ]
+      }
+     },
+     "stderr": null,
+     "cmd": null
+    }
+   },
+   "identity": {
+    "auto": {
+     "differing_pixels": 0,
+     "differing_values": 0,
+     "max_abs_err": 0.0,
+     "max_rel_err": 0.0,
+     "byte_identical": true
+    },
+    "forced": {
+     "differing_pixels": 0,
+     "differing_values": 0,
+     "max_abs_err": 0.0,
+     "max_rel_err": 0.0,
+     "byte_identical": true
+    }
+   },
+   "forced": {
+    "status": "provided"
+   }
+  }
+ },
+ "hard_gates": [
+  {
+   "id": "metal/auto==linear byte-identical (differing pixels)",
+   "value": 0.0,
+   "op": "<=",
+   "limit": 0,
+   "ok": true
+  },
+  {
+   "id": "metal/forced==linear byte-identical (differing pixels)",
+   "value": 0.0,
+   "op": "<=",
+   "limit": 0,
+   "ok": true
+  }
+ ],
+ "diagnostics": [
+  {
+   "id": "metal/linear/global_l2/noise<=",
+   "value": 0.38014536001352667,
+   "op": "<=",
+   "limit": 1.5,
+   "ok": true
+  },
+  {
+   "id": "metal/linear/global_l2/noise>=",
+   "value": 0.38014536001352667,
+   "op": ">=",
+   "limit": 0.25,
+   "ok": true
+  },
+  {
+   "id": "metal/linear/max|bias_z| (R,G,B,Y)<=",
+   "value": 0.4575881655969444,
+   "op": "<=",
+   "limit": 5.0,
+   "ok": true
+  },
+  {
+   "id": "metal/linear/tile max|z|<=",
+   "value": 3.050541213936549,
+   "op": "<=",
+   "limit": 10.0,
+   "ok": true
+  },
+  {
+   "id": "metal/linear/tile max sumsq ratio<=",
+   "value": 3.3398192290606468,
+   "op": "<=",
+   "limit": 60.0,
+   "ok": true
+  },
+  {
+   "id": "metal/auto/global_l2/noise<=",
+   "value": 0.38014536001352667,
+   "op": "<=",
+   "limit": 1.5,
+   "ok": true
+  },
+  {
+   "id": "metal/auto/global_l2/noise>=",
+   "value": 0.38014536001352667,
+   "op": ">=",
+   "limit": 0.25,
+   "ok": true
+  },
+  {
+   "id": "metal/auto/max|bias_z| (R,G,B,Y)<=",
+   "value": 0.4575881655969444,
+   "op": "<=",
+   "limit": 5.0,
+   "ok": true
+  },
+  {
+   "id": "metal/auto/tile max|z|<=",
+   "value": 3.050541213936549,
+   "op": "<=",
+   "limit": 10.0,
+   "ok": true
+  },
+  {
+   "id": "metal/auto/tile max sumsq ratio<=",
+   "value": 3.3398192290606468,
+   "op": "<=",
+   "limit": 60.0,
+   "ok": true
+  },
+  {
+   "id": "metal/forced/global_l2/noise<=",
+   "value": 0.38014536001352667,
+   "op": "<=",
+   "limit": 1.5,
+   "ok": true
+  },
+  {
+   "id": "metal/forced/global_l2/noise>=",
+   "value": 0.38014536001352667,
+   "op": ">=",
+   "limit": 0.25,
+   "ok": true
+  },
+  {
+   "id": "metal/forced/max|bias_z| (R,G,B,Y)<=",
+   "value": 0.4575881655969444,
+   "op": "<=",
+   "limit": 5.0,
+   "ok": true
+  },
+  {
+   "id": "metal/forced/tile max|z|<=",
+   "value": 3.050541213936549,
+   "op": "<=",
+   "limit": 10.0,
+   "ok": true
+  },
+  {
+   "id": "metal/forced/tile max sumsq ratio<=",
+   "value": 3.3398192290606468,
+   "op": "<=",
+   "limit": 60.0,
+   "ok": true
+  }
+ ],
+ "limits": {
+  "l2_slack": 1.5,
+  "l2_floor": 0.25,
+  "bias_z": 5.0,
+  "bias_abs": null,
+  "tile": 32,
+  "tile_z": 10.0,
+  "tile_ratio": 60.0,
+  "min_tris": 97,
+  "defaults_used": {
+   "noise_factor": true,
+   "l2_slack": true,
+   "l2_floor": true,
+   "bias_z": true,
+   "tile": true,
+   "tile_z": true,
+   "tile_ratio": true
+  },
+  "basis": "fixed defaults from existing 8-128 spp CUDA frames vs 2048 spp Cycles (room/offset); never retuned against the dense scene's own results"
+ },
+ "enforce_noise_gates": false
+}

@@ -1,0 +1,35 @@
+{
+  "scene": "4d94264edf084b588850ffb67dc3c31e9924773974eefeaf957d25270996f01a",
+  "ntri": 2856,
+  "linear": {
+    "args": [
+      "../metal-dense/winner/build/br-metal",
+      "foundry/foundry.br",
+      "blind/4d94264edf08/linear.pfm",
+      "640",
+      "480",
+      "4",
+      "4",
+      "37"
+    ],
+    "binary": "929b08af675ff8d43c04484998d239258f0e6ac89f88ec9af735337df0f41653",
+    "frame": "da36ce06c1325fc591e8471faec0b038a42044f58cd17f5c807a45be75e171d9",
+    "report": "device=Apple M4 group=64 slices=1 gpu_ms=3329.69 allocated=5586944 triangles=2856 total_ms=3373.64"
+  },
+  "bvh": {
+    "args": [
+      "bvh/build/br-metal",
+      "foundry/foundry.br",
+      "blind/4d94264edf08/bvh.pfm",
+      "640",
+      "480",
+      "4",
+      "4",
+      "37"
+    ],
+    "binary": "426963c43f3ce31c54085ae59c53a52a7ac7a41368ba3ea7440d831e91477cdd",
+    "frame": "da36ce06c1325fc591e8471faec0b038a42044f58cd17f5c807a45be75e171d9",
+    "report": "device=Apple M4 group=64 slices=1 accel=bvh bvh_nodes=961 bvh_depth=15 bvh_build_ms=0.565292 bvh_upload_ms=0.020666 gpu_ms=78.5922 allocated=5799936 triangles=2856 total_ms=117.136"
+  },
+  "exact": true
+}

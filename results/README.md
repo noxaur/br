@@ -1,0 +1,269 @@
+# Measurements
+
+The CSV and JSON files here contain selected measurements. Raw archives, render frames and logs are kept locally. Reproduction steps that use those archives require a local copy.
+
+## Current release
+
+The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.
+
+| Backend | Room | Offset |
+| --- | ---: | ---: |
+| Apple M4 CPU | 0.01984 | 0.01505 |
+| Apple M4 Metal | 0.02000 | 0.01530 |
+| RTX 5060 CUDA | 0.01985 | 0.01553 |
+
+The RTX verification logs (`rtx/v3-verified.tar.gz`) cover the V3 CUDA source and Makefile with the earlier per-pixel output writer. The batched writer was checked separately below. The rebuilt renderer passed the image and input checks. Across 40 frozen frames and 12 additional cases, output matched the separate accelerator prototype in automatic, forced linear and forced BVH modes. Those runs checked correctness. Startup and compile-time acceptance remain unresolved, so the prototype is excluded from the release.
+
+The [Metal silhouette measurements](quality/metal-silhouette.json) compare seed 37 at 640×480 and 128 spp with the mean of two Cycles references. Signed luminance differences on the selected bands were +0.020% on room and −0.079% on offset. One seed cannot establish systematic bias. A separate RTX diagnostic found that changing the secondary-ray distance cutoff shifted band luminance by about 0.03–0.04%, concentrated at contact creases. Production cutoffs are unchanged.
+
+### M4 dense scenes at 1080p
+
+The paired measurements and checksums (`m4-v3-1080p.tar.gz`) compare the original V3 build against two changes. The Metal BVH kernel assigns nearby rays to the same SIMD group in 8×4 tiles when both dimensions fit. Other sizes keep raster order. The shared GPU output writer packs 4,096 RGB pixels at a time. Pixel indices, sample counts and traversal rules are unchanged.
+
+Each scene used eight alternating-order pairs at 1920×1080, 4 spp, depth 4, seeds 411–418. Wall time includes process startup, parsing, BVH build and upload, rendering and PFM output. The table gives separate medians for each build. The paired column is the median of per-seed time ratios.
+
+| Scene | Triangles | Wall ms before → after | GPU ms before → after | Paired wall ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Plaza | 43,720 | 588 → 519 | 431 → 390 | 0.878 |
+| Held out | 71,768 | 740 → 695 | 539 → 517 | 0.933 |
+| Foundry | 2,856 | 532 → 486 | 426 → 409 | 0.915 |
+| Unseen geometry | 25,396 | 515 → 450 | 344 → 329 | 0.895 |
+
+The geometric mean of the four ratios was **0.905** (95% bootstrap interval 0.898–0.914, resampling pairs within each scene). This measures these workloads on one M4. Only the last scene was withheld throughout tuning. All 32 paired PFMs, eight depth-one frames and eight separate per-light visibility captures matched byte for byte. The integrated executable repeated one full-size frame per scene. The 120-run Metal suite also exercises partial tiles and output block boundaries.
+
+Reported Metal allocations were unchanged, peaking at 43.16 MB. Peak process RSS stayed below 107 MB. BVH build medians ranged from 0.6 to 18.4 ms, with uploads below 0.34 ms. Three fresh-source builds per arm had median compile times of 762 → 761 ms. Median first Plaza launch took 793 → 709 ms. A compile, one first launch and seven median warm jobs cost an estimated 5.62 → 5.08 s. At 96×72 and 128 spp, 20 pairs per scene gave wall ratios of 1.002 on room and 0.991 on offset. At 640×480 and 64 spp, four pairs gave 0.994 and 1.019.
+
+The RTX 5060 build with the shared writer passed input and image tests. Six output comparisons matched the prior writer, including 64×64, 65×65 and 1920×1080. No CUDA timing improvement is claimed.
+
+### GPU sampling
+
+The table compares the previous sampler with scrambled Sobol at the same sample count, keeping each backend's traversal fixed. Each row reports the mean of per-seed linear RGB relative L2 and the median time for a complete CLI process, including launch, parsing, scene preparation and output. Compilation is separate. The two 160×120 scenes used eight paired seeds (1101–1108), 64 spp and depth 4. Each reference averages two independent 2048 spp Cycles frames. The 2,174-triangle blind scene was revealed after both GPU sources were frozen. It is labeled `sampler` in the Metal records (`m4-sampling.tar.gz`).
+
+| Scene | Metal L2 | Metal ms | CUDA L2 | CUDA ms |
+| --- | ---: | ---: | ---: | ---: |
+| Foundry, 2,856 triangles | 0.08106 → 0.05539 | 135 → 134 | 0.08685 → 0.05572 | 2659 → 2610 |
+| Blind | 0.04674 → 0.03283 | 81 → 81 | 0.04651 → 0.03277 | 922 → 912 |
+| Room, 640×480 | 0.03271 → 0.01725 | 580 → 596 | 0.03269 → 0.01729 | 340 → 330 |
+| Offset, 640×480 | 0.02753 → 0.01294 | 576 → 593 | 0.02749 → 0.01292 | 336 → 331 |
+
+The 640×480 cases used 128 spp, two Metal pairs and four CUDA pairs. The hosts and traversal methods differ. Metal uses a software BVH for the dense scenes and CUDA scans triangles. Other work ran on the CUDA host. Small timing differences are inconclusive. Median host compile time went from 0.92 to 0.77 s on Metal and 3.46 to 4.26 s on CUDA. The first Metal Foundry launch after compilation took 441 → 464 ms. Peak reported Metal allocation was 5.39 MB across these jobs.
+
+**Keep the requested spp.** With 32 samples against the previous 64, interior error rose 22.7% on Foundry and 12.1% on the blind scene for Metal, and 16.1% and 13.2% for CUDA. Interiors exclude the top 15% of reference luminance gradients. Manual 48-sample trials passed the regional and global criteria on those two scenes only. A CUDA Foundry mean-image discrepancy concentrated in four bright pixels. A targeted 256-seed host replay was consistent with sampling variation, but cannot establish zero bias.
+
+### CPU and geometry
+
+On a Ryzen 7 3700X pinned to CPUs 0–7, the combined parser, BVH and sampling changes reduced median process time at 64 spp from 1690 to 443 ms on the dense fixture and 1215 to 367 ms on held-out geometry. Four paired seeds (701–704) ran at depth 4. Compared with the parser and BVH alone (`cpu-exact.tar.gz`), the new sampler (`cpu-v3.tar.gz`) added roughly 1–8% at fixed spp across four fixtures. Compilation increased from 1.81 to about 3.05 s. Peak RSS on held-out geometry rose from 46 to 63 MiB even in the 32-sample trial.
+
+The Metal traversal trials (`m4-dense.tar.gz`) and native ray tracing experiments (`m4-native.tar.gz`) predate the sampler update. Native box traversal preserved frame bytes but was slower at 1080p. Hardware triangle intersections changed visibility. The software BVH remains the default from 128 triangles.
+
+Exporter probes (`quality/exporter-probes.log`) checked visibility, render modifiers, subdivision, curves and baseline equivalence in Blender 5.3. Render evaluation restored 1,126 triangles and one light in Foundry. Holding the earlier Metal sampler fixed, four paired seeds (`quality/exporter-paired.log`) at 160×120, 256 spp and depth 4 reduced mean frame error from 0.31835 to 0.05647. Signed mean RGB error fell from −10.56% to +0.064%. Separate Linux trials measured export time rising from 0.715 to 0.934 s and CPU render time from 9.60 to 13.09 s. The exporter now includes more geometry and lighting. Mixed boundary pixels still differ from Cycles. Smooth shading and specular transport remain outside this comparison.
+
+## Earlier measurements
+
+The following records describe the builds tested at the time. Their frame hashes, traversal methods, sample streams and tuning choices can differ from the current release. Keep both executables from the same sampling generation when replaying byte comparisons.
+
+The Apple M4 trials cover the CPU executable (`build/br`) and the Metal backend (`build/br-metal`). Each M4 wall timing covers a full process launch. M4 error is relative L2 over all linear RGB channels, measured against the independent 512 spp Cycles CPU references built by `make references`.
+
+| Backend | Chosen configuration | Workload | Result |
+| --- | --- | --- | --- |
+| CPU | `skip` stops at the last bounce when the world is black | 96×72, 256 spp, depth 1, 4 threads | Median wall time 38% lower on room and 46% lower on offset. Pixels identical. |
+| Metal | 32 sample slices, group 64, black-world skip | 96×72, 512 spp, depth 4 | Median wall time fell 25% on room and 23% on offset. |
+| CUDA | Production CLI, 16×16 blocks | 96×72, 128 spp, depth 4 | [RTX 5060](#production-cuda) passed both scenes. |
+
+## M4 sample splitting
+
+At 96×72 the old kernel dispatched 6,912 threads, each walking 512 samples in series. Splitting each pixel into 32 independent jobs exposes more parallelism. A second dispatch sums the partials in a fixed order. The final build also skips the last visibility query for split jobs when the world is black.
+
+| Scene | Median wall ms, old → final | Median GPU ms, old → final | Median relative L2, old → final |
+| --- | --- | --- | --- |
+| room | 125.36 → 93.76 | 81.73 → 52.08 | 0.019147 → 0.019115 |
+| offset, held out | 121.63 → 94.18 | 80.04 → 52.29 | 0.015820 → 0.015902 |
+
+Each scene used eight paired seeds at 512 spp and depth four, alternating launch order after separate warmups. The final build won all 16 wall comparisons. The acceptance test required at least 10% lower median wall and GPU times per scene, at most 5% relative growth in median Cycles error, deterministic output and passing image checks. A separate rerun of [bench_slices.py](../tests/bench_slices.py) passed with wall reductions of 23% and 22%. Use the original executable as its argument to reproduce the comparison.
+
+Metal allocation rose from 589,824 to 4,128,768 bytes. Median peak RSS rose by 32 KiB on each scene. Single host builds took 883 and 651 ms respectively, too few observations to infer a compile speedup. Runtime shader compilation is in wall time. Frames of at least 131,072 pixels use one slice. At 640×480, 16 spp, depth four and seed 37, both scenes matched the original output byte for byte. No speedup is claimed at that size.
+
+The raw archive (`m4-slices.tar.gz`) includes the original source, patches, references, 108 raw trial and warmup images with hashes, and CSVs for three comparisons. Extract into an empty directory and run `shasum -a 256 -c SHA256SUMS`.
+
+* **rejected** used XOR to combine identically multiplied pixel and slice indices. Swapped pairs could share a random stream. It also rounded some slice counts above the sample count. We discarded it despite a wall improvement.
+* **split** seeds from a unique thread index and bounds the slice count by spp. It reduced wall time about 20% on both scenes. Two subsequent threadgroup sweeps selected 64 threads and black-world skipping. All other group sizes missed the 2% decision rule.
+* **final** adds that skip for split jobs. All retained images matched the corrected split run byte for byte. The archived paired logger also checks equality with the original renderer and exits 1 for changed noise on all 16 pairs. The statistical quality test above governs the split path. Use `BR_SLICES=1` for original seeded output. [Focused tests](../tests/slices.py) cover uneven splits, overrides and group independence.
+
+## Production CUDA
+
+The production archive (`rtx/production.tar.gz`) contains the nvcc 13.5.79 build and test logs, trial CSV, linear images, reference frames, reproduction commands and checksums. SHA-256 is `2db617880cc08680136ad71ef877d09620aadeafdd2591b75e3bf5f0f80e54ab`. The RTX 5060 ran the repository CLI with its default flags. Input tests and image checks passed. At 96×72, 128 spp, depth four and seed 37, recomputing relative L2 from the archived PFMs gave 0.03406 on room and 0.02880 on offset against both Omarchy and Mac Cycles references.
+
+The complete 96×72 sweep (`rtx/production-frames.tar.gz`) contains 48 CPU and CUDA frames across both scenes, four depths and three seeds, plus both Cycles references. Its SHA-256 is `89b2d158a9794d202f1fbaee2fec14e5ab48a0628f9a41f87e7d66ff808a4335`. All 55 manifest entries verified. Recomputing every relative L2 matched the recorded precision. The original manifest also lists six separate 640×480 JIT comparison images, which are excluded from this archive.
+
+Median warm-cache wall time at 512 spp was 207.3 ms on room and 197.2 ms on offset. Disabling the JIT cache raised these to 290.1 and 254.2 ms. Native code took 214.6 and 187.9 ms, so there was no consistent warm-cache win. The optional `make -B build/br-cuda NVCCFLAGS="-O3 -std=c++17 -arch=sm_120"` avoids first-use JIT on this card. Defaults remain portable. The driver harness below is a separate historical experiment.
+
+## Original M4 raw trials
+
+The three files contain 178 process launches, one per row. The files were copied unchanged from the Mac.
+
+| File | Contents | Rows | SHA-256 |
+| --- | --- | --- | --- |
+| [m4-cpu.csv](m4-cpu.csv) | CPU, `base` vs `skip`, room and offset | 32 | `b7d3e124…5170d2` |
+| [m4-512.csv](m4-512.csv) | Metal at 512 spp with the threadgroup and black-skip sweep on room, then the offset check | 1 + 80 | `b633a1d3…ac05e` |
+| [m4-first.csv](m4-first.csv) | First exploratory Metal sweep at 128 spp, room only | 1 + 64 | `b9f1e76e…e024f3` |
+
+The CSVs record the following measurements.
+
+* `compile_ms` is the host build time for that executable. It is recorded once per build and repeated on every row.
+* `wall_ms` covers process launch, scene parsing, runtime shader compilation on Metal, rendering and PFM output.
+* `gpu_ms` is `GPUEndTime − GPUStartTime` for the single Metal command buffer.
+* `render_ms` is the CPU render loop.
+* `metal_bytes` is `MTLDevice.currentAllocatedSize`.
+* `peak_rss_bytes` comes from `/usr/bin/time -l`.
+
+The first Metal row in each Metal file is a warm-up trial with seed 0. It is not part of any comparison.
+
+## M4 method
+
+Each comparison runs 8 seeds. For each seed, both variants render the same frame back to back, and the order alternates between seeds to spread out thermal and cache drift. The scripts assert that the two frames in a pair are equal as arrays of float values after logging both trials. Every pair passed, so per-seed error is the same for both variants of that seed.
+
+**Metal decision rule**
+
+Adopt the challenger only if its median `wall_ms` *and* its median `gpu_ms` are both more than 2% below the incumbent's (`y < 0.98·x`). Tuning runs one variable at a time.
+
+1. Black-world skip (`BR_BLACK` 0 → 1).
+2. Threadgroup size 32, 128 and 256, each against the current winner.
+3. The winner is checked on the offset scene.
+
+On CPU, `base` is compiled with `-DBR_TRACE_BLACK`, which traces the final escape ray even though a black world contributes nothing. `skip` is the default build. It returns before that ray but still draws the same two random numbers, so later samples stay paired.
+
+## CPU at 256 spp, depth 1, 4 threads
+
+| Scene | Seeds | Variant | Median wall ms | Median render ms | Render ms range | Mean rel. L2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| room | 11–18 | base | 1301.7 | 1216.0 | 814–2057 | 0.209725 |
+| room | 11–18 | **skip** | **802.8** | **713.2** | 298–1316 | 0.209725 |
+| offset | 31–38 | base | 1303.1 | 1286.9 | 1201–1768 | 0.201713 |
+| offset | 31–38 | **skip** | **701.5** | **688.9** | 570–995 | 0.201713 |
+
+* On **room**, `skip` divided by `base` is 0.617 for wall time and 0.587 for render time. The per-seed median ratio for render time is 0.560, and `skip` was faster on 8 of 8 seeds.
+* On **offset**, the corresponding ratios were 0.538 and 0.535. The median per-seed render ratio was 0.506. All eight seeds were faster with `skip`.
+
+`skip` wins, and its pixels are identical to `base`. At depth 1 with a black world, the escape ray after the only bounce never adds light, which is why the saving is about half.
+
+The error of about 0.21 is expected. A depth 1 frame contains only direct light, while the Cycles reference has three diffuse bounces. This error does not test accuracy.
+
+The scripts compiled `base` first (17.90 s) and `skip` second (2.85 s). A single build per variant cannot separate the effects of build order and caching.
+
+We rejected the generic `base` build (`BR_TRACE_BLACK`).
+
+## Original Metal sweep at 512 spp, depth 4
+
+Host compile time was 2 365 ms. The warm-up trial (room, `64-0`, seed 0) took 234.1 ms wall and 103.9 ms GPU, with rel. L2 0.019008.
+
+| Step | Scene | Incumbent → challenger | Median wall ms (inc / chal) | Wall ratio | Median GPU ms (inc / chal) | GPU ratio | Challenger faster on GPU | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | room | 64-0 → 64-1 | 221.3 / 217.3 | 0.982 | 87.2 / 78.6 | 0.902 | 8/8 | wall time missed the 2% bar |
+| 2 | room | 64-0 → 32-0 | 203.9 / 239.0 | 1.172 | 86.7 / 88.0 | 1.015 | 3/8 | rejected |
+| 3 | room | 64-0 → 128-0 | 232.6 / 227.9 | 0.980 | 88.7 / 88.3 | 0.996 | 3/8 | rejected |
+| 4 | room | 64-0 → 256-0 | 245.0 / 272.1 | 1.111 | 86.9 / 94.1 | 1.083 | 1/8 | rejected |
+| check | offset | 64-0 vs 64-1 | 216.9 / 193.9 | 0.894 | 83.9 / 73.9 | 0.880 | 7/8 | room sweep had already fixed the choice |
+
+The sweep retained **`64-0`** (threadgroup 64, `BR_BLACK=0`), the default at the time.
+
+Mean rel. L2 was 0.019100 on room and 0.015827 on offset, the same for every variant, because the pixels are identical.
+
+Black-world skip reduced median GPU time by about 10% on room, but median wall time fell only 1.79%. On offset it cleared both thresholds. When room retains the baseline, the offset comparison is informational and does not change the selected configuration. All trials, including outliers, contribute to the medians.
+
+## First exploratory Metal run, 128 spp, depth 4
+
+This was an earlier version of `tests/bench.py` at 128 spp. It covers room only, with seeds 11–18. Host compile time was 2 816 ms. The warm-up trial took 256.7 ms wall and 28.3 ms GPU, with rel. L2 0.034199. There are no offset rows.
+
+| Incumbent → challenger | Wall ratio | GPU ratio | Challenger faster on GPU | Result |
+| --- | --- | --- | --- | --- |
+| 64-0 → 64-1 | 1.022 | 0.930 | 5/8 | rejected |
+| 64-0 → 32-0 | 1.015 | 0.711 | 5/8 | rejected |
+| 64-0 → 128-0 | 1.124 | 1.075 | 3/8 | rejected |
+| 64-0 → 256-0 | 1.393 | 1.205 | 0/8 | rejected |
+
+The lower median GPU time for `32-0` at 128 spp did not repeat at 512 spp. The exploratory sweep did not determine the default. Mean relative L2 was 0.034331.
+
+## Accuracy against Cycles
+
+`tests/verify.py` compares frames at 96×72, 128 spp, depth 4, seed 37, against the independent 512 spp Cycles CPU references. The threshold is 8.5% per scene.
+
+| Backend | room | offset |
+| --- | --- | --- |
+| CPU (`build/br`) | 0.03459 | 0.02988 |
+| Metal, original | 0.03417 | 0.02891 |
+| Metal, split | 0.03394 | 0.02888 |
+
+All are well under the threshold. The two backends use different precision and random generators, so their numbers differ slightly. These figures come from the Mac runs and are not stored in the CSV files.
+
+## Reproduce the original M4 trials
+
+Use the source.tgz snapshot inside the sample splitting archive for the original Metal measurements. These steps were run on an Apple M4 Mac with Xcode command line tools, Python 3, and Blender 5.3 with Cycles on `PATH`. Run them from the project root.
+
+```sh
+make check                     # builds build/br, the Cycles references and exports, then verifies CPU
+make build/br-metal
+python3 tests/verify.py build/br-metal
+python3 tests/inputs.py build/br-metal
+python3 tests/bench_cpu.py     # writes build/cpu.csv    (archived as results/m4-cpu.csv)
+python3 tests/bench.py         # writes build/trials.csv (archived as results/m4-512.csv)
+```
+
+* Both bench scripts need macOS `/usr/bin/time -l`.
+* `bench.py` rebuilds the Metal binary (`make -B`) to time compilation.
+* Metal variants can be selected by hand with `BR_GROUP=<1..maxThreadsPerThreadgroup>` and `BR_BLACK=<0|1>`.
+* To repeat the room portion of the exploratory run, change `'512'` to `'128'` in the `br-metal` arguments in `tests/bench.py`.
+* Check copied results against the SHA-256 values above.
+
+## RTX harness
+
+The GeForce RTX 5060 run used Clang to compile device code to PTX for `sm_120`. A CUDA Driver API harness used substitute headers with a different `Job` field order and seed width from [the production header](../src/device.h). The corrected kernel body matches the local source apart from a comment.
+
+The [2,688 timing records](rtx/timing_runs.json) cover two scenes, two kernel variants, 16 block shapes in randomized order, seeds 11–16 and seven repetitions at 16 spp and depth 1. Times below are medians of 42 runs at 16×16. CUDA events measure the kernel launches. Job time includes allocation, transfers, rendering, host normalization and buffer release. It excludes image file output. The run log (`rtx/run_all.log`) reports mean per-seed RGB RMSE and signed bias (GPU minus reference) against the average of two CPU `br` renders.
+
+| Measurement | Training (512×384) | Held out (641×359) |
+| --- | ---: | ---: |
+| Original kernel (ms) | 60.65 | 334.92 |
+| Corrected kernel (ms) | 46.04 | 200.98 |
+| Corrected full harness job (ms) | 47.19 | 202.23 |
+| Original RMSE | 0.21506 | 0.02234 |
+| Corrected RMSE | 0.01559 | 0.02133 |
+| Corrected bias | +0.000002 | +0.000017 |
+
+**The depth fix changes the image and does less work.** [The kernel](../src/cuda.cu) still adds world light on a miss. On a hit at the depth limit it now stops before shading, avoiding an extra round of direct lighting and shadow rays. The timing difference cannot establish an equal-quality speedup.
+
+The operator reported about 82 ms for PTX compilation, separate from driver JIT time in the log. Reported device memory was 6 MiB and register use fell from 72 to 64 per thread. All 16 block shapes produced bit-identical images for each variant and seed. No alternative beat 16×16 on both workloads, so [the launch configuration](../src/cuda.cu#L98) stays at 16×16.
+
+The depth 0 and 2 checks (`rtx/depths.log`) used one CPU reference each. On the held-out scene at depth 2, corrected RMSE was 0.00033 higher. The depth 1 error improvement does not extend to every case.
+
+### RTX evidence and replay
+
+The original archive (`rtx/rtx-evidence.tar.gz`) contains the harness, headers, kernel variants, PTX, scenes, scripts, logs and timing JSON. Its SHA-256 is `2c16dce507f43b4948c64ea1ce29400d88bf24aebb7397e7a0fdc9a530416ffe`. The main sweep images and CPU references are absent. Timing medians can be recomputed directly, but image comparisons rely on the logs. The original reference seeds and sample counts are unavailable.
+
+To repeat the timing workload on a compatible Linux GPU with the NVIDIA driver, a C++17 compiler and Clang with NVPTX support, extract into a fresh directory. Use the archived kernels directly. `mkvariants.py` expects the earlier, uncorrected source.
+
+```sh
+tar -xzf results/rtx/rtx-evidence.tar.gz
+cd t3-cudatest
+bash compile.sh orig
+bash compile.sh fix
+c++ -std=c++17 -O3 -Iinc harness.cpp -l:libcuda.so.1 -o build/harness
+mkdir -p out/replay
+python3 -c 'from run_all import run, SHAPES, SEEDS, REPS
+import json
+with open("out/replay/timings.json", "w") as f:
+    json.dump({s: run(s,w,h,16,1,SHAPES,SEEDS,REPS,"replay/"+s)[1]
+               for s,w,h in [("train",512,384),("held",641,359)]}, f)'
+```
+
+The Python scripts require NumPy. These replay commands have not been run on the Mac. For a new accuracy comparison, supply a CPU `build/br` and use `mkref.sh` to populate `ref/` with the PFM names expected by `run_all.py` and `depths.py`. Run in a scratch copy because `run_all.py` overwrites the timing JSON.
+
+## Limitations
+
+* **Original M4 trials on one machine in one session.** There was no control for thermal state or power source, and no repeat on another day. The CSVs do not record the device name, macOS version or compiler version. The M4 identification comes from the operator.
+* **Tiny frames.** At 96×72, with scenes of four boxes and one point light, fixed per-launch costs can account for much of the wall time. The conclusions may not hold at production resolution or with high-poly meshes, where these earlier GPU kernels scanned every triangle.
+* **8 pairs per original M4 comparison.** Medians are given without confidence intervals. The 2% rule is a practical cutoff with no claim of statistical significance.
+* **Black skip only applies to black worlds.** With a non-black world, both CPU and Metal trace the final ray as before.
+* **Original sequential tuning.** Threadgroup size was swept with black skip fixed at 0. Combinations such as `32-1` and `128-1` were not measured.
+* **The CPU thread count was fixed at 4.** Scaling was not studied.
+* **Limited accuracy coverage.** Two small diffuse scenes against Cycles with three diffuse bounces. There is no specular transport, emissive geometry or texture.
+* **CUDA.** Production verification covers one GPU and toolkit. Harness job times and RMSE are separate from the M4 process timings and Cycles relative L2 measurements.

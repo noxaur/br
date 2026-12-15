@@ -2,4 +2,98 @@
 
 # br
 
-Created in [T3 Code](https://t3.codes).
+A headless diffuse path tracer with a portable C++17 CPU executable, Apple Metal compute backend and a CUDA backend tested on an RTX 5060. The first scene is an open room with a gray block, red wall and a single point light.
+
+## Render a frame
+
+```sh
+make
+build/br scenes/room.br build/frame.pfm 640 480 128 4 37
+python3 tools/preview.py build/frame.pfm build/frame.png
+```
+
+CPU needs a C++17 compiler and threads. The preview tool uses the Python standard library. It applies optional exposure in stops as its third argument, clips highlights and encodes sRGB. Lighting comparisons use the original linear frame.
+
+```sh
+# Apple, using runtime Metal shader compilation
+make build/br-metal
+build/br-metal scenes/room.br build/gpu.pfm 640 480 128 4 37
+
+# NVIDIA with CUDA toolkit and compatible GPU
+make build/br-cuda
+build/br-cuda scenes/room.br build/gpu.pfm 640 480 128 4 37
+```
+
+All executables take `scene.br output.pfm width height spp depth seed`. Width and height are 1–16384, samples per pixel 1–1000000, depth 1–128 and seed 0–2147483647. The CPU accepts an optional final thread count (1–256) and defaults to the hardware concurrency reported by C++, or one if unknown. Timings go to stderr. Output is RGB PFM, bottom row first, little-endian float32, scale −1, with linear RGB values that can exceed one.
+
+Depth counts shaded surfaces. Depth one evaluates visible point lights and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, checks every point light with a shadow ray, then draws cosine-weighted directions.
+
+## Terminal benchmark
+
+After building the backends you want to compare, run the Python 3 launcher from the repository root. With no scene argument it uses the bundled room.
+
+```sh
+./br bench
+./br bench scenes/room.br --size 640x480 --spp 32 --depth 4 --runs 5
+./br bench scenes/room.br --backend cpu
+```
+
+Each bar shows median wall time from process launch through writing a temporary PFM. Shorter is faster. Each backend gets one untimed warmup. Timed runs alternate backend order and use matching seeds starting at 37. Compilation, scene conversion and PNG preview are excluded. The benchmark removes its temporary frames on exit. Use `./br --help` for commands that save a render.
+
+## Sampling and backend defaults
+
+All three backends use scrambled Sobol sampling and render **exactly the requested spp**. A given seed produces different pixels from earlier releases. Regenerate stored frame hashes when upgrading. Repeating a run with the same build, device and settings is deterministic. CPU thread count does not change the frame. Floating-point precision and sampling details differ across backends, so compare linear images against a reference when switching devices.
+
+- **CPU** builds a parallel BVH using a binned surface-area heuristic.
+- **Metal** scans small scenes directly and uses a software BVH from 128 triangles. Force either path with `BR_ACCEL=linear` or `BR_ACCEL=bvh`. Small frames can split each pixel across up to 64 threads and sum partial results in a second dispatch. `BR_SLICES=1` disables splitting. Both modes use the same sample indices, with small rounding differences from the order of addition. Large jobs can hit Metal command timeouts.
+- **CUDA** scans triangles directly and launches one kernel per sample. Dense scenes can be expensive. The default build uses `nvcc -O3 -std=c++17`. Override `NVCCFLAGS` to supply target-specific compiler flags.
+
+## Scene interchange
+
+```sh
+blender -b input.blend --python-exit-code 1 -P tools/export_blender.py -- build/input.br
+python3 tools/obj.py model.obj build/model.br --world .1 .1 .1 --light 2 4 3 20 20 20
+```
+
+Use the Blender frame aspect ratio and an active perspective camera. The exporter evaluates the current frame using Blender's render settings for visibility, instances, subdivision, modifiers and curve resolution. A temporary render engine collects geometry and restores the scene settings afterward. If render evaluation is unavailable, stderr reports `render evaluation unavailable` and the exporter uses the viewport instead. Check for that warning when triangle counts, lights or silhouettes differ.
+
+The format supports a constant background and point lights. Blender light power is divided by 4π after exposure. Only constant diffuse or Principled base colors are approximated. Linked colors fall back to defaults. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
+
+OBJ reads positions, signed vertex indices and MTL Kd, fan-triangulates convex faces and frames from +Z by default. Use `--help` for camera overrides.
+
+The text format uses whitespace, one record per line, and # for comments. Coordinates are Cartesian, with the camera up vector setting the orientation. Declare named materials before triangles.
+
+```text
+camera eyeX eyeY eyeZ targetX targetY targetZ upX upY upZ verticalFovDegrees
+world R G B
+mat name R G B
+tri name Ax Ay Az Bx By Bz Cx Cy Cz
+point X Y Z intensityR intensityG intensityB
+```
+
+Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, smooth shading, texture mapping, specular transport, emissive geometry, volumetrics or denoising.
+
+## Verify and profile
+
+```sh
+make check
+python3 tests/exporter_regression.py
+python3 tests/cpu_boundaries.py build/br
+
+# Apple Metal
+make build/br-metal
+python3 tests/slices.py build/br-metal
+python3 tests/inputs.py build/br-metal
+python3 tests/verify.py build/br-metal
+python3 tests/metal_dense.py build/br-metal
+
+# Optional paired benchmarks on macOS
+python3 tests/bench_cpu.py
+python3 tests/bench.py
+```
+
+Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, run `python3 tests/inputs.py build/br-cuda` and `python3 tests/verify.py build/br-cuda` after `make references` and the CUDA build. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
+
+To inspect geometric coverage independently of lighting, run `python3 tests/silhouette/brcov.py pixel build/room.br 174 320` after generating references. The arguments are row and column, with row zero at the bottom. Run `python3 -m unittest discover -s tests/silhouette/tests` for the coverage tests.
+
+`make references` builds two scenes inside Blender, renders independent 512 spp Cycles CPU references to EXR, saves linear PFM, and exports the scenes. Tests compare 96×72, 128 spp, depth four frames using relative L2 over all linear RGB channels. The acceptance threshold is 8.5% for each scene. Separate checks cover analytic plane lighting, shadows, red indirect light, lower error with bounces, deterministic output, OBJ materials and malformed inputs. These fixtures measure a small diffuse subset of Cycles. At fixed spp the GPU sampler reduced measured error, with similar or slightly higher elapsed time on the tested M4 workloads. Halving spp increased interior error on two dense scenes. See [measurements](results/README.md) for hardware coverage and trial logs.

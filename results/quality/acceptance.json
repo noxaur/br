@@ -1,0 +1,209 @@
+{
+  "rtx": {
+    "paired": 24,
+    "dense": "pass",
+    "sha256": "0d82b65b2333347da5370474e3718dedff2db4eb3b9486fa2bfe21c76195789b"
+  },
+  "f1": {
+    "paired": 24,
+    "dense": "pass",
+    "sha256": "1016384bf06dacabe2fdfe1b9c8e240f2f99a23e5fb5230603385a3503946847"
+  },
+  "cpu": {
+    "exe": "5e1a02eaf76c90832e84deb24aa88fb01c7f47f9dd19a66396b040ba85f19b3d",
+    "rows": [
+      {
+        "frame": "cpu_room_640x480_d4_spp128_s37.pfm",
+        "production_l2": 0.03274513076234215,
+        "candidate_l2": 0.02980918999938109,
+        "ratio": 0.9103396231864349,
+        "signed_y": 8.646748733831918e-05,
+        "passed": true
+      },
+      {
+        "frame": "cpu_room_640x480_d4_spp128_s101.pfm",
+        "production_l2": 0.0327639014710358,
+        "candidate_l2": 0.029747357225861294,
+        "ratio": 0.9079308595821162,
+        "signed_y": 8.309788814488722e-06,
+        "passed": true
+      },
+      {
+        "frame": "cpu_offset_640x480_d4_spp128_s37.pfm",
+        "production_l2": 0.02749047941000534,
+        "candidate_l2": 0.030174736546169544,
+        "ratio": 1.0976431547856984,
+        "signed_y": 0.0001100910789301964,
+        "passed": false
+      },
+      {
+        "frame": "cpu_offset_640x480_d4_spp128_s101.pfm",
+        "production_l2": 0.027498868764631843,
+        "candidate_l2": 0.030209443433637437,
+        "ratio": 1.098570406375838,
+        "signed_y": 3.5376379445321736e-05,
+        "passed": false
+      }
+    ],
+    "passed": false
+  },
+  "v3": {
+    "exe": "df11294c0a8f4e2d0253dd24ba5f4d77f4dba5f88e2f3a285b7da950bdf59e8a",
+    "rows": [
+      {
+        "frame": "cpu_room_640x480_d4_spp128_s37.pfm",
+        "production_l2": 0.03274513076234215,
+        "candidate_l2": 0.017299802386842957,
+        "ratio": 0.5283167904382972,
+        "signed_y": 4.1984777836948846e-05,
+        "passed": true
+      },
+      {
+        "frame": "cpu_room_640x480_d4_spp128_s101.pfm",
+        "production_l2": 0.0327639014710358,
+        "candidate_l2": 0.01722531914982383,
+        "ratio": 0.5257407810559891,
+        "signed_y": -2.0799574748983787e-05,
+        "passed": true
+      },
+      {
+        "frame": "cpu_offset_640x480_d4_spp128_s37.pfm",
+        "production_l2": 0.02749047941000534,
+        "candidate_l2": 0.012952612889448916,
+        "ratio": 0.4711672247059732,
+        "signed_y": 3.154108184879098e-05,
+        "passed": true
+      },
+      {
+        "frame": "cpu_offset_640x480_d4_spp128_s101.pfm",
+        "production_l2": 0.027498868764631843,
+        "candidate_l2": 0.012934867154874345,
+        "ratio": 0.4703781550283535,
+        "signed_y": 2.3009444479255955e-05,
+        "passed": true
+      }
+    ],
+    "passed": true
+  },
+  "exact_cpu": {
+    "paired": 2,
+    "exe": "7792a90622ea14b81732a19870b65544ab66510b41393932d3e59a10c855639d"
+  },
+  "metal": {
+    "source": "Mac Metal lead reported matching paired winner/release SHA256 on matching scene exports. Raw files retained on Mac.",
+    "settings": [
+      640,
+      480,
+      128,
+      4,
+      37
+    ],
+    "room": "de60d35f65450fb48319fae5ccc8b6d4e43c7ce17bed308753fe021aa526dcb8",
+    "offset": "b02bb941709b58efafbd3e70c5a7faaf1c16eda641ddb4e30bee863b1369d38d",
+    "binary": "426963c43f3ce31c54085ae59c53a52a7ac7a41368ba3ea7440d831e91477cdd",
+    "passed_each": 12,
+    "light_replay": "841ec541e7eae848d6caf4285d7c462fcf3bc9a02d42eebd2c276c395fc847dd",
+    "cross_backend_frames": false,
+    "room_AB_L2": [
+      0.0329157,
+      0.0329066
+    ],
+    "offset_AB_L2": [
+      0.0275946,
+      0.0275925
+    ],
+    "room_AB_signed_RGBY_ppm": [
+      [
+        179.365,
+        40.794,
+        37.09,
+        92.138
+      ],
+      [
+        198.138,
+        45.775,
+        42.304,
+        102.263
+      ]
+    ],
+    "offset_AB_signed_RGBY_ppm": [
+      [
+        87.542,
+        -13.455,
+        -15.2,
+        14.752
+      ],
+      [
+        99.319,
+        -21.963,
+        -23.9,
+        11.919
+      ]
+    ],
+    "foundry": {
+      "source": "Mac lead, verified scorer and both raw reference hashes",
+      "settings": [
+        640,
+        480,
+        4,
+        4,
+        37
+      ],
+      "modes": [
+        "linear",
+        "auto",
+        "BR_ACCEL=bvh"
+      ],
+      "sha256": "da36ce06c1325fc591e8471faec0b038a42044f58cd17f5c807a45be75e171d9",
+      "l2": 0.1731,
+      "signed_RGBY": [
+        0.000622,
+        0.000485,
+        0.000354,
+        0.000507
+      ],
+      "tiles_flagged": 0,
+      "tiles": 300,
+      "exploratory_passed": 15
+    }
+  },
+  "regional": {
+    "room": {
+      "mean_l2_128": 0.03270481101651308,
+      "slope": -0.4970154192323421,
+      "silhouette_signed_y": -0.00032460755238618316,
+      "shadow_signed_y": 0.0005685812729017612,
+      "bleed_signed_y": 4.4068042975156086e-05
+    },
+    "offset": {
+      "mean_l2_128": 0.027503354751879504,
+      "slope": -0.4970747022118428,
+      "silhouette_signed_y": -0.0003795584483237006,
+      "shadow_signed_y": -9.884664493754245e-05,
+      "bleed_signed_y": 4.365563814690256e-05
+    }
+  },
+  "limitations": [
+    "Silhouette bias persists. BOX width hypothesis rejected. Interior bias floor prevents reliable band/interior ratio.",
+    "4 spp dense noise diagnostics are exploratory. Traversal byte parity is mandatory.",
+    "Original production executable hashes inferred from build records. Candidate hashes directly recorded.",
+    "S3 rejected due to higher offset error. V3 quality checked separately from unchanged-sampler controls.",
+    "Localized v2 controls are post hoc. The outlier guard can hide small isolated defects."
+  ],
+  "controls": {
+    "N1": true,
+    "N2": true,
+    "N3": true,
+    "P1": true,
+    "P2": true,
+    "P3": true,
+    "P4": true,
+    "P5": true,
+    "P6": true,
+    "ACCEPTED_v2": true
+  },
+  "V3_local": {
+    "runs": 8,
+    "flags": 0
+  }
+}
