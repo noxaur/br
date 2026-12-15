@@ -146,7 +146,7 @@ struct Bvh {
 };
 }
 
-void render(Job job, const V *data, V *pixels) {
+void render(Job job, const V *data, size_t count, V *pixels) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
         if (!device) throw std::runtime_error("Metal unavailable");
@@ -182,7 +182,7 @@ void render(Job job, const V *data, V *pixels) {
             if (!resolve) throw std::runtime_error(error.localizedDescription.UTF8String);
         }
         size_t size=job.width*job.height*sizeof(V);
-        auto input=[device newBufferWithBytes:data length:(5+4*job.ntri+2*job.nlight)*sizeof(V)
+        auto input=[device newBufferWithBytes:data length:count*sizeof(V)
                                      options:MTLResourceStorageModeShared];
         auto output=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
         id<MTLBuffer> partial=split.slices>1

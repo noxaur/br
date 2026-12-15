@@ -40,10 +40,11 @@ double at(V a, int i) { return i == 0 ? a.x : i == 1 ? a.y : a.z; }
 V vmin(V a, V b) { return {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
 V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
-struct Tri { V a, e1, e2, n; int m; };
+struct Tri { V a, e1, e2, n; int m, normals = -1; };
+struct Corners { V a, b, c; };
 struct Light { V p, I; };
 struct Node { V lo, hi; int l, r, s, c; };  // c>0: leaf with tris [s,s+c); else children l,r
-struct Hit { double t; int i; };
+struct Hit { double t; int i; double u = 0, v = 0; };
 
 // Allocator that leaves trivially constructible elements uninitialised, so a
 // reserved node array only costs memory where nodes are written.
@@ -62,6 +63,7 @@ struct Scene {
   double fov = 45;
   vector<V> mats;
   vector<Tri> tris;
+  vector<Corners> normals;
   vector<Light> lights;
   vector<Node, NoInit<Node>> nodes;
 };
@@ -280,6 +282,19 @@ Scene parse(const string& path, int nt) {
         }
         V a = rv(is), b = rv(is), c = rv(is);
         Tri t{a, b - a, c - a, norm(cross(b - a, c - a)), last.second};
+        if (is && is.skip()) {
+          is >> name;
+          if (name != "n") throw runtime_error("line " + to_string(ln) + ": trailing data");
+          auto normal = [&]() {
+            V v = rv(is);
+            double l2 = dot(v, v);
+            if (!is || !(l2 > 0 && isfinite(l2)))
+              throw runtime_error("line " + to_string(ln) + ": invalid normal");
+            return norm(v);
+          };
+          t.normals = (int)s.normals.size();
+          s.normals.push_back({normal(), normal(), normal()});
+        }
         if (is && dot(cross(t.e1, t.e2), cross(t.e1, t.e2)) > 0) s.tris.push_back(t);
       } else if (k == "point") { V p = rv(is); s.lights.push_back({p, rv(is)}); }
       else throw runtime_error("line " + to_string(ln) + ": unknown record " + k);
@@ -544,7 +559,7 @@ Hit trace(const Scene& s, V o, V d, double tmax, bool any) {
       double v = dot(d, r) * id;
       if (v < 0 || u + v > 1) continue;
       double tt = dot(t.e2, r) * id;
-      if (tt > EPS && tt < h.t) { h = {tt, i}; if (any) return h; }
+      if (tt > EPS && tt < h.t) { h = {tt, i, u, v}; if (any) return h; }
     }
   }
   return h;
@@ -623,12 +638,18 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     if (b >= depth) return L;
     const Tri& t = s.tris[h.i];
     V p = o + d * h.t, n = dot(t.n, d) < 0 ? t.n : t.n * -1, alb = s.mats[t.m];
+    V ng = n;
+    if (t.normals >= 0) {
+      const auto& ns = s.normals[t.normals];
+      V q = ns.a * (1 - h.u - h.v) + ns.b * h.u + ns.c * h.v;
+      if (dot(q, q) > 1e-12) n = norm(dot(q, ng) < 0 ? q * -1 : q);
+    }
     double sc = max({fabs(p.x), fabs(p.y), fabs(p.z), 1.0});
-    V po = p + n * (1e-7 * sc);
+    V po = p + ng * (1e-7 * sc);
     for (const Light& l : s.lights) {  // point lights: I * cos / r^2 * albedo / pi
       V w = l.p - po;
       double r2 = dot(w, w), r = sqrt(r2), c = dot(n, w) / r;
-      if (r2 <= 0 || c <= 0 || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
+      if (r2 <= 0 || c <= 0 || (t.normals >= 0 && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
       L = L + T * alb * l.I * (c / (r2 * PI));
     }
     T = T * alb;
@@ -644,6 +665,7 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     double sr = sqrt(r2);
     V a = fabs(n.x) > 0.5 ? V{0, 1, 0} : V{1, 0, 0}, u = norm(cross(a, n)), v = cross(n, u);
     d = norm(u * (cos(r1) * sr) + v * (sin(r1) * sr) + n * sqrt(max(0.0, 1 - r2)));
+    if (t.normals >= 0 && dot(ng, d) <= 0) return L;
     o = po;
   }
 }

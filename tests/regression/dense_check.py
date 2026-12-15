@@ -140,6 +140,11 @@ def parse_scene(path, min_tris, allow_degenerate):
                 prob.append(f"line {ln}: invalid material {tok[1]} (duplicate or albedo outside [0,1])")
             mats[tok[1]] = v
         elif k == "tri":
+            if len(tok) == 21 and tok[11] == "n":
+                ns = nums(12, 9)
+                if ns and any(not any(ns[i:i+3]) for i in (0, 3, 6)):
+                    prob.append(f"line {ln}: zero corner normal")
+                tok = tok[:11]
             v = nums(2, 9) if len(tok) > 1 else None
             if v is None:
                 continue
