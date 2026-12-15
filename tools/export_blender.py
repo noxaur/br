@@ -5,7 +5,8 @@ Usage: blender -b file.blend -P tools/export_blender.py -- out.br
 Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
-  mat name r g b [principled metallic roughness]  (before use; metallic, roughness finite in [0, 1])
+  mat name r g b [principled metallic roughness [multiscatter]]  (before use; metallic, roughness finite in
+      [0, 1]; multiscatter when the Principled BSDF distribution is Multiscatter GGX, absent for GGX)
   tex name width height encoding (follow with height rows of hex RGB32F)
   tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
       [mr texture filter au av bu bv cu cv]  (principled materials only: green = metallic, red = roughness,
@@ -633,7 +634,8 @@ def material(mat, images):
 
 def material_params(mat, images):
     """Return (color, base mapping, normal map, bump, principled) where principled is None for the legacy
-    diffuse export or ((metallic, roughness), (texture, mode, layer) or None); see principled_params."""
+    diffuse export or ((metallic, roughness), (texture, mode, layer) or None, multiscatter); see
+    principled_params. multiscatter is True only for an authored Multiscatter GGX distribution."""
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
         output = mat.node_tree.get_output_node("CYCLES")
@@ -667,7 +669,7 @@ def material_params(mat, images):
                     values, mr, notes = principled_params(n, surface, images)
                     for note in notes:
                         warn("material %s: %s" % (mat.name, note))
-                    principled = (values, mr) if values else None
+                    principled = (values, mr, n.distribution == "MULTI_GGX") if values else None
                 return tuple(s.default_value[:3]), mapping, normal, bump, principled
     return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None, None, None
 
@@ -797,9 +799,10 @@ def collect(dg):
                 n = "default"
             if n not in mats:
                 mats[n], mappings[n], normals[n], bumps[n], principled = material_params(mt, images)
-                # A principled material's entry is (r, g, b, metallic, roughness); legacy entries stay (r, g, b).
+                # A principled material's entry is (r, g, b, metallic, roughness[, "multiscatter"]); legacy
+                # entries stay (r, g, b).
                 if principled:
-                    mats[n] += principled[0]
+                    mats[n] += principled[0] + (("multiscatter",) if principled[2] else ())
                     packed[n] = principled[1]
             if mappings.get(n):
                 texture, mode, layer, overlay, screen = mappings[n]
@@ -981,7 +984,8 @@ def main(out):
     cam_line = camera_line(scene)
     mats, tris, lights, images = collect_for_render(scene)
     lines = ["# exported by export_blender.py", cam_line, "world " + f(*world_rgb(scene))]
-    lines += ["mat %s %s" % (n, f(*c[:3])) + (" principled " + f(*c[3:]) if len(c) > 3 else "") for n, c in mats.items()]
+    lines += ["mat %s %s" % (n, f(*c[:3])) + (" principled " + " ".join([f(*c[3:5]), *c[5:]]) if len(c) > 3 else "")
+              for n, c in mats.items()]
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
         fh.write("\n".join(lines) + "\n")

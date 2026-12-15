@@ -60,6 +60,9 @@ pub struct Triangle {
 pub struct Principled {
     pub metallic: f32,
     pub roughness: f32,
+    /// Set by the optional `multiscatter` flag after roughness; single
+    /// scattering otherwise.
+    pub multiscatter: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Shape {
@@ -559,9 +562,15 @@ impl Parser {
                         if f.bad || !(0. ..=1.).contains(&m) || !(0. ..=1.).contains(&r) {
                             return Err(format!("invalid principled material {name}"));
                         }
+                        let multiscatter = match f.word() {
+                            "" => false,
+                            "multiscatter" => true,
+                            _ => return Err(format!("invalid principled material {name}")),
+                        };
                         Some(Principled {
                             metallic: m as f32,
                             roughness: r as f32,
+                            multiscatter,
                         })
                     }
                     _ => return Err(error("trailing data")),

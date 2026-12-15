@@ -167,7 +167,13 @@ impl World<'_> {
                     let t = texture::sample(&s.pixels, &s.mappings[i], h);
                     (t.1.clamp(0., 1.), t.0.clamp(0., 1.))
                 });
-                Bsdf::new(albedo, m, r)
+                let b = Bsdf::new(albedo, m, r);
+                if c.multiscatter {
+                    let (e, eavg, e1) = br::ggx_energy::lookup(r, n.dot(-d).clamp(0., 1.));
+                    b.multiscatter(e, eavg, e1)
+                } else {
+                    b
+                }
             });
             let view = -d;
             let mapped = tri.normal_map.is_some() || tri.bump.is_some();
