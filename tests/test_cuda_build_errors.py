@@ -29,6 +29,11 @@ if mode == 'host':
 if mode == 'header':
     sys.exit(print('probe.cu:1:10: fatal error: cuda_runtime.h: No such file or directory',
                    file=sys.stderr) or 1)
+if mode == 'nested':
+    sys.exit(print('In file included from /opt/cuda/include/cuda_runtime.h:82,\n'
+                   '                 from probe.cu:1:\n'
+                   '/opt/cuda/include/crt/host_config.h:12:10: fatal error: features.h: No such file or directory',
+                   file=sys.stderr) or 1)
 if mode == 'flags' and '--bogus' in args:
     sys.exit(print("nvcc fatal   : Unknown option '--bogus'", file=sys.stderr) or 1)
 if '-E' in args:
@@ -69,12 +74,11 @@ class CudaBuildErrors(unittest.TestCase):
         self.assertIn('make cuda-preflight', line)
         return line
 
-    def test_missing_nvcc_on_path(self):
-        path = os.pathsep.join(d for d in os.environ['PATH'].split(os.pathsep)
-                               if not (Path(d) / 'nvcc').exists())
-        line = self.headline(self.build(PATH=path))
-        self.assertIn('nvcc is not on PATH', line)
-        self.assertIn('NVCC=', line)
+    def test_nvcc_variable_names_missing_command(self):
+        # A bare name cc looks up on PATH, without stripping PATH of cargo and cc.
+        line = self.headline(self.build(NVCC='br-missing-nvcc'))
+        self.assertIn('br-missing-nvcc, the nvcc named by the NVCC variables, is not on PATH', line)
+        self.assertNotIn('Install the CUDA toolkit', line)
 
     def test_nvcc_variable_points_nowhere(self):
         line = self.headline(self.build(NVCC='/nonexistent/bin/nvcc'))
@@ -88,6 +92,12 @@ class CudaBuildErrors(unittest.TestCase):
     def test_missing_runtime_headers(self):
         line = self.headline(self.build(NVCC=str(self.nvcc), FAKE_NVCC_MODE='header'))
         self.assertIn('cannot find cuda_runtime.h', line)
+
+    def test_missing_header_inside_cuda_runtime_is_not_cuda_runtime(self):
+        line = self.headline(self.build(NVCC=str(self.nvcc), FAKE_NVCC_MODE='nested'))
+        self.assertNotIn('cannot find cuda_runtime.h', line)
+        self.assertIn('nvcc cannot preprocess cuda_runtime.h', line)
+        self.assertIn('features.h: No such file', line)
 
     def test_bad_nvccflags(self):
         line = self.headline(self.build(NVCC=str(self.nvcc), FAKE_NVCC_MODE='flags', NVCCFLAGS='-O3 --bogus'))
