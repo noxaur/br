@@ -1,0 +1,169 @@
+"""Tests for tools/check.py and tools/install-hooks.sh. Nothing here builds, renders or needs a GPU."""
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import check  # noqa: E402
+
+PRESENT = {name: (lambda: True, fix) for name, (_, fix) in check.NEEDS.items()}
+
+
+class Recorder:
+    def __init__(self, fail=()):
+        self.calls, self.fail = [], set(fail)
+
+    def __call__(self, step, env):
+        self.calls.append(step.name)
+        assert env["BR_QUEUE_DIR"]
+        return "FAIL %s\n  fix: %s" % (step.name, step.fix) if step.name in self.fail else None
+
+
+def execute(mode, runner, needs=PRESENT, env=None, **kw):
+    out = io.StringIO()
+    with mock.patch.dict(check.NEEDS, needs, clear=True):
+        status = check.execute(mode, runner=runner, out=out, env={} if env is None else env, **kw)
+    return status, out.getvalue()
+
+
+class Modes(unittest.TestCase):
+    def test_cpu_mode_never_touches_cuda_or_references(self):
+        r = Recorder()
+        status, out = execute("test", r)
+        self.assertEqual((status, out), (0, ""))
+        self.assertEqual(r.calls[0], "build")
+        self.assertEqual(r.calls.count("build"), 1)
+        self.assertFalse({"cuda-preflight", "build-cuda", "references", "verify"} & set(r.calls))
+
+    def test_cuda_success_is_silent_and_ordered(self):
+        r = Recorder()
+        status, out = execute("cuda", r)
+        self.assertEqual((status, out), (0, ""))
+        self.assertEqual(r.calls[:4], ["cuda-preflight", "build", "build-cuda", "references"])
+        self.assertEqual(r.calls.count("build"), 1)
+        self.assertTrue({"verify", "inputs-cuda", "verify-cuda", "cuda-dense", "silhouette"} <= set(r.calls))
+
+    def test_missing_cuda_fails_before_any_build(self):
+        r = Recorder(fail={"cuda-preflight"})
+        status, out = execute("cuda", r)
+        self.assertEqual(status, 1)
+        self.assertEqual(r.calls, ["cuda-preflight"])
+        self.assertIn("make test and make check need no CUDA", out)
+
+    def test_cuda_build_failure_stops_before_references(self):
+        r = Recorder(fail={"build-cuda"})
+        status, out = execute("cuda", r)
+        self.assertEqual(status, 1)
+        self.assertEqual(r.calls, ["cuda-preflight", "build", "build-cuda"])
+        self.assertIn("cuda_preflight.py --verbose", out)
+
+    def test_full_without_blender_fails_before_building(self):
+        needs = dict(PRESENT, blender=(lambda: False, "Blender is not on PATH"))
+        r = Recorder()
+        status, out = execute("full", r, needs)
+        self.assertEqual((status, r.calls), (1, []))
+        self.assertIn("FAIL references: Blender is not on PATH", out)
+        self.assertIn("fix:", out)
+
+    def test_skips_are_quiet_on_success_and_shown_with_failures(self):
+        needs = dict(PRESENT, blender=(lambda: False, "Blender is not on PATH"))
+        self.assertEqual(execute("test", Recorder(), needs), (0, ""))
+        status, out = execute("test", Recorder(fail={"clippy"}), needs)
+        self.assertEqual(status, 1)
+        self.assertIn("skip bump-exports", out)
+        self.assertIn("FAIL clippy", out)
+        _, out = execute("test", Recorder(), needs, verbose=True)
+        self.assertIn("skip volume-exports", out)
+        self.assertIn("ok   build", out)
+
+    def test_names_limit_checks_but_not_builds(self):
+        r = Recorder()
+        self.assertEqual(execute("cuda", r, names=["cuda-dense"])[0], 0)
+        self.assertEqual(r.calls, ["cuda-preflight", "build", "build-cuda", "references", "cuda-dense"])
+
+
+class Jobs(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(check.jobs_from_env({}), 0)
+        self.assertEqual(check.jobs_from_env({"BR_CHECK_JOBS": " 3 "}), 3)
+        for bad in ("0", "-2", "four", "1.5"):
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                check.jobs_from_env({"BR_CHECK_JOBS": bad})
+
+    def test_invalid_jobs_fails_without_running_anything(self):
+        r = Recorder()
+        status, out = execute("test", r, env={"BR_CHECK_JOBS": "lots"})
+        self.assertEqual((status, r.calls), (2, []))
+        self.assertIn("BR_CHECK_JOBS must be a positive integer, not 'lots'", out)
+
+    def test_cli_reports_invalid_jobs_without_traceback(self):
+        env = dict(os.environ, BR_CHECK_JOBS="lots")
+        p = subprocess.run([sys.executable, str(ROOT / "tools/check.py"), "--cuda"], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 2)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn("BR_CHECK_JOBS", p.stderr)
+
+    def test_list_puts_preflight_first(self):
+        p = subprocess.run([sys.executable, str(ROOT / "tools/check.py"), "--cuda", "--list"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("cuda-preflight"))
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class Hooks(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        # Ignore the caller's config and any GIT_DIR a surrounding hook exported.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, env=self.env, capture_output=True, text=True)
+
+    def install(self):
+        return subprocess.run(["sh", str(ROOT / "tools/install-hooks.sh")], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def hooks_path(self):
+        return self.git("config", "--get", "core.hooksPath").stdout.strip()
+
+    def test_installs_when_clean_and_is_idempotent(self):
+        p = self.install()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.hooks_path(), "tools/hooks")
+        p = self.install()
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def test_refuses_to_override_other_hooks_path(self):
+        self.git("config", "core.hooksPath", ".husky")
+        p = self.install()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("already .husky", p.stderr)
+        self.assertEqual(self.hooks_path(), ".husky")
+
+    def test_refuses_when_git_hooks_are_active(self):
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\n")
+        hook.chmod(0o755)
+        p = self.install()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("pre-commit", p.stderr)
+        self.assertEqual(self.hooks_path(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

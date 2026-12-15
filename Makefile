@@ -20,21 +20,31 @@ fmt:
 build:
 	mkdir -p $@
 
-.PHONY: references check cuda-preflight test hooks
-# Fast CPU-only regression checks; silent on success. See tools/check.py --list.
-test:
-	@python3 tools/check.py
+.PHONY: references check check-cuda cuda-preflight test hooks
+BLENDER ?= blender
 
-# Run make test before every git push from this clone.
+# Each target below runs tools/check.py, which is silent on success and prints each failure with a fix.
+# CHECK_FLAGS=--verbose also lists passing and skipped steps.
+# Fast CPU-only regression checks; no GPU or CUDA. See python3 tools/check.py --list.
+test:
+	@python3 tools/check.py $(CHECK_FLAGS)
+
+# make test strictly, plus fresh Cycles references and tests/verify.py. Needs NumPy and Blender.
+check:
+	@python3 tools/check.py --full $(CHECK_FLAGS)
+
+# The CUDA preflight first, then make check plus build/br-cuda with inputs, verify and cuda_dense on it.
+# One recipe, so make -j cannot start the CUDA build or references before the preflight passes.
+check-cuda:
+	@python3 tools/check.py --cuda $(CHECK_FLAGS)
+
+# Run make test before every git push from this clone. Refuses to replace existing hooks.
 hooks:
-	git config core.hooksPath tools/hooks
+	@sh tools/install-hooks.sh
 
 cuda-preflight:
-	python3 tools/cuda_preflight.py
+	@python3 tools/cuda_preflight.py
+
 references: | build
-	blender -b -t 4 --python-exit-code 1 -P tests/reference.py
-	for scene in room offset; do blender -b build/$$scene.blend --python-exit-code 1 -P tools/export_blender.py -- build/$$scene.br || exit 1; done
-# Everything in make test, with no skipped prerequisites, plus Cycles comparisons.
-check: build/br references
-	@python3 tools/check.py --strict
-	python3 tests/verify.py build/br
+	$(BLENDER) -b -t 4 --python-exit-code 1 -P tests/reference.py
+	for scene in room offset; do $(BLENDER) -b build/$$scene.blend --python-exit-code 1 -P tools/export_blender.py -- build/$$scene.br || exit 1; done

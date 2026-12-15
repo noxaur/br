@@ -1,5 +1,5 @@
 # Fast CPU-only regression checks. Blender exporter checks are skipped here because runners lack Blender 5.3;
-# run make check locally for those and the Cycles comparisons.
+# run make check locally for those and the Cycles comparisons. No job needs CUDA or a GPU.
 name: check
 on:
   push:
@@ -29,4 +29,5 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: make test
+      # --verbose lists the skipped Blender checks so the log shows what CI did not cover.
+      - run: make test CHECK_FLAGS=--verbose
