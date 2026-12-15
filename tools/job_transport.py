@@ -1,0 +1,717 @@
+"""Run br jobs on an exact commit in an isolated scratch tree, here or on a trusted host.
+
+Public API (all failures raise RuntimeError):
+
+    probe(host, timeout) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
+                             'load': {'cpu': float, 'gpu': float}}
+    run(host, sha, backend, args, timeout) -> None
+    local_probe(timeout) -> dict
+    local_run(archive, sha, backend, args, timeout, *, cancel=None) -> None
+    archive_commit(sha) -> bytes
+
+host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py
+(another agent owns it; it mirrors probe and run), or a trusted SSH destination such as
+BR_MAC_HOST. SSH runs in BatchMode with strict host keys and no forwarding, so it never prompts,
+never learns a host key and never hands the remote anything but the job.
+
+args is [] (--check), ['--fixture', NAME], or the seven strings
+input output width height spp depth seed. The input comes from the commit (a repo-relative path,
+or a path inside this checkout) unless local_run is given a file outside the checkout. The output
+is a path on the machine that calls run or local_run. It must not exist; it is linked in
+atomically and only on success, and a file that appears there mid-job is kept, not clobbered.
+Worker failures carry the end of the worker's stderr in the RuntimeError.
+
+Every job extracts `git archive SHA` into a fresh private scratch directory, so uncommitted edits
+in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py (owned by
+another agent) runs there as `python3 tools/job_worker.py probe` or
+`python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`. Probes ship only the worker and the
+tools/compute_queue.py and tools/contention.py it needs. A commit that predates the worker gets
+those three files from the controller's checkout; a commit that has a worker uses its own.
+
+The scratch side is the BOOTSTRAP program below, fed over stdin by python3 -c locally or over SSH.
+It holds a lock for the job's life, runs the worker in its own process group with a deadline, and
+on timeout, signal or EOF on stdin (the controller exited or the connection dropped) it stops the
+group and deletes the scratch directory. A later job sweeps scratch left by a SIGKILLed one.
+"""
+import base64
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import io
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKER = "tools/job_worker.py"
+WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py")
+BACKENDS = ("cpu", "cuda", "metal")
+SSH_BACKENDS = ("cpu", "metal")  # direct SSH hosts are Macs
+SSH_OPTIONS = (
+    "-T", "-e", "none",
+    "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "UpdateHostKeys=no",
+    "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no",
+    "-o", "ClearAllForwardings=yes",
+    "-o", "PermitLocalCommand=no",
+    "-o", "RequestTTY=no",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=3",
+)
+FIXTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+KILL_GRACE = 3.0
+CHUNK = 1 << 16
+
+BOOTSTRAP = r'''
+import fcntl, json, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
+
+GRACE = 3.0
+EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin")
+
+
+class Failure(Exception):
+    pass
+
+
+def exact(stream, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = stream.read(n - len(data))
+        if not chunk:
+            raise Failure("the controller disconnected during transfer")
+        data += chunk
+    return bytes(data)
+
+
+class Frames:
+    """The archive arrives as 4-byte big-endian length frames ended by an empty frame."""
+
+    def __init__(self, stream):
+        self.stream, self.left, self.done = stream, 0, False
+
+    def read(self, n=-1):
+        out = bytearray()
+        while not self.done and (n is None or n < 0 or len(out) < n):
+            if not self.left:
+                self.left = int.from_bytes(exact(self.stream, 4), "big")
+                if not self.left:
+                    self.done = True
+                    break
+            want = self.left if n is None or n < 0 else min(self.left, n - len(out))
+            out += exact(self.stream, want)
+            self.left -= want
+        return bytes(out)
+
+    def drain(self):
+        while self.read(1 << 16):
+            pass
+
+
+def private(path):
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Failure(path + " must be a private directory owned by you (mode 700)")
+    return path
+
+
+def remove(path):
+    for top, dirs, _ in os.walk(path):
+        for name in dirs:
+            try:
+                os.chmod(os.path.join(top, name), 0o700, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def sweep(base):
+    """Called under base/mutex. Remove scratch whose bootstrap and worker are gone."""
+    for name in os.listdir(base):
+        job = os.path.join(base, name)
+        if not name.startswith("job-") or os.path.islink(job):
+            continue
+        try:
+            with open(os.path.join(job, "lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                remove(job)
+        except BlockingIOError:
+            pass
+        except FileNotFoundError:
+            remove(job)
+
+
+def inside(root, name):
+    target = os.path.realpath(os.path.join(root, name))
+    return target == root or target.startswith(root + os.sep)
+
+
+def extract(tar, root):
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(root, filter="data")
+        return
+    for member in tar:  # Python < 3.12 without the backported filter, e.g. macOS /usr/bin/python3
+        if not (member.isfile() or member.isdir() or member.issym()):
+            continue
+        if os.path.isabs(member.name) or not inside(root, member.name):
+            raise Failure("unsafe path in archive: " + member.name)
+        if member.issym():
+            link = os.path.join(os.path.dirname(member.name), member.linkname)
+            if os.path.isabs(member.linkname) or not inside(root, link):
+                raise Failure("unsafe link in archive: " + member.name)
+        tar.extract(member, root, set_attrs=not member.issym())
+
+
+def receive(stream, root, sha):
+    frames = Frames(stream)
+    with tarfile.open(fileobj=frames, mode="r|") as tar:
+        extract(tar, root)
+        comment = tar.pax_headers.get("comment")
+    frames.drain()
+    if comment != sha:
+        raise Failure("the archive is commit %s, expected %s" % (comment, sha))
+
+
+def mac_path(env):
+    parts = env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(os.pathsep)
+    extra = [os.path.expanduser(p) for p in EXTRA_PATH]
+    extra = [p for p in extra if os.path.isdir(p) and p not in parts]
+    return os.pathsep.join(extra + parts)
+
+
+def stop(proc):
+    if proc is None:
+        return
+    for sig, wait in ((signal.SIGTERM, GRACE), (signal.SIGKILL, 0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def tee(stream, tail, limit=4096):
+    """Pass the worker's stderr through and keep its end for the error reply."""
+    out = getattr(sys.stderr, "buffer", None)
+    while True:
+        chunk = stream.read1(1 << 14)
+        if not chunk:
+            return
+        tail[:] = (bytes(tail) + chunk)[-limit:]
+        try:
+            out.write(chunk)
+            out.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def interrupted(sig, frame):
+    raise SystemExit(128 + sig)
+
+
+def main():
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, interrupted)
+    job = lock = worker = None
+    gone = threading.Event()
+    reply = None
+    try:
+        header = json.loads(stdin.readline(1 << 20) or b"null")
+        if not isinstance(header, dict):
+            raise Failure("the controller disconnected before the job started")
+        deadline = time.monotonic() + float(header["timeout"])
+        files = [(name, exact(stdin, size)) for name, size in header["files"]]
+        base = private(os.path.join(tempfile.gettempdir(), "br-jobs-%d" % os.getuid()))
+        with open(os.path.join(base, "mutex"), "a") as mutex:
+            fcntl.flock(mutex, fcntl.LOCK_EX)
+            sweep(base)
+            job = tempfile.mkdtemp(prefix="job-", dir=base)
+            lock = open(os.path.join(job, "lock"), "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        root, out = os.path.join(job, "root"), os.path.join(job, "out")
+        os.mkdir(root, 0o700)
+        os.mkdir(out, 0o700)
+        if header.get("sha"):
+            receive(stdin, root, header["sha"])
+        if not header.get("sha") or not os.path.exists(os.path.join(root, header["worker"])):
+            for name, data in files:
+                path = os.path.join(root, name)
+                if os.path.isabs(name) or ".." in name.split("/"):
+                    raise Failure("unsafe worker file: " + name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+
+        def watch():
+            # EOF means the controller exited or the connection dropped.
+            while stdin.read1(1 << 16):
+                pass
+            gone.set()
+            stop(worker)
+
+        threading.Thread(target=watch, daemon=True).start()
+        argv = [sys.executable, header["worker"], header["mode"]]
+        if header["mode"] == "run":
+            left = deadline - time.monotonic()
+            seconds = int(left - min(10.0, 0.1 * float(header["timeout"])) - 1)
+            if seconds < 1:
+                raise Failure("the deadline passed before the worker could start")
+            args = list(header["args"])
+            if header.get("artifact"):
+                args[1] = os.path.join(out, header["artifact"])
+            argv += [header["backend"], str(seconds)] + args
+        env = dict(os.environ, PATH=mac_path(os.environ))
+        worker = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE if header["mode"] == "probe" else 2,
+                                  stderr=subprocess.PIPE, start_new_session=True,
+                                  pass_fds=(lock.fileno(),))
+        tail = bytearray()
+        teeing = threading.Thread(target=tee, args=(worker.stderr, tail), daemon=True)
+        teeing.start()
+
+        def why(message):
+            teeing.join(1.0)
+            text = bytes(tail).decode("utf-8", "replace").strip()
+            return message + (":\n" + text if text else "")
+
+        try:
+            output = worker.stdout.read() if worker.stdout else b""
+            worker.wait(timeout=max(0.1, deadline - time.monotonic() - 0.5))
+        except subprocess.TimeoutExpired:
+            stop(worker)
+            raise Failure(why("the worker did not finish within %gs" % float(header["timeout"])))
+        if gone.is_set():
+            return 1
+        if worker.returncode:
+            code = worker.returncode
+            raise Failure(why("the worker was killed by signal %d" % -code if code < 0
+                              else "the worker exited with status %d" % code))
+        if header["mode"] == "probe":
+            try:
+                reply = ({"ok": True, "probe": json.loads(output)}, None)
+            except ValueError:
+                raise Failure(why("the worker probe printed no JSON: %r" % output[-200:]))
+        elif header.get("artifact"):
+            path = os.path.join(out, header["artifact"])
+            if not os.path.isfile(path) or os.path.islink(path):
+                raise Failure(why("the worker exited 0 but wrote no output"))
+            reply = ({"ok": True, "size": os.path.getsize(path)}, path)
+        else:
+            reply = ({"ok": True}, None)
+    except Failure as e:
+        reply = ({"ok": False, "error": str(e)}, None)
+    except Exception as e:
+        reply = ({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}, None)
+    finally:
+        try:
+            if reply and not gone.is_set():
+                stdout.write(json.dumps(reply[0]).encode() + b"\n")
+                if reply[1]:
+                    with open(reply[1], "rb") as f:
+                        shutil.copyfileobj(f, stdout, 1 << 16)
+                stdout.flush()
+        except OSError:
+            pass
+        finally:
+            stop(worker)
+            if lock:
+                lock.close()
+            if job:
+                remove(job)
+    return 0
+
+
+try:
+    code = main()
+except SystemExit as e:  # a signal arrived; main already cleaned up
+    code = e.code if isinstance(e.code, int) else 1
+try:
+    sys.stdout.flush()
+    sys.stderr.flush()
+except OSError:
+    pass
+os._exit(code)  # the stdin watcher thread may still be blocked in read
+'''
+
+
+def _fail(message):
+    raise RuntimeError(message)
+
+
+def _git(*args, **kwargs):
+    return subprocess.run(["git", "-C", str(ROOT), *args], stdin=subprocess.DEVNULL,
+                          capture_output=True, **kwargs)
+
+
+def _commit(sha):
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        _fail(f"expected a full commit SHA, got {sha!r}")
+    found = _git("rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", text=True)
+    if found.returncode or found.stdout.strip() != sha:
+        _fail(f"commit {sha} is not in {ROOT}; commit and fetch it first")
+    return sha
+
+
+def archive_commit(sha):
+    """The tar of exactly this commit, with the commit ID as its pax comment."""
+    result = _git("archive", "--format=tar", _commit(sha))
+    if result.returncode:
+        _fail(f"git archive {sha} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def _worker_files():
+    files = []
+    for name in WORKER_FILES:
+        try:
+            files.append((name, (ROOT / name).read_bytes()))
+        except OSError as e:
+            _fail(f"cannot read {name} for the job: {e.strerror}")
+    return files
+
+
+def _timeout(timeout):
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        timeout = 0.0
+    if not timeout > 0 or timeout != timeout or timeout == float("inf"):
+        _fail(f"timeout must be a positive number of seconds, got {timeout!r}")
+    return timeout
+
+
+def _input(value, sha, local, in_commit):
+    """Map an input to a path the worker opens from the scratch root.
+
+    Inside this checkout (or relative and not a local file) it is read from the commit, never
+    from the working tree. A local job may also read an existing file outside the checkout.
+    """
+    absolute = Path(os.path.abspath(value))
+    try:
+        rel = PurePosixPath(absolute.relative_to(ROOT).as_posix())
+    except ValueError:
+        if local and absolute.is_file():
+            return str(absolute)
+        if Path(value).is_absolute():
+            _fail(f"input {value} does not exist here and is not inside {ROOT}")
+        rel = PurePosixPath(Path(value).as_posix())
+    if not rel.parts or ".." in rel.parts or rel.is_absolute():
+        _fail(f"input {value} is not a path inside the repository")
+    if not in_commit(str(rel)):
+        _fail(f"input {rel} is not in commit {sha[:12]}; commit it first")
+    return str(rel)
+
+
+def _git_has(sha):
+    return lambda rel: not _git("cat-file", "-e", f"{sha}:{rel}").returncode
+
+
+def _archive_has(archive):
+    names = []
+
+    def has(rel):
+        if not names:
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+                names.extend(m.name for m in tar if m.isfile() or m.issym())
+        return rel in names
+    return has
+
+
+def _job(sha, backend, args, backends, local, in_commit):
+    """Validate and return (header fields, output path or None)."""
+    if backend not in backends:
+        _fail(f"backend must be one of {', '.join(backends)}, got {backend!r}")
+    if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) for a in args):
+        _fail("args must be a list of strings")
+    args = list(args)
+    if not args:
+        return {"args": []}, None
+    if len(args) == 2 and args[0] == "--fixture":
+        if not FIXTURE.match(args[1]):
+            _fail(f"fixture name must be a simple identifier, got {args[1]!r}")
+        return {"args": args}, None
+    if len(args) != 7:
+        _fail("args must be [], ['--fixture', NAME] or input output width height spp depth seed")
+    for name, value in zip(("width", "height", "spp", "depth"), args[2:6]):
+        if not re.fullmatch(r"[0-9]+", value):
+            _fail(f"{name} must be a non-negative integer, got {value!r}")
+    if not re.fullmatch(r"-?[0-9]+", args[6]):
+        _fail(f"seed must be an integer, got {args[6]!r}")
+    output = Path(os.path.abspath(args[1]))
+    if not args[1] or output.is_dir():
+        _fail(f"output {args[1]!r} must be a file path")
+    if os.path.lexists(output):
+        _fail(f"output {output} already exists; jobs never overwrite")
+    if not output.parent.is_dir():
+        _fail(f"output directory {output.parent} does not exist")
+    args[0] = _input(args[0], sha, local, in_commit)
+    suffix = output.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", output.suffix) else ""
+    args[1] = "output" + suffix
+    return {"args": args, "artifact": args[1]}, output
+
+
+def _ssh_command(host, timeout):
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_.@:/\[\]%+-]+", host) or host[0] == "-":
+        _fail(f"not an SSH destination: {host!r}")
+    code = base64.b64encode(BOOTSTRAP.encode()).decode()
+    remote = f"/usr/bin/python3 -c 'import base64;exec(base64.b64decode(\"{code}\"))'"
+    connect = str(max(1, min(30, int(timeout))))
+    return ["ssh", *SSH_OPTIONS, "-o", f"ConnectTimeout={connect}", "--", host, remote], f"ssh {host}"
+
+
+def _stop(proc):
+    for sig, wait in ((signal.SIGTERM, KILL_GRACE), (signal.SIGKILL, KILL_GRACE)):
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _exchange(command, where, header, archive, timeout, output=None, cancel=None):
+    """Feed one job to BOOTSTRAP via command; return the reply, writing any artifact to output.
+
+    archive is None or an iterable of byte chunks; it is framed so stdin can stay open after it
+    as the liveness signal the bootstrap watches. Setting cancel (a threading.Event) stops
+    the job as if the deadline had passed, but raises "cancelled".
+    """
+    files = _worker_files()
+    header = dict(header, timeout=timeout, worker=WORKER, files=[[n, len(d)] for n, d in files])
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            start_new_session=True)
+    expired = threading.Event()
+    sent = {}
+
+    def feed():
+        try:
+            proc.stdin.write(json.dumps(header).encode() + b"\n")
+            for _, data in files:
+                proc.stdin.write(data)
+            for chunk in archive or ():
+                if chunk:
+                    proc.stdin.write(len(chunk).to_bytes(4, "big") + chunk)
+            if archive is not None:
+                proc.stdin.write(bytes(4))
+            proc.stdin.flush()
+        except Exception as e:  # noqa: BLE001 - reported with the reply
+            sent["error"] = e
+            try:
+                proc.stdin.close()  # the bootstrap fails fast on the truncated stream
+            except OSError:
+                pass
+
+    def expire():
+        expired.set()
+        _stop(proc)
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    writer = threading.Thread(target=feed, daemon=True)
+    finished = threading.Event()
+    cancelled = threading.Event()
+
+    def watch_cancel():
+        while not finished.wait(0.1):
+            if cancel.is_set():
+                cancelled.set()
+                _stop(proc)
+                return
+
+    timer.start()
+    writer.start()
+    if cancel is not None:
+        threading.Thread(target=watch_cancel, daemon=True).start()
+    try:
+        line = proc.stdout.readline(1 << 20)
+        try:
+            reply = json.loads(line)
+        except ValueError:
+            reply = None
+        if not isinstance(reply, dict):
+            if cancelled.is_set():
+                _fail(f"{where}: cancelled")
+            if expired.is_set():
+                _fail(f"{where}: the job did not finish within {timeout:g}s")
+            code = proc.wait()
+            if code == 255 and where.startswith("ssh "):
+                _fail(f"{where}: could not connect (BatchMode, strict host keys)")
+            detail = f": {sent['error']}" if "error" in sent else ""
+            _fail(f"{where}: the job ended without a reply (exit status {code}){detail}")
+        if not reply.get("ok"):
+            detail = f" ({sent['error']})" if "error" in sent else ""
+            _fail(f"{where}: {reply.get('error', 'the job failed')}{detail}")
+        if output is not None:
+            _receive(proc.stdout, reply.get("size"), output, where, expired, timeout, cancelled)
+        return reply
+    finally:
+        finished.set()
+        timer.cancel()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            _stop(proc)
+        proc.stdout.close()
+        writer.join(KILL_GRACE)
+
+
+def _receive(stream, size, output, where, expired, timeout, cancelled):
+    if not isinstance(size, int) or size < 0:
+        _fail(f"{where}: bad artifact size {size!r}")
+    fd, temp = tempfile.mkstemp(dir=output.parent, prefix=f".{output.name}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            left = size
+            while left:
+                chunk = stream.read(min(left, CHUNK))
+                if not chunk:
+                    if cancelled.is_set():
+                        _fail(f"{where}: cancelled")
+                    if expired.is_set():
+                        _fail(f"{where}: the job did not finish within {timeout:g}s")
+                    _fail(f"{where}: the connection closed during the artifact transfer")
+                f.write(chunk)
+                left -= len(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temp, 0o666 & ~_umask())
+        try:
+            os.link(temp, output)  # atomic and, unlike rename, never replaces a file
+        except FileExistsError:
+            _fail(f"{where}: {output} appeared while the job ran; kept it and dropped the result")
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _umask():
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def _local_command():
+    return [sys.executable, "-c", BOOTSTRAP], "local job"
+
+
+def _probe_result(data, where):
+    try:
+        backends = data["backends"]
+        queue, load = data["queue"], data["load"]
+        result = {
+            "backends": [b for b in backends],
+            "queue": {k: queue[k] for k in ("cpu", "gpu")},
+            "load": {k: float(load[k]) for k in ("cpu", "gpu")},
+        }
+    except (KeyError, TypeError, ValueError):
+        _fail(f"{where}: malformed probe {data!r}")
+    if (not all(b in BACKENDS for b in result["backends"])
+            or not all(type(v) is int and v >= 0 for v in result["queue"].values())
+            or not all(0.0 <= v <= 1.0 for v in result["load"].values())):
+        _fail(f"{where}: malformed probe {data!r}")
+    return result
+
+
+def _probe(command, where, timeout):
+    reply = _exchange(command, where, {"mode": "probe"}, None, timeout)
+    return _probe_result(reply.get("probe"), where)
+
+
+def local_probe(timeout):
+    """Probe this machine. Needs only the worker files, never an archive."""
+    command, where = _local_command()
+    return _probe(command, where, _timeout(timeout))
+
+
+def local_run(archive, sha, backend, args, timeout, *, cancel=None):
+    """Run a job on this machine from archive, the bytes of archive_commit(sha) on any clone.
+
+    The commit need not be in this checkout. Paths in args are local to this machine. The
+    scratch side checks that the archive really is sha before running anything. Setting the
+    optional cancel event stops the job and its worker group and raises RuntimeError.
+    """
+    timeout = _timeout(timeout)
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        _fail(f"expected a full commit SHA, got {sha!r}")
+    if not isinstance(archive, (bytes, bytearray)) or not archive:
+        _fail("archive must be the non-empty bytes of archive_commit(sha)")
+    archive = bytes(archive)
+    try:
+        job, output = _job(sha, backend, args, BACKENDS, True, _archive_has(archive))
+    except tarfile.TarError as e:
+        _fail(f"archive is not a tar: {e}")
+    view = memoryview(archive)
+    chunks = (view[i:i + CHUNK] for i in range(0, len(view), CHUNK))
+    command, where = _local_command()
+    _exchange(command, where, dict(job, mode="run", sha=sha, backend=backend), chunks, timeout,
+              output, cancel)
+
+
+def _reverse():
+    try:
+        from . import job_reverse
+    except ImportError:
+        try:
+            import job_reverse
+        except ImportError:
+            _fail("tools/job_reverse.py is missing; it serves unix: hosts")
+    return job_reverse
+
+
+def probe(host, timeout):
+    if host is None:
+        return local_probe(timeout)
+    if isinstance(host, str) and host.startswith("unix:"):
+        return _probe_result(_reverse().probe(host, timeout), host)
+    timeout = _timeout(timeout)
+    command, where = _ssh_command(host, timeout)
+    return _probe(command, where, timeout)
+
+
+def run(host, sha, backend, args, timeout):
+    if host is None:
+        return local_run(archive_commit(sha), sha, backend, args, timeout)
+    if isinstance(host, str) and host.startswith("unix:"):
+        return _reverse().run(host, sha, backend, args, timeout)
+    timeout = _timeout(timeout)
+    command, where = _ssh_command(host, timeout)
+    _commit(sha)
+    job, output = _job(sha, backend, args, SSH_BACKENDS, False, _git_has(sha))
+    git = subprocess.Popen(["git", "-C", str(ROOT), "archive", "--format=tar", sha],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+
+    def chunks():
+        while chunk := git.stdout.read(CHUNK):
+            yield chunk
+        if git.wait():
+            raise RuntimeError(f"git archive {sha} failed")
+
+    try:
+        _exchange(command, where, dict(job, mode="run", sha=sha, backend=backend), chunks(),
+                  timeout, output)
+    finally:
+        git.stdout.close()
+        if git.poll() is None:
+            git.kill()
+        git.wait()

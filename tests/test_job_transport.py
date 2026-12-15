@@ -1,0 +1,409 @@
+"""Tests for tools/job_transport.py against a throwaway repo, a fake worker and a fake ssh.
+
+    python3 -m unittest -v tests.test_job_transport
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from contextlib import contextmanager
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import job_transport as jt  # noqa: E402
+
+WORKER = '''
+import json, os, pathlib, sys, time
+VERSION = %r
+with open(os.environ["FAKE_WORKER_LOG"], "a") as log:
+    log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
+                          "path": os.environ["PATH"], "version": VERSION}) + "\\n")
+behave = os.environ.get("FAKE_WORKER", "ok")
+if sys.argv[1] == "probe":
+    if pathlib.Path("scenes").exists():
+        sys.exit(9)  # probes must not need the archive
+    print(json.dumps({"backends": ["cpu", "cuda"], "queue": {"cpu": 1, "gpu": 0},
+                      "load": {"cpu": 0.25, "gpu": 0.0}, "extra": True}))
+    sys.exit(0)
+if behave == "hang":
+    time.sleep(600)
+if behave == "fail":
+    print("worker: boom", file=sys.stderr)
+    sys.exit(7)
+args = sys.argv[4:]
+if len(args) == 7 and behave != "nooutput":
+    data = pathlib.Path(args[0]).read_bytes() + b"|" + " ".join(args[2:]).encode()
+    pathlib.Path(args[1]).write_bytes(data)
+'''
+
+FAKE_SSH = '''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["FAKE_SSH_LOG"], "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_SSH_FAIL"):
+    sys.exit(255)
+at = sys.argv.index("--")
+os.execvp("sh", ["sh", "-c", sys.argv[at + 2]])
+'''
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                           "-c", "commit.gpgsign=false", *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+@contextmanager
+def quiet_stderr():
+    """Jobs pass worker stderr through; keep expected failures out of the test output."""
+    sys.stderr.flush()
+    saved = os.dup(2)
+    try:
+        with open(os.devnull, "w") as null:
+            os.dup2(null.fileno(), 2)
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_until(predicate, seconds=15):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+class Transport(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="job-transport-test-"))
+        repo = cls.repo = cls.tmp / "repo"
+        (repo / "tools").mkdir(parents=True)
+        (repo / "scenes").mkdir()
+        git(repo, "init", "-q")
+        for name in ("compute_queue.py", "contention.py"):
+            shutil.copy(ROOT / "tools" / name, repo / "tools" / name)
+        (repo / "scenes" / "a.br").write_text("one")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "before the worker")
+        cls.old = git(repo, "rev-parse", "HEAD")
+        (repo / "tools" / "job_worker.py").write_text(WORKER % "commit")
+        (repo / "scenes" / "a.br").write_text("two")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "worker")
+        cls.sha = git(repo, "rev-parse", "HEAD")
+        # Uncommitted edits jobs must neither see nor touch, except the controller's worker.
+        (repo / "tools" / "job_worker.py").write_text(WORKER % "tree")
+        (repo / "scenes" / "a.br").write_text("dirty")
+        cls.status = git(repo, "status", "--porcelain")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.case = Path(tempfile.mkdtemp(dir=self.tmp))
+        bin_dir, home = self.case / "bin", self.case / "home"
+        (home / ".cargo" / "bin").mkdir(parents=True)
+        bin_dir.mkdir()
+        (bin_dir / "ssh").write_text(FAKE_SSH)
+        (bin_dir / "ssh").chmod(0o755)
+        self.temp = self.case / "tmp"
+        self.temp.mkdir()
+        self.worker_log, self.ssh_log = self.case / "worker.log", self.case / "ssh.log"
+        self.out = self.case / "out"
+        self.out.mkdir()
+        self.cargo = str(home / ".cargo" / "bin")
+        env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.temp),
+               "HOME": str(home), "FAKE_WORKER_LOG": str(self.worker_log),
+               "FAKE_SSH_LOG": str(self.ssh_log)}
+        for patch in (mock.patch.dict(os.environ, env), mock.patch.object(jt, "ROOT", self.repo)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("FAKE_WORKER", None)
+        os.environ.pop("FAKE_SSH_FAIL", None)
+
+    def tearDown(self):
+        self.assertEqual(git(self.repo, "status", "--porcelain"), self.status)
+        self.assertEqual((self.repo / "scenes" / "a.br").read_text(), "dirty")
+
+    def workers(self):
+        if not self.worker_log.exists():
+            return []
+        return [json.loads(line) for line in self.worker_log.read_text().splitlines()]
+
+    def scratch(self):
+        base = self.temp / f"br-jobs-{os.getuid()}"
+        return sorted(p.name for p in base.iterdir() if p.name != "mutex") if base.exists() else []
+
+    def ssh_calls(self):
+        return [json.loads(line) for line in self.ssh_log.read_text().splitlines()]
+
+    def render_args(self, name="img.png"):
+        return ["scenes/a.br", str(self.out / name), "8", "6", "4", "3", "1"]
+
+    # probe
+
+    def test_local_probe_ships_only_the_worker(self):
+        expected = {"backends": ["cpu", "cuda"], "queue": {"cpu": 1, "gpu": 0},
+                    "load": {"cpu": 0.25, "gpu": 0.0}}
+        self.assertEqual(jt.probe(None, 20), expected)
+        self.assertEqual(jt.local_probe(20), expected)
+        log = self.workers()
+        self.assertEqual([w["argv"] for w in log], [["probe"], ["probe"]])
+        self.assertEqual({w["version"] for w in log}, {"tree"})
+        self.assertTrue(log[0]["path"].startswith(self.cargo + os.pathsep))
+        self.assertEqual(self.scratch(), [])
+
+    def test_ssh_probe_is_batch_strict_and_forwards_nothing(self):
+        self.assertEqual(jt.probe("me@mac.local", 20)["backends"], ["cpu", "cuda"])
+        argv = self.ssh_calls()[0]
+        options = [argv[i + 1] for i, a in enumerate(argv) if a == "-o"]
+        for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+                       "ForwardAgent=no", "ClearAllForwardings=yes", "ForwardX11=no"):
+            self.assertIn(option, options)
+        self.assertEqual(argv[argv.index("--") + 1], "me@mac.local")
+        self.assertEqual(len(argv), argv.index("--") + 3)
+        self.assertEqual(self.scratch(), [])
+
+    def test_ssh_failure_and_bad_hosts(self):
+        os.environ["FAKE_SSH_FAIL"] = "1"
+        with self.assertRaisesRegex(RuntimeError, "could not connect"):
+            jt.probe("mac", 10)
+        for host in ("-oProxyCommand=x", "a b", "", 3):
+            with self.assertRaisesRegex(RuntimeError, "SSH destination"):
+                jt.probe(host, 10)
+
+    def test_malformed_probe_is_rejected(self):
+        with mock.patch.object(jt, "_exchange", return_value={"ok": True, "probe": {"backends": ["x"]}}):
+            with self.assertRaisesRegex(RuntimeError, "malformed probe"):
+                jt.local_probe(5)
+        bad = {"backends": ["cpu"], "queue": {"cpu": 0, "gpu": 0}, "load": {"cpu": 1.5, "gpu": 0}}
+        with mock.patch.object(jt, "_exchange", return_value={"ok": True, "probe": bad}):
+            with self.assertRaisesRegex(RuntimeError, "malformed probe"):
+                jt.local_probe(5)
+
+    # run
+
+    def check_render(self, host, backend):
+        target = self.out / "img.png"
+        jt.run(host, self.sha, backend, self.render_args(), 30)
+        self.assertEqual(target.read_bytes(), b"two|8 6 4 3 1")
+        (worker,) = self.workers()
+        argv = worker["argv"]
+        self.assertEqual(argv[:2], ["run", backend])
+        self.assertTrue(1 <= int(argv[2]) < 30)
+        self.assertEqual(argv[3], "scenes/a.br")
+        self.assertEqual(Path(argv[4]).name, "output.png")
+        self.assertEqual(argv[5:], ["8", "6", "4", "3", "1"])
+        self.assertEqual(worker["version"], "commit")
+        self.assertFalse(Path(worker["cwd"]).exists())
+        self.assertEqual(self.scratch(), [])
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["img.png"])
+
+    def test_local_render_uses_the_commit_not_the_working_tree(self):
+        self.check_render(None, "cpu")
+
+    def test_ssh_render(self):
+        self.check_render("mac", "metal")
+        with self.assertRaisesRegex(RuntimeError, "backend"):
+            jt.run("mac", self.sha, "cuda", [], 10)
+
+    def test_absolute_input_inside_the_checkout_still_comes_from_the_commit(self):
+        args = self.render_args()
+        args[0] = str(self.repo / "scenes" / "a.br")
+        jt.run(None, self.sha, "cpu", args, 30)
+        self.assertEqual((self.out / "img.png").read_bytes(), b"two|8 6 4 3 1")
+
+    def test_local_input_outside_the_checkout(self):
+        scene = self.case / "outside.br"
+        scene.write_text("local")
+        args = self.render_args()
+        args[0] = str(scene)
+        jt.run(None, self.sha, "cpu", args, 30)
+        self.assertEqual((self.out / "img.png").read_bytes(), b"local|8 6 4 3 1")
+        args[1] = str(self.out / "remote.png")
+        with self.assertRaisesRegex(RuntimeError, "not inside"):
+            jt.run("mac", self.sha, "metal", args, 30)
+
+    def test_check_and_fixture_args_reach_the_worker(self):
+        jt.run(None, self.sha, "cpu", [], 30)
+        jt.run("mac", self.sha, "metal", ["--fixture", "smoke_1"], 30)
+        jt.local_run(jt.archive_commit(self.sha), self.sha, "cuda", ["--fixture", "x"], 30)
+        argv = [w["argv"] for w in self.workers()]
+        self.assertEqual([a[:2] + a[3:] for a in argv],
+                         [["run", "cpu"], ["run", "metal", "--fixture", "smoke_1"],
+                          ["run", "cuda", "--fixture", "x"]])
+        for name in ("a-b", "1x", "", "x y", "../x"):
+            with self.assertRaisesRegex(RuntimeError, "fixture"):
+                jt.run(None, self.sha, "cpu", ["--fixture", name], 30)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_commit_older_than_the_worker_gets_the_controllers_worker(self):
+        args = self.render_args()
+        jt.run(None, self.old, "cpu", args, 30)
+        self.assertEqual((self.out / "img.png").read_bytes(), b"one|8 6 4 3 1")
+        self.assertEqual(self.workers()[0]["version"], "tree")
+
+    def test_extraction_without_the_tarfile_data_filter(self):
+        # macOS /usr/bin/python3 is 3.9 without tarfile.data_filter.
+        command = [sys.executable, "-c", "import tarfile\ndel tarfile.data_filter\n"
+                   "tarfile.TarFile.extraction_filter = staticmethod(tarfile.fully_trusted_filter)\n" + jt.BOOTSTRAP]
+        with mock.patch.object(jt, "_local_command", return_value=(command, "local job")):
+            jt.run(None, self.sha, "cpu", self.render_args(), 30)
+        self.assertEqual((self.out / "img.png").read_bytes(), b"two|8 6 4 3 1")
+
+    def test_failure_writes_nothing_and_reports_worker_stderr(self):
+        for behave, message in (("fail", "status 7:\nworker: boom"), ("nooutput", "wrote no output")):
+            os.environ["FAKE_WORKER"] = behave
+            for host, backend in ((None, "cpu"), ("mac", "metal")):
+                with quiet_stderr(), self.assertRaisesRegex(RuntimeError, message):
+                    jt.run(host, self.sha, backend, self.render_args(), 30)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertEqual(self.scratch(), [])
+
+    def test_never_clobbers_the_output(self):
+        target = self.out / "img.png"
+        target.write_bytes(b"previous")
+        with self.assertRaisesRegex(RuntimeError, "already exists"):
+            jt.run(None, self.sha, "cpu", self.render_args(), 30)
+        target.unlink()
+        receive = jt._receive
+
+        def racing(*args):  # someone else writes the output while the job runs
+            target.write_bytes(b"theirs")
+            return receive(*args)
+
+        with mock.patch.object(jt, "_receive", racing):
+            with self.assertRaisesRegex(RuntimeError, "appeared while the job ran"):
+                jt.run("mac", self.sha, "metal", self.render_args(), 30)
+        self.assertEqual(target.read_bytes(), b"theirs")
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["img.png"])
+        self.assertEqual(self.scratch(), [])
+
+    def test_cancel_stops_a_local_run(self):
+        os.environ["FAKE_WORKER"] = "hang"
+        cancel = threading.Event()
+        threading.Timer(1.0, cancel.set).start()
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            jt.local_run(jt.archive_commit(self.sha), self.sha, "cpu", self.render_args(), 60,
+                         cancel=cancel)
+        self.assertLess(time.monotonic() - start, 15)
+        (worker,) = self.workers()
+        self.assertTrue(wait_until(lambda: not alive(worker["pid"])))
+        self.assertTrue(wait_until(lambda: self.scratch() == []))
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_validation(self):
+        cases = [
+            (self.sha[:12], "cpu", [], "full commit"),
+            ("0" * 40, "cpu", [], "not in"),
+            (self.sha, "gpu", [], "backend"),
+            (self.sha, "cpu", ["a"], "args must be"),
+            (self.sha, "cpu", ["scenes/a.br", "o.png", "8", "x", "4", "3", "1"], "height"),
+            (self.sha, "cpu", ["scenes/nope.br", str(self.out / "o.png"), "8", "6", "4", "3", "1"],
+             "not in commit"),
+            (self.sha, "cpu", ["../a.br", str(self.out / "o.png"), "8", "6", "4", "3", "1"], "not a path"),
+            (self.sha, "cpu", ["scenes/a.br", str(self.case / "missing" / "o.png"), "8", "6", "4", "3", "1"],
+             "does not exist"),
+        ]
+        for sha, backend, args, message in cases:
+            with self.subTest(args=args, sha=sha):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    jt.run(None, sha, backend, args, 30)
+        with self.assertRaisesRegex(RuntimeError, "timeout"):
+            jt.run(None, self.sha, "cpu", [], 0)
+        self.assertEqual(self.workers(), [])
+
+    def test_local_run_verifies_the_archive_is_the_commit(self):
+        with self.assertRaisesRegex(RuntimeError, "the archive is commit"):
+            jt.local_run(jt.archive_commit(self.old), self.sha, "cpu", [], 30)
+        with self.assertRaisesRegex(RuntimeError, "not a tar"):
+            jt.local_run(b"junk" * 300, self.sha, "cpu", self.render_args(), 30)
+        self.assertEqual(self.workers(), [])
+        self.assertEqual(self.scratch(), [])
+
+    def test_unix_hosts_use_the_reverse_bridge(self):
+        calls = []
+        fake = types.SimpleNamespace(
+            probe=lambda host, timeout: calls.append(("probe", host, timeout)) or
+            {"backends": ["metal"], "queue": {"cpu": 0, "gpu": 2}, "load": {"cpu": 0.0, "gpu": 1.0}},
+            run=lambda *a: calls.append(("run",) + a))
+        with mock.patch.object(jt, "_reverse", return_value=fake):
+            self.assertEqual(jt.probe("unix:/run/br.sock", 9)["queue"]["gpu"], 2)
+            jt.run("unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9)
+        self.assertEqual(calls, [("probe", "unix:/run/br.sock", 9),
+                                 ("run", "unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9)])
+        self.assertFalse(self.ssh_log.exists())
+
+    # deadlines and cleanup
+
+    def test_deadline_kills_the_worker_group(self):
+        os.environ["FAKE_WORKER"] = "hang"
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "within"):
+            jt.run(None, self.sha, "cpu", self.render_args(), 3)
+        self.assertLess(time.monotonic() - start, 10)
+        (worker,) = self.workers()
+        self.assertTrue(wait_until(lambda: not alive(worker["pid"])))
+        self.assertEqual(self.scratch(), [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_disconnect_stops_the_job_and_removes_scratch(self):
+        os.environ["FAKE_WORKER"] = "hang"
+        client = subprocess.Popen([sys.executable, "-c", (
+            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
+            "from tools import job_transport as jt\n"
+            "jt.ROOT = Path(sys.argv[2])\n"
+            "jt.run('mac', sys.argv[3], 'metal', sys.argv[4:], 120)\n"),
+            str(ROOT), str(self.repo), self.sha, *self.render_args()],
+            stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(wait_until(self.workers))
+        finally:
+            client.kill()
+            client.wait()
+        (worker,) = self.workers()
+        self.assertTrue(wait_until(lambda: not alive(worker["pid"])))
+        self.assertTrue(wait_until(lambda: self.scratch() == []))
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_stale_scratch_is_swept(self):
+        base = self.temp / f"br-jobs-{os.getuid()}"
+        base.mkdir(mode=0o700)
+        (base / "job-stale" / "root").mkdir(parents=True)
+        (base / "job-stale" / "lock").touch()
+        jt.local_probe(20)
+        self.assertEqual(self.scratch(), [])
+
+    def test_shared_scratch_base_is_refused(self):
+        base = self.temp / f"br-jobs-{os.getuid()}"
+        base.mkdir(mode=0o755)
+        base.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, "private directory"):
+            jt.local_probe(20)
+
+
+if __name__ == "__main__":
+    unittest.main()
