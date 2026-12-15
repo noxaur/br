@@ -83,6 +83,15 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_STRING(...) #__VA_ARGS__
 #define BR_FN inline
 #include "overlay.inc"
+#define BR_VEC float3
+#define BR_FRAME device const float4*
+#define BR_GET(v) (v).xyz
+#define BR_NORM normalize
+#include "normal.inc"
+#undef BR_NORM
+#undef BR_GET
+#undef BR_FRAME
+#undef BR_VEC
 #undef BR_FN
 #undef BR_SHADER
 #undef BR_STRING
@@ -243,6 +252,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
+            int normalMap=as_type<int>(tri[1].w);
+            float3 ns=n;
+            if(normalMap) {
+                device const float4 *m=corners+3*(abs(normalMap)-1);
+                float3 rgb=sampleImage(data+as_type<int>(data[4].w),m,uv);
+                n=normalMap>0 ? tangentNormal(m+3,rgb,uv.x,uv.y,n,ng) : objectNormal(m+3,rgb,uv.x,uv.y,n,ng);
+            }
             int mapping=as_type<int>(tri[0].w);
             weight*=mapping ? sampleImage(data+as_type<int>(data[4].w),
                                           corners+3*(mapping-1),uv) : tri[3].xyz;
@@ -266,7 +282,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 l/=r;
                 float cosine=dot(n,l);
                 if(light[0].w) cosine*=max(0.f,dot(light[4].xyz,l));
-                if(cosine>0 && (!index || dot(ng,l)>0) && HIT(o,l,r,true)<0)
+                if(normalMap && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                if(cosine>0 && (!(index || normalMap) || dot(ng,l)>0) && HIT(o,l,r,true)<0)
                     sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
             }
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
@@ -274,7 +291,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             strata(key,mask,uint(s),uint(1+bounce),az,u);
             float a=2*M_PI_F*az;
             d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
-            if(index && dot(ng,d)<=0) break;
+            if((index || normalMap) && dot(ng,d)<=0) break;
+            if(normalMap) {
+                weight*=bumpShadowing(ns,n,d);
+                if(all(weight<=0)) break;
+            }
         }
     }
     // One slice: final pixel. Otherwise a raw partial sum for resolve.

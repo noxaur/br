@@ -1,4 +1,6 @@
-"""Compare packed Blender textures on split UVs against scene-linear Cycles."""
+"""Compare packed Blender textures and normal maps on split UVs against scene-linear Cycles.
+
+Normal maps: 0 none, 1 tangent space, 2 object space with a corner Attribute strength."""
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +12,7 @@ ROOT = Path("build/textures").resolve()
 W, H = 120, 96
 
 
-def generate(scale):
+def generate(scale, mapped):
     import bpy
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -30,13 +32,18 @@ def generate(scale):
     light.energy, light.shadow_soft_size = 500, 0
 
     mesh = bpy.data.meshes.new("seam")
-    mesh.from_pydata([(x, y, .17*x + .09*y if scale else 0) for y in (-1, 1) for x in (-1, 0, 1)], [],
+    mesh.from_pydata([(x, y, (.3*abs(x) if mapped else .17*x + .09*y) if scale else 0) for y in (-1, 1) for x in (-1, 0, 1)], [],
                      [(0, 1, 4, 3), (1, 2, 5, 4)])
     obj = bpy.data.objects.new("mirrored", mesh)
     scene.collection.objects.link(obj)
     obj.scale = (-1.4, .95, 1.2)
     obj.rotation_euler = (.35, .17, -.2)
+    mesh.polygons[0].use_smooth = mapped and bool(scale)
     mesh.polygons[1].use_smooth = True
+    if mapped == 2:
+        # Liberty Prime drives object-space strength from a corner float attribute.
+        relief = mesh.attributes.new("Relief", "FLOAT", "CORNER")
+        relief.data.foreach_set("value", [.2, 1.3, .7, 0, .45, 1.6, .9, 1])
     layer = mesh.uv_layers.new(name="paint")
     for loop, uv in zip(layer.data, [(-.2, 0), (.9, .1), (.9, 1), (-.2, 1),
                                      (.35, 1.1), (1, 1), (1, 0), (.35, -.1)]):
@@ -51,6 +58,18 @@ def generate(scale):
     source.filepath_raw = str(path)
     source.file_format = "PNG"
     source.save()
+    if mapped:
+        relief = bpy.data.images.new("Relief", width=3, height=2)
+        relief.colorspace_settings.name = "Non-Color"
+        relief.pixels[:] = [.8, .7, .85, 1, .3, .8, .85, 1, .7, .8, .85, 1,
+                            .6, .25, .9, 1, .2, .3, .85, 1, .7, .75, .9, 1]
+        relief.filepath_raw = str(ROOT / "relief.png")
+        relief.file_format = "PNG"
+        relief.save()
+        packed = bpy.data.images.load(relief.filepath_raw)
+        packed.colorspace_settings.name = "Non-Color"
+        packed.pack()
+        Path(relief.filepath_raw).unlink()
     for i, space in enumerate(("sRGB", "Non-Color")):
         mat = bpy.data.materials.new(space)
         mesh.materials.append(mat)
@@ -83,7 +102,25 @@ def generate(scale):
             tree.links.new(color, mix.inputs[1])
             tree.links.new(noise.outputs[0], mix.inputs[2])
             color = mix.outputs[0]
-        tree.links.new(color, diffuse.inputs["Color"])
+        if mapped:
+            image = tree.nodes.new("ShaderNodeTexImage")
+            image.image = packed
+            normal = tree.nodes.new("ShaderNodeNormalMap")
+            normal.inputs["Strength"].default_value = .65 if i else 1.15
+            if mapped == 2:
+                normal.space = "OBJECT"
+                attribute = tree.nodes.new("ShaderNodeAttribute")
+                attribute.attribute_type, attribute.attribute_name = "GEOMETRY", "Relief"
+                tree.links.new(attribute.outputs["Fac"], normal.inputs["Strength"])
+            elif i:
+                normal.uv_map = "paint"
+                image.extension = "EXTEND"
+                image.interpolation = "Closest"
+                tree.links.new(uv.outputs[0], image.inputs["Vector"])
+            tree.links.new(image.outputs["Color"], normal.inputs["Color"])
+            tree.links.new(normal.outputs[0], diffuse.inputs["Normal"])
+        if not mapped or scale or i:
+            tree.links.new(color, diffuse.inputs["Color"])
         tree.links.new(diffuse.outputs[0], tree.nodes.new("ShaderNodeOutputMaterial").inputs[0])
     path.unlink()
     scene.render.filepath = str(ROOT / "ref.exr")
@@ -92,7 +129,9 @@ def generate(scale):
     image = bpy.data.images.load(scene.render.filepath)
     np.save(ROOT / "ref.npy", np.array(image.pixels[:]).reshape(H, W, 4)[:, :, :3])
 
-    if scale == 3:
+    if mapped == 2:
+        object_regressions(scene, tree, normal, diffuse)
+    if scale == 3 and not mapped:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
         import export_blender as exporter
 
@@ -112,17 +151,57 @@ def generate(scale):
         assert sum(" uv " in line for line in tris) == 2
 
 
-def compare(exes, scale):
+def object_regressions(scene, tree, normal, diffuse):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import export_blender as exporter
+
+    def objects():
+        _, tris, _, _ = exporter.collect_for_render(scene)
+        return [line[line.index(" object_normal "):] for line in tris if " object_normal " in line]
+
+    direct = objects()
+    assert len(direct) == 4
+    # Strengths are per corner, object normals unit length and columns finite.
+    values = [[float(x) for x in line.split()[3:]] for line in direct]
+    assert all(len(v) == 27 for v in values)
+    assert {round(x, 4) for v in values for x in v[6:9]} == {.2, 1.3, .7, 0, .45, 1.6, .9, 1}
+    assert all(abs(sum(c*c for c in v[i:i+3]) - 1) < 1e-4 for v in values for i in (9, 12, 15))
+    # Bevel and Bump effects are unsupported but their Normal inputs pass through.
+    bevel = tree.nodes.new("ShaderNodeBevel")
+    bump = tree.nodes.new("ShaderNodeBump")
+    noise = tree.nodes.new("ShaderNodeTexNoise")
+    tree.links.new(normal.outputs[0], bevel.inputs["Normal"])
+    tree.links.new(bevel.outputs[0], bump.inputs["Normal"])
+    tree.links.new(noise.outputs[0], bump.inputs["Height"])
+    tree.links.new(bump.outputs[0], diffuse.inputs["Normal"])
+    assert objects() == direct
+    # A muted passthrough drops the map. A missing attribute reads as zero
+    # strength in Cycles, so any exported map must be inert.
+    tree.links.new(normal.outputs[0], bevel.inputs["Normal"]).is_muted = True
+    assert len(objects()) == 2
+    tree.links.new(normal.outputs[0], bevel.inputs["Normal"])
+    assert objects() == direct
+    attribute = normal.inputs["Strength"].links[0].from_node
+    attribute.attribute_name = "Missing"
+    missing = objects()
+    assert len(missing) == 2 or all(float(x) == 0 for line in missing[2:] for x in line.split()[9:12])
+    attribute.attribute_name = "Relief"
+    assert objects() == direct
+
+
+def compare(exes, scale, mapped=0):
     from verify import read
 
     ROOT.mkdir(parents=True, exist_ok=True)
     scene = ROOT / "seam.br"
-    subprocess.run(["blender", "-b", "-t", "4", "--python-exit-code", "1", "-P", __file__, "--", str(scale)], check=True)
+    subprocess.run(["blender", "-b", "-t", "4", "--python-exit-code", "1", "-P", __file__, "--", str(scale), str(mapped)], check=True)
     subprocess.run(["blender", "-b", ROOT / "seam.blend", "--python-exit-code", "1",
                     "-P", "tools/export_blender.py", "--", scene], check=True)
     lines = scene.read_text().splitlines()
-    assert sum(line.startswith("tex ") for line in lines) == 2
-    assert sum(" uv " in line for line in lines) == 4
+    assert sum(line.startswith("tex ") for line in lines) == 2 + int(mapped and bool(scale))
+    assert sum(" uv " in line for line in lines) == (2 if mapped and not scale else 4)
+    assert sum(" normal " in line for line in lines) == (4 if mapped == 1 else 0)
+    assert sum(" object_normal " in line for line in lines) == (4 if mapped == 2 else 0)
     if scale:
         assert sum("overlay_linear_extend" in line for line in lines) == 2
         assert sum("overlay_closest_extend" in line for line in lines) == 2
@@ -135,8 +214,10 @@ def compare(exes, scale):
             subprocess.run([exe, scene, out, str(W), str(H), "256", "2", "37"], env=env, check=True)
             rgb = np.array(read(out, W, H)).reshape(H, W, 3)
             error = np.linalg.norm(rgb-ref) / np.linalg.norm(ref)
-            print(exe, mode, "noise scale", scale, "relative L2", error, flush=True)
-            assert error < .02
+            print(exe, mode, "normal map", mapped, "noise scale", scale, "relative L2", error, flush=True)
+            # Mapped normals tilt toward the crease, so interreflection must follow
+            # Cycles' diffuse bump shadowing term to stay near the noise floor.
+            assert error < (.008 if mapped else .02)
             if previous is not None:
                 assert np.array_equal(rgb, previous)
             previous = rgb
@@ -144,8 +225,11 @@ def compare(exes, scale):
 
 if __name__ == "__main__":
     if "bpy" in sys.modules:
-        generate(int(sys.argv[-1]))
+        generate(int(sys.argv[-2]), int(sys.argv[-1]))
     else:
+        for mapped in (1, 2):
+            for scale in (0, 3):
+                compare(sys.argv[1:] or ["build/br"], scale, mapped)
         # Coarse noise exposes wrong transforms or skipped Overlay even after filtering.
         for scale in (0, 3, 148):
             compare(sys.argv[1:] or ["build/br"], scale)

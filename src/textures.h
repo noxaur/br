@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -94,5 +95,64 @@ template<class Pixel> struct Textures {
             }
         }
         return m;
+    }
+};
+
+struct FrameVector { float x,y,z,w; };
+// Tangent maps store signed tangents, then normals (strength in w), then inverse
+// transpose columns. Object maps store normals (corner strengths in w), then columns.
+// Kernels address both through the same normal and column offsets.
+struct NormalMap {
+    Mapping mapping;
+    bool object;
+    FrameVector frame[9]{};
+
+    template<class Row> NormalMap(Mapping m, Row& row, bool objectSpace) : mapping(m), object(objectSpace) {
+        auto value = [&]() {
+            double x;
+            if (!(row >> x) || !(std::abs(x) <= 1e12)) throw std::runtime_error("invalid normal map");
+            return float(x);
+        };
+        auto vector = [&](FrameVector& v, bool unit) {
+            v.x = value();
+            v.y = value();
+            v.z = value();
+            double length2 = double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
+            if (!(length2 > 0) || (unit && std::abs(length2-1) > 1e-3))
+                throw std::runtime_error("invalid normal frame");
+        };
+        if (m.overlay) throw std::runtime_error("invalid normal mapping");
+        FrameVector* normals = frame + (object ? 0 : 3);
+        float strengths[3];
+        for (int i = 0; i < (object ? 3 : 1); ++i) strengths[i] = value();
+        if (!object) {
+            strengths[1] = strengths[2] = strengths[0];
+            for (int i = 0; i < 3; ++i) {
+                vector(frame[i],true);
+                if (std::abs(frame[i].w = value()) != 1) throw std::runtime_error("invalid tangent sign");
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            vector(normals[i],true);
+            normals[i].w = strengths[i];
+        }
+        // A positive scale leaves normalized results and facing unchanged and keeps
+        // kernels far from float overflow whatever the object scale.
+        FrameVector* columns = normals + 3;
+        double largest = 0;
+        for (int i = 0; i < 3; ++i) {
+            vector(columns[i],false);
+            largest = std::max({largest,double(std::abs(columns[i].x)),
+                                double(std::abs(columns[i].y)),double(std::abs(columns[i].z))});
+        }
+        for (int i = 0; i < 3; ++i) {
+            columns[i].x = float(columns[i].x/largest);
+            columns[i].y = float(columns[i].y/largest);
+            columns[i].z = float(columns[i].z/largest);
+        }
+        const FrameVector &a = columns[0], &b = columns[1], &c = columns[2];
+        double det = a.x*(double(b.y)*c.z-double(b.z)*c.y) + a.y*(double(b.z)*c.x-double(b.x)*c.z) +
+                     a.z*(double(b.x)*c.y-double(b.y)*c.x);
+        if (!(std::abs(det) > 0)) throw std::runtime_error("singular normal transform");
     }
 };

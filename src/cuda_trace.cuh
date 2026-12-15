@@ -80,7 +80,19 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_SHADER(...) __VA_ARGS__
 #define BR_FN __device__ inline
 #include "overlay.inc"
+#define BR_VEC P3
+#define BR_FRAME const V*
+#define BR_GET(v) mk(v)
+#define BR_NORM norm
+#include "normal.inc"
+#undef BR_NORM
+#undef BR_GET
+#undef BR_FRAME
+#undef BR_VEC
 #undef BR_FN
+// Inlined into both kernels, the term contracted into different FMAs, so linear
+// and BVH renders differed in the last bit. One out-of-line body keeps them equal.
+static __device__ __noinline__ float bumpShadowingOnce(P3 ns, P3 n, P3 i) { return bumpShadowing(ns, n, i); }
 #undef BR_SHADER
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit) {
   int w = int(m[0].z), h = int(m[1].z);
@@ -150,6 +162,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 q = mk(ns[0]) * (1 - uv.x - uv.y) + mk(ns[1]) * uv.x + mk(ns[2]) * uv.y;
       if (dot(q, q) > 1e-12f) n = norm(dot(q, ng) < 0 ? q * -1.0f : q);
     }
+    int normalMap = __float_as_int(tri[4 * h + 1].w);
+    P3 ns = n;
+    if (normalMap) {
+      const V* m = corners + 3 * (abs(normalMap) - 1);
+      P3 rgb = sampleImage(data + __float_as_int(data[4].w), m, uv);
+      n = normalMap > 0 ? tangentNormal(m + 3, rgb, uv.x, uv.y, n, ng) : objectNormal(m + 3, rgb, uv.x, uv.y, n, ng);
+    }
     unsigned dim = 129u + b;
     for (int l = 0; l < job.nlight; ++l) {
       const V* light = lit + 5 * l;
@@ -170,7 +189,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 wl = tl * (1.0f / dist);
       float c = dot(n, wl), ts;
       if (light[0].w) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
-      if (c <= 0.0f || d2 <= 0.0f || (index && dot(ng, wl) <= 0)) continue;
+      if (c <= 0.0f || d2 <= 0.0f || ((index || normalMap) && dot(ng, wl) <= 0)) continue;
+      if (normalMap && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
       L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
@@ -182,7 +202,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
     d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
-    if (index && dot(ng, d) <= 0) break;
+    if ((index || normalMap) && dot(ng, d) <= 0) break;
+    if (normalMap) {
+      T = T * bumpShadowingOnce(ns, n, d);
+      if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
+    }
     o = p;
   }
   acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;

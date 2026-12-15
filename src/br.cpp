@@ -41,7 +41,7 @@ double at(V a, int i) { return i == 0 ? a.x : i == 1 ? a.y : a.z; }
 V vmin(V a, V b) { return {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
 V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
-struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1; };
+struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1, normalMap = -1; };
 struct Corners { V a, b, c; };
 struct Light {
   V p, I, u{}, v{}, back{};
@@ -71,6 +71,7 @@ struct Scene {
   struct RGB { float x,y,z; };
   Textures<RGB> textures;
   vector<Mapping> mappings;
+  vector<NormalMap> normalMaps;
   vector<Light> lights;
   vector<Node, NoInit<Node>> nodes;
 };
@@ -296,9 +297,15 @@ Scene parse(const string& path, int nt) {
           if (name == "uv" && t.mapping < 0) {
             t.mapping = (int)s.mappings.size();
             s.mappings.push_back(s.textures.mapping(is));
+            continue;
+          }
+          if (name == "normal" || name == "object_normal") {
+            t.normalMap = (int)s.normalMaps.size();
+            Mapping m = s.textures.mapping(is);
+            s.normalMaps.emplace_back(m, is, name == "object_normal");
             break;
           }
-          if (name != "n" || t.normals >= 0) throw runtime_error("line " + to_string(ln) + ": trailing data");
+          if (name != "n" || t.normals >= 0 || t.mapping >= 0) throw runtime_error("line " + to_string(ln) + ": trailing data");
           auto normal = [&]() {
             V v = rv(is);
             double l2 = dot(v, v);
@@ -664,6 +671,15 @@ struct Strata {
 #define BR_SHADER(...) __VA_ARGS__
 #define BR_FN inline
 #include "overlay.inc"
+#define BR_VEC V
+#define BR_FRAME const FrameVector*
+#define BR_GET(v) V{(v).x,(v).y,(v).z}
+#define BR_NORM norm
+#include "normal.inc"
+#undef BR_NORM
+#undef BR_GET
+#undef BR_FRAME
+#undef BR_VEC
 #undef BR_FN
 #undef BR_SHADER
 V sampleTexture(const Scene& s, const Mapping& m, Hit h) {
@@ -714,6 +730,12 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
       V q = ns.a * (1 - h.u - h.v) + ns.b * h.u + ns.c * h.v;
       if (dot(q, q) > 1e-12) n = norm(dot(q, ng) < 0 ? q * -1 : q);
     }
+    V ns = n;
+    if (t.normalMap >= 0) {
+      const auto& map = s.normalMaps[t.normalMap];
+      V rgb = sampleTexture(s, map.mapping, h);
+      n = map.object ? objectNormal(map.frame, rgb, h.u, h.v, n, ng) : tangentNormal(map.frame, rgb, h.u, h.v, n, ng);
+    }
     double sc = max({fabs(p.x), fabs(p.y), fabs(p.z), 1.0});
     V po = p + ng * (1e-7 * sc);
     uint64_t dim = 129 + b;
@@ -734,7 +756,9 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
       double r2 = dot(w, w), r = sqrt(r2), c = dot(n, w) / r;
       // Uniform area sampling cancels the inverse area in power / (pi * area).
       if (l.shape != Light::Point) c *= max(0.0, dot(l.back, w) / r);
-      if (r2 <= 0 || c <= 0 || (t.normals >= 0 && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
+      if (r2 <= 0 || c <= 0 || ((t.normals >= 0 || t.normalMap >= 0) && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
+      // Unmapped triangles have n == ns, where the term is exactly 1.
+      if (t.normalMap >= 0) c *= bumpShadowing(ns, n, w * (1 / r));
       L = L + T * alb * l.I * (c / (r2 * PI));
     }
     T = T * alb;
@@ -750,7 +774,11 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     double sr = sqrt(r2);
     V a = fabs(n.x) > 0.5 ? V{0, 1, 0} : V{1, 0, 0}, u = norm(cross(a, n)), v = cross(n, u);
     d = norm(u * (cos(r1) * sr) + v * (sin(r1) * sr) + n * sqrt(max(0.0, 1 - r2)));
-    if (t.normals >= 0 && dot(ng, d) <= 0) return L;
+    if ((t.normals >= 0 || t.normalMap >= 0) && dot(ng, d) <= 0) return L;
+    if (t.normalMap >= 0) {
+      T = T * bumpShadowing(ns, n, d);
+      if (T.x <= 0 && T.y <= 0 && T.z <= 0) return L;
+    }
     o = po;
   }
 }
