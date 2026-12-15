@@ -20,7 +20,7 @@ fmt:
 build:
 	mkdir -p $@
 
-.PHONY: references check check-cuda cuda-preflight test hooks
+.PHONY: references check check-cuda check-metal cuda-preflight test hooks
 BLENDER ?= blender
 
 # Each target below runs tools/check.py, which is silent on success and prints each failure with a fix.
@@ -37,6 +37,12 @@ check:
 # One recipe, so make -j cannot start the CUDA build or references before the preflight passes.
 check-cuda:
 	@python3 tools/check.py --cuda $(CHECK_FLAGS)
+
+# Build this checkout's HEAD commit on the Mac and run its Metal checks there (inputs, slices, dense traversal).
+# Works from Omarchy through BR_MAC_HOST or a connected Mac worker (python3 tools/job_reverse.py connect on the Mac).
+# CHECK_FLAGS=--verbose also shows routing and each step.
+check-metal:
+	@./br run --device mac --backend metal --check $(filter --verbose,$(CHECK_FLAGS))
 
 # Run make test before every git push from this clone. Refuses to replace existing hooks.
 hooks:
