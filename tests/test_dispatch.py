@@ -167,18 +167,124 @@ class DispatchTests(unittest.TestCase):
 
     def test_fixture_sends_two_args_and_no_files(self):
         fake = FakeTransport({None: info(["cpu"])})
-        status, _, _ = self.go(["--fixture", "cornell_small-2", "--device", "local"], fake)
-        self.assertEqual((status, fake.runs[0][3]), (0, ["--fixture", "cornell_small-2"]))
+        status, _, _ = self.go(["--fixture", "dense", "--device", "local"], fake)
+        self.assertEqual((status, fake.runs[0][3]), (0, ["--fixture", "dense"]))
         self.assertFalse((self.tmp / "out.pfm").exists())
 
     def test_fixture_name_and_exclusivity_are_usage_errors(self):
         fake = FakeTransport({None: info(["cpu"])})
         for argv in (["--fixture", "-x"], ["--fixture", "../etc"], ["--fixture", ""],
-                     ["--fixture", "a b"], ["--fixture", "a", "--check"],
-                     self.render("--fixture", "a")):
+                     ["--fixture", "a b"], ["--fixture", "cornell"], ["--fixture", "Dense"],
+                     ["--fixture", "dense", "--check"], self.render("--fixture", "dense")):
             status, _, _ = self.go(argv, fake)
             self.assertEqual(status, 2, argv)
         self.assertEqual(fake.runs, [])
+
+    def test_unknown_fixture_lists_the_fixtures(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            dispatch.parse(["--fixture", "cornell"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("inputs, dense, spotlights, principled", err.getvalue())
+
+    def test_fixtures_match_the_worker(self):
+        from tools import job_worker
+        self.assertEqual(list(dispatch.FIXTURES), list(job_worker.FIXTURES))
+
+    # ---- scene input comes from the commit
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+
+    def commit(self, *paths):
+        self.git("add", "-A", "--", *paths)
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "y")
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def scene_sent(self, scene, fake=None):
+        fake = fake or FakeTransport({None: info(["cpu"])})
+        status, err, _ = self.go([scene, str(self.tmp / "out.pfm"), "8", "8", "1", "1", "0"],
+                                 fake)
+        return status, err, fake.runs[0][3][0] if fake.runs else None
+
+    def test_deleted_scene_still_comes_from_commit(self):
+        (self.repo / "scene.br").unlink()
+        status, err, sent = self.scene_sent(str(self.repo / "scene.br"))
+        self.assertEqual((status, err, sent), (0, "", str(self.repo.resolve() / "scene.br")))
+
+    def test_relative_repo_path_from_outside_checkout(self):
+        # go() runs from the temp dir, where scene.br is not a file.
+        status, _, sent = self.scene_sent("scene.br")
+        self.assertEqual((status, sent), (0, str(self.repo.resolve() / "scene.br")))
+
+    def test_uncommitted_scene_is_usage_error(self):
+        (self.repo / "new.br").write_text("new\n")
+        status, err, sent = self.scene_sent(str(self.repo / "new.br"))
+        self.assertEqual((status, sent), (2, None))
+        self.assertIn("not in commit", err)
+        status, err, _ = self.scene_sent(str(self.repo / "scene.br") + "x")
+        self.assertEqual(status, 2)
+
+    def test_scene_at_other_commit_uses_that_commit(self):
+        old = self.sha
+        (self.repo / "scene.br").unlink()
+        self.commit("scene.br")
+        fake = FakeTransport({None: info(["cpu"])})
+        status, err, _ = self.go(["--commit", old, str(self.repo / "scene.br"),
+                                  str(self.tmp / "o.pfm"), "8", "8", "1", "1", "0"], fake)
+        self.assertEqual(status, 0, err)
+        status, err, _ = self.go([str(self.repo / "scene.br"), str(self.tmp / "o.pfm"),
+                                  "8", "8", "1", "1", "0"], fake)
+        self.assertEqual(status, 2)
+        self.assertIn("not in commit", err)
+
+    def test_working_tree_symlink_never_ships_outside_contents(self):
+        secret = self.tmp / "secret.br"
+        secret.write_text("secret\n")
+        (self.repo / "scene.br").unlink()
+        (self.repo / "scene.br").symlink_to(secret)
+        status, _, sent = self.scene_sent(str(self.repo / "scene.br"))
+        # The committed regular file is used, not the local link target.
+        self.assertEqual((status, sent), (0, str(self.repo.resolve() / "scene.br")))
+        (self.repo / "dir").symlink_to(self.tmp)
+        status, err, sent = self.scene_sent(str(self.repo / "dir" / "secret.br"))
+        self.assertEqual((status, sent), (2, None))
+        self.assertIn("not in commit", err)
+
+    def test_committed_symlink_resolves_inside_commit_only(self):
+        (self.repo / "scenes").mkdir()
+        (self.repo / "scenes" / "real.br").write_text("real\n")
+        (self.repo / "scenes" / "alias.br").symlink_to("real.br")
+        (self.repo / "up.br").symlink_to("scenes/../scene.br")
+        (self.repo / "escape.br").symlink_to("../secret.br")
+        (self.repo / "absolute.br").symlink_to(str(self.tmp / "secret.br"))
+        (self.tmp / "secret.br").write_text("secret\n")
+        self.commit(".")
+        root = self.repo.resolve()
+        for name, want in (("scenes/alias.br", "scenes/real.br"), ("up.br", "scene.br")):
+            status, err, sent = self.scene_sent(str(self.repo / name))
+            self.assertEqual((status, sent), (0, str(root / want)), err)
+        for name in ("escape.br", "absolute.br"):
+            status, err, sent = self.scene_sent(str(self.repo / name))
+            self.assertEqual((status, sent), (2, None), name)
+            self.assertIn("leaves the repository", err)
+
+    def test_external_scene_file_is_sent_as_is(self):
+        outside = self.tmp / "ext.br"
+        outside.write_text("x\n")
+        status, _, sent = self.scene_sent(str(outside))
+        self.assertEqual((status, sent), (0, str(outside.resolve())))
+        status, err, sent = self.scene_sent(str(self.tmp / "missing.br"))
+        self.assertEqual((status, sent), (2, None))
+        self.assertIn("does not exist", err)
+
+    def test_external_link_into_checkout_uses_commit(self):
+        link = self.tmp / "via.br"
+        link.symlink_to(self.repo / "scene.br")
+        (self.repo / "scene.br").write_text("edited\n")
+        status, _, sent = self.scene_sent(str(link))
+        self.assertEqual((status, sent), (0, str(self.repo.resolve() / "scene.br")))
 
     # ---- pinned never falls back
 
@@ -244,6 +350,38 @@ class DispatchTests(unittest.TestCase):
         status, err, _ = self.go(self.render(), fake)
         self.assertEqual((status, err), (1, "omarchy cpu failed: error: linker failed"))
 
+    def test_worker_step_failure_keeps_reason_and_fix(self):
+        fail = ("local: the job failed:\n"
+                "FAIL build br-cpu (exit status 2, 3.1 s)\n"
+                "  $ make -s --no-print-directory br-cpu\n"
+                "  ... 40 earlier lines\n"
+                "  In file included from src/a.c:1:\n"
+                "  src/a.c:3:5: error: 'x' undeclared\n"
+                "  make: *** [Makefile:9: br-cpu] Error 1\n"
+                "  fix: fix the compile error above in this commit, then rerun\n")
+        status, err, _ = self.go(self.render(), FakeTransport({None: info(["cpu"])}, fail=fail))
+        self.assertEqual(status, 1)
+        self.assertEqual(err, "omarchy cpu failed: build br-cpu (exit status 2, 3.1 s): "
+                              "src/a.c:3:5: error: 'x' undeclared; "
+                              "fix: fix the compile error above in this commit, then rerun")
+
+    def test_worker_assertion_failure_keeps_last_reason(self):
+        fail = ("FAIL tests/inputs.py (exit status 1, 0.4 s)\n"
+                "  $ python3 tests/inputs.py\n"
+                "  Traceback (most recent call last):\n"
+                "    File \"tests/inputs.py\", line 9, in <module>\n"
+                "  AssertionError: bad seed accepted\n"
+                "  fix: see the assertion\n")
+        status, err, _ = self.go(["--fixture", "inputs"],
+                                 FakeTransport({None: info(["cpu"])}, fail=fail))
+        self.assertEqual(err, "omarchy cpu failed: tests/inputs.py (exit status 1, 0.4 s): "
+                              "AssertionError: bad seed accepted; fix: see the assertion")
+
+    def test_worker_plain_failure_drops_prefix(self):
+        fail = "local: the job failed:\njob_worker: unknown fixture 'x'; use one of inputs, dense"
+        status, err, _ = self.go(["--check"], FakeTransport({None: info(["cpu"])}, fail=fail))
+        self.assertEqual(err, "omarchy cpu failed: unknown fixture 'x'; use one of inputs, dense")
+
     def test_deadline_is_passed_down_and_enforced(self):
         fake = FakeTransport({None: info(["cpu"])})
         self.go(self.render("--timeout", "30"), fake)
@@ -253,6 +391,23 @@ class DispatchTests(unittest.TestCase):
         status, err, _ = self.go(self.render("--timeout", "0.1"), slow)
         self.assertEqual(status, 124)
         self.assertIn("deadline", err)
+
+    def test_deadline_spent_probing_is_124_and_never_runs(self):
+        fake = FakeTransport({None: info(["cpu"])})
+        original = fake.probe
+
+        def slow(host, timeout):
+            time.sleep(timeout + 0.05)
+            raise TimeoutError("probe timed out")
+        fake.probe = slow
+        status, err, _ = self.go(["--check", "--timeout", "0.2"], fake)
+        self.assertEqual(status, 124, err)
+        self.assertIn("deadline passed while probing", err)
+        self.assertEqual(fake.runs, [])
+        # A probe that answers just as time runs out still must not start the job.
+        fake.probe = lambda host, timeout: (time.sleep(timeout + 0.05), original(host, timeout))[1]
+        status, _, _ = self.go(["--check", "--device", "local", "--timeout", "0.2"], fake)
+        self.assertEqual((status, fake.runs), (124, []))
 
     def test_commit_resolves_to_sha_and_bad_rev_fails(self):
         fake = FakeTransport({None: info(["cpu"])})

@@ -18,7 +18,10 @@ is busy. A pinned device or backend is never silently replaced; if it cannot
 run the job, br run fails and says why.
 
 The job builds the given commit (default HEAD) resolved to a SHA, so
-uncommitted edits are never shipped and never touched. Success prints
+uncommitted edits are never shipped and never touched. A scene inside this
+checkout is read from that commit, even if it is edited, deleted or a symlink
+in the working tree; a scene outside the checkout is shipped as a file.
+--fixture NAME is one of inputs, dense, spotlights, principled. Success prints
 nothing; failures print one actionable line and exit nonzero
 (2 usage, 1 failure, 124 deadline). The output frame must not exist yet.
 """
@@ -26,7 +29,7 @@ import argparse
 import math
 from concurrent.futures import ThreadPoolExecutor
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import subprocess
@@ -41,8 +44,10 @@ DEFAULT_TIMEOUT = 3600.0
 PROBE_TIMEOUT = 10.0
 # A slot whose load fraction reaches this is busy even with an empty queue.
 BUSY_LOAD = 0.5
-# Fixture names reach the worker's argv: no leading dash, no paths.
-FIXTURE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+# The fixtures tools/job_worker.py runs (its FIXTURES); tests keep the two in step.
+FIXTURES = ("inputs", "dense", "spotlights", "principled")
+# Committed symlinks followed inside the commit before giving up.
+MAX_LINKS = 16
 
 
 class DispatchError(Exception):
@@ -57,6 +62,36 @@ def brief(exc, limit=200):
     """One line of an exception: its last non-empty line, clipped."""
     lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
     text = lines[-1] if lines else type(exc).__name__
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def summary(exc, limit=400):
+    """One line for a job failure: the worker's FAIL header, the real reason, and its fix.
+
+    The worker reports a failed step as "FAIL step (why)", the command, the end of its
+    output and "fix: ...". Everything else (progress, the command, elided-line counts)
+    is noise once the reason and the fix are known.
+    """
+    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    if not lines:
+        return type(exc).__name__
+    fix = next((line for line in reversed(lines) if line.startswith("fix:")), None)
+    start = max((i for i, line in enumerate(lines) if line.startswith("FAIL ")), default=None)
+    if start is None:
+        # No step header: the last line is the reason (e.g. "job_worker: ...").
+        parts = [lines[-1] if fix is None or len(lines) < 2 else
+                 next(line for line in reversed(lines) if not line.startswith("fix:")), fix]
+    else:
+        body = [line for line in lines[start + 1:] if not (
+            line.startswith(("$ ", "fix:")) or re.fullmatch(r"\.\.\. \d+ earlier lines", line)
+            # make's own "recipe failed" line repeats the step header.
+            or re.match(r"(g?make|ninja)(\[\d+\])?: \*\*\*", line))]
+        errors = [line for line in body if re.search(
+            r"error|fail|assert|exception|traceback|not found|cannot|no such|denied|refused|"
+            r"timed out|killed|abort", line, re.I) and not line.lower().startswith("traceback")]
+        reason = (errors or body or [None])[-1]
+        parts = [lines[start].removeprefix("FAIL ") + (f": {reason}" if reason else ""), fix]
+    text = "; ".join(p.removeprefix("job_worker: ") for p in parts if p)
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
@@ -234,7 +269,88 @@ def dirty(root=ROOT):
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
-def render_args(values, root=ROOT):
+def _git(root, *args):
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DispatchError(f"cannot run git: {brief(exc)}")
+
+
+def _tree_entry(root, sha, rel):
+    """(mode, object) of rel in commit sha, or None if it is not there."""
+    proc = _git(root, "ls-tree", "-z", "--full-tree", sha, "--", rel)
+    for entry in proc.stdout.split("\0"):
+        meta, _, name = entry.partition("\t")
+        if name == rel:
+            mode, _, rest = meta.partition(" ")
+            return mode, rest.partition(" ")[2]
+    return None
+
+
+def committed_scene(root, sha, rel, shown):
+    """The repo-relative path of the regular file rel names in commit sha.
+
+    Committed symlinks are followed inside the commit only; one leaving the repository is
+    refused rather than resolved on this machine.
+    """
+    path = PurePosixPath(rel)
+    for _ in range(MAX_LINKS):
+        entry = _tree_entry(root, sha, str(path))
+        if entry is None:
+            raise DispatchError(f"scene {shown} is not in commit {sha[:12]} (as {path}); "
+                                f"commit it first or pick --commit", 2)
+        mode, obj = entry
+        if mode in ("100644", "100755"):
+            return str(path)
+        if mode != "120000":
+            raise DispatchError(f"scene {shown} is not a file in commit {sha[:12]} (as {path})", 2)
+        target = _git(root, "cat-file", "blob", obj).stdout
+        parts = []
+        for part in (path.parent / target).parts if not target.startswith("/") else ["/"]:
+            if part == "/" or part == ".." and not parts:
+                raise DispatchError(f"scene {shown} is a symlink in commit {sha[:12]} that "
+                                    f"leaves the repository ({path} -> {target})", 2)
+            if part == "..":
+                parts.pop()
+            elif part != ".":
+                parts.append(part)
+        if not parts:
+            raise DispatchError(f"scene {shown} is not a file in commit {sha[:12]}", 2)
+        path = PurePosixPath(*parts)
+    raise DispatchError(f"scene {shown}: too many symlinks in commit {sha[:12]}", 2)
+
+
+def scene_path(value, sha, root=ROOT):
+    """Absolute path to send for the scene operand.
+
+    Inside the checkout (by its spelling, never by following a working-tree symlink) the scene
+    is the commit's blob: it need not exist here, and a symlink resolves only within the commit.
+    Outside the checkout it is an existing local file, which the transport ships.
+    """
+    root = Path(root).resolve()
+    lexical = Path(os.path.abspath(value))
+    rel = None
+    try:
+        rel = lexical.relative_to(root)
+    except ValueError:
+        real = lexical.resolve()
+        try:
+            # The checkout reached through a symlinked prefix (or a link into it).
+            rel = real.relative_to(root)
+        except ValueError:
+            if real.is_file():
+                return str(real)
+            if not Path(value).is_absolute() and _tree_entry(root, sha, Path(value).as_posix()):
+                rel = Path(value)  # repo-relative, given from outside the checkout
+            else:
+                raise DispatchError(f"scene {value} does not exist", 2)
+    if not rel.parts or ".." in rel.parts:
+        raise DispatchError(f"scene {value} is not a file in the repository", 2)
+    return str(root / committed_scene(root, sha, rel.as_posix(), value))
+
+
+def render_args(values, sha, root=ROOT):
     """Validate the 7 render operands; return them as strings with absolute paths."""
     scene, frame, *numbers = values
     names = ("width", "height", "spp", "depth", "seed")
@@ -248,16 +364,13 @@ def render_args(values, root=ROOT):
             raise DispatchError(f"{name} must be {'>= 0' if name == 'seed' else '> 0'}, "
                                 f"got {value}", 2)
         parsed.append(str(value))
-    scene = Path(scene).resolve()
-    if not scene.is_file():
-        raise DispatchError(f"scene {scene} does not exist", 2)
     # Never clobber: refuse anything already at the output path, symlinks included.
     frame = Path(os.path.abspath(frame))
     if os.path.lexists(frame):
         raise DispatchError(f"output {frame} already exists; remove it or pick a new path", 2)
     if not frame.parent.is_dir():
         raise DispatchError(f"output directory {frame.parent} does not exist", 2)
-    return [str(scene), str(frame), *parsed]
+    return [scene_path(scene, sha, root), str(frame), *parsed]
 
 
 def parse(argv):
@@ -279,9 +392,8 @@ def parse(argv):
             or opt.job and len(opt.job) != 7):
         parser.error("give one of --check, --fixture NAME, or exactly: "
                      "scene.br frame.pfm width height spp depth seed")
-    if opt.fixture is not None and not FIXTURE.fullmatch(opt.fixture):
-        parser.error(f"--fixture {opt.fixture!r} must be a simple name "
-                     "(letters, digits, _ and -; not starting with -)")
+    if opt.fixture is not None and opt.fixture not in FIXTURES:
+        parser.error(f"unknown --fixture {opt.fixture!r}; use one of {', '.join(FIXTURES)}")
     if not (math.isfinite(opt.timeout) and opt.timeout > 0):
         parser.error("--timeout must be a positive finite number of seconds")
     mac = opt.device == "mac" or opt.device == "local" and is_mac()
@@ -294,23 +406,32 @@ def parse(argv):
 
 def dispatch(opt, *, log, root=ROOT, env=None):
     deadline = time.monotonic() + opt.timeout
+
+    def check_deadline(when):
+        if time.monotonic() >= deadline:
+            raise DispatchError(f"the {opt.timeout:g}s deadline passed {when}; "
+                                f"raise --timeout", 124)
+
+    sha = resolve_commit(opt.commit, root)
     if opt.check:
         args = []
     elif opt.fixture is not None:
         args = ["--fixture", opt.fixture]
     else:
-        args = render_args(opt.job, root)
-    sha = resolve_commit(opt.commit, root)
+        args = render_args(opt.job, sha, root)
     if opt.commit == "HEAD" and dirty(root):
         log(f"uncommitted edits are not included; running {sha[:12]}")
     log(f"commit {sha}")
     targets = candidates(opt.device, env)
+    check_deadline("before probing devices")
     results = probe_all(targets, deadline, log)
+    # Probes cut short by the deadline say nothing about the devices.
+    check_deadline("while probing devices")
     device, host, backend, busy, queue, load = choose(results, opt.device, opt.backend)
     log(f"chose {device} {backend}" + (" (busy, every slot is)" if busy else ""))
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise DispatchError(f"deadline of {opt.timeout:g}s passed before the job started", 124)
+        check_deadline("before the job started")
     try:
         transport().run(host, sha, backend, args, remaining)
     except TimeoutError as exc:
@@ -320,7 +441,7 @@ def dispatch(opt, *, log, root=ROOT, env=None):
         if time.monotonic() >= deadline:
             raise DispatchError(f"{device} {backend} exceeded the {opt.timeout:g}s deadline: "
                                 f"{brief(exc)}", 124)
-        raise DispatchError(f"{device} {backend} failed: {brief(exc)}")
+        raise DispatchError(f"{device} {backend} failed: {summary(exc)}")
     return device, backend
 
 
