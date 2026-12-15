@@ -22,10 +22,12 @@ Format (whitespace separated, one record per line, '#' comments):
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
 All surfaces are two-sided Lambertian. Units: Blender units, linear RGB.
+Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted with a warning.
 """
 import math
 import os
 import sys
+from collections import Counter
 
 import bpy
 from mathutils import Vector
@@ -517,6 +519,23 @@ def normal_suffix(me, t, layer, frames, corners, columns):
         *uv, *(max(min(x, STRENGTH_MAX), -STRENGTH_MAX) for x in strengths), *(c for v in base for c in v), *columns)
 
 
+def volume_only(mat):
+    """True when Cycles renders mat as a volume with no surface: an active Volume link and no Surface link.
+
+    Such faces are only a volume boundary (Cycles treats the missing surface as transparent), so they must not
+    export as opaque diffuse; materials without nodes or with a Surface keep the existing fallbacks."""
+    if not (mat and mat.use_nodes and mat.node_tree):
+        return False
+    output = mat.node_tree.get_output_node("CYCLES")
+    if not output or output.inputs["Surface"].is_linked:
+        return False
+    volume = output.inputs["Volume"]
+    try:
+        return volume.is_linked and bool(active_link(volume))
+    except ValueError:
+        return False
+
+
 def material(mat, images):
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
@@ -648,6 +667,9 @@ def collect(dg):
         active = next((uv for uv in me.uv_layers if uv.active_render), me.uv_layers.active)
         for slot in ob.material_slots or []:
             mt = slot.material
+            if volume_only(mt):
+                names.append(None)  # faces with this slot are omitted below
+                continue
             if mt:
                 if mt not in material_ids:
                     material_ids[mt] = "m%d_%s" % (len(material_ids), safe(mt.name))
@@ -688,13 +710,18 @@ def collect(dg):
         if any(bumps.get(n) for n in names) and rows is None:
             warn("object %s: invalid bump transform, ignoring bump" % ob.name)
         invalid_noise, invalid_frames, invalid_bumps = set(), set(), set()
+        omitted = Counter()
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers)
         if tagged:
             tris.append("object %d" % objects)
             objects += 1
         for t in me.loop_triangles:
-            n = names[min(t.material_index, len(names) - 1)]
+            slot = min(t.material_index, len(names) - 1)
+            n = names[slot]
+            if n is None:
+                omitted[ob.material_slots[slot].material.name] += 1
+                continue
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
             if t.use_smooth and normal_matrix is not None:
                 # Loop indices preserve sharp edges and custom normals at shared vertices.
@@ -736,6 +763,9 @@ def collect(dg):
                     warn("mesh %s: invalid bump coordinates for %s, ignoring bump on affected faces" % (me.name, n))
                     invalid_bumps.add(n)
             tris.append(line)
+        for name, count in omitted.items():
+            warn("object %s: material %s is volume-only (Volume linked, Surface unlinked), omitting %d triangles; "
+                 "volumes are not supported, link a Surface shader to render these faces" % (ob.name, name, count))
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
