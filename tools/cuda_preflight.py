@@ -5,9 +5,11 @@
 
 Checks, in order:
   nvcc     NVCC or nvcc on PATH runs and reports its release
-  headers  nvcc preprocesses #include <cuda_runtime.h>
+  headers  nvcc preprocesses #include <cuda_runtime.h> with Cargo's host compiler
   cudart   Cargo can link libcudart_static (cc looks next to nvcc only)
   gpu      a probe built with NVCCFLAGS sees a device and runs a kernel on it
+
+Like cc-rs, nvcc gets -ccbin=<CXX, or c++>, which overrides NVCC_CCBIN.
 
 Prints one line per check and a fix for each failure. Exits 1 if any check
 fails. Stdlib only. The CPU backend needs none of this.
@@ -23,6 +25,8 @@ import tempfile
 from pathlib import Path
 
 LIB = 'libcudart_static.a'
+WRAPPERS = {'ccache', 'sccache', 'distcc', 'cachepot', 'buildcache'}
+HOST_ERROR = re.compile(r'host compiler|unsupported (GNU|clang|Microsoft)|ccbin', re.I)
 
 PROBE = r'''#include <cstdio>
 #include <cuda_runtime.h>
@@ -57,11 +61,39 @@ def version(v):
     return f'{v // 1000}.{v % 1000 // 10}'
 
 
+def target_env(env, name, machine=None):
+    """cc-rs reads NAME_<target>, NAME_<target with underscores>, HOST_NAME, then NAME."""
+    target = f'{machine or platform.machine()}-unknown-linux-gnu'
+    for key in (f'{name}_{target}', f'{name}_{target.replace("-", "_")}', f'HOST_{name}', name):
+        if env.get(key):
+            return key, env[key]
+    return None, None
+
+
+def host_cxx(env=os.environ):
+    """Return (compiler, origin) for the -ccbin cc-rs passes to nvcc."""
+    key, value = target_env(env, 'CXX')
+    words = shlex.split(value or '')
+    if words and words[0] in WRAPPERS:
+        words = words[1:]
+    return (words[0], key) if words else ('c++', 'default')
+
+
+def host_hint(text, cxx, origin):
+    """Point a host compiler failure at CXX, which Cargo uses for -ccbin."""
+    if not HOST_ERROR.search(text):
+        return None
+    where = 'the default c++' if origin == 'default' else f'{origin}'
+    return (f'nvcc rejected host compiler {cxx} ({where}), which Cargo passes as -ccbin. '
+            f'Set CXX to a host compiler this nvcc supports, for example CXX=g++-14')
+
+
 def find_nvcc(env=os.environ, which=shutil.which):
     """Return (path, None) or (None, reason) the way cc-rs resolves nvcc."""
-    if env.get('NVCC'):
-        path = which(env['NVCC'])
-        return (path, None) if path else (None, f'NVCC={env["NVCC"]} is not an executable')
+    key, value = target_env(env, 'NVCC')
+    if value:
+        path = which(value)
+        return (path, None) if path else (None, f'{key}={value} is not an executable')
     path = which('nvcc')
     return (path, None) if path else (
         None, 'nvcc is not on PATH. Install the CUDA toolkit (on Arch: pacman -S cuda, '
@@ -74,9 +106,9 @@ def first_error(text, limit=3):
     return ' | '.join((hits or lines)[:limit]) or 'no output'
 
 
-def dryrun_dirs(nvcc, source):
+def dryrun_dirs(nvcc, ccbin, source):
     """Include and library directories nvcc would pass, from --dryrun."""
-    r = subprocess.run([nvcc, '--dryrun', str(source), '-o', os.devnull],
+    r = subprocess.run([nvcc, ccbin, '--dryrun', str(source), '-o', os.devnull],
                        capture_output=True, text=True, timeout=60)
     found = {}
     for key in ('INCLUDES', 'LIBRARIES'):
@@ -135,12 +167,14 @@ def check_cudart(nvcc, toolkit_libs, env=os.environ):
                    f'runtime libraries for this nvcc, then pass their directory with RUSTFLAGS="-L DIR"')
 
 
-def gpu_hint(code, env=os.environ, dev=Path('/dev')):
+def gpu_hint(code, driver=None, env=os.environ, dev=Path('/dev')):
+    """driver is cudaDriverGetVersion's result, 0 when no driver library loaded, None if unknown."""
+    if driver == 0 or not (dev / 'nvidiactl').exists():
+        return 'no NVIDIA driver is loaded (/dev/nvidiactl or libcuda is missing). Install it or load the nvidia module'
     if code == 100:  # cudaErrorNoDevice
         if env.get('CUDA_VISIBLE_DEVICES') is not None:
-            return f'CUDA_VISIBLE_DEVICES={env["CUDA_VISIBLE_DEVICES"]!r} hides every device. Unset it or name a GPU'
-        if not (dev / 'nvidiactl').exists():
-            return 'the NVIDIA driver is not loaded (/dev/nvidiactl is missing). Install it or load the nvidia module'
+            return (f'no GPU matches CUDA_VISIBLE_DEVICES={env["CUDA_VISIBLE_DEVICES"]!r}. '
+                    f'Unset it or use an index from nvidia-smi -L')
         return 'the driver sees no CUDA GPU. Check nvidia-smi'
     if code == 35:  # cudaErrorInsufficientDriver
         return 'the NVIDIA driver is older than this CUDA runtime. Update the driver or use an older toolkit'
@@ -177,13 +211,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix='br-cuda-preflight-') as tmp:
         src = Path(tmp) / 'probe.cu'
         src.write_text(PROBE)
-        includes, libs = dryrun_dirs(nvcc, src)
-        r = subprocess.run([nvcc, '-std=c++17', '-E', str(src), '-o', os.devnull],
+        cxx, origin = host_cxx()
+        ccbin = f'-ccbin={cxx}'
+        includes, libs = dryrun_dirs(nvcc, ccbin, src)
+        r = subprocess.run([nvcc, ccbin, '-std=c++17', '-E', str(src), '-o', os.devnull],
                            capture_output=True, text=True, timeout=120)
         headers = r.returncode == 0
-        report('headers', headers, 'cuda_runtime.h' if headers else
-               f'nvcc cannot preprocess cuda_runtime.h ({first_error(r.stderr)}). '
-               f'Searched {", ".join(includes) or "no include directories"}. Install the CUDA runtime headers')
+        report('headers', headers, f'cuda_runtime.h with {ccbin}' if headers else
+               f'nvcc cannot preprocess cuda_runtime.h ({first_error(r.stderr)}). ' + (
+                   host_hint(r.stderr, cxx, origin) or
+                   f'Searched {", ".join(includes) or "no include directories"}. Install the CUDA runtime headers'))
 
         if sys.platform.startswith('linux'):
             report('cudart', *check_cudart(nvcc, libs))
@@ -195,10 +232,11 @@ def main():
             return 1
         exe = Path(tmp) / 'probe'
         flags = shlex.split(os.environ.get('NVCCFLAGS', ''))
-        r = subprocess.run([nvcc, '-std=c++17', *flags, str(src), '-o', str(exe)],
+        r = subprocess.run([nvcc, ccbin, '-std=c++17', *flags, str(src), '-o', str(exe)],
                            capture_output=True, text=True, timeout=300)
         if r.returncode:
-            report('gpu', False, f'nvcc could not build the probe: {first_error(r.stderr)}')
+            hint = host_hint(r.stderr, cxx, origin)
+            report('gpu', False, f'nvcc could not build the probe: {first_error(r.stderr)}' + (f'. {hint}' if hint else ''))
             return 1
         try:
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
@@ -215,7 +253,7 @@ def main():
                                 f'{device.group(1)} visible), {drv}, kernel ran')
         elif err:
             report('gpu', False, f'{err.group(1)} failed with {err.group(3)} ({err.group(4)}); {drv}. '
-                                 f'{gpu_hint(int(err.group(2)))}')
+                                 f'{gpu_hint(int(err.group(2)), int(versions.group(1)) if versions else None)}')
         else:
             report('gpu', False, f'probe exited {r.returncode}: {first_error(out + r.stderr)}')
     if not failed:
