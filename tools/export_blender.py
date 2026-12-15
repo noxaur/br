@@ -143,6 +143,9 @@ def material(mat, images):
                 mapping = None
                 if s.is_linked:
                     try:
+                        if s.links[0].from_node.type == "MIX_RGB":
+                            if not surface or active_link(surface).from_node != n:
+                                raise ValueError("unsupported Mix surface")
                         mapping = base_link(s, images)
                     except ValueError as e:
                         warn("material %s: %s, using default value" % (mat.name, e))

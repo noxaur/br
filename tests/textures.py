@@ -98,7 +98,7 @@ def generate(scale):
 
         # Exercise the named UV, image, Object, noise and Mix links individually.
         for socket in (tex.inputs["Vector"], mix.inputs[1], noise.inputs["Vector"],
-                       mix.inputs[2], diffuse.inputs["Color"]):
+                       mix.inputs[2], diffuse.inputs["Color"], tree.get_output_node("CYCLES").inputs["Surface"]):
             link = socket.links[0]
             link.is_muted = True
             assert exporter.material(mat, {})[1] is None
