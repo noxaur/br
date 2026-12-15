@@ -20,6 +20,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -97,18 +98,18 @@ def synthetic(exporter_path):
     scene.camera = bpy.context.object
 
     cases = {
-        # name: (materials, split, expected triangles per material suffix, warns)
-        "volume_only": ([material("volume_only", surface=False, volume=True)], False, {"volume_only": 0}, True),
+        # object: (materials, split, expected triangles per material, volume-only material that warns)
+        "volume_only": ([material("volume_only", surface=False, volume=True)], False, {"volume_only": 0}, "volume_only"),
         "mixed_slots": ([material("mixed_surface"), material("mixed_volume", surface=False, volume=True)], True,
-                        {"mixed_surface": 6, "mixed_volume": 0}, True),
-        "surface": ([material("surface")], False, {"surface": CUBE}, False),
+                        {"mixed_surface": 6, "mixed_volume": 0}, "mixed_volume"),
+        "surface": ([material("surface")], False, {"surface": CUBE}, None),
         "surface_volume": ([material("surface_volume", volume=True)], False, {"surface_volume": CUBE}, None),
         "eevee_surface": ([material("eevee_surface", outputs=[("EEVEE", True, False, True), ("CYCLES", False, True, True)])],
-                          False, {"eevee_surface": 0}, True),
+                          False, {"eevee_surface": 0}, "eevee_surface"),
         "cycles_surface": ([material("cycles_surface", outputs=[("CYCLES", True, False, True), ("EEVEE", False, True, True)])],
                            False, {"cycles_surface": CUBE}, None),
         "inactive_out": ([material("inactive_out", outputs=[("ALL", True, False, False), ("ALL", False, True, True)])],
-                         False, {"inactive_out": 0}, True),
+                         False, {"inactive_out": 0}, "inactive_out"),
     }
     for i, (name, (mats, split, _, _)) in enumerate(cases.items()):
         cube(name, mats, (3 * (i - 3), 0, 0), split)
@@ -125,6 +126,10 @@ def synthetic(exporter_path):
     for line in tris:
         if line.startswith("tri "):
             counts[line.split()[1]] = counts.get(line.split()[1], 0) + 1
+    # (object, material) pairs named by the exporter's volume-only warning; any other stderr is printed below
+    warned = set(re.findall(r"^export_blender: warning: object (\S+): material (\S+) is volume-only \(Volume linked, "
+                            r"Surface unlinked\), omitting \d+ triangles", err, re.M))
+    stray_warn = {w for w in warned if w[0] not in cases}
     failed = 0
     total_expected = 0
     for name, (_, _, expect, warns) in cases.items():
@@ -140,18 +145,15 @@ def synthetic(exporter_path):
                     print("  %s exported color %s, expected %s" % (suffix, color, RGB))
             failed += not ok
             print("%-15s %-15s triangles %3d expected %3d %s" % (name, suffix, got, want, "ok" if ok else "FAIL"))
-        if warns is not None:
-            owner = "mixed_volume" if name == "mixed_slots" else name
-            mentioned = any(owner in l and "volume" in l.lower() for l in err.splitlines())
-            ok = mentioned == warns
-            failed += not ok
-            print("%-15s %-15s volume warning %s expected %s %s" % (name, "", mentioned, warns, "ok" if ok else "FAIL"))
-    # no surface-only material may be reported as volume-only
-    for good in ("mixed_surface", "surface"):
-        bad = [l for l in err.splitlines() if "material %s:" % good in l or "material %s " % good in l]
-        if bad:
-            failed += 1
-            print("unexpected warning for %s: %s FAIL" % (good, bad))
+        want_warn = {(name, warns)} if warns else set()
+        got_warn = {w for w in warned if w[0] == name}
+        ok = got_warn == want_warn
+        failed += not ok
+        print("%-15s %-15s volume warnings %s expected %s %s"
+              % (name, "", sorted(m for _, m in got_warn), sorted(m for _, m in want_warn), "ok" if ok else "FAIL"))
+    if stray_warn:
+        failed += 1
+        print("volume warnings for unknown objects: %s FAIL" % sorted(stray_warn))
     stray = sum(counts.values()) - total_expected
     if stray:
         failed += 1
