@@ -160,6 +160,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (dot(q, q) > 1e-12f) n = norm(dot(q, ng) < 0 ? q * -1.0f : q);
     }
     int normalMap = __float_as_int(tri[4 * h + 1].w);
+    P3 ns = n;
     if (normalMap) {
       const V* m = corners + 3 * (abs(normalMap) - 1);
       P3 rgb = sampleImage(data + __float_as_int(data[4].w), m, uv);
@@ -186,6 +187,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float c = dot(n, wl), ts;
       if (light[0].w) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
       if (c <= 0.0f || d2 <= 0.0f || ((index || normalMap) && dot(ng, wl) <= 0)) continue;
+      if (normalMap && (c *= bumpShadowing(ns, n, wl)) <= 0.0f) continue;
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
       L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
@@ -198,6 +200,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
     d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
     if ((index || normalMap) && dot(ng, d) <= 0) break;
+    if (normalMap) {
+      T = T * bumpShadowing(ns, n, d);
+      if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
+    }
     o = p;
   }
   acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;

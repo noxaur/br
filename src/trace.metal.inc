@@ -253,6 +253,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
             int normalMap=as_type<int>(tri[1].w);
+            float3 ns=n;
             if(normalMap) {
                 device const float4 *m=corners+3*(abs(normalMap)-1);
                 float3 rgb=sampleImage(data+as_type<int>(data[4].w),m,uv);
@@ -281,6 +282,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 l/=r;
                 float cosine=dot(n,l);
                 if(light[0].w) cosine*=max(0.f,dot(light[4].xyz,l));
+                if(normalMap && cosine>0) cosine*=bumpShadowing(ns,n,l);
                 if(cosine>0 && (!(index || normalMap) || dot(ng,l)>0) && HIT(o,l,r,true)<0)
                     sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
             }
@@ -290,6 +292,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float a=2*M_PI_F*az;
             d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
             if((index || normalMap) && dot(ng,d)<=0) break;
+            if(normalMap) {
+                weight*=bumpShadowing(ns,n,d);
+                if(all(weight<=0)) break;
+            }
         }
     }
     // One slice: final pixel. Otherwise a raw partial sum for resolve.

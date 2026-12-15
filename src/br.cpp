@@ -730,6 +730,7 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
       V q = ns.a * (1 - h.u - h.v) + ns.b * h.u + ns.c * h.v;
       if (dot(q, q) > 1e-12) n = norm(dot(q, ng) < 0 ? q * -1 : q);
     }
+    V ns = n;
     if (t.normalMap >= 0) {
       const auto& map = s.normalMaps[t.normalMap];
       V rgb = sampleTexture(s, map.mapping, h);
@@ -756,6 +757,8 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
       // Uniform area sampling cancels the inverse area in power / (pi * area).
       if (l.shape != Light::Point) c *= max(0.0, dot(l.back, w) / r);
       if (r2 <= 0 || c <= 0 || ((t.normals >= 0 || t.normalMap >= 0) && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
+      // Unmapped triangles have n == ns, where the term is exactly 1.
+      if (t.normalMap >= 0) c *= bumpShadowing(ns, n, w * (1 / r));
       L = L + T * alb * l.I * (c / (r2 * PI));
     }
     T = T * alb;
@@ -772,6 +775,10 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     V a = fabs(n.x) > 0.5 ? V{0, 1, 0} : V{1, 0, 0}, u = norm(cross(a, n)), v = cross(n, u);
     d = norm(u * (cos(r1) * sr) + v * (sin(r1) * sr) + n * sqrt(max(0.0, 1 - r2)));
     if ((t.normals >= 0 || t.normalMap >= 0) && dot(ng, d) <= 0) return L;
+    if (t.normalMap >= 0) {
+      T = T * bumpShadowing(ns, n, d);
+      if (T.x <= 0 && T.y <= 0 && T.z <= 0) return L;
+    }
     o = po;
   }
 }
