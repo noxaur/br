@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-
+from .contention import contention
 
 def directory():
     root = Path(os.environ.get("BR_QUEUE_DIR", f"/tmp/br-queue-{os.getuid()}"))
@@ -80,12 +80,14 @@ def admitted(resource, interactive):
     kind = "interactive" if interactive else "benchmark"
     key = secrets.token_hex(5)
     with locked(root):
-        path = root / f"{time.monotonic_ns():020}.{key}.{resource}.{kind}.waiting.job"
+        # Python 3.9 on macOS has process-relative monotonic clocks.
+        position = 1 + max((int(fields(p)[0]) for p in jobs(root)), default=0)
+        path = root / f"{position:020}.{key}.{resource}.{kind}.waiting.job"
         ticket = path.open("x")
         fcntl.flock(ticket, fcntl.LOCK_EX)
     cancel = path.with_suffix(".cancel")
     try:
-        last = None
+        last_notice = -float("inf")
         while True:
             with locked(root):
                 if cancel.exists():
@@ -95,7 +97,6 @@ def admitted(resource, interactive):
             if ready:
                 reason = None
                 if not interactive:
-                    from .contention import contention
                     reason = contention(resource)
                 with locked(root):
                     if cancel.exists():
@@ -106,9 +107,9 @@ def admitted(resource, interactive):
                         path = running
                         cancel = path.with_suffix(".cancel")
                         break
-            if reason and reason != last:
+            if reason and time.monotonic() - last_notice >= 10:
                 print(f"br queue: {key} {resource}: {reason}", file=sys.stderr, flush=True)
-                last = reason
+                last_notice = time.monotonic()
             time.sleep(0.5 if ready else 0.05)
         yield ticket, cancel
     finally:

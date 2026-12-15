@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = """
 import sys
+from pathlib import Path
 from unittest.mock import patch
 from tools.compute_queue import run_job
 resource, kind, mark, gate = sys.argv[1:]
@@ -19,7 +20,12 @@ pathlib.Path(sys.argv[1]).touch()
 while pathlib.Path(sys.argv[2]).exists():
     time.sleep(.01)
 ''', mark, gate]
-with patch('tools.contention.contention', return_value=None):
+def probe(resource):
+    busy = Path(mark).with_name('busy')
+    if busy.exists():
+        busy.with_name('checked').touch()
+        return 'external load'
+with patch('tools.contention.contention', probe):
     result, elapsed = run_job(resource, cmd, interactive=kind=='interactive')
 print(elapsed)
 sys.exit(result.returncode)
@@ -79,6 +85,22 @@ class QueueTests(unittest.TestCase):
         self.gate.unlink()
         self.assertLess(float(bench.communicate(timeout=5)[0]), .4)
         self.assertTrue((self.root / 'bench').exists())
+
+    def test_busy_probe_allows_interactive_and_preserves_fifo(self):
+        busy = self.root / 'busy'
+        busy.touch()
+        first = self.launch('first', hold=True)
+        self.until((self.root / 'checked').exists)
+        second = self.launch('second')
+        self.until(lambda: len(self.queue()) == 2)
+        self.assertEqual(self.launch('frame', 'interactive').wait(timeout=5), 0)
+        self.assertFalse((self.root / 'first').exists())
+        busy.unlink()
+        self.until((self.root / 'first').exists)
+        self.assertFalse((self.root / 'second').exists())
+        self.gate.unlink()
+        self.assertEqual(first.wait(timeout=5), 0)
+        self.assertEqual(second.wait(timeout=5), 0)
 
     def test_cancel_waiting_and_running(self):
         active = self.launch('active', hold=True)

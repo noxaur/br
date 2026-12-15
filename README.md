@@ -8,7 +8,7 @@ A headless diffuse path tracer with a portable C++17 CPU executable, Apple Metal
 
 ```sh
 make
-build/br scenes/room.br build/frame.pfm 640 480 128 4 37
+./br cpu scenes/room.br build/frame.pfm 640 480 128 4 37
 python3 tools/preview.py build/frame.pfm build/frame.png
 ```
 
@@ -17,16 +17,32 @@ CPU needs a C++17 compiler and threads. The preview tool uses the Python standar
 ```sh
 # Apple, using runtime Metal shader compilation
 make build/br-metal
-build/br-metal scenes/room.br build/gpu.pfm 640 480 128 4 37
+./br metal scenes/room.br build/gpu.pfm 640 480 128 4 37
 
 # NVIDIA with CUDA toolkit and compatible GPU
 make build/br-cuda
-build/br-cuda scenes/room.br build/gpu.pfm 640 480 128 4 37
+./br cuda scenes/room.br build/gpu.pfm 640 480 128 4 37
 ```
 
 All executables take `scene.br output.pfm width height spp depth seed`. Width and height are 1–16384, samples per pixel 1–1000000, depth 1–128 and seed 0–2147483647. The CPU accepts an optional final thread count (1–256) and defaults to the hardware concurrency reported by C++, or one if unknown. Timings go to stderr. Output is RGB PFM, bottom row first, little-endian float32, scale −1, with linear RGB values that can exceed one.
 
 Depth counts shaded surfaces. Depth one evaluates visible point lights and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, checks every point light with a shadow ray, then draws cosine-weighted directions.
+
+## Compute queue
+
+Use `./br` for scheduled renders on macOS and Linux. All checkouts for the same user share one CPU slot and one GPU slot on the machine. CPU and GPU work can overlap. Metal and CUDA share the GPU slot. Direct calls to `build/br*` bypass scheduling.
+
+```sh
+./br queue                 # list waiting and running jobs
+./br queue cancel ID       # use the ID from the list, or press Ctrl-C in the launcher
+python3 tools/contention.py  # inspect external load
+```
+
+Interactive renders go ahead of waiting benchmarks. Within each class the oldest request runs first. Running frames finish uninterrupted. Each warmup and timed trial joins separately, so an interactive frame can run between trials. Queue waits and load checks are excluded from reported times.
+
+Benchmarks wait when other processes use at least 20% of CPU capacity (minimum half a core) for CPU trials or 15% GPU utilization for GPU trials. Set `BR_CONTENTION_CPU` in cores or `BR_CONTENTION_GPU` in percent to tune these thresholds. Probes use Linux procfs, NVIDIA SMI, AMD sysfs, or macOS ps and ioreg. Missing probes allow work to proceed. Checks happen before launch and cannot guarantee an uncontended run. Interactive frames skip external load checks.
+
+The launcher holds a file lock that the renderer inherits. If the launcher crashes, its running frame retains the slot until it exits. The next queue operation removes abandoned tickets. Cancellation requests require a live launcher. For isolated tests, set `BR_QUEUE_DIR` to a private local directory (mode 700) and run `python3 -m unittest discover -s tests -p 'test_*.py'`.
 
 ## Terminal benchmark
 
