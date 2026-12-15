@@ -353,7 +353,8 @@ def run(host, sha, backend, args, timeout):
     _remaining(deadline)
     sock = _dial(host, deadline)
     try:
-        server_timeout = max(0.1, deadline - time.monotonic() - REPORT_MARGIN)
+        left = _remaining(deadline)
+        server_timeout = left - min(REPORT_MARGIN, left * 0.03)
         _send_header(sock, {"op": "run", "v": VERSION, "sha": sha, "backend": backend,
                             "numbers": numbers, "fixture": fixture, "in_commit": in_commit,
                             "timeout": server_timeout,
@@ -374,6 +375,9 @@ def run(host, sha, backend, args, timeout):
         if size == 0 or size > width * height * 12 + 4096:
             raise RuntimeError(f"Mac job: implausible frame size {size} for {width}x{height}")
         _receive_frame(sock, size, output, deadline)
+    except TimeoutError:
+        # TimeoutError is an OSError too. Preserve the worker’s phase and fix.
+        raise
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         raise _exchange_error(exc, "Mac job") from None
     finally:

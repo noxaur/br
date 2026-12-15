@@ -267,8 +267,8 @@ def main():
         argv = [sys.executable, header["worker"], header["mode"]]
         if header["mode"] == "run":
             left = deadline - time.monotonic()
-            seconds = int(left - min(10.0, 0.1 * float(header["timeout"])) - 1)
-            if seconds < 1:
+            seconds = left - min(0.5, left * 0.04)
+            if seconds <= 0:
                 raise Timeout("the deadline passed before the worker could start")
             args = list(header["args"])
             if header.get("artifact"):
@@ -297,7 +297,8 @@ def main():
             return message + (":\n" + text if text else "")
 
         try:
-            worker.wait(timeout=max(0.1, deadline - time.monotonic() - 0.5))
+            left = deadline - time.monotonic()
+            worker.wait(timeout=max(0.01, left - min(0.1, left * 0.01)))
         except subprocess.TimeoutExpired:
             stop(worker)
             raise Timeout(why("timed out after %gs" % float(header["timeout"])))

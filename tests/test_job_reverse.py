@@ -290,6 +290,13 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "metal build failed: xyz"):
             job_reverse.run(self.host, SHA, "metal", [], 30)
 
+    def test_timeout_preserves_phase(self):
+        def expire():
+            raise TimeoutError("render took too long")
+        self.api.during = expire
+        with self.assertRaisesRegex(TimeoutError, "render took too long"):
+            job_reverse.run(self.host, SHA, "metal", [], 30)
+
     def test_deadline_is_bounded(self):
         self.api.gate = threading.Event()
         self.addCleanup(self.api.gate.set)

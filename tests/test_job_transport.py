@@ -200,7 +200,7 @@ class Transport(unittest.TestCase):
         (worker,) = self.workers()
         argv = worker["argv"]
         self.assertEqual(argv[:2], ["run", backend])
-        self.assertTrue(1 <= int(argv[2]) < 30)
+        self.assertTrue(25 <= float(argv[2]) < 30)
         self.assertEqual(argv[3], "scenes/a.br")
         self.assertEqual(Path(argv[4]).name, "output.png")
         self.assertEqual(argv[5:], ["8", "6", "4", "3", "1"])
@@ -363,7 +363,7 @@ class Transport(unittest.TestCase):
     def test_worker_timeout_is_a_timeout_error_with_its_message(self):
         os.environ["FAKE_WORKER"] = "timeout"
         for host, backend in ((None, "cpu"), ("mac", "metal")):
-            with self.assertRaisesRegex(TimeoutError, r"timed out after 6s:\nworker: timed out after 4 s"):
+            with self.assertRaisesRegex(TimeoutError, r"timed out after 6s:\nworker: timed out after [0-9.]+ s while rendering"):
                 jt.run(host, self.sha, backend, self.render_args(), 6)
         self.assertEqual(list(self.out.iterdir()), [])
 
