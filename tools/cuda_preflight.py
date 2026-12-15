@@ -6,7 +6,7 @@
 Checks, in order:
   nvcc     NVCC or nvcc on PATH runs and reports its release
   headers  nvcc preprocesses #include <cuda_runtime.h> with Cargo's host compiler
-  cudart   Cargo can link libcudart_static (cc looks next to nvcc only)
+  cudart   Cargo can link libcudart_static from where build.rs and cc-rs look
   gpu      a probe built with NVCCFLAGS sees a device and runs a kernel on it
 
 Like cc-rs, nvcc gets -ccbin=<CXX, or c++>, which overrides NVCC_CCBIN.
@@ -15,6 +15,7 @@ Prints one line per check and a fix for each failure. Exits 1 if any check
 fails. Stdlib only. The CPU backend needs none of this.
 """
 import os
+import functools
 import platform
 import re
 import shlex
@@ -61,11 +62,25 @@ def version(v):
     return f'{v // 1000}.{v % 1000 // 10}'
 
 
-def target_env(env, name, machine=None):
-    """cc-rs reads NAME_<target>, NAME_<target with underscores>, HOST_NAME, then NAME."""
-    target = f'{machine or platform.machine()}-unknown-linux-gnu'
-    for key in (f'{name}_{target}', f'{name}_{target.replace("-", "_")}', f'HOST_{name}', name):
-        if env.get(key):
+@functools.lru_cache(maxsize=None)
+def host_triple():
+    """Rust's host target, which a native Cargo build compiles for."""
+    try:
+        out = subprocess.run(['rustc', '-vV'], capture_output=True, text=True, timeout=30).stdout
+        m = re.search(r'^host: (\S+)$', out, re.M)
+        if m:
+            return m.group(1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return f'{platform.machine()}-unknown-linux-gnu'
+
+
+def target_env(env, name, target=None):
+    """cc-rs and build.rs read NAME_<target>, NAME_<target with underscores>, HOST_NAME, then NAME."""
+    target = target or host_triple()
+    underscored = target.replace('-', '_').replace('.', '_')
+    for key in (f'{name}_{target}', f'{name}_{underscored}', f'HOST_{name}', name):
+        if key in env:
             return key, env[key]
     return None, None
 
@@ -91,7 +106,9 @@ def host_hint(text, cxx, origin):
 def find_nvcc(env=os.environ, which=shutil.which):
     """Return (path, None) or (None, reason) the way cc-rs resolves nvcc."""
     key, value = target_env(env, 'NVCC')
-    if value:
+    if value == '':
+        return None, f'{key} is set but empty, so Cargo cannot find nvcc. Unset it or set it to the nvcc path'
+    if value is not None:
         path = which(value)
         return (path, None) if path else (None, f'{key}={value} is not an executable')
     path = which('nvcc')
@@ -153,16 +170,15 @@ def cc_dir(nvcc, machine=None):
     return d / 'lib'
 
 
-def check_cudart(nvcc, toolkit_libs, env=os.environ):
-    """Return (ok, message) for whether Cargo's link of -lcudart_static will resolve."""
-    searched = [str(cc_dir(nvcc))] + rustflag_dirs(env) + linker_dirs(env)
+def check_cudart(nvcc, nvcc_libs, env=os.environ):
+    """Return (ok, message) for whether Cargo's link of -lcudart_static will resolve.
+
+    cc-rs adds <nvcc>/../targets/<arch>-linux/lib, build.rs adds the -L directories
+    nvcc --dryrun reports, and RUSTFLAGS and the linker add their own."""
+    searched = [str(cc_dir(nvcc))] + list(nvcc_libs) + rustflag_dirs(env) + linker_dirs(env)
     for d in searched:
         if (Path(d) / LIB).is_file():
             return True, f'{LIB} in {os.path.normpath(d)}'
-    near = next((d for d in toolkit_libs if (Path(d) / LIB).is_file()), None)
-    if near:
-        return False, (f'Cargo will not find {LIB}: cc-rs only adds {os.path.normpath(cc_dir(nvcc))}. '
-                       f'This toolkit keeps it in {near}. Build with RUSTFLAGS="-L {near}"')
     return False, (f'{LIB} is missing from the toolkit and linker paths. Install the CUDA '
                    f'runtime libraries for this nvcc, then pass their directory with RUSTFLAGS="-L DIR"')
 

@@ -1,10 +1,13 @@
 """Tests for tools/cuda_preflight.py that need no CUDA toolkit or GPU.
 
     python3 tests/test_cuda_preflight.py
+    BR_CUDA_LIVE=1 python3 tests/test_cuda_preflight.py  # + preflight vs real Cargo build
 """
 from contextlib import redirect_stdout
 import io
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +34,30 @@ class FindNvcc(unittest.TestCase):
         _, reason = p.find_nvcc({'NVCC': '/nope'}, lambda _: None)
         self.assertIn('NVCC=/nope', reason)
 
+    def test_target_specific_order_matches_cc_rs(self):
+        t = 'x86_64-unknown-linux-gnu'
+        env = {'NVCC': '/d', 'HOST_NVCC': '/c', 'NVCC_x86_64_unknown_linux_gnu': '/b', f'NVCC_{t}': '/a'}
+        for key in (f'NVCC_{t}', 'NVCC_x86_64_unknown_linux_gnu', 'HOST_NVCC', 'NVCC'):
+            self.assertEqual(p.target_env(env, 'NVCC', t), (key, env[key]))
+            del env[key]
+        self.assertEqual(p.target_env({}, 'NVCC', t), (None, None))
+        self.assertEqual(p.target_env({'NVCC_thumbv7em_none_eabihf': '/e'}, 'NVCC', 'thumbv7em-none-eabihf'),
+                         ('NVCC_thumbv7em_none_eabihf', '/e'))
+        self.assertEqual(p.target_env({'NVCC_a_b_c': '/f'}, 'NVCC', 'a.b-c'), ('NVCC_a_b_c', '/f'))
+
+    def test_empty_override_is_an_error_like_cargo(self):
+        # cc-rs takes the first variable that is set, even when empty, and fails to run "".
+        for key in (f'NVCC_{p.host_triple()}', 'NVCC'):
+            path, reason = p.find_nvcc({key: '', 'NVCC': '/opt/x/nvcc'} if key != 'NVCC' else {key: ''},
+                                       lambda n: n or None)
+            self.assertIsNone(path, key)
+            self.assertIn(f'{key} is set but empty', reason)
+
+    def test_find_nvcc_uses_target_specific_variable(self):
+        key = f'NVCC_{p.host_triple()}'
+        path, _ = p.find_nvcc({key: '/opt/x/nvcc', 'NVCC': '/nope'}, lambda n: n if n == '/opt/x/nvcc' else None)
+        self.assertEqual(path, '/opt/x/nvcc')
+
 
 class Cudart(unittest.TestCase):
     def test_rustflags_forms(self):
@@ -43,22 +70,15 @@ class Cudart(unittest.TestCase):
         self.assertEqual(p.cc_dir('/opt/cuda/bin/nvcc', 'x86_64'),
                          Path('/opt/cuda/bin/../targets/x86_64-linux/lib'))
 
-    def test_suggests_rustflags_for_toolkit_lib(self):
+    def test_nvcc_library_dirs_count_like_build_rs(self):
+        # build.rs adds nvcc's own -L directories, so a pip-wheel layout links without RUSTFLAGS.
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(p, 'linker_dirs', lambda env: []):
             lib = Path(tmp) / 'lib'
             lib.mkdir()
             (lib / p.LIB).touch()
-            ok, text = p.check_cudart(f'{tmp}/bin/nvcc', [str(lib)], {})
-            self.assertFalse(ok)
-            self.assertIn(f'RUSTFLAGS="-L {lib}"', text)
-            ok, text = p.check_cudart(f'{tmp}/bin/nvcc', [str(lib)], {'RUSTFLAGS': f'-L {lib}'})
-            self.assertTrue(ok)
-
-    def test_missing_everywhere(self):
-        with mock.patch.object(p, 'linker_dirs', lambda env: []):
-            ok, text = p.check_cudart('/nope/bin/nvcc', [], {})
-        self.assertFalse(ok)
-        self.assertIn('missing', text)
+            self.assertEqual(p.check_cudart(f'{tmp}/bin/nvcc', [str(lib)], {}), (True, f'{p.LIB} in {lib}'))
+            self.assertFalse(p.check_cudart(f'{tmp}/bin/nvcc', [], {})[0])
+            self.assertTrue(p.check_cudart(f'{tmp}/bin/nvcc', [], {'RUSTFLAGS': f'-L {lib}'})[0])
 
 
 class HostCompiler(unittest.TestCase):
@@ -70,7 +90,7 @@ class HostCompiler(unittest.TestCase):
         self.assertEqual(p.host_cxx({'CXX': 'clang++ -stdlib=libc++'}), ('clang++', 'CXX'))
 
     def test_target_specific_cxx_wins(self):
-        key = f'CXX_{p.platform.machine()}_unknown_linux_gnu'
+        key = f'CXX_{p.host_triple().replace("-", "_")}'
         self.assertEqual(p.host_cxx({'CXX': 'g++', key: 'g++-13'}), ('g++-13', key))
 
     def test_hint_names_cxx_only_for_host_errors(self):
@@ -129,6 +149,74 @@ class GpuHint(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIn('older', p.gpu_hint(35, 12080, {}, self.dev(tmp)))
             self.assertIn('NVCCFLAGS', p.gpu_hint(209, 13050, {}, self.dev(tmp)))
+
+
+@unittest.skipUnless(os.environ.get('BR_CUDA_LIVE'), 'set BR_CUDA_LIVE=1 with a CUDA toolkit')
+class LiveAgreement(unittest.TestCase):
+    """The preflight cudart verdict matches a real Cargo CUDA build without RUSTFLAGS."""
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def agree(self, env):
+        """Return Cargo's exit code after checking the preflight's build checks predicted it."""
+        env = {k: v for k, v in env.items() if k not in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')}
+        pre = subprocess.run([sys.executable, 'tools/cuda_preflight.py'], cwd=self.ROOT, env=env,
+                             capture_output=True, text=True, timeout=600).stdout
+        lines = [l for l in pre.splitlines() if l.split()[1:2] in (['nvcc'], ['headers'], ['cudart'])]
+        ready = len(lines) == 3 and all(l.startswith('ok') for l in lines)
+        with tempfile.TemporaryDirectory() as target:
+            build = subprocess.run(['cargo', 'build', '--release', '--locked', '--features', 'cuda',
+                                    '--bin', 'br-gpu', '--target-dir', target],
+                                   cwd=self.ROOT, env=env, capture_output=True, text=True, timeout=900)
+        self.assertEqual(ready, build.returncode == 0, pre + build.stderr[-2000:])
+        return build.returncode
+
+    @staticmethod
+    def without_nvcc(path, tmp):
+        """PATH where each directory holding nvcc is replaced by links to everything else in it."""
+        dirs = []
+        for d in path.split(os.pathsep):
+            if d and (Path(d) / 'nvcc').exists():
+                shadow = Path(tmp) / str(len(dirs))
+                shadow.mkdir()
+                for entry in Path(d).iterdir():
+                    if entry.name != 'nvcc':
+                        (shadow / entry.name).symlink_to(entry)
+                d = str(shadow)
+            dirs.append(d)
+        return os.pathsep.join(dirs)
+
+    def test_nvcc_on_path(self):
+        self.assertIsNotNone(p.find_nvcc()[0])
+        self.assertEqual(self.agree(dict(os.environ)), 0)
+
+    def test_target_specific_nvcc_off_path(self):
+        nvcc = p.find_nvcc()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.without_nvcc(os.environ['PATH'], tmp)
+            env = dict(os.environ, PATH=path, **{f'NVCC_{p.host_triple()}': nvcc})
+            env.pop('NVCC', None)
+            self.assertIsNone(shutil.which('nvcc', path=path))
+            self.assertEqual(self.agree(env), 0)
+
+    def test_empty_target_override_fails_like_cargo(self):
+        env = dict(os.environ, NVCC=p.find_nvcc()[0], **{f'NVCC_{p.host_triple()}': ''})
+        self.assertNotEqual(self.agree(env), 0)
+
+
+class ShadowPath(unittest.TestCase):
+    def test_keeps_tools_that_share_a_directory_with_nvcc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            usr = Path(tmp) / 'usr-bin'
+            usr.mkdir()
+            for name in ('nvcc', 'cc', 'cargo'):
+                (usr / name).touch(mode=0o755)
+            shadows = Path(tmp) / 'shadows'
+            shadows.mkdir()
+            path = LiveAgreement.without_nvcc(f'{usr}{os.pathsep}/nonexistent', str(shadows))
+            self.assertIsNone(shutil.which('nvcc', path=path))
+            self.assertIsNotNone(shutil.which('cc', path=path))
+            self.assertIsNotNone(shutil.which('cargo', path=path))
+            self.assertTrue(path.endswith(f'{os.pathsep}/nonexistent'))
 
 
 if __name__ == '__main__':
