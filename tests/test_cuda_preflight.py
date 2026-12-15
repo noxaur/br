@@ -17,6 +17,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
 import cuda_preflight as p  # noqa: E402
 
+p.host_triple()  # cache rustc's answer before tests mock subprocess.run
+
 
 VERSION = 'Cuda compilation tools, release 13.5, V13.5.79\n'
 PROBE_OK = 'versions 13050 13050\ndevice 1 8.9 Test GPU\n'
@@ -160,6 +162,16 @@ class InvalidEnv(unittest.TestCase):
         self.assertIn('FAIL nvcc', r.stderr)
         self.assertNotIn('Traceback', r.stderr)
 
+    def test_script_with_empty_target_override(self):
+        """An empty NVCC_<target> fails in one line even when NVCC and PATH would work."""
+        key = f'NVCC_{p.host_triple()}'
+        r = subprocess.run([sys.executable, str(Path(p.__file__))], capture_output=True, text=True, timeout=60,
+                           env={'PATH': os.environ['PATH'], 'NVCC': '/bin/true', key: ''})
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
+        self.assertEqual(r.stderr.splitlines(), [
+            f'FAIL nvcc     {key} is set but empty, so Cargo cannot find nvcc. Unset it or set it to the nvcc path',
+            'cuda preflight failed. Rerun with --verbose to see every check'])
+
 
 class FindNvcc(unittest.TestCase):
     def test_missing_names_install_and_override(self):
@@ -298,8 +310,10 @@ class LiveAgreement(unittest.TestCase):
     def agree(self, env):
         """Return Cargo's exit code after checking the preflight's build checks predicted it."""
         env = {k: v for k, v in env.items() if k not in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS')}
-        pre = subprocess.run([sys.executable, 'tools/cuda_preflight.py'], cwd=self.ROOT, env=env,
-                             capture_output=True, text=True, timeout=600).stdout
+        # The preflight is silent on success; --verbose prints a line per check.
+        r = subprocess.run([sys.executable, 'tools/cuda_preflight.py', '--verbose'], cwd=self.ROOT, env=env,
+                           capture_output=True, text=True, timeout=600)
+        pre = r.stdout + r.stderr
         lines = [l for l in pre.splitlines() if l.split()[1:2] in (['nvcc'], ['headers'], ['cudart'])]
         ready = len(lines) == 3 and all(l.startswith('ok') for l in lines)
         with tempfile.TemporaryDirectory() as target:

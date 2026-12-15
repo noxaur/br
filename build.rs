@@ -21,18 +21,21 @@ mod cuda_errors {
             Err(e) => return format!("cc could not set up nvcc: {e}"),
         };
         let nvcc = tool.path().display().to_string();
+        let key = super::nvcc_override().map_or_else(|| "NVCC".into(), |(key, _)| key);
         match Command::new(tool.path()).arg("--version").output() {
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return if tool.path().components().count() > 1 {
-                    format!("{nvcc} does not exist. Point NVCC at the toolkit's bin/nvcc")
+                return if nvcc.is_empty() {
+                    format!("{key} is set but empty. Unset it or set it to /path/to/nvcc")
+                } else if tool.path().components().count() > 1 {
+                    format!("{nvcc} does not exist. Point {key} at the toolkit's bin/nvcc")
                 } else if nvcc == "nvcc" {
                     "nvcc is not on PATH. Install the CUDA toolkit (on Arch: pacman -S cuda) and add \
                      its bin directory to PATH (/opt/cuda/bin), or set NVCC=/path/to/nvcc"
                         .into()
                 } else {
                     format!(
-                        "{nvcc}, the nvcc named by the NVCC variables, is not on PATH. Set NVCC to \
-                         an nvcc on PATH or to /path/to/nvcc, or unset it to use nvcc"
+                        "{key}={nvcc} is not on PATH. Set {key} to an nvcc on PATH or to \
+                         /path/to/nvcc, or unset it to use nvcc"
                     )
                 };
             }
@@ -209,6 +212,15 @@ fn main() {
 /// tools/cuda_preflight.py resolves it the same way.
 #[cfg(feature = "cuda")]
 fn nvcc() -> std::ffi::OsString {
+    for key in nvcc_keys() {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
+    nvcc_override().map_or_else(|| "nvcc".into(), |(_, value)| value)
+}
+
+/// The NVCC variables in the order cc-rs reads them.
+#[cfg(feature = "cuda")]
+fn nvcc_keys() -> [String; 4] {
     use std::env;
     let target = env::var("TARGET").unwrap_or_default();
     let kind = if env::var("HOST").ok().as_deref() == Some(&target) {
@@ -216,18 +228,20 @@ fn nvcc() -> std::ffi::OsString {
     } else {
         "TARGET"
     };
-    let keys = [
+    [
         format!("NVCC_{target}"),
         format!("NVCC_{}", target.replace(['-', '.'], "_")),
         format!("{kind}_NVCC"),
         "NVCC".to_string(),
-    ];
-    for key in &keys {
-        println!("cargo::rerun-if-env-changed={key}");
-    }
-    keys.iter()
-        .find_map(env::var_os)
-        .unwrap_or_else(|| "nvcc".into())
+    ]
+}
+
+/// The first NVCC variable that is set, even to an empty value, as cc-rs takes it.
+#[cfg(feature = "cuda")]
+fn nvcc_override() -> Option<(String, std::ffi::OsString)> {
+    nvcc_keys()
+        .into_iter()
+        .find_map(|key| std::env::var_os(&key).map(|value| (key, value)))
 }
 
 /// cc-rs links cudart_static but only searches <nvcc>/../targets/<arch>-linux/lib.
