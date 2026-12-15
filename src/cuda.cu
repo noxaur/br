@@ -23,6 +23,17 @@ __device__ int trace(Linear scene, P3 o, P3 d, float tmax, bool any, float& tout
   return best;
 }
 
+// Local rays (Screen): nearest or any same-object hit before tmax, skipping one triangle.
+__device__ int traceLocal(Linear scene, const int* objects, int object, int skip, P3 o, P3 d, bool any,
+                          float& tmax, float2& uv) {
+  const V* tri = scene.tri;
+  int best = -1;
+  for (int i = 0; i < scene.ntri; ++i)
+    if (localTest(objects, object, skip, i, mk(tri[4 * i]), mk(tri[4 * i + 1]), mk(tri[4 * i + 2]), o, d, any, tmax, best, uv))
+      break;
+  return best;
+}
+
 __global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
   shade(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
 }

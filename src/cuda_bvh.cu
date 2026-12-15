@@ -63,6 +63,41 @@ __device__ int trace(const TreeView& b, P3 o, P3 d, float tmax, bool any, float&
   return best;
 }
 
+// Local rays (Screen): nearest or any same-object hit before tmax, skipping one triangle.
+__device__ int traceLocal(const TreeView& b, const int* objects, int object, int skip, P3 o, P3 d, bool any,
+                          float& tmax, float2& uv) {
+  int best = -1;
+  P3 inv = mk(1.0f / d.x, 1.0f / d.y, 1.0f / d.z);
+  int stack[64], sp = 0, nd = 0;
+  for (;;) {
+    float4 n0 = __ldg(&b.node[4 * nd]), n1 = __ldg(&b.node[4 * nd + 1]);
+    float4 n2 = __ldg(&b.node[4 * nd + 2]), n3 = __ldg(&b.node[4 * nd + 3]);
+    int r[2] = {__float_as_int(n0.w), __float_as_int(n1.w)};
+    float tn[2];
+    bool h[2] = {slab(n0, n1, o, inv, tmax, tn[0]), slab(n2, n3, o, inv, tmax, tn[1])};
+    for (int c = 0; c < 2; ++c) {
+      if (!h[c] || r[c] >= 0) continue;
+      h[c] = false;
+      int ref = ~r[c], s = ref >> 4, n = ref & 15;
+      for (int k = s; k < s + n; ++k) {
+        float4 a = __ldg(&b.tri[3 * k]);
+        if (localTest(objects, object, skip, __float_as_int(a.w), mk(a), mk(__ldg(&b.tri[3 * k + 1])),
+                      mk(__ldg(&b.tri[3 * k + 2])), o, d, any, tmax, best, uv))
+          return best;
+      }
+    }
+    if (h[0] && h[1]) {
+      int x = r[0], y = r[1];
+      if (tn[1] < tn[0]) { x = r[1]; y = r[0]; }
+      stack[sp++] = y; nd = x;
+    } else if (h[0]) nd = r[0];
+    else if (h[1]) nd = r[1];
+    else if (sp) nd = stack[--sp];
+    else break;
+  }
+  return best;
+}
+
 __global__ void sample_bvh(Job job, const V* data, TreeView tree, float* acc, int s, unsigned mask) {
   shade(tree, job, data, acc, s, mask);
 }

@@ -11,6 +11,11 @@ Format (whitespace separated, one record per line, '#' comments):
       [normal texture filter au av bu bv cu cv strength (tx ty tz sign)*3 (nx ny nz)*3 (inverse transpose columns)*3
        | object_normal texture filter au av bu bv cu cv sa sb sc (nx ny nz)*3 (inverse transpose columns)*3]
       [bump strength distance filter_width detail rough (px py pz)*3 (r0x r0y r0z) (r1x r1y r1z) (r2x r2y r2z)]
+      (screen follows the uv block: screen factor offset sign length from_min from_max to_min to_max clamp
+       ao_distance ao_samples p0 r0 g0 b0 p1 r1 g1 b1 = legacy Screen of the uv color over a 2-stop linear
+       ColorRamp of IsHit * MapRange(hit distance) * |dot(hit normal, Ng)| * AO, where the Raycast starts at
+       P + offset*Ng along sign*Ng and the Raycast and AO see only triangles of the same object)
+  object id                      (later triangles belong to object id >= 0 for local rays; -1 for none)
       (bump: world-space Blender Bump of 3D fBM Noise Fac; p = object corner * noise Scale, rows = Scale *
        inverse world 3x3 so dp = rows @ dP_world; distance is signed, negative when inverted)
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
@@ -112,6 +117,20 @@ def image_link(socket, images, role="base color"):
 
 
 def base_link(socket, images):
+    """Return (texture, mode, layer, overlay, screen) of a supported base color link."""
+    mix = active_link(socket).from_node
+    if mix.type == "MIX_RGB" and mix.blend_type == "SCREEN":
+        factor, first, second = mix.inputs
+        if mix.use_clamp or mix.use_alpha or factor.is_linked or not 0 <= factor.default_value <= 1:
+            raise ValueError("unsupported Screen parameters")
+        texture, mode, layer, overlay, inner = base_link(first, images)
+        if inner:
+            raise ValueError("unsupported nested Screen")
+        return texture, mode, layer, overlay, (factor.default_value, *screen_ramp(active_link(second)))
+    return (*overlay_link(socket, images), None)
+
+
+def overlay_link(socket, images):
     mix = active_link(socket).from_node
     if mix.type != "MIX_RGB":
         return (*image_link(socket, images), None)
@@ -124,6 +143,103 @@ def base_link(socket, images):
     scale, detail, rough = noise_link(active_link(second), "Overlay")
     texture, mode, layer = image_link(first, images)
     return texture, "overlay_" + mode, layer, (scale, factor.default_value, detail, rough)
+
+
+def linear_vector(socket):
+    """Return (a, b) with socket = a*Position + b*True Normal over Geometry and Vector Math Scale/Add/Subtract."""
+    if not socket.is_linked:
+        if any(getattr(socket, "default_value", (1,))):
+            raise ValueError("unsupported Screen ray vector")
+        return 0.0, 0.0
+    link = active_link(socket)
+    node, out = link.from_node, link.from_socket.identifier
+    if node.type == "NEW_GEOMETRY" and out in {"Position", "True Normal"}:
+        return (1.0, 0.0) if out == "Position" else (0.0, 1.0)
+    if node.type == "VECT_MATH" and out == "Vector":
+        if node.operation == "SCALE":
+            k = node.inputs["Scale"]
+            if k.is_linked:
+                raise ValueError("unsupported Screen ray vector")
+            a, b = linear_vector(node.inputs[0])
+            return a * k.default_value, b * k.default_value
+        if node.operation in {"ADD", "SUBTRACT"}:
+            a0, b0 = linear_vector(node.inputs[0])
+            a1, b1 = linear_vector(node.inputs[1])
+            sign = 1 if node.operation == "ADD" else -1
+            return a0 + sign * a1, b0 + sign * b1
+    raise ValueError("unsupported Screen ray vector")
+
+
+def scalar_factors(socket):
+    """Flatten a chain of Math Multiply (and one Absolute) into factor links."""
+    link = active_link(socket)
+    node = link.from_node
+    if node.type == "MATH" and node.operation == "MULTIPLY" and not node.use_clamp:
+        return scalar_factors(node.inputs[0]) + scalar_factors(node.inputs[1])
+    return [link]
+
+
+def screen_ramp(link):
+    """Return Screen parameters after the factor for ColorRamp(IsHit * MapRange(dist) * |dot(hitN, Ng)| * AO).
+
+    Raycast and AO must be only_local, the Raycast position P + c*Ng and direction +-Ng, and AO on its default
+    (smooth shading) normal."""
+    ramp = link.from_node
+    cr = ramp.color_ramp if ramp.type == "VALTORGB" else None
+    if (not cr or link.from_socket.identifier != "Color" or cr.interpolation != "LINEAR" or cr.color_mode != "RGB" or
+            len(cr.elements) != 2 or not cr.elements[0].position < cr.elements[1].position):
+        raise ValueError("unsupported Screen ramp")
+    stops = [c for e in cr.elements for c in (e.position, *e.color[:3])]
+    raycast = ao = maprange = hit = normal = None
+    for f in scalar_factors(ramp.inputs["Fac"]):
+        node, out = f.from_node, f.from_socket.identifier
+        if node.type == "MATERIAL_RAYCAST" and out == "Is Hit" and not hit:
+            hit, raycast = True, raycast or node
+            if raycast != node:
+                raise ValueError("unsupported Screen raycast")
+        elif node.type == "AMBIENT_OCCLUSION" and out == "AO" and not ao:
+            ao = node
+        elif node.type == "MAP_RANGE" and not maprange:
+            maprange = node
+        elif node.type == "MATH" and node.operation == "ABSOLUTE" and not node.use_clamp and not normal:
+            dot = active_link(node.inputs[0])
+            if dot.from_node.type != "VECT_MATH" or dot.from_node.operation != "DOT_PRODUCT":
+                raise ValueError("unsupported Screen factor")
+            ends = {(l.from_node.type, l.from_socket.identifier, l.from_node) for l in
+                    (active_link(dot.from_node.inputs[0]), active_link(dot.from_node.inputs[1]))}
+            kinds = {(t, o) for t, o, _ in ends}
+            if kinds != {("MATERIAL_RAYCAST", "Hit Normal"), ("NEW_GEOMETRY", "True Normal")}:
+                raise ValueError("unsupported Screen factor")
+            normal = next(n for t, _, n in ends if t == "MATERIAL_RAYCAST")
+        else:
+            raise ValueError("unsupported Screen factor")
+    if not (hit and ao and maprange and normal) or normal != raycast:
+        raise ValueError("unsupported Screen factor")
+    if (maprange.data_type != "FLOAT" or maprange.interpolation_type != "LINEAR" or
+            any(maprange.inputs[k].is_linked for k in ("From Min", "From Max", "To Min", "To Max"))):
+        raise ValueError("unsupported Screen Map Range")
+    # The Map Range reads Hit Distance, optionally times Is Hit (zero on a miss either way).
+    sources = scalar_factors(maprange.inputs["Value"])
+    kinds = sorted((l.from_node == raycast, l.from_socket.identifier) for l in sources)
+    if kinds not in ([(True, "Hit Distance")], [(True, "Hit Distance"), (True, "Is Hit")]):
+        raise ValueError("unsupported Screen Map Range")
+    lo, hi, to_lo, to_hi = (maprange.inputs[k].default_value for k in ("From Min", "From Max", "To Min", "To Max"))
+    if lo == hi:
+        raise ValueError("unsupported Screen Map Range")
+    if not raycast.only_local or raycast.inputs["Length"].is_linked:
+        raise ValueError("unsupported Screen raycast")
+    position, direction = linear_vector(raycast.inputs["Position"]), linear_vector(raycast.inputs["Direction"])
+    if position[0] != 1 or direction[0] != 0 or abs(direction[1]) != 1:
+        raise ValueError("unsupported Screen raycast")
+    length = raycast.inputs["Length"].default_value
+    if (not ao.only_local or ao.inside or ao.inputs["Normal"].is_linked or ao.inputs["Distance"].is_linked or
+            not 0 <= ao.samples <= 64):
+        raise ValueError("unsupported Screen AO")
+    values = (position[1], direction[1], length, lo, hi, to_lo, to_hi, float(maprange.clamp),
+              ao.inputs["Distance"].default_value, ao.samples, *stops)
+    if not all(math.isfinite(v) and abs(v) <= BUMP_MAX for v in values) or not length > 0:
+        raise ValueError("unsupported Screen parameters")
+    return values
 
 
 def noise_link(link, role):
@@ -473,6 +589,7 @@ def camera_line(scene):
 def collect(dg):
     """Collect materials, triangles and point and area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
+    objects = 0
     material_ids, images, mappings, normals, bumps = {}, {}, {}, {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
@@ -540,10 +657,10 @@ def collect(dg):
             if n not in mats:
                 mats[n], mappings[n], normals[n], bumps[n] = material(mt, images)
             if mappings.get(n):
-                texture, mode, layer, overlay = mappings[n]
+                texture, mode, layer, overlay, screen = mappings[n]
                 uv = me.uv_layers.get(layer) if layer else active
                 if uv:
-                    layers[n] = (texture, mode, uv.name, overlay)
+                    layers[n] = (texture, mode, uv.name, overlay, screen)
                 else:
                     warn("mesh %s: missing UV layer for %s, using default value" % (me.name, n))
             if normals.get(n):
@@ -571,6 +688,11 @@ def collect(dg):
         if any(bumps.get(n) for n in names) and rows is None:
             warn("object %s: invalid bump transform, ignoring bump" % ob.name)
         invalid_noise, invalid_frames, invalid_bumps = set(), set(), set()
+        # Screen local rays see only this object (Cycles only_local), so tag its triangles.
+        tagged = any(layers[n][4] for n in names if n in layers)
+        if tagged:
+            tris.append("object %d" % objects)
+            objects += 1
         for t in me.loop_triangles:
             n = names[min(t.material_index, len(names) - 1)]
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
@@ -581,7 +703,7 @@ def collect(dg):
                 if all(v.length_squared > 0 for v in ns):
                     line += " n " + f(*(c for v in ns for c in v))
             if n in layers:
-                texture, mode, layer, overlay = layers[n]
+                texture, mode, layer, overlay, screen = layers[n]
                 data = me.uv_layers[layer].data
                 suffix = " uv %s %s " % (texture, mode) + f(*(c for i in t.loops for c in data[i].uv))
                 if overlay:
@@ -595,6 +717,8 @@ def collect(dg):
                             warn("mesh %s: invalid noise position for %s, using default value" % (me.name, n))
                             invalid_noise.add(n)
                         suffix = ""
+                if suffix and screen:
+                    suffix += " screen " + f(*screen)
                 line += suffix
             if n in normal_layers and columns is not None:
                 suffix = normal_suffix(me, t, normal_layers[n], frames, corners, columns)
@@ -612,6 +736,8 @@ def collect(dg):
                     warn("mesh %s: invalid bump coordinates for %s, ignoring bump on affected faces" % (me.name, n))
                     invalid_bumps.add(n)
             tris.append(line)
+        if tagged:
+            tris.append("object -1")
         ob.to_mesh_clear()
     return mats, tris, lights, list(images.values())
 
@@ -697,7 +823,8 @@ def main(out):
         for line in tris + lights:
             fh.write(line + "\n")
     os.replace(tmp, out)
-    print("export_blender: %d tris, %d mats, %d lights -> %s" % (len(tris), len(mats), len(lights), out))
+    count = sum(1 for line in tris if line.startswith("tri "))
+    print("export_blender: %d tris, %d mats, %d lights -> %s" % (count, len(mats), len(lights), out))
 
 
 if __name__ == "__main__":

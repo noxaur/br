@@ -42,7 +42,8 @@ V vmin(V a, V b) { return {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
 V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
 // bump is a 1-based index into Scene::bumps, 0 when the triangle has no Bump.
-struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1, normalMap = -1, bump = 0; };
+// object is the scene object for local rays (-1: none), screen an index into Scene::screens.
+struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1, normalMap = -1, bump = 0, object = -1, screen = -1; };
 struct Corners { V a, b, c; };
 struct Light {
   V p, I, u{}, v{}, back{};
@@ -77,6 +78,7 @@ struct Scene {
   // documents the layout. Same frame type as NormalMap::frame.
   using Bump = array<FrameVector, 6>;
   vector<Bump> bumps;
+  vector<Screen> screens;
   vector<Light> lights;
   vector<Node, NoInit<Node>> nodes;
 };
@@ -171,6 +173,7 @@ Scene parse(const string& path, int nt) {
   pair<string, int> last{"", -1};
   int ln = 0;
   bool cam = false;
+  int object = -1;  // set by object records, applies to the triangles that follow
   auto rv = [](Fields& is) { V v; is >> v.x >> v.y >> v.z; return v; };
   string k, name, text;
   // Estimate capacity from the first block of a regular file. Never seek
@@ -223,6 +226,7 @@ Scene parse(const string& path, int nt) {
           V n = cross(v - a, w - a);
           if (!is || is.skip() || !(dot(n, n) > 0)) { failed = true; return; }
           s.tris[orig + i] = {a, v - a, w - a, norm(n), id};
+          s.tris[orig + i].object = object;
         }
       } catch (...) { failed = true; }
     };
@@ -278,6 +282,12 @@ Scene parse(const string& path, int nt) {
       if (!(is >> k)) continue;
       if (k == "camera" && !cam) { s.eye = rv(is); s.tgt = rv(is); s.up = rv(is); is >> s.fov; cam = true; }
       else if (k == "world") s.world = rv(is);
+      else if (k == "object") {
+        double id;
+        is >> id;
+        if (!is || !(id >= -1 && id <= INT32_MAX && id == int(id))) throw runtime_error("line " + to_string(ln) + ": invalid object");
+        object = int(id);
+      }
       else if (k == "tex") s.textures.header(is);
       else if (k == "row") s.textures.scanline(is);
       else if (k == "mat") {
@@ -297,6 +307,7 @@ Scene parse(const string& path, int nt) {
         }
         V a = rv(is), b = rv(is), c = rv(is);
         Tri t{a, b - a, c - a, norm(cross(b - a, c - a)), last.second};
+        t.object = object;
         // Optional bump record. Like the normal map it ends the triangle.
         auto bump = [&]() {
           double x[23];
@@ -317,6 +328,11 @@ Scene parse(const string& path, int nt) {
           is >> name;
           if (t.normalMap >= 0 && name != "bump") throw runtime_error("line " + to_string(ln) + ": trailing data");
           if (name == "bump") { bump(); break; }
+          if (name == "screen" && t.mapping >= 0 && t.screen < 0 && t.normalMap < 0) {
+            t.screen = (int)s.screens.size();
+            s.screens.emplace_back(is);
+            continue;
+          }
           if (name == "uv" && t.mapping < 0) {
             t.mapping = (int)s.mappings.size();
             s.mappings.push_back(s.textures.mapping(is));
@@ -573,8 +589,9 @@ bool box(const Node& n, V o, V inv, double tmax, double& t0) {
   return true;
 }
 
-// Returns closest hit with t in (EPS, tmax); i = -1 on miss. any=true stops at the first hit.
-Hit trace(const Scene& s, V o, V d, double tmax, bool any) {
+// Returns closest hit with t in (EPS, tmax) among triangles keep(i) accepts; i = -1 on miss.
+// any=true stops at the first hit.
+template <class Keep> Hit trace(const Scene& s, V o, V d, double tmax, bool any, Keep keep) {
   Hit h{tmax, -1};
   if (s.nodes.empty()) return h;
   V inv{1 / d.x, 1 / d.y, 1 / d.z};
@@ -599,6 +616,7 @@ Hit trace(const Scene& s, V o, V d, double tmax, bool any) {
       continue;
     }
     for (int i = n.s; i < n.s + n.c; ++i) {  // Moller-Trumbore
+      if (!keep(i)) continue;
       const Tri& t = s.tris[i];
       V p = cross(d, t.e2);
       double det = dot(t.e1, p);
@@ -615,6 +633,10 @@ Hit trace(const Scene& s, V o, V d, double tmax, bool any) {
     }
   }
   return h;
+}
+
+Hit trace(const Scene& s, V o, V d, double tmax, bool any) {
+  return trace(s, o, d, tmax, any, [](int) { return true; });
 }
 
 struct Rng {
@@ -700,6 +722,7 @@ struct Strata {
 #define BR_NORM norm
 #include "normal.inc"
 #include "bump.inc"
+#include "screen.inc"
 #undef BR_NORM
 #undef BR_GET
 #undef BR_FRAME
@@ -739,6 +762,47 @@ V sampleTexture(const Scene& s, const Mapping& m, Hit h) {
   return rgb;
 }
 
+// Screen of base over the ColorRamp of the authored local Raycast and AO terms
+// (textures.h Screen). p is the surface point, ng the geometric normal facing the
+// incoming ray, n the smooth shading normal before normal maps and Bump, self the
+// shaded triangle. Hit normals are smooth where the hit triangle has corner normals.
+V screenColor(const Scene& s, const Screen& c, V base, V p, V ng, V n, int self, const Strata& st, uint32_t si, int b) {
+  int obj = s.tris[self].object;
+  auto local = [&](int i) { return s.tris[i].object == obj; };
+  double v = 0;
+  Hit h{0, -1};
+  if (obj >= 0) h = trace(s, p + ng * c.offset, ng * c.sign, c.length, false, local);
+  if (h.i >= 0) {
+    const Tri& t = s.tris[h.i];
+    V hn = t.n;
+    if (t.normals >= 0) {
+      const auto& ns = s.normals[t.normals];
+      V q = ns.a * (1 - h.u - h.v) + ns.b * h.u + ns.c * h.v;
+      if (dot(q, q) > 1e-12) hn = norm(q);
+    }
+    v = screenMapRange(float(h.t), c.fromMin, c.fromMax, c.toMin, c.toMax, c.clamp) * fabs(dot(hn, ng));
+    int k = int(c.aoSamples);
+    if (v != 0 && k > 0 && c.aoDistance > 0) {
+      V a = fabs(n.x) > 0.5 ? V{0, 1, 0} : V{1, 0, 0}, u = norm(cross(a, n)), w = cross(n, u);
+      int open = 0;
+      for (int j = 0; j < k; ++j) {
+        double r2, phi;
+        st.light(si, (uint64_t(1) << 32) + 64 * (uint64_t)b + j, r2, phi);
+        double r = sqrt(r2);
+        phi *= 2 * PI;
+        V d = norm(u * (r * cos(phi)) + w * (r * sin(phi)) + n * sqrt(max(0.0, 1 - r2)));
+        if (trace(s, p, d, c.aoDistance, true, [&](int i) { return i != self && local(i); }).i < 0) ++open;
+      }
+      v *= double(open) / k;
+    }
+  }
+  float x = float(v);
+  auto mix = [&](double a, int ch) {
+    return screenChannel(float(a), screenRamp(x, c.stops[0], c.stops[1 + ch], c.stops[4], c.stops[5 + ch]), c.factor);
+  };
+  return V{mix(base.x, 0), mix(base.y, 1), mix(base.z, 2)};
+}
+
 // dD is the compact camera ray direction differential (Cycles' cone width);
 // dP accumulates t * dD along the path and is only read by Bump.
 V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si, double dD) {
@@ -759,6 +823,7 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si, d
       if (dot(q, q) > 1e-12) n = norm(dot(q, ng) < 0 ? q * -1 : q);
     }
     V ns = n;
+    if (t.screen >= 0) alb = screenColor(s, s.screens[t.screen], alb, p, ng, ns, h.i, st, si, b);
     if (t.normalMap >= 0) {
       const auto& map = s.normalMaps[t.normalMap];
       V rgb = sampleTexture(s, map.mapping, h);

@@ -83,6 +83,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_STRING(...) #__VA_ARGS__
 #define BR_FN inline
 #include "overlay.inc"
+#include "screen.inc"
 #define BR_VEC float3
 #define BR_FRAME device const float4*
 #define BR_GET(v) (v).xyz
@@ -218,6 +219,74 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
 #define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,uv)
 #endif
 
+// Local rays of the Screen base color: only triangles of one object, skipping one triangle.
+// Separate from hit()/hitBvh() so scenes without Screen keep their codegen.
+bool localTest(device const float4 *tri,int i,device const int *objects,int object,int skip,
+               float3 o,float3 d,thread float &limit,thread int &best,bool any,thread float2 &uv) {
+    if(i==skip || objects[i]!=object) return false;
+    float3 e=tri[1].xyz,f=tri[2].xyz,p=cross(d,f);
+    float det=dot(e,p);
+    if(abs(det)<1e-9f) return false;
+    float3 t=o-tri[0].xyz;
+    float u=dot(t,p)/det;
+    if(u<0 || u>1) return false;
+    float3 q=cross(t,e);
+    float v=dot(d,q)/det;
+    if(v<0 || u+v>1) return false;
+    float dist=dot(f,q)/det;
+    if(dist>1e-5f && (dist<limit || (dist==limit && i<best))) {
+        best=i;
+        limit=dist;
+        uv=float2(u,v);
+        return any;
+    }
+    return false;
+}
+
+#ifdef BR_BVH
+int hitLocal(device const float4 *nodes,device const float4 *tris,device const int *objects,int object,int skip,
+             float3 o,float3 d,thread float &limit,bool any,thread float2 &uv) {
+    int best=-1,stack[64],sp=0,node=0;
+    float3 inv=float3(invDir(d.x),invDir(d.y),invDir(d.z));
+    for(;;) {
+        device const float4 *n=nodes+4*node;
+        float4 n0=n[0],n1=n[1];
+        int r[2]={as_type<int>(n0.w),as_type<int>(n1.w)};
+        float t[2];
+        bool h[2]={slab(n0,n1,o,inv,limit,t[0]),slab(n[2],n[3],o,inv,limit,t[1])};
+        for(int c=0;c<2;c++) {
+            if(!h[c] || r[c]>=0) continue;
+            h[c]=false;
+            int ref=~r[c];
+            for(int k=ref>>4,end=k+(ref&15);k<end;k++) {
+                device const float4 *tri=tris+3*k;
+                if(localTest(tri,as_type<int>(tri[0].w),objects,object,skip,o,d,limit,best,any,uv)) return best;
+            }
+        }
+        if(h[0] && h[1]) {
+            int a=r[0],b=r[1];
+            if(t[1]<t[0]) { a=r[1]; b=r[0]; }
+            stack[sp++]=b;
+            node=a;
+        } else if(h[0]) node=r[0];
+        else if(h[1]) node=r[1];
+        else if(sp) node=stack[--sp];
+        else break;
+    }
+    return best;
+}
+#define LOCAL(o,d,limit,any,skip,uv) hitLocal(nodes,bvhTris,objects,object,skip,o,d,limit,any,uv)
+#else
+int hitLocal(device const float4 *tris,int count,device const int *objects,int object,int skip,
+             float3 o,float3 d,thread float &limit,bool any,thread float2 &uv) {
+    int best=-1;
+    for(int i=0;i<count;i++)
+        if(localTest(tris+4*i,i,objects,object,skip,o,d,limit,best,any,uv)) break;
+    return best;
+}
+#define LOCAL(o,d,limit,any,skip,uv) hitLocal(tris,j.ntri,objects,object,skip,o,d,limit,any,uv)
+#endif
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -287,8 +356,50 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(bump) n=bumpNormal(corners+3*(bump-1),uv.x,uv.y,n,ng,rayDP);
             bool mapped=normalMap || bump;
             int mapping=as_type<int>(tri[0].w);
-            weight*=mapping ? sampleImage(data+as_type<int>(data[4].w),
-                                          corners+3*(mapping-1),uv) : tri[3].xyz;
+            device const float4 *mp=mapping ? corners+3*(mapping-1) : corners;
+            float3 albedo=mapping ? sampleImage(data+as_type<int>(data[4].w),mp,uv) : tri[3].xyz;
+            if(mapping && (int(mp[1].w)&4)) {
+                // Screen base color (textures.h Screen). o is the surface point lifted 1e-4 along ng.
+                device const float4 *c=mp+((int(mp[1].w)&2) ? 6 : 3);
+                device const int *objects=(device const int *)(data+as_type<int>(data[3].w));
+                int object=objects[i];
+                float value=0, reach=c[0].w;
+                float2 huv;
+                int k=object>=0 ? LOCAL(o+ng*(c[0].y-1e-4f),ng*c[0].z,reach,false,-1,huv) : -1;
+                if(k>=0) {
+                    device const float4 *ht=tris+4*k;
+                    float3 hn=normalize(cross(ht[1].xyz,ht[2].xyz));
+                    int hi=as_type<int>(ht[3].w);
+                    if(hi) {
+                        device const float4 *hs=corners+3*(hi-1);
+                        float3 q=hs[0].xyz*(1-huv.x-huv.y)+hs[1].xyz*huv.x+hs[2].xyz*huv.y;
+                        if(dot(q,q)>1e-12f) hn=normalize(q);
+                    }
+                    value=screenMapRange(reach,c[1].x,c[1].y,c[1].z,c[1].w,c[4].z)*abs(dot(hn,ng));
+                    int samples=int(c[4].y);
+                    if(value!=0 && samples>0 && c[4].x>0) {
+                        float3 at=normalize(cross(ns,abs(ns.x)>.8f?float3(0,1,0):float3(1,0,0))),bt=cross(ns,at);
+                        int open=0;
+                        for(int a=0;a<samples;a++) {
+                            float r2,phi;
+                            strata(key,mask,uint(s),0x40000000u+64u*uint(bounce)+uint(a),r2,phi);
+                            phi*=2*M_PI_F;
+                            float r=sqrt(r2);
+                            float3 w=normalize(r*(cos(phi)*at+sin(phi)*bt)+sqrt(max(0.f,1-r2))*ns);
+                            float limit=c[4].x;
+                            float2 auv;
+                            if(LOCAL(o,w,limit,true,i,auv)<0) open++;
+                        }
+                        value*=float(open)/samples;
+                    }
+                }
+                float3 ramp=float3(screenRamp(value,c[2].x,c[2].y,c[3].x,c[3].y),
+                                   screenRamp(value,c[2].x,c[2].z,c[3].x,c[3].z),
+                                   screenRamp(value,c[2].x,c[2].w,c[3].x,c[3].w));
+                albedo=float3(screenChannel(albedo.x,ramp.x,c[0].x),screenChannel(albedo.y,ramp.y,c[0].x),
+                              screenChannel(albedo.z,ramp.z,c[0].x));
+            }
+            weight*=albedo;
             uint dim=129u+uint(bounce);
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
