@@ -53,6 +53,16 @@ def main():
             write_scene(scene, tris, cam=(*CAM[:3], fov))
             compare(scene, len(tris), 1, 1)
             compare(scene, len(tris), 7, 4)
+        # Interpolate corner normals using the winning hit, including exact ties.
+        scene = Path(tmp) / "smooth.br"
+        write_scene(scene, FULL)
+        lines = scene.read_text().splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith("tri ") and i % 3:
+                lines[i] += " n 0 0 1 0.6 0 0.8 0 0.6 0.8"
+        scene.write_text("\n".join(lines) + "\n")
+        compare(scene, len(FULL), 7, 4)
+
         for scene in [Path("scenes/room.br"), *args.scene]:
             count = sum(line.split()[:1] == ["tri"] for line in scene.read_text().splitlines())
             compare(scene, count)

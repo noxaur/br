@@ -55,7 +55,7 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
 }
 // END STRATA
 
-int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow) {
+int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,thread float2 &uv) {
     int best=-1;
     for(int i=0;i<count;i++,tris+=4) {
         float3 e=tris[1].xyz,f=tris[2].xyz,p=cross(d,f);
@@ -72,6 +72,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
             if(shadow) return i;
             best=i;
             limit=dist;
+            uv=float2(u,v);
         }
     }
     return best;
@@ -88,7 +89,7 @@ bool slab(float4 lo,float4 hi,float3 o,float3 inv,float limit,thread float &tn) 
     return tn<=fmin(fmin(mx.x,mx.y),mx.z) && tn<=limit*1.00001f;
 }
 
-bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow) {
+bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,thread float2 &uv) {
     int r=~ref;
     for(int k=r>>4,end=k+(r&15);k<end;k++) {
         device const float4 *tri=tris+3*k;
@@ -107,6 +108,7 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
             if(shadow) { best=i; return true; }
             best=i;
             limit=dist;
+            uv=float2(u,v);
         }
     }
     return false;
@@ -114,7 +116,7 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
 
 float invDir(float x) { return 1/(abs(x)<1e-30f ? copysign(1e-30f,x) : x); }
 
-int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow) {
+int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,thread float2 &uv) {
     int best=-1,stack[64],sp=0,node=0;
     float3 inv=float3(invDir(d.x),invDir(d.y),invDir(d.z));
     for(;;) {
@@ -128,14 +130,14 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
         // together. When both are leaves, visit the left one first as usual.
         bool l0=h0 && r0<0,l1=h1 && r1<0;
         if(l0 || l1) {
-            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow)) break;
-            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow)) break;
+            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,uv)) break;
+            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,uv)) break;
             h0=h0 && !l0;
             h1=h1 && !l1;
         }
 #else
-        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow)) break; h0=false; }
-        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow)) break; h1=false; }
+        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,uv)) break; h0=false; }
+        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,uv)) break; h1=false; }
 #endif
         if(h0 && h1) {
             if(t1<t0) { int x=r0; r0=r1; r1=x; }
@@ -148,9 +150,9 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
     }
     return best;
 }
-#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow)
+#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,uv)
 #else
-#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow)
+#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,uv)
 #endif
 
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
@@ -189,6 +191,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float3 weight=1;
         for(int bounce=0;bounce<=last;bounce++) {
             float dist=INFINITY;
+            float2 uv;
             int i=HIT(o,d,dist,false);
             if(i<0) { sum+=weight*data[4].xyz; break; }
             if(bounce==j.depth) break;
@@ -196,6 +199,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 n=normalize(cross(tri[1].xyz,tri[2].xyz));
             if(dot(d,n)>0) n=-n;
             o+=dist*d+n*1e-4f;
+            float3 ng=n;
+            int index=as_type<int>(tri[3].w);
+            if(index) {
+                device const float4 *ns=lights+2*j.nlight+3*(index-1);
+                float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
+                if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
+            }
             weight*=tri[3].xyz;
             for(int k=0;k<j.nlight;k++) {
                 float3 l=lights[2*k].xyz-o;
@@ -203,7 +213,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(r<=1e-5f) continue;
                 l/=r;
                 float cosine=dot(n,l);
-                if(cosine>0 && HIT(o,l,r,true)<0)
+                if(cosine>0 && (!index || dot(ng,l)>0) && HIT(o,l,r,true)<0)
                     sum+=weight*lights[2*k+1].xyz*(cosine/(M_PI_F*r*r));
             }
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
@@ -211,6 +221,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             strata(key,mask,uint(s),uint(1+bounce),az,u);
             float a=2*M_PI_F*az;
             d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
+            if(index && dot(ng,d)<=0) break;
         }
     }
     // One slice: final pixel. Otherwise a raw partial sum for resolve.

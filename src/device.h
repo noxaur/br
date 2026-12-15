@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -9,7 +10,7 @@
 #include <vector>
 
 #include "device_types.h"
-void render(Job job, const V *data, V *pixels);
+void render(Job job, const V *data, size_t count, V *pixels);
 
 namespace host {
 V sub(V a,V b) { return {a.x-b.x,a.y-b.y,a.z-b.z,0}; }
@@ -29,7 +30,7 @@ int number(const char *arg,int min,int max) {
 std::vector<V> load(const char *path,Job& job) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open scene");
-    std::vector<V> data(5), lights;
+    std::vector<V> data(5), lights, normals;
     std::unordered_map<std::string,V> mats;
     bool camera=false;
     std::string line,op;
@@ -60,7 +61,17 @@ std::vector<V> load(const char *path,Job& job) {
                 throw std::runtime_error("invalid material "+name);
         } else if (op=="tri" && row>>name && mats.count(name)) {
             V a=vec(), b=vec(), c=vec();
-            data.insert(data.end(),{a,sub(b,a),sub(c,a),mats.at(name)});
+            V albedo=mats.at(name);
+            if (row>>std::ws && !row.eof()) {
+                std::string marker;
+                if (!(row>>marker) || marker!="n") throw std::runtime_error("expected n in "+line);
+                // Keep the traversal stride unchanged. Albedo.w stores a one-based
+                // corner triplet index as raw bits, with zero reserved for flat faces.
+                int index=int(normals.size()/3)+1;
+                std::memcpy(&albedo.w,&index,sizeof(index));
+                for (int i=0;i<3;i++) normals.push_back(unit(vec()));
+            }
+            data.insert(data.end(),{a,sub(b,a),sub(c,a),albedo});
             ++job.ntri;
         } else if (op=="point") {
             lights.push_back(vec());
@@ -71,6 +82,7 @@ std::vector<V> load(const char *path,Job& job) {
     }
     if (!camera) throw std::runtime_error("missing camera");
     data.insert(data.end(),lights.begin(),lights.end());
+    data.insert(data.end(),normals.begin(),normals.end());
     return data;
 }
 }
@@ -83,7 +95,7 @@ int main(int argc,char **argv) try {
             number(argv[6],1,128),number(argv[7],0,2147483647),0,0};
     auto data=host::load(argv[1],job);
     std::vector<V> pixels(job.width*job.height);
-    render(job,data.data(),pixels.data());
+    render(job,data.data(),data.size(),pixels.data());
     std::ofstream file(argv[2],std::ios::binary);
     file.exceptions(std::ios::badbit | std::ios::failbit);
     file<<"PF\n"<<job.width<<" "<<job.height<<"\n-1.0\n";

@@ -6,7 +6,7 @@ Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
   mat name r g b                 (before use)
-  tri mat ax ay az bx by bz cx cy cz
+  tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz]
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
 All surfaces are two-sided Lambertian. Units: Blender units, linear RGB.
 """
@@ -126,9 +126,23 @@ def collect(dg):
             mats.setdefault("default", (0.8, 0.8, 0.8))
             names = ["default"]
         co = [mw @ v.co for v in me.vertices]
+        if hasattr(me, "calc_normals_split"):
+            me.calc_normals_split()
+        corners = getattr(me, "corner_normals", None)
+        try:
+            normal_matrix = mw.to_3x3().inverted().transposed()
+        except ValueError:
+            normal_matrix = None  # singular instance, retain geometric shading
         for t in me.loop_triangles:
             n = names[min(t.material_index, len(names) - 1)]
-            tris.append("tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]])))
+            line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
+            if t.use_smooth and normal_matrix is not None:
+                # Loop indices preserve sharp edges and custom normals at shared vertices.
+                local = [corners[i].vector if corners else me.loops[i].normal for i in t.loops]
+                ns = [(normal_matrix @ v).normalized() for v in local]
+                if all(v.length_squared > 0 for v in ns):
+                    line += " n " + f(*(c for v in ns for c in v))
+            tris.append(line)
         ob.to_mesh_clear()
     return mats, tris, lights
 

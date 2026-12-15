@@ -10,13 +10,14 @@
 struct Linear { const V* tri; int ntri; };
 
 // Nearest hit (any=false) or any hit before tmax (any=true). Returns triangle index or -1.
-__device__ int trace(Linear scene, P3 o, P3 d, float tmax, bool any, float& tout) {
+__device__ int trace(Linear scene, P3 o, P3 d, float tmax, bool any, float& tout, float2& uv) {
   const V* tri = scene.tri;
   int best = -1;
   for (int i = 0; i < scene.ntri; ++i) {
     P3 a = mk(tri[4 * i]), e1 = mk(tri[4 * i + 1]), e2 = mk(tri[4 * i + 2]);
-    float t = isect(a, e1, e2, o, d);
-    if (t > 1e-4f && t < tmax) { tmax = t; best = i; if (any) break; }
+    float2 hit;
+    float t = isect(a, e1, e2, o, d, hit);
+    if (t > 1e-4f && t < tmax) { tmax = t; best = i; if (any) break; uv = hit; }
   }
   tout = tmax;
   return best;
@@ -36,8 +37,8 @@ static bool use_bvh(int ntri) {
   return ntri >= 96;  // RTX 5060 crossover
 }
 
-void render(Job job, const V* data, V* pixels) {
-  size_t nd = 5 + 4 * (size_t)job.ntri + 2 * (size_t)job.nlight, np = (size_t)job.width * job.height;
+void render(Job job, const V* data, size_t nd, V* pixels) {
+  size_t np = (size_t)job.width * job.height;
   V* dd; float* da;
   ck(cudaMalloc(&dd, nd * sizeof(V)), "malloc data");
   ck(cudaMalloc(&da, np * 3 * sizeof(float)), "malloc acc");

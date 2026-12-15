@@ -5,13 +5,15 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
-import time
+import sys
 from verify import read, error
 
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from tools.compute_queue import run_job
+
 dest = Path('build')
-start = time.perf_counter()
-subprocess.run(['make','-B','build/br-metal'],check=True)
-compile_ms = 1000*(time.perf_counter()-start)
+_,compile_s = run_job('cpu',['make','-B','build/br-metal'],check=True)
+compile_ms = 1000*compile_s
 print('host compile ms',compile_ms)
 with (dest/'trials.csv').open('w') as log:
     table = csv.writer(log,lineterminator='\n')
@@ -19,11 +21,10 @@ with (dest/'trials.csv').open('w') as log:
     def trial(scene, variant, seed):
         path = dest/'trial.pfm'
         env = dict(os.environ,BR_GROUP=str(variant[0]),BR_BLACK=str(variant[1]))
-        start = time.perf_counter()
-        proc = subprocess.run(['/usr/bin/time','-l','build/br-metal',dest/(scene+'.br'),path,
-                               '96','72','512','4',str(seed)],env=env,check=True,
-                              stderr=subprocess.PIPE,text=True)
-        wall = 1000*(time.perf_counter()-start)
+        proc,elapsed = run_job('gpu',['/usr/bin/time','-l','build/br-metal',dest/(scene+'.br'),path,
+                                      '96','72','512','4',str(seed)],env=env,check=True,
+                               stderr=subprocess.PIPE,text=True)
+        wall = 1000*elapsed
         def get(pattern):
             return re.search(pattern,proc.stderr)[1]
         gpu = float(get(r'gpu_ms=([\d.]+)'))

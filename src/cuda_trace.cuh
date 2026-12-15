@@ -58,7 +58,7 @@ __device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, 
 }
 
 // Moller-Trumbore, shared by both traversals. Returns t, or -1 when the triangle is missed.
-__device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d) {
+__device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& uv) {
   P3 p = cross(d, e2);
   float det = dot(e1, p);
   if (fabsf(det) < 1e-12f) return -1.0f;
@@ -69,6 +69,7 @@ __device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d) {
   P3 q = cross(s, e1);
   float v = dot(d, q) * inv;
   if (v < -1e-6f || u + v > 1.0f + 1e-6f) return -1.0f;
+  uv = make_float2(u, v);
   return dot(e2, q) * inv;
 }
 
@@ -88,20 +89,28 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   const float invPi = 0.31830988618f;
   for (int b = 0;; ++b) {
     float t;
-    int h = trace(scene, o, d, 3.0e38f, false, t);
+    float2 uv;
+    int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
     if (b >= job.depth) break;
     P3 n = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));
     if (dot(n, d) > 0.0f) n = n * -1.0f;  // two-sided: face the incoming ray
     P3 alb = mk(tri[4 * h + 3]);
     P3 p = o + d * t + n * 1e-4f;
+    P3 ng = n;
+    int index = __float_as_int(tri[4 * h + 3].w);
+    if (index) {
+      const V* ns = lit + 2 * job.nlight + 3 * (index - 1);
+      P3 q = mk(ns[0]) * (1 - uv.x - uv.y) + mk(ns[1]) * uv.x + mk(ns[2]) * uv.y;
+      if (dot(q, q) > 1e-12f) n = norm(dot(q, ng) < 0 ? q * -1.0f : q);
+    }
     for (int l = 0; l < job.nlight; ++l) {
       P3 tl = mk(lit[2 * l]) - p;
       float d2 = dot(tl, tl), dist = sqrtf(d2);
       P3 wl = tl * (1.0f / dist);
       float c = dot(n, wl), ts;
-      if (c <= 0.0f || d2 <= 0.0f) continue;
-      if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts) >= 0) continue;
+      if (c <= 0.0f || d2 <= 0.0f || (index && dot(ng, wl) <= 0)) continue;
+      if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
       L = L + T * alb * mk(lit[2 * l + 1]) * (c * invPi / d2);
     }
     T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
@@ -112,6 +121,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
     d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
+    if (index && dot(ng, d) <= 0) break;
     o = p;
   }
   acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;

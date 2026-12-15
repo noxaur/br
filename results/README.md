@@ -2,6 +2,17 @@
 
 The CSV and JSON files here contain selected measurements. Raw archives, render frames and logs are kept locally. Reproduction steps that use those archives require a local copy.
 
+## Split shading normals
+
+Run `python3 tests/smooth_normals.py build/br build/br-metal` with Blender 5.3 and NumPy. These Apple M4 results use relative L2 on linear RGB at 512 spp, depth 4 and seed 37. Each flat control removes only the normal suffix from the same export.
+
+| Region | CPU flat | CPU smooth | Metal flat | Metal smooth |
+| --- | ---: | ---: | ---: | ---: |
+| Foundry pipe | 0.048239 | 0.039341 | 0.045807 | 0.039664 |
+| Mirrored torus with a sharp seam | 0.138290 | 0.012399 | 0.138246 | 0.012440 |
+
+Foundry uses 82 pixels within 0.02 of object index 14 at 160×120 and the mean of two 1024 spp Cycles CPU renders. The torus uses the entire 128×96 frame and one 1024 spp Cycles CPU render. The CUDA change compiled for SM 120 but these comparisons cover only CPU and Metal.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.
