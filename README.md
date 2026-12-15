@@ -47,6 +47,48 @@ Benchmarks wait when other processes use at least 20% of CPU capacity (minimum h
 
 The launcher holds a file lock that the renderer inherits. If the launcher crashes, its running frame retains the slot until it exits. The next queue operation removes abandoned tickets. Cancellation requests require a live launcher. For isolated tests, set `BR_QUEUE_DIR` to a private local directory (mode 700) and run `python3 -m unittest discover -s tests -p 'test_*.py'`.
 
+## Run on another device
+
+`./br run` builds an exact commit in a private scratch tree and renders or checks it on whichever machine suits the job: this one, the Linux CUDA box (Omarchy) or the Metal Mac. Uncommitted edits are never shipped, so commit first. Success prints nothing.
+
+```sh
+./br run scenes/room.br build/frame.pfm 640 480 128 4 37       # best free device and backend
+./br run --device mac --backend metal --check                    # make check-metal
+./br run --device omarchy --backend cuda --fixture dense         # one named check
+./br run --commit HEAD~3 --timeout 600 --verbose scenes/room.br build/old.pfm 320 240 64 4 37
+```
+
+`--device` is `auto` (default), `local`, `omarchy` or `mac`, and `--backend` is `auto`, `cpu`, `cuda` or `metal`. With `auto`, every reachable device is probed and the job goes to the free queue slot with the best backend. A pinned device or backend is never replaced; if it cannot run the job, `br run` says why. `--commit` defaults to `HEAD`. `--timeout` (default 3600 s) covers probing, queue waits, the build and the render. On expiry, Ctrl-C or a dropped connection, every process the job started is stopped and the scratch tree is removed. The output frame must not exist yet; it is written only when the job succeeds.
+
+The job takes one of three forms:
+
+- Render arguments, as for `./br`. The scene is shipped with the job and the frame comes back to the given path.
+- `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
+- `--fixture NAME` runs one check with no input or output file. `inputs` runs `tests/inputs.py`, `dense` runs the backend's traversal check above, and `spotlights` and `principled` run `tests/spotlights.py` and `tests/principled.py`. A commit without the script fails with a message naming it.
+
+The Mac runs only `metal`, and `metal` runs only on the Mac. Omarchy runs `cpu`, and `cuda` when an NVIDIA GPU is present and nvcc resolves the way Cargo finds it (`NVCC_<target>`, `HOST_NVCC`, `NVCC`, then `PATH`, `/opt/cuda/bin` or `/usr/local/cuda/bin`). A set but empty override counts as missing. Set `BR_OMARCHY_HOST=user@host` to reach Omarchy over SSH from elsewhere.
+
+Only the Mac can open SSH connections to Omarchy, so the Mac dials in and serves Metal jobs back. The Mac needs no SSH server. Leave this running on the Mac, from a checkout of this repository:
+
+```sh
+python3 tools/job_reverse.py connect USER@OMARCHY
+```
+
+It forwards a private socket to `~/.cache/br/mac.sock` on Omarchy (mode 0700 directory, no network port) and reconnects when SSH drops. On Omarchy, `--device mac` uses that socket when it exists. `BR_MAC_HOST=user@trustedhost` instead names a Mac that accepts SSH directly, and `BR_MAC_HOST=unix:/path/to/mac.sock` names another socket. SSH runs in batch mode with strict host keys and never prompts.
+
+The Mac builds `build/br-metal` with Cargo. Install rustup (`brew install rustup` or rustup.rs); `rust-toolchain.toml` selects nightly-2026-12-15, and the worker also looks in `~/.cargo/bin` and Homebrew's rustup directories when a non-login shell leaves them off `PATH`. Metal compiles its shaders at run time, so the standalone `xcrun metal` compiler is not needed, and neither is Blender.
+
+Each machine runs jobs through `tools/job_worker.py`, which the transport invokes in the scratch tree. Commits older than the worker get it, `tools/compute_queue.py` and `tools/contention.py` from the calling checkout.
+
+```sh
+python3 tools/job_worker.py probe       # JSON: backends, queued jobs per slot, CPU and GPU load fractions
+python3 tools/job_worker.py run cpu 600 scenes/room.br /tmp/f.pfm 64 48 16 4 37
+python3 tools/job_worker.py run metal 1800                   # --check
+python3 tools/job_worker.py run cuda 900 --fixture dense
+```
+
+Builds take the machine's CPU slot and renders and checks take the backend's slot in the shared compute queue, so `./br queue` on that machine lists them and `./br queue cancel ID` stops them. The worker exits 0 silently on success, 1 with the failing command, the end of its output and a fix, 2 for usage or an unsupported backend, 124 on timeout and 130 when cancelled. `BR_JOB_VERBOSE=1` lists each step and skipped script.
+
 ## Terminal benchmark
 
 After building the backends you want to compare, run the Python 3 launcher from the repository root. With no scene argument it uses the bundled room.
@@ -129,11 +171,14 @@ Run `make test` before committing. It builds `build/br`, then runs formatting, C
 
 `make hooks` makes `git push` run `make test` first, for every worktree of this clone, by setting `core.hooksPath` to `tools/hooks`. That setting replaces `.git/hooks`, so `make hooks` changes nothing and explains what to do if the clone already sets `core.hooksPath` or has active hooks in `.git/hooks`. Skip the hook once with `git push --no-verify`, and remove it with `git config --unset core.hooksPath`.
 
+`make check-metal` runs `./br run --device mac --backend metal --check`: it builds this checkout's `HEAD` on the Mac and runs `tests/inputs.py`, `tests/slices.py` and `tests/metal_dense.py` against `build/br-metal` there, with no Blender on the Mac. Run it from the Mac itself, or from Omarchy while the Mac worker is connected (see [Run on another device](#run-on-another-device)). `CHECK_FLAGS=--verbose` shows routing and each step.
+
 `make check` is `make test` plus the Cycles references and `tests/verify.py`, and it fails, rather than skips, when NumPy or Blender is missing. `make check-cuda` is `make check` plus `build/br-cuda` and runs `tests/inputs.py`, `tests/verify.py` and `tests/cuda_dense.py` on it. Each target runs its stages in this order and stops after the first failing stage: the CUDA preflight (`make check-cuda` only), the NumPy and Blender check (`make check` and `make check-cuda`), `build/br`, `build/br-cuda`, the references, then the remaining checks in parallel. The preflight and prerequisite checks therefore fail before anything is built, even under `make -j`. When the preflight fails, only its `FAIL` lines are printed. `python3 tools/check.py --cuda --list` shows every step. The commands below cover other GPU backends, optional fixtures and benchmarks.
 
 ```sh
 make check
 make check-cuda  # NVIDIA: CUDA preflight, then make check plus the CUDA backend
+make check-metal  # Mac: Metal inputs, slices and dense traversal on HEAD, from either machine
 python3 tests/exporter_regression.py
 python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
 python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Extend, noise Overlay and tangent normal maps
@@ -144,7 +189,7 @@ python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone an
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
 
-# Apple Metal
+# Apple Metal on the Mac directly (make check-metal runs the first three remotely)
 make build/br-metal
 python3 tests/slices.py build/br-metal
 python3 tests/inputs.py build/br-metal
