@@ -50,6 +50,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shutil
 import signal
 import socket
@@ -407,6 +408,52 @@ def _receive_frame(sock, size, output, deadline):
 
 # ---------------------------------------------------------------- Mac side
 
+class _HangupWatcher:
+    """Set cancel once the peer closes sock, while a job runs.
+
+    Omarchy sends nothing between its request and our reply, so the socket
+    turning readable means EOF, a reset, or a protocol violation. One thread
+    blocks in select on the socket and a wake-up pipe, so it costs nothing
+    while waiting and stops promptly; stop() joins it with a bound."""
+
+    JOIN_TIMEOUT = 5.0
+
+    def __init__(self, sock, cancel):
+        self._sock, self._cancel = sock, cancel
+        self._wake_r, self._wake_w = os.pipe()
+        self._thread = threading.Thread(target=self._watch, name="br-hangup", daemon=True)
+        self._thread.start()
+
+    def _watch(self):
+        try:
+            ready, _, _ = select.select([self._sock, self._wake_r], [], [])
+        except (OSError, ValueError):
+            return
+        if self._sock not in ready:
+            return
+        try:
+            data = self._sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            data = b""  # reset: the peer is gone
+        if not data:
+            self._cancel.set()
+        # Unexpected bytes: leave the job alone; the reply decides.
+
+    def stop(self):
+        try:
+            os.write(self._wake_w, b"x")
+        except OSError:
+            pass
+        self._thread.join(self.JOIN_TIMEOUT)
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
         server = self.server
@@ -497,11 +544,24 @@ class _Handler(socketserver.BaseRequestHandler):
             kind = "render" if numbers else f"fixture {fixture}" if fixture else "check"
             server.log(f"job {sha[:12]} metal {kind}")
             started = time.monotonic()
+            cancel = threading.Event()
+            watcher = _HangupWatcher(self.request, cancel)
             try:
-                server.api().local_run(archive, sha, backend, args, _remaining(deadline))
+                server.api().local_run(archive, sha, backend, args, _remaining(deadline),
+                                       cancel=cancel)
             except TimeoutError as exc:
                 return self._reply({"ok": False, "timeout": True,
                                     "error": f"Mac deadline passed: {exc}"})
+            except Exception:
+                if cancel.is_set():
+                    server.log(f"job {sha[:12]} cancelled: Omarchy hung up")
+                    return None
+                raise
+            finally:
+                watcher.stop()
+            if cancel.is_set():
+                server.log(f"job {sha[:12]} finished after Omarchy hung up; dropped")
+                return None
             server.log(f"job {sha[:12]} done in {time.monotonic() - started:.1f}s")
             if numbers is None:
                 return self._reply({"ok": True, "output": 0})

@@ -3,6 +3,7 @@
 A fake `ssh` on PATH runs the remote script locally under a temporary HOME
 and stands in for `-R` with a relay that, like sshd, leaves its socket behind.
 """
+import json
 import os
 from pathlib import Path
 import signal
@@ -65,7 +66,7 @@ sys.path.insert(0, sys.argv[1])
 from tools import job_reverse
 def local_probe(timeout):
     return {"backends": ["cpu", "metal"], "queue": {"gpu": 0}, "load": {"gpu": 0.0}}
-def local_run(archive, sha, backend, args, timeout):
+def local_run(archive, sha, backend, args, timeout, cancel=None):
     if args and args[0] != "--fixture":
         Path(args[1]).write_bytes(b"PF\\n" + Path(args[0]).read_bytes())
 fake = types.SimpleNamespace(local_probe=local_probe, local_run=local_run)
@@ -81,6 +82,8 @@ class FakeApi:
         self.calls = []
         self.gate = None
         self.started = threading.Event()
+        self.cancelled = threading.Event()
+        self.cancel = None
         self.error = None
         self.during = None
         self.frame = b"PF\n2 1\n-1\n" + bytes(24)
@@ -92,14 +95,21 @@ class FakeApi:
         return {"backends": ["cpu", "metal"], "queue": {"gpu": len(self.calls)},
                 "load": {"gpu": 0.25}}
 
-    def local_run(self, archive, sha, backend, args, timeout):
+    def local_run(self, archive, sha, backend, args, timeout, cancel=None):
+        self.cancel = cancel
         scene = None
         if len(args) == 7:
             scene = Path(args[0]).read_bytes() if os.path.isabs(args[0]) else args[0]
         self.calls.append((archive, sha, backend, list(args), timeout, scene))
         self.started.set()
-        if self.gate is not None and not self.gate.wait(timeout):
-            raise TimeoutError("render took too long")
+        if self.gate is not None:
+            end = time.monotonic() + timeout
+            while not self.gate.wait(0.05):
+                if cancel is not None and cancel.is_set():
+                    self.cancelled.set()
+                    raise RuntimeError("job cancelled")
+                if time.monotonic() >= end:
+                    raise TimeoutError("render took too long")
         if self.during is not None:
             self.during()
         if self.error:
@@ -241,6 +251,39 @@ class BridgeTests(unittest.TestCase):
             self.api.gate.set()
             job.join(10)
         self.assertEqual(failure, [])
+
+    def test_hangup_cancels_the_running_job(self):
+        self.api.gate = threading.Event()
+        self.addCleanup(self.api.gate.set)
+        logs = []
+        self.worker.log = logs.append
+        # Omarchy sends a job, then hangs up once it runs, as an interrupted br run would.
+        c = socket.socket(socket.AF_UNIX)
+        c.settimeout(5)
+        c.connect(str(self.sock))
+        archive = self.api.archive_commit(SHA)
+        c.sendall(json.dumps({"op": "run", "v": 1, "sha": SHA, "backend": "metal",
+                              "numbers": None, "fixture": None, "in_commit": None,
+                              "timeout": 60, "archive": len(archive),
+                              "input": 0}).encode() + b"\n" + archive)
+        self.assertTrue(self.api.started.wait(10))
+        begin = time.monotonic()
+        c.close()
+        self.assertTrue(self.api.cancelled.wait(5))
+        self.assertLess(time.monotonic() - begin, 2)
+        deadline = time.monotonic() + 5
+        while not any("hung up" in m for m in logs) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(any("cancelled: Omarchy hung up" in m for m in logs), logs)
+
+    def test_finished_job_is_not_cancelled(self):
+        job_reverse.run(self.host, SHA, "metal", [], 30)
+        self.assertIsNotNone(self.api.cancel)
+        self.assertFalse(self.api.cancel.is_set())
+        deadline = time.monotonic() + 5
+        while any(t.name == "br-hangup" for t in threading.enumerate()):
+            self.assertLess(time.monotonic(), deadline, "watcher thread leaked")
+            time.sleep(0.02)
 
     def test_remote_failure_is_runtime_error(self):
         self.api.error = "metal build failed: xyz"
