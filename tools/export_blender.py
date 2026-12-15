@@ -55,6 +55,22 @@ def f(*v):
     return " ".join("%.9g" % x for x in v)
 
 
+def spot_axes_valid(axes):
+    """Repeat src/scene.rs's spot check on the axes as written, so a nearly singular transform is skipped
+    here rather than rejected by the renderer, which would refuse the whole scene."""
+    axes = [[float(x) for x in f(*a).split()] for a in axes]
+    inv = []
+    for a in axes:
+        d = a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
+        if not 0 < d < math.inf:
+            return False
+        inv.append([x * (1 / d) for x in a])
+    big = max(math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) for a in inv)
+    (ax, ay, az), (bx, by, bz), (cx, cy, cz) = [[x * (1 / big) for x in a] for a in inv]
+    det = (ay * bz - az * by) * cx + (az * bx - ax * bz) * cy + (ax * by - ay * bx) * cz
+    return abs(det) >= 1e-12
+
+
 def safe(name):
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "_"
 
@@ -724,7 +740,7 @@ def collect(dg):
                 # so pass the scaled object axes. Spot Size and Blend do not change the intensity.
                 light = ob.data
                 axes = mw.to_3x3()
-                if not axes.determinant():
+                if not spot_axes_valid((axes.col[0], axes.col[1], -axes.col[2])):
                     warn("degenerate spot light %s ignored" % ob.name)
                     continue
                 # A nonzero Radius softens shadows and changes Cycles' irradiance near the light.
