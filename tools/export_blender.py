@@ -6,7 +6,8 @@ Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
   mat name r g b                 (before use)
-  tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz]
+  tex name width height encoding (follow with height rows of hex RGB32F)
+  tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
 All surfaces are two-sided Lambertian. Units: Blender units, linear RGB.
@@ -30,15 +31,76 @@ def safe(name):
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "_"
 
 
-def node_color(mat):
+def image_pixels(image):
+    import numpy as np
+
+    w, h = image.size
+    if not w or not h or image.channels != 4:
+        raise ValueError("missing or unreadable image")
+    rgba = np.empty((h, w, 4), dtype=np.float32)
+    image.pixels.foreach_get(rgba.ravel())
+    rgb = np.ascontiguousarray(rgba[:, :, :3])
+    # Blender exposes float buffers in scene space, but byte buffers retain
+    # their input encoding. Cycles filters byte sRGB before decoding the sample.
+    space = image.colorspace_settings
+    encoding = "linear"
+    if not image.is_float and space.name == "sRGB":
+        encoding = "srgb"
+    elif not image.is_float and not space.is_data:
+        try:
+            import PyOpenColorIO as ocio
+            processor = ocio.GetCurrentConfig().getProcessor(space.name, "scene_linear")
+            processor.getDefaultCPUProcessor().applyRGB(rgb)
+        except ImportError:
+            if space.name not in ("Linear", "Linear Rec.709"):
+                raise ValueError("unsupported color space " + space.name)
+    if not np.isfinite(rgb).all():
+        raise ValueError("non-finite image")
+    return encoding, rgb.clip(0, 1).astype(">f4")
+
+
+def image_link(socket, images):
+    link = socket.links[0]
+    node = link.from_node
+    if (node.type != "TEX_IMAGE" or link.from_socket.name != "Color" or node.mute or
+            not node.image or node.image.source not in {"FILE", "GENERATED"} or
+            node.projection != "FLAT" or node.extension != "REPEAT" or
+            node.interpolation not in {"Linear", "Closest"}):
+        raise ValueError("unsupported base color link")
+    vector = node.inputs["Vector"]
+    layer = ""
+    if vector.is_linked:
+        source = vector.links[0]
+        if source.from_node.type == "UVMAP":
+            layer = source.from_node.uv_map
+        elif source.from_node.type != "TEX_COORD" or source.from_socket.name != "UV":
+            raise ValueError("unsupported texture coordinates")
+    image = node.image.original
+    if image not in images:
+        images[image] = ("t%d" % len(images), image_pixels(image))
+    return images[image][0], node.interpolation.lower(), layer
+
+
+def material(mat, images):
     if mat and mat.use_nodes and mat.node_tree:
-        for n in mat.node_tree.nodes:
-            if n.type == "BSDF_PRINCIPLED" or n.type == "BSDF_DIFFUSE":
+        nodes = mat.node_tree.nodes
+        output = mat.node_tree.get_output_node("CYCLES")
+        surface = output.inputs["Surface"] if output else None
+        if surface and surface.is_linked:
+            shader = surface.links[0].from_node
+            if shader.type in {"BSDF_PRINCIPLED", "BSDF_DIFFUSE"}:
+                nodes = [shader]
+        for n in nodes:
+            if n.type in {"BSDF_PRINCIPLED", "BSDF_DIFFUSE"}:
                 s = n.inputs["Base Color" if n.type == "BSDF_PRINCIPLED" else "Color"]
+                mapping = None
                 if s.is_linked:
-                    warn("material %s: linked base color, using default value" % mat.name)
-                return tuple(s.default_value[:3])
-    return tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)
+                    try:
+                        mapping = image_link(s, images)
+                    except ValueError as e:
+                        warn("material %s: %s, using default value" % (mat.name, e))
+                return tuple(s.default_value[:3]), mapping
+    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None
 
 
 def warn(m):
@@ -80,7 +142,7 @@ def camera_line(scene):
 def collect(dg):
     """Collect materials, triangles and point and rectangular area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
-    material_ids = {}
+    material_ids, images, mappings = {}, {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -130,6 +192,8 @@ def collect(dg):
             continue
         me.calc_loop_triangles()
         names = []
+        layers = {}
+        active = next((uv for uv in me.uv_layers if uv.active_render), me.uv_layers.active)
         for slot in ob.material_slots or []:
             mt = slot.material
             if mt:
@@ -138,7 +202,15 @@ def collect(dg):
                 n = material_ids[mt]
             else:
                 n = "default"
-            mats.setdefault(n, node_color(mt))
+            if n not in mats:
+                mats[n], mappings[n] = material(mt, images)
+            if mappings.get(n):
+                texture, mode, layer = mappings[n]
+                uv = me.uv_layers.get(layer) if layer else active
+                if uv:
+                    layers[n] = (texture, mode, uv.data)
+                else:
+                    warn("mesh %s: missing UV layer for %s, using default value" % (me.name, n))
             names.append(n)
         if not names:
             mats.setdefault("default", (0.8, 0.8, 0.8))
@@ -160,9 +232,12 @@ def collect(dg):
                 ns = [(normal_matrix @ v).normalized() for v in local]
                 if all(v.length_squared > 0 for v in ns):
                     line += " n " + f(*(c for v in ns for c in v))
+            if n in layers:
+                texture, mode, data = layers[n]
+                line += " uv %s %s " % (texture, mode) + f(*(c for i in t.loops for c in data[i].uv))
             tris.append(line)
         ob.to_mesh_clear()
-    return mats, tris, lights
+    return mats, tris, lights, list(images.values())
 
 
 class _CollectEngine(bpy.types.RenderEngine):
@@ -232,13 +307,19 @@ def collect_for_render(scene):
 def main(out):
     scene = bpy.context.scene
     cam_line = camera_line(scene)
-    mats, tris, lights = collect_for_render(scene)
+    mats, tris, lights, images = collect_for_render(scene)
     lines = ["# exported by export_blender.py", cam_line, "world " + f(*world_rgb(scene))]
     lines += ["mat %s %s" % (n, f(*c)) for n, c in mats.items()]
-    lines += tris + lights
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
         fh.write("\n".join(lines) + "\n")
+        for name, (encoding, rgb) in images:
+            h, w, _ = rgb.shape
+            fh.write("tex %s %d %d %s\n" % (name, w, h, encoding))
+            for row in rgb:
+                fh.write("row " + row.tobytes().hex() + "\n")
+        for line in tris + lights:
+            fh.write(line + "\n")
     os.replace(tmp, out)
     print("export_blender: %d tris, %d mats, %d lights -> %s" % (len(tris), len(mats), len(lights), out))
 

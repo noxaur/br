@@ -1,5 +1,6 @@
 // br: compact portable C++17 CPU path tracer.
 // Usage: br scene.br output.pfm width height spp depth seed [threads]
+#include "textures.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,7 +41,7 @@ double at(V a, int i) { return i == 0 ? a.x : i == 1 ? a.y : a.z; }
 V vmin(V a, V b) { return {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)}; }
 V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
-struct Tri { V a, e1, e2, n; int m, normals = -1; };
+struct Tri { V a, e1, e2, n; int m, normals = -1, mapping = -1; };
 struct Corners { V a, b, c; };
 struct Light { V p, I, u{}, v{}, back{}; bool area = false; };
 struct Node { V lo, hi; int l, r, s, c; };  // c>0: leaf with tris [s,s+c); else children l,r
@@ -64,6 +65,9 @@ struct Scene {
   vector<V> mats;
   vector<Tri> tris;
   vector<Corners> normals;
+  struct RGB { float x,y,z; };
+  Textures<RGB> textures;
+  vector<Mapping> mappings;
   vector<Light> lights;
   vector<Node, NoInit<Node>> nodes;
 };
@@ -265,6 +269,8 @@ Scene parse(const string& path, int nt) {
       if (!(is >> k)) continue;
       if (k == "camera" && !cam) { s.eye = rv(is); s.tgt = rv(is); s.up = rv(is); is >> s.fov; cam = true; }
       else if (k == "world") s.world = rv(is);
+      else if (k == "tex") s.textures.header(is);
+      else if (k == "row") s.textures.scanline(is);
       else if (k == "mat") {
         is >> name;
         V color = rv(is);
@@ -282,9 +288,14 @@ Scene parse(const string& path, int nt) {
         }
         V a = rv(is), b = rv(is), c = rv(is);
         Tri t{a, b - a, c - a, norm(cross(b - a, c - a)), last.second};
-        if (is && is.skip()) {
+        while (is && is.skip()) {
           is >> name;
-          if (name != "n") throw runtime_error("line " + to_string(ln) + ": trailing data");
+          if (name == "uv" && t.mapping < 0) {
+            t.mapping = (int)s.mappings.size();
+            s.mappings.push_back(s.textures.mapping(is));
+            break;
+          }
+          if (name != "n" || t.normals >= 0) throw runtime_error("line " + to_string(ln) + ": trailing data");
           auto normal = [&]() {
             V v = rv(is);
             double l2 = dot(v, v);
@@ -309,6 +320,7 @@ Scene parse(const string& path, int nt) {
       if (is >> name) throw runtime_error("line " + to_string(ln) + ": trailing data");
     }
   }
+  if (s.textures.remaining) throw runtime_error("incomplete texture");
   if (!cam || !(s.fov > 0 && s.fov < 180)) throw runtime_error("missing or invalid camera");
   if (min({s.world.x,s.world.y,s.world.z}) < 0) throw runtime_error("negative background");
   for (auto l : s.lights)
@@ -646,6 +658,29 @@ struct Strata {
   }
 };
 
+V sampleTexture(const Scene& s, const Mapping& m, Hit h) {
+  const auto& im = m.image;
+  auto coord = [&](int k, int size) {
+    double x = m.uv[k] + (m.uv[k+2]-m.uv[k])*h.u + (m.uv[k+4]-m.uv[k])*h.v;
+    return (x-floor(x))*size - (m.closest ? 0 : .5);
+  };
+  double x = coord(0, im.width), y = coord(1, im.height);
+  int i = int(floor(x)), j = int(floor(y));
+  auto pixel = [&](int a, int b) {
+    a = a < 0 ? im.width-1 : a == im.width ? 0 : a;
+    b = b < 0 ? im.height-1 : b == im.height ? 0 : b;
+    const auto& p = s.textures.pixels[im.offset + b*im.width + a];
+    return V{p.x,p.y,p.z};
+  };
+  V rgb = pixel(i,j);
+  x -= i;
+  y -= j;
+  if (!m.closest) rgb = (rgb*(1-x) + pixel(i+1,j)*x)*(1-y) +
+         (pixel(i,j+1)*(1-x) + pixel(i+1,j+1)*x)*y;
+  auto decode = [](double c) { return c <= .04045 ? c/12.92 : pow((c+.055)/1.055, 2.4); };
+  return im.srgb ? V{decode(rgb.x),decode(rgb.y),decode(rgb.z)} : rgb;
+}
+
 V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
   V L, T{1, 1, 1};
   for (int b = 0;; ++b) {
@@ -654,6 +689,7 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     if (b >= depth) return L;
     const Tri& t = s.tris[h.i];
     V p = o + d * h.t, n = dot(t.n, d) < 0 ? t.n : t.n * -1, alb = s.mats[t.m];
+    if (t.mapping >= 0) alb = sampleTexture(s, s.mappings[t.mapping], h);
     V ng = n;
     if (t.normals >= 0) {
       const auto& ns = s.normals[t.normals];
