@@ -31,6 +31,22 @@ Foundry uses 82 pixels within 0.02 of object index 14 at 160×120 and the mean o
 
 CPU and CUDA ran on Linux with an RTX 5060. Against the Cycles frames, CPU energy ratios were 0.99993–1.00001, with relative L2 up to 0.0035 on the shadow case. In Cycles, the central 2×2 pixels were 3.9893 times brighter at height 1.5 than at height 3, against 3.9894 in the closed form. Metal has not been measured. On a Mac, run `make build/br-metal && python3 tests/spotlights.py -v build/br-metal`.
 
+## Surface emission
+
+`python3 tests/emission.py --blender -v build/br build/br-cuda` with Blender 5.3 rebuilt the five fixtures in `tests/emission` and matched them byte for byte. It also wrote the 8×8 block means of 1024 spp Cycles CPU frames to `tests/emission/cycles.json`. Frames are 64×64 at seed 37. br ran at depths 1 and 4, which gave identical frames, and linear and BVH traversal matched. The closed form is described in the script. Emitter pixels are pixels that see only an emitter. Their error is relative to the exported emission. Bias is the whole-frame relative error on diffuse receivers.
+
+| Case | Checks | Emitter max error, Cycles / CPU / CUDA | Receiver bias, Cycles / CPU / CUDA |
+| --- | --- | ---: | ---: |
+| camera | Emission shader and metallic Principled | 4e-8 / 4e-8 / 4e-8 | — |
+| pure | Emission shader under a point light | 1e-5 / 2e-9 / 1e-5 | −0.00002 / −0.00002 / +0.00015 |
+| bounce | tilted Emission quad lighting a floor | 1e-5 / 7e-10 / 1e-5 | −0.00024 / −0.00126 / +0.00066 |
+| reflect | emissive Principled floor that reflects the quad | 1e-5 / 7e-10 / 1e-5 | −0.00007 / −0.00031 / −0.00001 |
+| mask | Map Range of the blue `mr` channel, 16 texels | 1e-5 / 5e-8 / 1e-5 | — |
+
+Bias shows the worst channel. Against the Cycles block means, br's relative L2 was at most 0.0008 on CPU and CUDA. Every block was within 0.27 of its limit of 5 standard deviations of BSDF sampling plus 0.2%. A 2% change in the bounce panel's strength exceeds that limit (score 1.28). CPU and CUDA ran on Linux with an RTX 5060. Metal has not been measured. On a Mac, run `make build/br-metal && python3 tests/emission.py build/br-metal`.
+
+Exporting the Liberty Prime asset wrote emission for eight materials, which matches a node dump of its graphs. Six are Emission shaders, Marrow is a Principled BSDF with constant emission, and Weathered steel uses the blue-channel form on all 24,638 of its triangles. Two materials warn and export without emission. Totality's color is the square of its texture, and its strength depends on Light Path Diffuse Depth. Motes take Blackbody color from Point Info on a point cloud, and point clouds are not exported. Emitters are found only by BSDF-sampled rays, so small bright emitters are noisy. The exporter still writes a Principled BSDF with metallic 0 as Lambertian and drops its dielectric specular layer. The `reflect` scene sets Specular IOR Level to 0 to match. Marrow's emission is exact, but its reflection is an approximation. It keeps the default level of 0.5 and a Subsurface Weight of 0.94, and br does not render subsurface scattering.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.
