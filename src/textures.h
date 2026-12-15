@@ -10,7 +10,8 @@
 struct Texture { int offset, width, height; bool srgb; };
 struct Mapping {
     Texture image;
-    bool closest;
+    bool closest, extend, overlay;
+    float factor, detail, rough, position[9];
     float uv[6];
 };
 
@@ -63,14 +64,34 @@ template<class Pixel> struct Textures {
     }
     template<class Row> Mapping mapping(Row& row) const {
         std::string name, filter;
-        if (remaining || !(row >> name >> filter) || !images.count(name) ||
-            (filter != "closest" && filter != "linear"))
+        if (remaining || !(row >> name >> filter) || !images.count(name))
             throw std::runtime_error("invalid texture mapping");
-        Mapping m{images.at(name),filter == "closest",{}};
+        Mapping m{};
+        m.image = images.at(name);
+        m.overlay = filter.find("overlay_") == 0;
+        if (m.overlay) filter.erase(0,8);
+        m.extend = filter == "closest_extend" || filter == "linear_extend";
+        if (!m.extend && filter != "closest" && filter != "linear")
+            throw std::runtime_error("invalid texture filter");
+        m.closest = filter.find("closest") == 0;
         for (float& coord : m.uv) {
             double x;
             if (!(row >> x) || !(std::abs(x) <= 1e30)) throw std::runtime_error("invalid UV");
             coord = float(x);
+        }
+        if (m.overlay) {
+            double factor, detail, rough;
+            if (!(row >> factor >> detail >> rough) || !(factor >= 0 && factor <= 1 &&
+                detail >= 0 && detail <= 8 && detail == int(detail) && rough >= 0 && rough <= 1))
+                throw std::runtime_error("invalid overlay parameters");
+            m.factor = float(factor);
+            m.detail = float(detail);
+            m.rough = float(rough);
+            for (float& coord : m.position) {
+                double x;
+                if (!(row >> x) || !(std::abs(x) <= 1e30)) throw std::runtime_error("invalid noise position");
+                coord = float(x);
+            }
         }
         return m;
     }

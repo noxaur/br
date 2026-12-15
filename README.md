@@ -75,7 +75,9 @@ Use the Blender frame aspect ratio and an active perspective camera. The exporte
 
 The format supports a constant background, point lights and one-sided square, rectangular, disk and elliptical area lights. Blender point power is divided by 4π after exposure. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area, including the π/4 factor for disks and ellipses. The exporter warns for narrower spreads (approximated as 180°).
 
-Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
+Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat or Extend extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
+
+Legacy MixRGB in Overlay mode can also drive either color socket. Connect Image Texture Color to Color1 and normalized 3D fBM Noise Factor to Color2. Use Texture Coordinate Object (self), a constant mix factor, integer detail 0–8, roughness 0–1, lacunarity 2 and zero distortion. The renderer evaluates noise at each hit and applies Overlay in scene-linear RGB after texture filtering and decoding.
 
 OBJ reads positions, signed vertex indices and MTL Kd, fan-triangulates convex faces and frames from +Z by default. Use `--help` for camera overrides.
 
@@ -95,7 +97,7 @@ ellipse X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
 
 An `area` record gives the center, two full edge vectors U and V, and nonnegative RGB power in watts. An `ellipse` record uses the same fields with U and V giving full diameters. A disk with nonuniform object scale can therefore become an ellipse. Emission faces along −(U × V), matching Blender’s local −Z for ordinary transforms. Uniform sampling cancels the area term in the radiance, leaving power × emitter cosine × receiver cosine / (π² × distance²) before albedo and visibility. The light itself is invisible to camera rays.
 
-A `tex` record precedes use and has one `row` per image row, bottom to top. Each pixel contains three float32 bit patterns in RGB order, eight hexadecimal digits per channel, most significant digit first, without separators. Values are in [0,1]. The `uv` suffix replaces the constant material color with a texture sample using barycentrically interpolated corner coordinates. Shared vertices can have different UVs across seams. The filter is `closest` or `linear` (bilinear with pixel centers at half-integers). For `srgb` encoding, the renderer decodes after filtering to match Cycles byte textures. The `linear` encoding passes samples through unchanged, including Non-Color data.
+A `tex` record precedes use and has one `row` per image row, bottom to top. Each pixel contains three float32 bit patterns in RGB order, eight hexadecimal digits per channel, most significant digit first, without separators. Values are in [0,1]. The `uv` suffix replaces the constant material color with a texture sample using barycentrically interpolated corner coordinates. Shared vertices can have different UVs across seams. The filter is `closest` or `linear` (bilinear with pixel centers at half-integers). Append `_extend` to clamp to edge texels instead of repeating. Prefix the filter with `overlay_` to append 12 numbers after the six UV components, in order of mix factor, detail, roughness and the XYZ positions of A, B and C in object space multiplied by Noise Scale. For `srgb` encoding, the renderer decodes after filtering to match Cycles byte textures. The `linear` encoding passes samples through unchanged, including Non-Color data.
 
 The optional `n` suffix gives three nonzero world-space shading normals in corner order. Blender exports evaluated split normals on smooth faces, including sharp edges and custom normals, using the inverse transpose of each instance transform. Flat faces and singular transforms omit the normals. Renderers normalize the three vectors, interpolate them at the hit, and normalize again for diffuse lighting and sampling. The geometric normal determines the visible side, ray offset and which directions can leave the surface.
 
@@ -107,7 +109,7 @@ Use one camera, optional constant world (default black), two-sided Lambertian re
 make check
 python3 tests/exporter_regression.py
 python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
-python3 tests/textures.py build/br build/br-metal  # packed images, UV seams and mirrored transforms
+python3 tests/textures.py build/br build/br-metal  # packed images, UV seams, Extend and noise Overlay
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
 

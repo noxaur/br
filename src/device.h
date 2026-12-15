@@ -81,8 +81,14 @@ std::vector<V> load(const char *path,Job& job) {
                     Mapping m=textures.mapping(row);
                     a.w=bits(int(corners.size()/3)+1);
                     corners.push_back({m.uv[0],m.uv[1],float(m.image.width),bits(m.image.offset)});
-                    corners.push_back({m.uv[2],m.uv[3],float(m.image.height),0});
+                    corners.push_back({m.uv[2],m.uv[3],float(m.image.height),float(m.extend)+2*float(m.overlay)});
                     corners.push_back({m.uv[4],m.uv[5],float(m.closest),float(m.image.srgb)});
+                    if (m.overlay) {
+                        const float* p=m.position;
+                        corners.push_back({p[0],p[1],p[2],m.factor});
+                        corners.push_back({p[3],p[4],p[5],m.detail});
+                        corners.push_back({p[6],p[7],p[8],m.rough});
+                    }
                 }
             }
             data.insert(data.end(),{a,sub(b,a),sub(c,a),albedo});

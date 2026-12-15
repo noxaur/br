@@ -77,6 +77,11 @@ __device__ __forceinline__ float decodeSRGB(float c) {
   return c <= .04045f ? c/12.92f : powf((c+.055f)/1.055f, 2.4f);
 }
 
+#define BR_SHADER(...) __VA_ARGS__
+#define BR_FN __device__ inline
+#include "overlay.inc"
+#undef BR_FN
+#undef BR_SHADER
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit) {
   int w = int(m[0].z), h = int(m[1].z);
   bool closest = m[2].z != 0;
@@ -84,6 +89,11 @@ __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hi
   float v = m[0].y + (m[1].y-m[0].y)*hit.x + (m[2].y-m[0].y)*hit.y;
   float x = (u-floorf(u))*w - (closest ? 0.f : .5f);
   float y = (v-floorf(v))*h - (closest ? 0.f : .5f);
+  int flags = int(m[1].w);
+  if (flags & 1) {
+    x = fminf(w-1,fmaxf(0,u*w - (closest ? 0.f : .5f)));
+    y = fminf(h-1,fmaxf(0,v*h - (closest ? 0.f : .5f)));
+  }
   int i = int(floorf(x)), j = int(floorf(y));
   x -= i;
   y -= j;
@@ -96,7 +106,13 @@ __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hi
     a = (a*(1-x) + mk(pixels[j*w+k])*x)*(1-y) +
         (mk(pixels[l*w+i])*(1-x) + mk(pixels[l*w+k])*x)*y;
   }
-  return m[2].w ? mk(decodeSRGB(a.x),decodeSRGB(a.y),decodeSRGB(a.z)) : a;
+  if (m[2].w) a = mk(decodeSRGB(a.x),decodeSRGB(a.y),decodeSRGB(a.z));
+  if (flags & 2) {
+    P3 q = mk(m[3]) + (mk(m[4])-mk(m[3]))*hit.x + (mk(m[5])-mk(m[3]))*hit.y;
+    float amount = overlayAmount(q.x,q.y,q.z,m[3].w,int(m[4].w),m[5].w);
+    a = mk(overlayChannel(a.x,amount),overlayChannel(a.y,amount),overlayChannel(a.z,amount));
+  }
+  return a;
 }
 
 template<class Scene>
