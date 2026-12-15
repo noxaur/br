@@ -125,6 +125,10 @@ Use one camera, optional constant world (default black), two-sided Lambertian re
 
 ## Verify and profile
 
+Run `make test` before committing. It builds the CPU renderer and runs formatting, Clippy, CLI and parser, queue, preflight, regression-tool, silhouette and Blender exporter checks in parallel, in about 20 seconds without a GPU. It prints nothing when everything passes. A failure prints the command, the end of its output and a suggested fix. Checks that need NumPy or Blender are skipped with a one-line note when those are missing. `python3 tools/check.py --list` shows each check, and `python3 tools/check.py NAME` runs one after the build. `make hooks` makes `git push` run `make test` first, for every worktree of this clone. Pushes and pull requests run `make test` in GitHub Actions without Blender.
+
+`make check` regenerates the Cycles references and fails, rather than skipping, when a prerequisite is missing. It then compares the CPU renderer with Cycles. The commands below cover GPU backends, optional fixtures and benchmarks.
+
 ```sh
 make check
 python3 tests/exporter_regression.py

@@ -283,6 +283,12 @@ class FrozenScenes(unittest.TestCase):
                 sc = brcov.build_scene(p, 640, 480)
                 cls.cov[s] = (sc, brcov.coverage_map(sc))
 
+    def scenes(self):
+        missing = [p for p in SCENES.values() if not os.path.exists(p)]
+        if missing:
+            self.skipTest("missing %s; run make references" % ", ".join(os.path.relpath(p, ROOT) for p in missing))
+        return SCENES.items()
+
     def test_partition_of_unity_and_ties(self):
         for s, (sc, cov) in self.cov.items():
             tot = cov.obj_cov.sum(-1)
@@ -291,13 +297,13 @@ class FrozenScenes(unittest.TestCase):
             self.assertLess(cov.ties, 1e-6, s)
 
     def test_merge_invariance(self):
-        for s, p in SCENES.items():
+        for s, p in self.scenes():
             a = self.cov[s][1]
             b = brcov.coverage_map(brcov.build_scene(p, 640, 480, merge=False), roi=a.mixed)
             self.assertLess(np.abs(a.obj_cov[a.mixed] - b.obj_cov[a.mixed]).max(), 1e-9, s)
 
     def test_camera_matches_independent_blender_camera(self):
-        for s, p in SCENES.items():
+        for s, p in self.scenes():
             r = brcov.camera_comparison(p, 640, 480)
             self.assertLess(r["max_disp_px_in_image"], 1e-4, s)
 
@@ -318,7 +324,7 @@ class FrozenScenes(unittest.TestCase):
         return worst
 
     def test_monte_carlo_frozen(self):
-        for s, p in SCENES.items():
+        for s, p in self.scenes():
             sc, cov = self.cov[s]
             self._mc_check(p, sc, cov, 25, 11)
 
