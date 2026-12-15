@@ -48,6 +48,18 @@ def check(exe):
             scene.write_text(camera + tri + normals + ' # smooth' + lights)
             subprocess.run(command,check=True)
             assert abs(read(frame,33,33)[544*3] - .8) < .001
+        # Near-point limit of an area light at unit distance is power / pi².
+        # Include smooth corners after mixed records and a bright reversed emitter.
+        area = 'area 0 0 1 .001 0 0 0 .001 0 9.8696044 0 0'
+        base = 'camera 0 0 1 0 0 0 0 1 0 0.01\n' + tri + normals + '\n'
+        scene.write_text(base + area + '\npoint 0 0 1 3.14159265 0 0\n'
+                         'area 0 0 1 1 0 0 0 -1 0 1000 0 0\n')
+        subprocess.run(command,check=True)
+        assert abs(read(frame,33,33)[544*3] - 1.6) < .002
+        for bad in (area + ' 0', area[:-2], area.replace('9.8696044', '-1'),
+                    area.replace('0 .001 0 9', '.001 0 0 9')):
+            scene.write_text(base + bad + '\n')
+            assert subprocess.run(command,capture_output=True).returncode > 0
         # A cosine lobe tilted by acos(.8) has 90% of its weight above the plane.
         scene.write_text(camera + tri + normals + '\nworld 1 1 1\n')
         subprocess.run([exe,scene,frame,'1','1','4096','1','9'],check=True)

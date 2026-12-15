@@ -42,7 +42,7 @@ V vmax(V a, V b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 
 struct Tri { V a, e1, e2, n; int m, normals = -1; };
 struct Corners { V a, b, c; };
-struct Light { V p, I; };
+struct Light { V p, I, u{}, v{}, back{}; bool area = false; };
 struct Node { V lo, hi; int l, r, s, c; };  // c>0: leaf with tris [s,s+c); else children l,r
 struct Hit { double t; int i; double u = 0, v = 0; };
 
@@ -297,6 +297,13 @@ Scene parse(const string& path, int nt) {
         }
         if (is && dot(cross(t.e1, t.e2), cross(t.e1, t.e2)) > 0) s.tris.push_back(t);
       } else if (k == "point") { V p = rv(is); s.lights.push_back({p, rv(is)}); }
+      else if (k == "area") {
+        V p = rv(is), u = rv(is), v = rv(is), power = rv(is);
+        V back = cross(u, v);
+        double len2 = dot(back, back);
+        if (!(len2 > 0 && isfinite(len2))) throw runtime_error("invalid area light");
+        s.lights.push_back({p, power * (1 / PI), u, v, norm(back), true});
+      }
       else throw runtime_error("line " + to_string(ln) + ": unknown record " + k);
       if (is.fail()) throw runtime_error("line " + to_string(ln) + ": malformed " + k);
       if (is >> name) throw runtime_error("line " + to_string(ln) + ": trailing data");
@@ -587,9 +594,10 @@ struct Rng {
 // permutation keeps the first 2^k samples on an aligned block, so each pair
 // stays stratified across a pixel's samples.
 struct Strata {
+  uint64_t key;
   uint32_t mask;
   array<uint64_t, 4 * 129> h;  // four hashes per dimension pair, drawn once per pixel
-  Strata(uint64_t key, uint32_t mask, int pairs) : mask(mask) {
+  Strata(uint64_t key, uint32_t mask, int pairs) : key(key), mask(mask) {
     for (int k = 0; k < 4 * pairs; ++k) h[k] = Rng::mix(key ^ Rng::mix((uint64_t)k));
   }
   static uint32_t rev(uint32_t x) {
@@ -622,7 +630,15 @@ struct Strata {
   static uint32_t owen(uint32_t x, uint32_t seed) { return rev(lk(rev(x), seed)); }
   // Two coordinates in [0,1) for dimension pair d of sample i.
   void get(uint32_t i, int d, double& u, double& v) const {
-    const uint64_t* q = &h[4 * d];
+    sample(i, &h[4 * d], u, v);
+  }
+  // Light count is unbounded. Generate extra dimension pairs on demand.
+  void light(uint32_t i, uint64_t d, double& u, double& v) const {
+    uint64_t q[4];
+    for (int k = 0; k < 4; ++k) q[k] = Rng::mix(key ^ Rng::mix(4 * d + k));
+    sample(i, q, u, v);
+  }
+  void sample(uint32_t i, const uint64_t* q, double& u, double& v) const {
     uint32_t j = owen(i, (uint32_t)q[2]) & mask;
     uint32_t a = owen(rev(j), (uint32_t)(q[2] >> 32)), b = owen(sobol1(j), (uint32_t)q[3]);
     u = ((uint64_t)(a ^ (uint32_t)q[0]) << 21 | (q[1] & 0x1fffff)) * (1.0 / 9007199254740992.0);
@@ -646,9 +662,18 @@ V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {
     }
     double sc = max({fabs(p.x), fabs(p.y), fabs(p.z), 1.0});
     V po = p + ng * (1e-7 * sc);
-    for (const Light& l : s.lights) {  // point lights: I * cos / r^2 * albedo / pi
+    uint64_t dim = 129 + b;
+    for (const Light& l : s.lights) {
       V w = l.p - po;
+      if (l.area) {
+        double u, v;
+        st.light(si, dim, u, v);
+        dim += 128;
+        w = w + l.u * (u - .5) + l.v * (v - .5);
+      }
       double r2 = dot(w, w), r = sqrt(r2), c = dot(n, w) / r;
+      // Uniform area sampling cancels the inverse area in power / (pi * area).
+      if (l.area) c *= max(0.0, dot(l.back, w) / r);
       if (r2 <= 0 || c <= 0 || (t.normals >= 0 && dot(ng, w) <= 0) || trace(s, po, w * (1 / r), r * (1 - 1e-7), true).i >= 0) continue;
       L = L + T * alb * l.I * (c / (r2 * PI));
     }

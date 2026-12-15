@@ -26,7 +26,7 @@ make build/br-cuda
 
 All executables take `scene.br output.pfm width height spp depth seed`. Width and height are 1–16384, samples per pixel 1–1000000, depth 1–128 and seed 0–2147483647. The CPU accepts an optional final thread count (1–256) and defaults to the hardware concurrency reported by C++, or one if unknown. Timings go to stderr. Output is RGB PFM, bottom row first, little-endian float32, scale −1, with linear RGB values that can exceed one.
 
-Depth counts shaded surfaces. Depth one evaluates visible point lights and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, checks every point light with a shadow ray, then draws cosine-weighted directions.
+Depth counts shaded surfaces. Depth one evaluates direct lighting and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, tests visibility to each point light and one uniformly sampled position on each area light, then draws cosine-weighted directions.
 
 ## Compute queue
 
@@ -73,7 +73,7 @@ python3 tools/obj.py model.obj build/model.br --world .1 .1 .1 --light 2 4 3 20 
 
 Use the Blender frame aspect ratio and an active perspective camera. The exporter evaluates the current frame using Blender's render settings for visibility, instances, subdivision, modifiers and curve resolution. A temporary render engine collects geometry and restores the scene settings afterward. If render evaluation is unavailable, stderr reports `render evaluation unavailable` and the exporter uses the viewport instead. Check for that warning when triangle counts, lights or silhouettes differ.
 
-The format supports a constant background and point lights. Blender light power is divided by 4π after exposure. Only constant diffuse or Principled base colors are approximated. Linked colors fall back to defaults. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
+The format supports a constant background, point lights and one-sided square or rectangular area lights. Blender point power is divided by 4π after exposure. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area. The exporter warns for narrower spreads (approximated as 180°) and skips disks and ellipses. Only constant diffuse or Principled base colors are approximated. Linked colors fall back to defaults. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
 
 OBJ reads positions, signed vertex indices and MTL Kd, fan-triangulates convex faces and frames from +Z by default. Use `--help` for camera overrides.
 
@@ -85,7 +85,10 @@ world R G B
 mat name R G B
 tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz]
 point X Y Z intensityR intensityG intensityB
+area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB
 ```
+
+An `area` record gives the center, two full edge vectors U and V, and nonnegative RGB power in watts. Emission faces along −(U × V), matching Blender’s local −Z for ordinary transforms. Uniform sampling cancels the area term in the radiance, leaving power × emitter cosine × receiver cosine / (π² × distance²) before albedo and visibility. The light itself is invisible to camera rays.
 
 The optional `n` suffix gives three nonzero world-space shading normals in corner order. Blender exports evaluated split normals on smooth faces, including sharp edges and custom normals, using the inverse transpose of each instance transform. Flat faces and singular transforms use the original triangle record. Renderers normalize the three vectors, interpolate them at the hit, and normalize again for diffuse lighting and sampling. The geometric normal determines the visible side, ray offset and which directions can leave the surface.
 
@@ -97,6 +100,7 @@ Use one camera, optional constant world (default black), two-sided Lambertian re
 make check
 python3 tests/exporter_regression.py
 python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
+python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
 python3 tests/cpu_boundaries.py build/br
 
 # Apple Metal

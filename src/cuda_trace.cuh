@@ -100,18 +100,27 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 ng = n;
     int index = __float_as_int(tri[4 * h + 3].w);
     if (index) {
-      const V* ns = lit + 2 * job.nlight + 3 * (index - 1);
+      const V* ns = lit + 5 * job.nlight + 3 * (index - 1);
       P3 q = mk(ns[0]) * (1 - uv.x - uv.y) + mk(ns[1]) * uv.x + mk(ns[2]) * uv.y;
       if (dot(q, q) > 1e-12f) n = norm(dot(q, ng) < 0 ? q * -1.0f : q);
     }
+    unsigned dim = 129u + b;
     for (int l = 0; l < job.nlight; ++l) {
-      P3 tl = mk(lit[2 * l]) - p;
+      const V* light = lit + 5 * l;
+      P3 tl = mk(light[0]) - p;
+      if (light[0].w) {
+        float u, v;
+        sobol2(key, mask, s, dim, u, v);
+        dim += 128u;
+        tl = tl + mk(light[2]) * (u - .5f) + mk(light[3]) * (v - .5f);
+      }
       float d2 = dot(tl, tl), dist = sqrtf(d2);
       P3 wl = tl * (1.0f / dist);
       float c = dot(n, wl), ts;
+      if (light[0].w) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
       if (c <= 0.0f || d2 <= 0.0f || (index && dot(ng, wl) <= 0)) continue;
       if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
-      L = L + T * alb * mk(lit[2 * l + 1]) * (c * invPi / d2);
+      L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
     T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
     if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
