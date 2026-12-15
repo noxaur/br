@@ -118,15 +118,24 @@ class Forward(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "needs a POSIX shell environment")
     def test_cli_empty_nvcc_prints_only_fail_lines(self):
-        env = dict(os.environ, NVCC="")
-        p = subprocess.run([sys.executable, str(ROOT / "tools/check.py"), "--cuda"], env=env,
-                           capture_output=True, text=True, timeout=120)
-        self.assertEqual(p.returncode, 1)
-        lines = p.stderr.splitlines()
-        self.assertTrue(lines and all(line.startswith("FAIL ") for line in lines), p.stderr)
-        self.assertIn("FAIL nvcc", p.stderr)
-        self.assertNotIn("cuda-preflight", p.stderr)
-        self.assertNotIn("--verbose", p.stderr)
+        # cc-rs, and so the preflight, prefers NVCC_<target>, NVCC_<target_underscored> and HOST_NVCC over NVCC.
+        # Drop every NVCC override the caller has, or one of them could pass the preflight and start a CUDA build.
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("NVCC", "HOST_NVCC", "TARGET_NVCC") and not k.startswith("NVCC_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            # If the preflight passed anyway, these stand-ins record and refuse any build.
+            marker = Path(tmp) / "built"
+            for tool in ("make", "cargo", "nvcc"):
+                fake = Path(tmp) / tool
+                fake.write_text("#!/bin/sh\necho %s >> '%s'\nexit 97\n" % (tool, marker))
+                fake.chmod(0o755)
+            env.update(NVCC="", PATH=tmp + os.pathsep + env.get("PATH", ""))
+            p = subprocess.run([sys.executable, str(ROOT / "tools/check.py"), "--cuda"], env=env,
+                               capture_output=True, text=True, timeout=120)
+            self.assertFalse(marker.exists(), "a build ran: " + (marker.read_text() if marker.exists() else ""))
+        self.assertEqual((p.returncode, p.stdout), (1, ""), p.stderr)
+        self.assertEqual(p.stderr.splitlines(), [
+            "FAIL nvcc     NVCC is set but empty, so Cargo cannot find nvcc. Unset it or set it to the nvcc path"])
 
 
 class Jobs(unittest.TestCase):
