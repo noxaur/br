@@ -268,9 +268,15 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((self.repo / "tests" / "emission.py").read_text(), "edited\n")
 
     def test_real_fixtures_are_committed_scripts(self):
-        sha = dispatch.resolve_commit("HEAD", ROOT)
+        # The shipped scripts, committed to the throwaway repo, so this also runs from an archive.
+        scripts = ("inputs.py", "metal_dense.py", "cuda_dense.py", "spotlights.py",
+                   "principled.py", "principled_spot.py")
+        (self.repo / "tests").mkdir()
+        for script in scripts:
+            (self.repo / "tests" / script).write_bytes((ROOT / "tests" / script).read_bytes())
+        sha = self.commit("tests")
         for name in ("inputs", "dense", "spotlights", "principled", "principled_spot"):
-            self.assertEqual(dispatch.fixture_args(name, sha, ROOT), ["--fixture", name])
+            self.assertEqual(dispatch.fixture_args(name, sha, self.repo), ["--fixture", name])
 
     # ---- scene input comes from the commit
 

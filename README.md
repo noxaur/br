@@ -55,7 +55,7 @@ The launcher holds a file lock that the renderer inherits. If the launcher crash
 ./br run scenes/room.br build/frame.pfm 640 480 128 4 37       # best free device and backend
 ./br run --device mac --backend metal --check                    # make check-metal
 ./br run --device omarchy --backend cuda --fixture dense         # one named check
-./br run --device mac --backend metal --fixture emission         # any tests/NAME.py in the commit
+./br run --device mac --backend metal --fixture principled_spot  # any tests/NAME.py in the commit
 ./br run --commit HEAD~3 --timeout 600 --verbose scenes/room.br build/old.pfm 320 240 64 4 37
 ```
 
@@ -65,7 +65,7 @@ The job takes one of three forms:
 
 - Render arguments, as for `./br`. Scenes inside the repository come from the selected commit. For a generated scene, use a file outside the checkout with the local or Mac-initiated worker. Direct SSH needs a committed scene. The frame comes back to the given path.
 - `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
-- `--fixture NAME` runs one check from that commit with no input or output file: `python3 tests/NAME.py` with the built renderer, so `principled_spot` runs `tests/principled_spot.py` and `emission` runs `tests/emission.py` once that commit has it. `dense` is the exception and runs the backend's traversal check above. `NAME` is ASCII letters, digits and underscores, starts with a letter or underscore and has at most 64 characters. The script must be a regular file in a real `tests` directory; symlinks are refused. A bad name, or a commit without the script, fails before the build with a message listing that commit's fixtures.
+- `--fixture NAME` runs `python3 tests/NAME.py` from that commit with the built renderer and no input or output file. `principled_spot` runs `tests/principled_spot.py`; `emission` is valid for any commit that contains `tests/emission.py`. `dense` is the exception and runs the backend's traversal check above. `NAME` is ASCII letters, digits and underscores, starts with a letter or underscore and has at most 64 characters. The script must be a regular file in a real `tests` directory; symlinks are refused. A bad name, or a script missing from the commit, fails before the build with an error naming the path and commit.
 
 The Mac runs only `metal`, and `metal` runs only on the Mac. Omarchy runs `cpu`, and `cuda` when an NVIDIA GPU is present and nvcc resolves the way Cargo finds it (`NVCC_<target>`, `HOST_NVCC`, `NVCC`, then `PATH`, `/opt/cuda/bin` or `/usr/local/cuda/bin`). A set but empty override counts as missing. Set `BR_OMARCHY_HOST=user@host` to reach Omarchy over SSH from elsewhere.
 
@@ -79,7 +79,7 @@ It forwards a private socket to `~/.cache/br/mac.sock` on Omarchy (mode 0700 dir
 
 The Mac builds `build/br-metal` with Cargo. Install rustup (`brew install rustup` or rustup.rs); `rust-toolchain.toml` selects nightly-2026-12-15, and the worker also looks in `~/.cargo/bin` and Homebrew's rustup directories when a non-login shell leaves them off `PATH`. Metal compiles its shaders at run time, so the standalone `xcrun metal` compiler is not needed, and neither is Blender.
 
-Each machine runs jobs through `tools/job_worker.py`, which the transport invokes in the scratch tree. Commits older than the worker get it, `tools/compute_queue.py` and `tools/contention.py` from the calling checkout.
+Each machine runs jobs through `tools/job_worker.py`, which the transport invokes in the scratch tree. Renders and `--check` use the commit's own worker, or the calling checkout's worker, `tools/compute_queue.py` and `tools/contention.py` when the commit has none. `--fixture` always uses the calling checkout's copies, which run the named script from the exact commit, so fixtures work on commits whose worker is older than the script. The Mac needs one restart of `job_reverse.py` from a snapshot with this support; after that, new fixture scripts need only a commit, not a restart.
 
 ```sh
 python3 tools/job_worker.py probe       # JSON: backends, queued jobs per slot, CPU and GPU load fractions
