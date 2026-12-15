@@ -122,6 +122,8 @@ Use the Blender frame aspect ratio and an active perspective camera. The exporte
 
 The format supports a constant background, point and spot lights and one-sided square, rectangular, disk and elliptical area lights. Blender point and spot power is divided by 4π after exposure. Spot Size and Blend mask that intensity without changing it. Area lights use the evaluated world-space dimensions, color and exposure. With Normalize off, total power scales with surface area, including the π/4 factor for disks and ellipses. The exporter warns for narrower spreads (approximated as 180°).
 
+Surface emission is exported from an Emission shader or a Principled BSDF connected directly to the material Surface. Constant Color and Strength export as their product. An Emission Surface exports a base color of zero, so it does not reflect. A Principled Surface keeps its reflection and adds Emission Color × Emission Strength. Its Emission Strength can also be a Float Linear Map Range, with unlinked ranges, of the blue channel (Separate XYZ Z or Separate Color Blue) of the texture that drives its packed Metallic and Roughness. The exporter rejects a Map Range whose result can be negative or exceed 10¹² for blue values in [0, 1]. Any other Color or Strength link warns and drops the emission rather than using socket defaults. Examples are Light Path, Blackbody, Math and textured colors. Negative or non-finite values and emitters inside Mix or Add shaders also warn and are dropped. Point clouds are not exported.
+
 Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat or Extend extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
 
 Legacy MixRGB in Overlay mode can also drive either color socket. Connect Image Texture Color to Color1 and normalized 3D fBM Noise Factor to Color2. Use Texture Coordinate Object (self), a constant mix factor, integer detail 0–8, roughness 0–1, lacunarity 2 and zero distortion. The renderer evaluates noise at each hit and applies Overlay in scene-linear RGB after texture filtering and decoding.
@@ -206,6 +208,7 @@ python3 tests/spotlights.py build/br build/br-metal  # spot cone, blend, directi
 cargo test --release --locked --lib  # spot and emission record parsing, cone attenuation, Map Range
 python3 tests/principled.py build/br  # principled and mr records against Lambertian controls
 python3 tests/principled_exports.py  # Principled Metallic/Roughness opt-in, clamping and mr export
+python3 tests/emission_exports.py  # Emission and Principled emission export, blue Map Range, dropped links; loads with build/br
 python3 tests/principled_spot.py build/br build/br-metal  # metallic GGX lit by a spot: matches a point on axis, black outside the cone
 python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles

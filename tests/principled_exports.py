@@ -200,7 +200,7 @@ def liberty():
     images = {}
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        color, mapping, normal, bump, principled = ex.material_params(mat, images)
+        color, mapping, normal, bump, principled, _ = ex.material_params(mat, images)
     assert principled, err.getvalue()
     (metallic, roughness), mr, multiscatter = principled
     shader = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
