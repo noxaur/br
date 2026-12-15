@@ -8,6 +8,8 @@ Format (whitespace separated, one record per line, '#' comments):
   mat name r g b                 (before use)
   tex name width height encoding (follow with height rows of hex RGB32F)
   tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
+      [normal texture filter au av bu bv cu cv strength (tx ty tz sign)*3 (nx ny nz)*3 (inverse transpose columns)*3
+       | object_normal texture filter au av bu bv cu cv sa sb sc (nx ny nz)*3 (inverse transpose columns)*3]
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
@@ -76,14 +78,14 @@ def default_mapping(node):
             (m.mapping_x, m.mapping_y, m.mapping_z) == ("X", "Y", "Z") and m.mapping == "FLAT")
 
 
-def image_link(socket, images):
+def image_link(socket, images, role="base color"):
     link = active_link(socket)
     node = link.from_node
     if (node.type != "TEX_IMAGE" or link.from_socket.name != "Color" or not default_mapping(node) or
             not node.image or node.image.source not in {"FILE", "GENERATED"} or
             node.projection != "FLAT" or node.extension not in {"REPEAT", "EXTEND"} or
             node.interpolation not in {"Linear", "Closest"}):
-        raise ValueError("unsupported base color link")
+        raise ValueError("unsupported %s link" % role)
     vector = node.inputs["Vector"]
     layer = ""
     if vector.is_linked:
@@ -128,6 +130,80 @@ def base_link(socket, images):
     return texture, "overlay_" + mode, layer, (scale, factor.default_value, detail, rough)
 
 
+def normal_link(shader, surface, images):
+    """Return a tangent or object-space Normal Map reached through the shader Normal chain."""
+    if not surface or active_link(surface).from_node != shader:
+        raise ValueError("unsupported normal surface")
+    socket = shader.inputs["Normal"]
+    node = active_link(socket).from_node
+    omitted = []
+    # Bump and Bevel perturb their Normal input; keep the input and drop only their own effect.
+    while node.type in {"BUMP", "BEVEL"}:
+        omitted.append(node.name)
+        socket = node.inputs["Normal"]
+        if not socket.is_linked:
+            return None, omitted
+        node = active_link(socket).from_node
+    if node.type != "NORMAL_MAP" or node.space not in {"TANGENT", "OBJECT"}:
+        raise ValueError("unsupported normal map")
+    flip = getattr(node, "convention", "OPENGL") == "DIRECTX"
+    texture = image_link(node.inputs["Color"], images, "normal map color")
+    strength = node.inputs["Strength"]
+    if node.space == "OBJECT":
+        if flip:
+            raise ValueError("unsupported DirectX object-space normal map")
+        if strength.is_linked:
+            link = active_link(strength)
+            attr = link.from_node
+            if (attr.type != "ATTRIBUTE" or attr.attribute_type != "GEOMETRY" or
+                    link.from_socket.identifier != "Fac" or not attr.attribute_name):
+                raise ValueError("unsupported normal strength link")
+            return ("object", *texture, attr.attribute_name), omitted
+        value = strength.default_value
+        if not math.isfinite(value):
+            raise ValueError("invalid normal strength")
+        return (("object", *texture, max(value, 0.0)) if value > 0 else None), omitted
+    if strength.is_linked:
+        raise ValueError("unsupported tangent normal strength link")
+    value = strength.default_value
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("invalid normal strength")
+    if not value:
+        return None, omitted
+    return ("tangent", *texture, node.uv_map, value, flip), omitted
+
+
+def normal_layer(me, name, active, normal):
+    """Bind a material normal map to this mesh's UV layers and strength source, or warn and return None."""
+    kind, texture, mode, layer, *rest = normal
+    uv = me.uv_layers.get(layer) if layer else active
+    if not uv:
+        warn("mesh %s: missing normal map UV layer for %s, ignoring normal input" % (me.name, name))
+        return None
+    if kind == "tangent":
+        basis, strength, flip = rest
+        tangent_uv = me.uv_layers.get(basis) if basis else active
+        if not tangent_uv:
+            warn("mesh %s: missing tangent UV layer for %s, ignoring normal input" % (me.name, name))
+            return None
+        return kind, texture, mode, uv.name, tangent_uv.name, strength, flip
+    (strength,) = rest
+    if not isinstance(strength, str):
+        return kind, texture, mode, uv.name, lambda t: (strength,) * 3
+    attr = me.attributes.get(strength)
+    if not attr or attr.data_type != "FLOAT" or attr.domain not in {"POINT", "CORNER", "FACE"}:
+        # Cycles reads a missing attribute as zero, which leaves the shading normal unchanged.
+        warn("mesh %s: missing float attribute %s for %s, ignoring normal input" % (me.name, strength, name))
+        return None
+    values = [0.0] * len(attr.data)
+    attr.data.foreach_get("value", values)
+    if attr.domain == "CORNER":
+        return kind, texture, mode, uv.name, lambda t: [values[i] for i in t.loops]
+    if attr.domain == "POINT":
+        return kind, texture, mode, uv.name, lambda t: [values[i] for i in t.vertices]
+    return kind, texture, mode, uv.name, lambda t: (values[t.polygon_index],) * 3
+
+
 def material(mat, images):
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
@@ -149,8 +225,16 @@ def material(mat, images):
                         mapping = base_link(s, images)
                     except ValueError as e:
                         warn("material %s: %s, using default value" % (mat.name, e))
-                return tuple(s.default_value[:3]), mapping
-    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None
+                normal = None
+                if n.inputs["Normal"].is_linked:
+                    try:
+                        normal, omitted = normal_link(n, surface, images)
+                        for name in omitted:
+                            warn("material %s: %s effect omitted, following its Normal input" % (mat.name, name))
+                    except ValueError as e:
+                        warn("material %s: %s, ignoring normal input" % (mat.name, e))
+                return tuple(s.default_value[:3]), mapping, normal
+    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None
 
 
 def warn(m):
@@ -192,7 +276,7 @@ def camera_line(scene):
 def collect(dg):
     """Collect materials, triangles and point and area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
-    material_ids, images, mappings = {}, {}, {}
+    material_ids, images, mappings, normals = {}, {}, {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -246,7 +330,7 @@ def collect(dg):
             continue
         me.calc_loop_triangles()
         names = []
-        layers = {}
+        layers, normal_layers, frames = {}, {}, {}
         active = next((uv for uv in me.uv_layers if uv.active_render), me.uv_layers.active)
         for slot in ob.material_slots or []:
             mt = slot.material
@@ -257,14 +341,16 @@ def collect(dg):
             else:
                 n = "default"
             if n not in mats:
-                mats[n], mappings[n] = material(mt, images)
+                mats[n], mappings[n], normals[n] = material(mt, images)
             if mappings.get(n):
                 texture, mode, layer, overlay = mappings[n]
                 uv = me.uv_layers.get(layer) if layer else active
                 if uv:
-                    layers[n] = (texture, mode, uv.data, overlay)
+                    layers[n] = (texture, mode, uv.name, overlay)
                 else:
                     warn("mesh %s: missing UV layer for %s, using default value" % (me.name, n))
+            if normals.get(n):
+                normal_layers[n] = normal_layer(me, n, active, normals[n])
             names.append(n)
         if not names:
             mats.setdefault("default", (0.8, 0.8, 0.8))
@@ -272,6 +358,14 @@ def collect(dg):
         co = [mw @ v.co for v in me.vertices]
         if hasattr(me, "calc_normals_split"):
             me.calc_normals_split()
+        normal_layers = {k: v for k, v in normal_layers.items() if v}
+        # calc_tangents replaces loop data, so copy each requested MikkTSpace frame.
+        for basis in {m[4] for m in normal_layers.values() if m[0] == "tangent"}:
+            try:
+                me.calc_tangents(uvmap=basis)
+                frames[basis] = [(loop.tangent.copy(), loop.bitangent_sign) for loop in me.loops]
+            except RuntimeError as e:
+                warn("mesh %s: cannot compute tangents for %s: %s" % (me.name, basis, e))
         corners = getattr(me, "corner_normals", None)
         try:
             normal_matrix = mw.to_3x3().inverted().transposed()
@@ -288,7 +382,8 @@ def collect(dg):
                 if all(v.length_squared > 0 for v in ns):
                     line += " n " + f(*(c for v in ns for c in v))
             if n in layers:
-                texture, mode, data, overlay = layers[n]
+                texture, mode, layer, overlay = layers[n]
+                data = me.uv_layers[layer].data
                 suffix = " uv %s %s " % (texture, mode) + f(*(c for i in t.loops for c in data[i].uv))
                 if overlay:
                     scale, factor, detail, rough = overlay
@@ -302,6 +397,28 @@ def collect(dg):
                             invalid_noise.add(n)
                         suffix = ""
                 line += suffix
+            if n in normal_layers and normal_matrix is not None:
+                kind, texture, mode, layer, extra, *rest = normal_layers[n]
+                data = me.uv_layers[layer].data
+                uv = [c for i in t.loops for c in data[i].uv]
+                # Cycles perturbs the object-space shading normal: split normals when smooth, else the face normal.
+                base = [corners[i].vector if corners else me.loops[i].normal for i in t.loops] if t.use_smooth else [t.normal] * 3
+                columns = [c for col in normal_matrix.col for c in col]
+                if not all(v.length_squared for v in base):
+                    kind = None
+                if kind == "tangent" and extra in frames:
+                    strength, flip = rest
+                    frame = [frames[extra][i] for i in t.loops]
+                    if all(v.length_squared and abs(sign) == 1 for v, sign in frame):
+                        line += " normal %s %s " % (texture, mode) + f(
+                            *uv, strength,
+                            *(c for v, sign in frame for c in (*v, -sign if flip else sign)),
+                            *(c for v in base for c in v), *columns)
+                elif kind == "object":
+                    strengths = extra(t)
+                    if all(math.isfinite(x) for x in strengths) and any(x > 0 for x in strengths):
+                        line += " object_normal %s %s " % (texture, mode) + f(
+                            *uv, *(max(x, 0.0) for x in strengths), *(c for v in base for c in v), *columns)
             tris.append(line)
         ob.to_mesh_clear()
     return mats, tris, lights, list(images.values())
