@@ -1,6 +1,7 @@
 """Run br jobs on an exact commit in an isolated scratch tree, here or on a trusted host.
 
-Public API (all failures raise RuntimeError):
+Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's own
+(exit status 124), raises TimeoutError instead:
 
     probe(host, timeout) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
                              'load': {'cpu': float, 'gpu': float}}
@@ -11,15 +12,17 @@ Public API (all failures raise RuntimeError):
 
 host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py
 (another agent owns it; it mirrors probe and run), or a trusted SSH destination such as
-BR_MAC_HOST. SSH runs in BatchMode with strict host keys and no forwarding, so it never prompts,
-never learns a host key and never hands the remote anything but the job.
+BR_OMARCHY_HOST, on any backend its worker supports. SSH runs in BatchMode with strict host
+keys and no forwarding, so it never prompts, never learns a host key and never hands the remote
+anything but the job.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
 input output width height spp depth seed. The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
 atomically and only on success, and a file that appears there mid-job is kept, not clobbered.
-Worker failures carry the end of the worker's stderr in the RuntimeError.
+The worker's output is not passed through; a failure carries its last 8 KiB in the
+exception message, so the caller reports one actionable error.
 
 Every job extracts `git archive SHA` into a fresh private scratch directory, so uncommitted edits
 in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py (owned by
@@ -51,7 +54,6 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKER = "tools/job_worker.py"
 WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py")
 BACKENDS = ("cpu", "cuda", "metal")
-SSH_BACKENDS = ("cpu", "metal")  # direct SSH hosts are Macs
 SSH_OPTIONS = (
     "-T", "-e", "none",
     "-o", "BatchMode=yes",
@@ -77,7 +79,11 @@ EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/l
 
 
 class Failure(Exception):
-    pass
+    timeout = False
+
+
+class Timeout(Failure):
+    timeout = True
 
 
 def exact(stream, n):
@@ -203,19 +209,15 @@ def stop(proc):
             pass
 
 
-def tee(stream, tail, limit=4096):
-    """Pass the worker's stderr through and keep its end for the error reply."""
-    out = getattr(sys.stderr, "buffer", None)
+def collect(stream, keep, limit=None):
+    """Drain a worker pipe into keep, holding only its last limit bytes when given."""
     while True:
         chunk = stream.read1(1 << 14)
         if not chunk:
             return
-        tail[:] = (bytes(tail) + chunk)[-limit:]
-        try:
-            out.write(chunk)
-            out.flush()
-        except (OSError, ValueError, AttributeError):
-            pass
+        keep += chunk
+        if limit and len(keep) > limit:
+            del keep[:-limit]
 
 
 def interrupted(sig, frame):
@@ -269,33 +271,45 @@ def main():
             left = deadline - time.monotonic()
             seconds = int(left - min(10.0, 0.1 * float(header["timeout"])) - 1)
             if seconds < 1:
-                raise Failure("the deadline passed before the worker could start")
+                raise Timeout("the deadline passed before the worker could start")
             args = list(header["args"])
             if header.get("artifact"):
                 args[1] = os.path.join(out, header["artifact"])
             argv += [header["backend"], str(seconds)] + args
         env = dict(os.environ, PATH=mac_path(os.environ))
+        # The worker's own messages travel only in the error reply, never on a side channel.
+        probing = header["mode"] == "probe"
         worker = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE if header["mode"] == "probe" else 2,
-                                  stderr=subprocess.PIPE, start_new_session=True,
-                                  pass_fds=(lock.fileno(),))
-        tail = bytearray()
-        teeing = threading.Thread(target=tee, args=(worker.stderr, tail), daemon=True)
-        teeing.start()
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE if probing else subprocess.STDOUT,
+                                  start_new_session=True, pass_fds=(lock.fileno(),))
+        tail, output = bytearray(), bytearray()
+        messages = worker.stderr if probing else worker.stdout
+        readers = [threading.Thread(target=collect, args=(messages, tail, 8192), daemon=True)]
+        if probing:
+            readers.append(threading.Thread(target=collect, args=(worker.stdout, output),
+                                            daemon=True))
+        for reader in readers:
+            reader.start()
 
         def why(message):
-            teeing.join(1.0)
+            for reader in readers:
+                reader.join(1.0)
             text = bytes(tail).decode("utf-8", "replace").strip()
             return message + (":\n" + text if text else "")
 
         try:
-            output = worker.stdout.read() if worker.stdout else b""
             worker.wait(timeout=max(0.1, deadline - time.monotonic() - 0.5))
         except subprocess.TimeoutExpired:
             stop(worker)
-            raise Failure(why("the worker did not finish within %gs" % float(header["timeout"])))
+            raise Timeout(why("timed out after %gs" % float(header["timeout"])))
+        for reader in readers:
+            reader.join(1.0)
+        output = bytes(output)
         if gone.is_set():
             return 1
+        if worker.returncode == 124:  # the worker's own deadline, which we set from ours
+            raise Timeout(why("timed out after %gs" % float(header["timeout"])))
         if worker.returncode:
             code = worker.returncode
             raise Failure(why("the worker was killed by signal %d" % -code if code < 0
@@ -313,7 +327,7 @@ def main():
         else:
             reply = ({"ok": True}, None)
     except Failure as e:
-        reply = ({"ok": False, "error": str(e)}, None)
+        reply = ({"ok": False, "error": str(e), "timeout": e.timeout}, None)
     except Exception as e:
         reply = ({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}, None)
     finally:
@@ -550,7 +564,7 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
             if cancelled.is_set():
                 _fail(f"{where}: cancelled")
             if expired.is_set():
-                _fail(f"{where}: the job did not finish within {timeout:g}s")
+                raise TimeoutError(f"{where}: timed out after {timeout:g}s")
             code = proc.wait()
             if code == 255 and where.startswith("ssh "):
                 _fail(f"{where}: could not connect (BatchMode, strict host keys)")
@@ -558,7 +572,10 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
             _fail(f"{where}: the job ended without a reply (exit status {code}){detail}")
         if not reply.get("ok"):
             detail = f" ({sent['error']})" if "error" in sent else ""
-            _fail(f"{where}: {reply.get('error', 'the job failed')}{detail}")
+            message = f"{where}: {reply.get('error', 'the job failed')}{detail}"
+            if reply.get("timeout") is True:
+                raise TimeoutError(message)
+            _fail(message)
         if output is not None:
             _receive(proc.stdout, reply.get("size"), output, where, expired, timeout, cancelled)
         return reply
@@ -590,7 +607,7 @@ def _receive(stream, size, output, where, expired, timeout, cancelled):
                     if cancelled.is_set():
                         _fail(f"{where}: cancelled")
                     if expired.is_set():
-                        _fail(f"{where}: the job did not finish within {timeout:g}s")
+                        raise TimeoutError(f"{where}: timed out after {timeout:g}s")
                     _fail(f"{where}: the connection closed during the artifact transfer")
                 f.write(chunk)
                 left -= len(chunk)
@@ -697,7 +714,7 @@ def run(host, sha, backend, args, timeout):
     timeout = _timeout(timeout)
     command, where = _ssh_command(host, timeout)
     _commit(sha)
-    job, output = _job(sha, backend, args, SSH_BACKENDS, False, _git_has(sha))
+    job, output = _job(sha, backend, args, BACKENDS, False, _git_has(sha))
     git = subprocess.Popen(["git", "-C", str(ROOT), "archive", "--format=tar", sha],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
 

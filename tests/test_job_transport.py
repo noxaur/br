@@ -14,7 +14,6 @@ import threading
 import time
 import types
 import unittest
-from contextlib import contextmanager
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +35,9 @@ if sys.argv[1] == "probe":
     sys.exit(0)
 if behave == "hang":
     time.sleep(600)
+if behave == "timeout":
+    print("worker: timed out after " + sys.argv[3] + " s while rendering", file=sys.stderr)
+    sys.exit(124)
 if behave == "fail":
     print("worker: boom", file=sys.stderr)
     sys.exit(7)
@@ -60,20 +62,6 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                            "-c", "commit.gpgsign=false", *args],
                           check=True, capture_output=True, text=True).stdout.strip()
-
-
-@contextmanager
-def quiet_stderr():
-    """Jobs pass worker stderr through; keep expected failures out of the test output."""
-    sys.stderr.flush()
-    saved = os.dup(2)
-    try:
-        with open(os.devnull, "w") as null:
-            os.dup2(null.fileno(), 2)
-        yield
-    finally:
-        os.dup2(saved, 2)
-        os.close(saved)
 
 
 def alive(pid):
@@ -226,8 +214,10 @@ class Transport(unittest.TestCase):
 
     def test_ssh_render(self):
         self.check_render("mac", "metal")
-        with self.assertRaisesRegex(RuntimeError, "backend"):
-            jt.run("mac", self.sha, "cuda", [], 10)
+
+    def test_ssh_cuda_render(self):
+        # The remote worker, not the transport, decides whether a backend works there.
+        self.check_render("omarchy", "cuda")
 
     def test_absolute_input_inside_the_checkout_still_comes_from_the_commit(self):
         args = self.render_args()
@@ -277,7 +267,7 @@ class Transport(unittest.TestCase):
         for behave, message in (("fail", "status 7:\nworker: boom"), ("nooutput", "wrote no output")):
             os.environ["FAKE_WORKER"] = behave
             for host, backend in ((None, "cpu"), ("mac", "metal")):
-                with quiet_stderr(), self.assertRaisesRegex(RuntimeError, message):
+                with self.assertRaisesRegex(RuntimeError, message):
                     jt.run(host, self.sha, backend, self.render_args(), 30)
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(self.scratch(), [])
@@ -362,13 +352,34 @@ class Transport(unittest.TestCase):
     def test_deadline_kills_the_worker_group(self):
         os.environ["FAKE_WORKER"] = "hang"
         start = time.monotonic()
-        with self.assertRaisesRegex(RuntimeError, "within"):
+        with self.assertRaisesRegex(TimeoutError, "timed out after 3s"):
             jt.run(None, self.sha, "cpu", self.render_args(), 3)
         self.assertLess(time.monotonic() - start, 10)
         (worker,) = self.workers()
         self.assertTrue(wait_until(lambda: not alive(worker["pid"])))
         self.assertEqual(self.scratch(), [])
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_worker_timeout_is_a_timeout_error_with_its_message(self):
+        os.environ["FAKE_WORKER"] = "timeout"
+        for host, backend in ((None, "cpu"), ("mac", "metal")):
+            with self.assertRaisesRegex(TimeoutError, r"timed out after 6s:\nworker: timed out after 4 s"):
+                jt.run(host, self.sha, backend, self.render_args(), 6)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_worker_output_is_not_passed_through(self):
+        os.environ["FAKE_WORKER"] = "fail"
+        err = self.case / "stderr"
+        code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1])\n"
+                "from tools import job_transport as jt\n"
+                "jt.ROOT = Path(sys.argv[2])\n"
+                "try:\n    jt.run(None, sys.argv[3], 'cpu', [], 30)\n"
+                "except RuntimeError as e:\n    print(e)\n")
+        with err.open("w") as f:
+            out = subprocess.run([sys.executable, "-c", code, str(ROOT), str(self.repo), self.sha],
+                                 stdout=subprocess.PIPE, stderr=f, text=True).stdout
+        self.assertEqual(out, "local job: the worker exited with status 7:\nworker: boom\n")
+        self.assertEqual(err.read_text(), "")
 
     def test_disconnect_stops_the_job_and_removes_scratch(self):
         os.environ["FAKE_WORKER"] = "hang"
