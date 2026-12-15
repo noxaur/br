@@ -165,31 +165,112 @@ class DispatchTests(unittest.TestCase):
         status, _, _ = self.go(["--check", "--device", "local"], fake)
         self.assertEqual((status, fake.runs[0][3]), (0, []))
 
+    def fixture_files(self, *names):
+        (self.repo / "tests").mkdir(exist_ok=True)
+        for name in names:
+            (self.repo / "tests" / name).write_text("print('ok')\n")
+        return self.commit("tests")
+
     def test_fixture_sends_two_args_and_no_files(self):
+        self.fixture_files("metal_dense.py")
         fake = FakeTransport({None: info(["cpu"])})
-        status, _, _ = self.go(["--fixture", "dense", "--device", "local"], fake)
-        self.assertEqual((status, fake.runs[0][3]), (0, ["--fixture", "dense"]))
+        status, err, _ = self.go(["--fixture", "dense", "--device", "local"], fake)
+        self.assertEqual((status, fake.runs[0][3]), (0, ["--fixture", "dense"]), err)
         self.assertFalse((self.tmp / "out.pfm").exists())
+
+    def test_new_fixtures_need_only_their_committed_script(self):
+        sha = self.fixture_files("principled_spot.py", "emission.py", "Mixed_9.py")
+        fake = FakeTransport({None: info(["cpu"])})
+        for name in ("principled_spot", "emission", "Mixed_9"):
+            status, err, _ = self.go(["--fixture", name, "--device", "local"], fake)
+            self.assertEqual((status, err), (0, ""), name)
+            self.assertEqual(fake.runs[-1][1:4:2], (sha, ["--fixture", name]))
+
+    def test_dense_alias_accepts_either_dense_script(self):
+        fake = FakeTransport({None: info(["cpu"])})
+        status, err, _ = self.go(["--fixture", "dense"], fake)
+        self.assertEqual(status, 2)
+        self.assertIn("tests/metal_dense.py or tests/cuda_dense.py is not in commit", err)
+        self.fixture_files("cuda_dense.py")
+        status, err, _ = self.go(["--fixture", "dense"], fake)
+        self.assertEqual((status, err), (0, ""))
 
     def test_fixture_name_and_exclusivity_are_usage_errors(self):
         fake = FakeTransport({None: info(["cpu"])})
         for argv in (["--fixture", "-x"], ["--fixture", "../etc"], ["--fixture", ""],
-                     ["--fixture", "a b"], ["--fixture", "cornell"], ["--fixture", "Dense"],
-                     ["--fixture", "dense", "--check"], self.render("--fixture", "dense")):
+                     ["--fixture", "a b"], ["--fixture", "tests/inputs"], ["--fixture", "9lives"],
+                     ["--fixture", "inputs.py"], ["--fixture", "inputs\n"], ["--fixture", "é"],
+                     ["--fixture", "a" * 65], ["--fixture", "dense", "--check"],
+                     self.render("--fixture", "dense")):
             status, _, _ = self.go(argv, fake)
             self.assertEqual(status, 2, argv)
         self.assertEqual(fake.runs, [])
 
-    def test_unknown_fixture_lists_the_fixtures(self):
+    def test_unsafe_fixture_name_says_what_a_name_is(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
-            dispatch.parse(["--fixture", "cornell"])
+            dispatch.parse(["--fixture", "../etc/passwd"])
         self.assertEqual(caught.exception.code, 2)
-        self.assertIn("inputs, dense, spotlights, principled", err.getvalue())
+        self.assertIn("NAME of tests/NAME.py", err.getvalue())
+        self.assertEqual(dispatch.parse(["--fixture", "a" * 64]).fixture, "a" * 64)
 
-    def test_fixtures_match_the_worker(self):
-        from tools import job_worker
-        self.assertEqual(list(dispatch.FIXTURES), list(job_worker.FIXTURES))
+    def test_missing_fixture_fails_before_probing(self):
+        probed = []
+        fake = FakeTransport({None: info(["cpu"])})
+        fake.probe = lambda host, t: probed.append(host)
+        status, err, _ = self.go(["--fixture", "cornell"], fake)
+        self.assertEqual((status, probed, fake.runs), (2, [], []))
+        self.assertIn(f"tests/cornell.py is not in commit {self.sha[:12]}", err)
+        self.assertNotIn("\n", err.strip())
+
+    def test_fixture_must_be_a_regular_file_in_the_commit(self):
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests" / "real.py").write_text("x\n")
+        (self.repo / "tests" / "alias.py").symlink_to("real.py")
+        (self.repo / "tests" / "outside.py").symlink_to(str(self.tmp / "secret.py"))
+        (self.repo / "tests" / "dir.py").mkdir()
+        (self.repo / "tests" / "dir.py" / "x").write_text("x\n")
+        self.commit("tests")
+        fake = FakeTransport({None: info(["cpu"])})
+        for name in ("alias", "outside", "dir"):
+            status, err, _ = self.go(["--fixture", name], fake)
+            self.assertEqual(status, 2, name)
+            self.assertIn("not a regular file", err)
+        self.assertEqual(fake.runs, [])
+        self.assertEqual(self.go(["--fixture", "real"], fake)[0], 0)
+
+    def test_fixture_comes_from_the_selected_commit_not_the_tree(self):
+        old = self.sha
+        new = self.fixture_files("emission.py")
+        fake = FakeTransport({None: info(["cpu"])})
+        # Present at HEAD, absent at the older commit.
+        status, err, _ = self.go(["--fixture", "emission", "--commit", old], fake)
+        self.assertEqual(status, 2)
+        self.assertIn(f"not in commit {old[:12]}", err)
+        status, _, _ = self.go(["--fixture", "emission", "--commit", new], fake)
+        self.assertEqual((status, fake.runs[-1][1]), (0, new))
+        # Deleted or uncommitted in the working tree: the commit decides.
+        (self.repo / "tests" / "emission.py").unlink()
+        (self.repo / "tests" / "draft.py").write_text("x\n")
+        self.assertEqual(self.go(["--fixture", "emission"], fake)[0], 0)
+        status, err, _ = self.go(["--fixture", "draft"], fake)
+        self.assertEqual(status, 2)
+        self.assertIn("not in commit", err)
+
+    def test_fixture_on_dirty_tree_runs_committed_script(self):
+        sha = self.fixture_files("emission.py")
+        (self.repo / "tests" / "emission.py").write_text("edited\n")
+        fake = FakeTransport({None: info(["cpu"])})
+        status, err, _ = self.go(["--fixture", "emission", "--verbose"], fake)
+        self.assertEqual(status, 0)
+        self.assertIn("uncommitted edits are not included", err)
+        self.assertEqual(fake.runs[-1][1], sha)
+        self.assertEqual((self.repo / "tests" / "emission.py").read_text(), "edited\n")
+
+    def test_real_fixtures_are_committed_scripts(self):
+        sha = dispatch.resolve_commit("HEAD", ROOT)
+        for name in ("inputs", "dense", "spotlights", "principled", "principled_spot"):
+            self.assertEqual(dispatch.fixture_args(name, sha, ROOT), ["--fixture", name])
 
     # ---- scene input comes from the commit
 
@@ -366,6 +447,7 @@ class DispatchTests(unittest.TestCase):
                               "fix: fix the compile error above in this commit, then rerun")
 
     def test_worker_assertion_failure_keeps_last_reason(self):
+        self.fixture_files("inputs.py")
         fail = ("FAIL tests/inputs.py (exit status 1, 0.4 s)\n"
                 "  $ python3 tests/inputs.py\n"
                 "  Traceback (most recent call last):\n"
