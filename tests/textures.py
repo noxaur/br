@@ -30,7 +30,7 @@ def generate(scale):
     light.energy, light.shadow_soft_size = 500, 0
 
     mesh = bpy.data.meshes.new("seam")
-    mesh.from_pydata([(x, y, 0) for y in (-1, 1) for x in (-1, 0, 1)], [],
+    mesh.from_pydata([(x, y, .17*x + .09*y if scale else 0) for y in (-1, 1) for x in (-1, 0, 1)], [],
                      [(0, 1, 4, 3), (1, 2, 5, 4)])
     obj = bpy.data.objects.new("mirrored", mesh)
     scene.collection.objects.link(obj)
@@ -91,6 +91,25 @@ def generate(scale):
     bpy.ops.render.render(write_still=True)
     image = bpy.data.images.load(scene.render.filepath)
     np.save(ROOT / "ref.npy", np.array(image.pixels[:]).reshape(H, W, 4)[:, :, :3])
+
+    if scale == 3:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        import export_blender as exporter
+
+        # Exercise the named UV, image, Object, noise and Mix links individually.
+        for socket in (tex.inputs["Vector"], mix.inputs[1], noise.inputs["Vector"],
+                       mix.inputs[2], diffuse.inputs["Color"]):
+            link = socket.links[0]
+            link.is_muted = True
+            assert exporter.material(mat, {})[1] is None
+            link.is_muted = False
+        noise.texture_mapping.translation = (.3, .6, .9)
+        assert exporter.material(mat, {})[1] is None
+        noise.texture_mapping.translation = (0, 0, 0)
+        assert exporter.material(mat, {})[1] is not None
+        noise.inputs["Scale"].default_value = 1e31
+        _, tris, _, _ = exporter.collect_for_render(scene)
+        assert sum(" uv " in line for line in tris) == 2
 
 
 def compare(exes, scale):
