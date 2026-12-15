@@ -10,6 +10,8 @@ to 180. Intensity is energy times 2^exposure times color over 4 pi, independent 
   hard      blend 0
   full      Spot Size pi, whose float32 value converts to just over 180 degrees
   flat      zero scale on one axis: skipped with a warning
+  soft      Radius 0.5: exported as a point (radius 0) with a warning
+Every other case sets Radius to 0, so it exports without warnings.
 Set BLENDER to choose the Blender executable.
 """
 import argparse
@@ -36,16 +38,19 @@ def synthetic(exporter_path):
     bpy.ops.object.camera_add(location=(0, -12, 4), rotation=(1.25, 0, 0))
     scene.camera = bpy.context.object
     cases = {
-        # name: (location, rotation, scale, size, blend, energy, exposure, color)
+        # name: (location, rotation, scale, size, blend, energy, exposure, color[, radius])
         "plain": ((0, 0, 3), (0, 0, 0), (1, 1, 1), math.radians(60), .25, 100, 0, (1, 1, 1)),
         "posed": ((1, -2, 4), (.4, -.3, 1.1), (-1.5, .7, 1.2), math.radians(80), .6, 250, .75, (.9, .6, .3)),
         "hard": ((-1, 1, 2), (.2, 0, 0), (1, 1, 1), math.radians(35), 0, 40, 0, (1, 1, 1)),
         "full": ((2, 2, 2), (0, 0, 0), (1, 1, 1), math.pi, 1, 10, 0, (1, 1, 1)),
         "flat": ((0, 3, 2), (0, 0, 0), (1, 0, 1), math.radians(45), .5, 10, 0, (1, 1, 1)),
+        "soft": ((-2, -1, 3), (0, 0, 0), (1, 1, 1), math.radians(50), .3, 60, 0, (1, 1, 1), .5),
     }
-    for name, (loc, rot, scale, size, blend, energy, exposure, color) in cases.items():
+    for name, (loc, rot, scale, size, blend, energy, exposure, color, *radius) in cases.items():
         light = bpy.data.lights.new(name, "SPOT")
         light.spot_size, light.spot_blend = size, blend
+        # New lights default to a nonzero Radius, which the exporter warns about.
+        light.shadow_soft_size = radius[0] if radius else 0
         light.energy, light.exposure, light.color = energy, exposure, color
         ob = bpy.data.objects.new(name, light)
         ob.location, ob.rotation_euler, ob.scale = loc, rot, scale
@@ -65,8 +70,9 @@ def synthetic(exporter_path):
         failed += not ok
         print("%-40s %s" % (what, "ok" if ok else "FAIL"))
 
-    check("four spot records, no other lights", len(records) == 4 and len(lights) == 4)
-    for name, (loc, rot, scale, size, blend, energy, exposure, color) in cases.items():
+    check("five spot records, no other lights", len(records) == 5 and len(lights) == 5)
+    check("soft: warned about radius", "spot light soft approximated with zero radius" in err.getvalue())
+    for name, (loc, rot, scale, size, blend, energy, exposure, color, *_) in cases.items():
         ob = bpy.data.objects[name]
         if name == "flat":
             check("flat: warned and skipped", "degenerate spot light flat ignored" in err.getvalue())
@@ -86,7 +92,8 @@ def synthetic(exporter_path):
             check(name + ": aims along local -Z", (d - aim).length < 1e-6)
     full = next(r for r in records if abs(r[0] - 2) < 1e-6)
     check("full: angle clamped to 180", full[12] == 180)
-    stray = [l for l in err.getvalue().splitlines() if "warning" in l and "spot light flat" not in l]
+    stray = [l for l in err.getvalue().splitlines()
+             if "warning" in l and "spot light flat" not in l and "spot light soft" not in l]
     check("no other warnings", not stray)
     if err.getvalue().strip():
         print("exporter stderr:\n" + err.getvalue().rstrip())

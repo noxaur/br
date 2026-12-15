@@ -727,6 +727,9 @@ def collect(dg):
                 if not axes.determinant():
                     warn("degenerate spot light %s ignored" % ob.name)
                     continue
+                # A nonzero Radius softens shadows and changes Cycles' irradiance near the light.
+                if light.shadow_soft_size > 0:
+                    warn("spot light %s approximated with zero radius" % ob.name)
                 e = light.energy * 2 ** getattr(light, "exposure", 0) * POINT_W_TO_SR
                 lights.append("spot " + f(*mw.translation, *axes.col[0], *axes.col[1], *-axes.col[2],
                                           # The float32 maximum of pi converts to just over 180 degrees.
