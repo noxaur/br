@@ -3,6 +3,7 @@
 
   br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
   br [cpu|cuda|metal] scene.br frame.pfm width height spp depth seed
+  br queue [cancel ID]
   br export scene.blend scene.br
   br obj model.obj scene.br
   br preview frame.pfm frame.png [exposure]
@@ -14,6 +15,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -21,6 +23,8 @@ import tempfile
 import textwrap
 import threading
 import time
+
+from tools.compute_queue import queue_command, run_job
 
 ROOT = Path(__file__).resolve().parent
 BACKENDS = {name: ROOT / "build" / exe for name, exe in
@@ -169,6 +173,7 @@ class Progress:
         with self.lock:
             self.done += 1
             self.last = ms
+            self.state = None
 
     def loop(self):
         tick = 0
@@ -352,10 +357,11 @@ def bench(args):
             for name in order:
                 cmd = [BACKENDS[name], opt.scene, frame, str(w), str(h),
                        str(opt.spp), str(opt.depth), str(opt.seed + max(i, 0))]
-                progress.start(name, i)
-                start = time.perf_counter()
-                run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                ms = (time.perf_counter() - start) * 1000
+                run, elapsed = run_job(
+                    "cpu" if name == "cpu" else "gpu", cmd,
+                    on_start=lambda: progress.start(name, i),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                ms = elapsed * 1000
                 if run.returncode:
                     failure = (name, i, cmd[-1], run)
                     break
@@ -383,6 +389,8 @@ def main(args):
         print(__doc__)
         return
     command = args[0]
+    if command == "queue":
+        return queue_command(args[1:])
     if command == "bench":
         return bench(args[1:])
     if command == "export":
@@ -394,12 +402,15 @@ def main(args):
         if command == "preview" and len(args) not in (3, 4):
             sys.exit("usage: br preview frame.pfm frame.png [exposure]")
         os.execv(sys.executable, [sys.executable, str(ROOT / "tools" / (command + ".py")), *args[1:]])
-    exe = BACKENDS[args.pop(0)] if command in BACKENDS else BACKENDS["cpu"]
-    os.execv(exe, [str(exe), *args])
+    name = args.pop(0) if command in BACKENDS else "cpu"
+    result, _ = run_job("cpu" if name == "cpu" else "gpu",
+                        [BACKENDS[name], *args], interactive=True)
+    sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
 
 
 if __name__ == "__main__":
     try:
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
         main(sys.argv[1:])
     except OSError as exc:
         sys.exit(f"br: {exc}")
