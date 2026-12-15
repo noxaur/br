@@ -23,9 +23,34 @@ The sampler uses the requested sample count. Seeded images changed on all three 
 | Apple M4 Metal | 0.02000 | 0.01530 |
 | RTX 5060 CUDA | 0.01985 | 0.01553 |
 
-The RTX verification logs (`rtx/v3-verified.tar.gz`) cover the V3 CUDA source and Makefile with the earlier per-pixel output writer. The batched writer was checked separately below. The rebuilt renderer passed the image and input checks. Across 40 frozen frames and 12 additional cases, output matched the separate accelerator prototype in automatic, forced linear and forced BVH modes. Those runs checked correctness. Startup and compile-time acceptance remain unresolved, so the prototype is excluded from the release.
+The RTX verification logs (`rtx/v3-verified.tar.gz`) cover the earlier per-pixel writer. The current CUDA build with the batched writer and automatic traversal passed the input and image checks above.
 
 The [Metal silhouette measurements](quality/metal-silhouette.json) compare seed 37 at 640×480 and 128 spp with the mean of two Cycles references. Signed luminance differences on the selected bands were +0.020% on room and −0.079% on offset. One seed cannot establish systematic bias. A separate RTX diagnostic found that changing the secondary-ray distance cutoff shifted band luminance by about 0.03–0.04%, concentrated at contact creases. Production cutoffs are unchanged.
+
+### RTX 5060 CUDA traversal
+
+[Paired wall times](rtx/cuda-dense.csv) compare `5bec49c` with the split-module BVH on Linux, driver 620.85.02 and NVCC 13.5.79. Both used `make build/br-cuda` with default flags. Launch order alternated by seed. Each pair used matching inputs at depth 4. Times include the full renderer process through PFM output. Every timed pair matched byte for byte. The separate `tests/cuda_dense.py` run also matched the baseline across 19 cases including split normals in automatic, forced linear and forced BVH modes.
+
+Dense scenes used 1920×1080, 1 spp, seeds 5101 and 5102 and primed CUDA caches. Times are medians in milliseconds. Speedup is the median of the two paired ratios. These two seeds give a spot check on one GPU.
+
+| Scene | Triangles | Linear ms | Auto ms | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Atrium | 992 | 458 | 241 | 1.90× |
+| Gallery | 1,334 | 303 | 214 | 1.42× |
+| Plaza | 43,720 | 6,569 | 351 | 18.70× |
+| Heldout | 71,768 | 27,210 | 406 | 67.09× |
+| Heldout2 | 114,008 | 49,631 | 539 | 92.15× |
+
+Both 48-triangle scenes kept the linear kernel. Each row uses 24 pairs (seeds 5101–5124). Each executable had a private CUDA cache, primed for warm runs and freshly emptied for each cold run. Ratios are geometric means of auto / baseline wall time with 95% bootstrap intervals from 10,000 paired resamples. All runs are included, without filtering for desktop activity.
+
+| Scene | Cache | Linear ms | Auto ms | Wall ratio [95% interval] |
+| --- | --- | ---: | ---: | ---: |
+| Room 640×480, 128 spp | Cold | 344.2 | 349.7 | 1.020 [1.013, 1.029] |
+| Room 640×480, 128 spp | Warm | 273.8 | 278.8 | 1.017 [1.011, 1.025] |
+| Offset 96×72, 512 spp | Cold | 272.7 | 272.9 | 0.998 [0.989, 1.007] |
+| Offset 96×72, 512 spp | Warm | 199.4 | 199.0 | 0.997 [0.983, 1.012] |
+
+Building the second CUDA module increased median compile time from 3.14 to 5.72 seconds over three forced rebuilds per revision (`make -B build/br-cuda`).
 
 ### M4 dense scenes at 1080p
 
@@ -44,7 +69,7 @@ The geometric mean of the four ratios was **0.905** (95% bootstrap interval 0.89
 
 Reported Metal allocations were unchanged, peaking at 43.16 MB. Peak process RSS stayed below 107 MB. BVH build medians ranged from 0.6 to 18.4 ms, with uploads below 0.34 ms. Three fresh-source builds per arm had median compile times of 762 → 761 ms. Median first Plaza launch took 793 → 709 ms. A compile, one first launch and seven median warm jobs cost an estimated 5.62 → 5.08 s. At 96×72 and 128 spp, 20 pairs per scene gave wall ratios of 1.002 on room and 0.991 on offset. At 640×480 and 64 spp, four pairs gave 0.994 and 1.019.
 
-The RTX 5060 build with the shared writer passed input and image tests. Six output comparisons matched the prior writer, including 64×64, 65×65 and 1920×1080. No CUDA timing improvement is claimed.
+The RTX 5060 build with the shared writer passed input and image tests. Six output comparisons matched the prior writer, including 64×64, 65×65 and 1920×1080. These comparisons did not measure the writer’s speed.
 
 ### GPU sampling
 
@@ -57,7 +82,7 @@ The table compares the previous sampler with scrambled Sobol at the same sample 
 | Room, 640×480 | 0.03271 → 0.01725 | 580 → 596 | 0.03269 → 0.01729 | 340 → 330 |
 | Offset, 640×480 | 0.02753 → 0.01294 | 576 → 593 | 0.02749 → 0.01292 | 336 → 331 |
 
-The 640×480 cases used 128 spp, two Metal pairs and four CUDA pairs. The hosts and traversal methods differ. Metal uses a software BVH for the dense scenes and CUDA scans triangles. Other work ran on the CUDA host. Small timing differences are inconclusive. Median host compile time went from 0.92 to 0.77 s on Metal and 3.46 to 4.26 s on CUDA. The first Metal Foundry launch after compilation took 441 → 464 ms. Peak reported Metal allocation was 5.39 MB across these jobs.
+The 640×480 cases used 128 spp, two Metal pairs and four CUDA pairs. The hosts and traversal methods differ. In this sampler comparison Metal used a software BVH for the dense scenes and CUDA scanned triangles. Other work ran on the CUDA host. Small timing differences are inconclusive. Median host compile time went from 0.92 to 0.77 s on Metal and 3.46 to 4.26 s on CUDA. The first Metal Foundry launch after compilation took 441 → 464 ms. Peak reported Metal allocation was 5.39 MB across these jobs.
 
 **Keep the requested spp.** With 32 samples against the previous 64, interior error rose 22.7% on Foundry and 12.1% on the blind scene for Metal, and 16.1% and 13.2% for CUDA. Interiors exclude the top 15% of reference luminance gradients. Manual 48-sample trials passed the regional and global criteria on those two scenes only. A CUDA Foundry mean-image discrepancy concentrated in four bright pixels. A targeted 256-seed host replay was consistent with sampling variation, but cannot establish zero bias.
 

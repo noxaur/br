@@ -2,10 +2,10 @@ CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra
 NVCCFLAGS ?= -O3 -std=c++17
 build/br: src/br.cpp | build
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
-build/br-metal: src/metal.mm src/device.h src/trace.metal.inc | build
+build/br-metal: src/metal.mm src/device.h src/device_types.h src/gpu_bvh.h src/trace.metal.inc | build
 	$(CXX) $(CXXFLAGS) -fobjc-arc -framework Foundation -framework Metal $< -o $@
-build/br-cuda: src/cuda.cu src/device.h | build
-	nvcc $(NVCCFLAGS) $< -o $@
+build/br-cuda: src/cuda.cu src/cuda_bvh.cu src/cuda_trace.cuh src/device.h src/device_types.h src/gpu_bvh.h | build
+	nvcc $(NVCCFLAGS) $(filter %.cu,$^) -o $@
 build:
 	mkdir -p $@
 

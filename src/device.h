@@ -9,8 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-struct V { float x,y,z,w; };
-struct Job { int width,height,spp,depth,seed,ntri,nlight; };
+#include "device_types.h"
 void render(Job job, const V *data, size_t count, V *pixels);
 
 namespace host {

@@ -318,9 +318,7 @@ def bench(args):
         description="Median process time including frame output. Shorter bars are faster.",
         epilog="examples:\n"
                "  br bench                          all installed backends, room.br\n"
-               "  br bench scene.br --backend cpu   CPU only: use for large scenes,\n"
-               "                                    where production CUDA scans every\n"
-               "                                    triangle and is slow\n"
+               "  br bench scene.br --backend cpu   CPU only\n"
                "  br bench --backend cpu --backend cuda --runs 5")
     parser.add_argument("scene", nargs="?", type=Path, default=ROOT / "scenes/room.br")
     parser.add_argument("--backend", choices=list(BACKENDS), action="append",
