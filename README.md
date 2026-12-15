@@ -22,6 +22,7 @@ make build/br-metal
 ./br metal scenes/room.br build/gpu.pfm 640 480 128 4 37
 
 # NVIDIA with CUDA toolkit and compatible GPU
+make cuda-preflight
 make build/br-cuda
 ./br cuda scenes/room.br build/gpu.pfm 640 480 128 4 37
 ```
@@ -148,7 +149,7 @@ python3 tests/bench_cpu.py
 python3 tests/bench.py
 ```
 
-Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, run `python3 tests/inputs.py build/br-cuda` and `python3 tests/verify.py build/br-cuda` after `make references` and the CUDA build. Run `python3 tests/cuda_dense.py` for byte comparisons across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
+Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, `make cuda-preflight` first checks nvcc, the runtime headers, the `libcudart_static.a` that Cargo links and GPU access, and prints a fix for each failure. Then run `python3 tests/inputs.py build/br-cuda` and `python3 tests/verify.py build/br-cuda` after `make references` and the CUDA build. Run `python3 tests/cuda_dense.py` for byte comparisons across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
 
 To inspect geometric coverage independently of lighting, run `python3 tests/silhouette/brcov.py pixel build/room.br 174 320` after generating references. The arguments are row and column, with row zero at the bottom. Run `python3 -m unittest discover -s tests/silhouette/tests` for the coverage tests.
 

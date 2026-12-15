@@ -19,7 +19,9 @@ fmt:
 build:
 	mkdir -p $@
 
-.PHONY: references check
+.PHONY: references check cuda-preflight
+cuda-preflight:
+	python3 tools/cuda_preflight.py
 references: | build
 	blender -b -t 4 --python-exit-code 1 -P tests/reference.py
 	for scene in room offset; do blender -b build/$$scene.blend --python-exit-code 1 -P tools/export_blender.py -- build/$$scene.br || exit 1; done
