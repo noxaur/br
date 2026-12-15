@@ -69,6 +69,7 @@ std::vector<V> load(const char *path,Job& job) {
             V albedo=mats.at(name);
             // One-based triplet indices in unused lanes preserve the traversal stride.
             std::string marker;
+            V e1=sub(b,a);
             if (row>>marker) {
                 if (marker=="n") {
                     albedo.w=bits(int(corners.size()/3)+1);
@@ -76,10 +77,7 @@ std::vector<V> load(const char *path,Job& job) {
                     marker.clear();
                     row>>marker;
                 }
-                if (!marker.empty()) {
-                    if (marker!="uv") throw std::runtime_error("unexpected triangle suffix");
-                    Mapping m=textures.mapping(row);
-                    a.w=bits(int(corners.size()/3)+1);
+                auto addMapping = [&](const Mapping& m) {
                     corners.push_back({m.uv[0],m.uv[1],float(m.image.width),bits(m.image.offset)});
                     corners.push_back({m.uv[2],m.uv[3],float(m.image.height),float(m.extend)+2*float(m.overlay)});
                     corners.push_back({m.uv[4],m.uv[5],float(m.closest),float(m.image.srgb)});
@@ -89,9 +87,28 @@ std::vector<V> load(const char *path,Job& job) {
                         corners.push_back({p[3],p[4],p[5],m.detail});
                         corners.push_back({p[6],p[7],p[8],m.rough});
                     }
+                };
+                if (marker=="uv") {
+                    a.w=bits(int(corners.size()/3)+1);
+                    addMapping(textures.mapping(row));
+                    marker.clear();
+                    row>>marker;
+                }
+                if (!marker.empty()) {
+                    if (marker!="normal" && marker!="object_normal") throw std::runtime_error("unexpected triangle suffix");
+                    Mapping m=textures.mapping(row);
+                    NormalMap map(m,row,marker=="object_normal");
+                    // Negative indices select object space maps.
+                    int index=int(corners.size()/3)+1;
+                    e1.w=bits(map.object ? -index : index);
+                    addMapping(map.mapping);
+                    for (int i=0;i<(map.object ? 6 : 9);i++) {
+                        const FrameVector& v=map.frame[i];
+                        corners.push_back({v.x,v.y,v.z,v.w});
+                    }
                 }
             }
-            data.insert(data.end(),{a,sub(b,a),sub(c,a),albedo});
+            data.insert(data.end(),{a,e1,sub(c,a),albedo});
             ++job.ntri;
         } else if (op=="point" || op=="area" || op=="ellipse") {
             // Fixed stride before the corner normals. Center.w is 0 for points, 1 for rectangles, 2 for ellipses.
