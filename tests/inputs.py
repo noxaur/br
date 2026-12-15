@@ -114,22 +114,33 @@ def check_normal_maps(exe, root, command, tri):
         subprocess.run([exe, scene, frame, '33', '33', '8', '1', '9'], check=True, capture_output=True)
         return read(frame, 33, 33)[544*3]
 
+    def shadowing(n):
+        # Cycles 5.3 bump_shadowing_term for diffuse with bump map correction:
+        # GGX G1 = 1/(1 + (sqrt(1 + alpha^2 tan^2) - 1)/2) at the light, which
+        # sits 45 degrees off the unmapped normal (tan^2 = 1), with
+        # alpha^2 = min(tan^2(mapped vs unmapped normal)/8, 1).
+        cos_d = abs(n[2])/sum(x*x for x in n)**.5
+        alpha2 = min(.125*(1/cos_d**2 - 1), 1)
+        return 1/(1 + .5*((1 + alpha2)**.5 - 1))
+
     m = 1/(1.36**.5)
+    g = shadowing((0, .6, 1))
+    blend = (0, .5*m*.6, .5 + .5*m)
     cases = [
         ('', 1, 1),
-        (normal(), 1, m*1.6),
+        (normal(), 1, m*1.6*g),
         # Mirrored UVs flip the bitangent, and back faces flip the whole frame.
-        (normal(sign=-1), 1, m*.4),
-        (normal(), -1, m*.4),
+        (normal(sign=-1), 1, m*.4*g),
+        (normal(), -1, m*.4*g),
         # Below unit strength only the tangent offsets scale; z keeps (1+(2b-2)s).
-        (normal(strength=.5), 1, (.3 + 1)/(1.09**.5)),
+        (normal(strength=.5), 1, (.3 + 1)/(1.09**.5)*shadowing((0, .3, 1))),
         (normal(strength=0), 1, 1),
         # Object space applies the inverse transpose before normalizing.
-        (obj(), 1, m*1.6),
-        (obj(columns=' 1 0 0 0 -1 0 0 0 3'), 1, 2.4/(9.36**.5)),
-        (obj(), -1, m*.4),
+        (obj(), 1, m*1.6*g),
+        (obj(columns=' 1 0 0 0 -1 0 0 0 3'), 1, 2.4/(9.36**.5)*shadowing((0, -.6, 3))),
+        (obj(), -1, m*.4*g),
         # Corner strengths 0 0 1 interpolate to 1/2 and blend in world space.
-        (obj(' 0 0 1'), 1, (.5*m*.6 + .5 + .5*m)/((.5*m*.6)**2 + (.5 + .5*m)**2)**.5),
+        (obj(' 0 0 1'), 1, (blend[1] + blend[2])/(blend[1]**2 + blend[2]**2)**.5*shadowing(blend)),
         (obj(' 0 0 0'), 1, 1),
         # Cycles clamps negative strengths to zero.
         (obj(' -1 -2 -1'), 1, 1),
@@ -139,8 +150,8 @@ def check_normal_maps(exe, root, command, tri):
         assert abs(got - want) < .002, (exe, suffix, side, got, want)
     # The draft tangent contract is unchanged when combined with a base color map.
     base = ' uv' + uv
-    assert abs(shade(base + normal()) - m*1.6*.5) < .002
-    assert abs(shade(base + obj()) - m*1.6*.5) < .002
+    assert abs(shade(base + normal()) - m*1.6*.5*g) < .002
+    assert abs(shade(base + obj()) - m*1.6*.5*g) < .002
 
     bad = [
         normal()[:-2], normal() + ' 0', normal(strength='nan'),
