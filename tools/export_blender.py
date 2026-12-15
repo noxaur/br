@@ -5,9 +5,11 @@ Usage: blender -b file.blend -P tools/export_blender.py -- out.br
 Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
-  mat name r g b                 (before use)
+  mat name r g b [principled metallic roughness]  (before use; metallic, roughness finite in [0, 1])
   tex name width height encoding (follow with height rows of hex RGB32F)
   tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
+      [mr texture filter au av bu bv cu cv]  (principled materials only: green = metallic, red = roughness,
+       non-color, replacing both constants; follows uv and screen, precedes normal and bump)
       [normal texture filter au av bu bv cu cv strength (tx ty tz sign)*3 (nx ny nz)*3 (inverse transpose columns)*3
        | object_normal texture filter au av bu bv cu cv sa sb sc (nx ny nz)*3 (inverse transpose columns)*3]
       [bump strength distance filter_width detail rough (px py pz)*3 (r0x r0y r0z) (r1x r1y r1z) (r2x r2y r2z)]
@@ -23,7 +25,11 @@ Format (whitespace separated, one record per line, '#' comments):
        around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
-All surfaces are two-sided Lambertian. Units: Blender units, linear RGB.
+Surfaces are two-sided Lambertian unless their material is principled. A Principled BSDF Surface exports as
+principled only when its constant Metallic is above zero or Metallic and Roughness read the green and red
+channels of one Non-Color Image Texture (Separate XYZ Y and X or Separate Color Green and Red); every other
+Principled BSDF keeps the legacy diffuse export. Unsupported Metallic/Roughness links warn and use the
+socket values. Units: Blender units, linear RGB.
 Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted with a warning.
 """
 import math
@@ -521,6 +527,72 @@ def normal_suffix(me, t, layer, frames, corners, columns):
         *uv, *(max(min(x, STRENGTH_MAX), -STRENGTH_MAX) for x in strengths), *(c for v in base for c in v), *columns)
 
 
+def packed_channel(socket):
+    """Return (Image Texture Color socket, channel) for socket <- Separate XYZ.X/Y/Z or Separate Color (RGB)."""
+    link = active_link(socket)
+    node, out = link.from_node, link.from_socket.identifier
+    if node.type == "SEPXYZ" and out in {"X", "Y", "Z"}:
+        channel = "XYZ".index(out)
+    elif (node.type == "SEPARATE_COLOR" and getattr(node, "mode", "RGB") == "RGB" and
+          out in {"Red", "Green", "Blue"}):
+        channel = ("Red", "Green", "Blue").index(out)
+    else:
+        raise ValueError("unsupported link")
+    source = node.inputs[0]
+    image = active_link(source).from_node
+    if image.type != "TEX_IMAGE" or not image.image or not image.image.colorspace_settings.is_data:
+        raise ValueError("unsupported link (not a Non-Color Image Texture)")
+    return source, channel
+
+
+def principled_params(shader, surface, images):
+    """Return ((metallic, roughness) or None, (texture, mode, layer) or None, notes) of a Principled BSDF.
+
+    Policy: a Principled surface opts into the principled record only when its Metallic and Roughness are both
+    linked to the green and red channels (Separate XYZ Y and X, or Separate Color Green and Red) of the same
+    Non-Color Image Texture Color, or when its constant Metallic is above zero. Every other Principled material
+    keeps the legacy diffuse-like export of its base color. Unsupported Metallic or Roughness links are warned
+    about and read as their default values. Cycles clamps both to [0, 1]; so does the export."""
+    notes, values, channels = [], [], []
+    for name in ("Metallic", "Roughness"):
+        socket = shader.inputs[name]
+        channel = None
+        if socket.is_linked:
+            try:
+                channel = packed_channel(socket)
+            except ValueError as e:
+                notes.append("%s: %s, using default value" % (name, e))
+        channels.append(channel)
+        values.append(socket.default_value)
+    if not all(math.isfinite(v) for v in values):
+        notes.append("non-finite Metallic or Roughness, using diffuse")
+        return None, None, notes
+    values = tuple(min(max(v, 0.0), 1.0) + 0.0 for v in values)  # +0.0 turns -0.0 into 0.0
+    mr = None
+    if all(channels):
+        (metal_source, metal), (rough_source, rough) = channels
+        same = active_link(metal_source).from_node == active_link(rough_source).from_node
+        if same and (metal, rough) == (1, 0):
+            try:
+                mr = image_link(metal_source, images, "packed Metallic/Roughness")
+            except ValueError as e:
+                notes.append("%s, using default values" % e)
+        else:
+            notes.append("Metallic and Roughness must read green and red of one texture, using default values")
+    elif any(channels):
+        notes.append("Metallic and Roughness must both be linked to one packed texture, using default values")
+    if not mr and not values[0] > 0:
+        return None, None, notes
+    try:
+        direct = surface is not None and active_link(surface).from_node == shader
+    except ValueError:
+        direct = False
+    if not direct:
+        notes.append("Principled BSDF is not the Surface shader, ignoring Metallic and Roughness")
+        return None, None, notes
+    return values, mr, notes
+
+
 def volume_only(mat):
     """True when Cycles renders mat as a volume with no surface: an active Volume link and no Surface link.
 
@@ -539,6 +611,13 @@ def volume_only(mat):
 
 
 def material(mat, images):
+    """Return (color, base mapping, normal map, bump); see material_params for Metallic and Roughness."""
+    return material_params(mat, images)[:4]
+
+
+def material_params(mat, images):
+    """Return (color, base mapping, normal map, bump, principled) where principled is None for the legacy
+    diffuse export or ((metallic, roughness), (texture, mode, layer) or None); see principled_params."""
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
         output = mat.node_tree.get_output_node("CYCLES")
@@ -567,8 +646,14 @@ def material(mat, images):
                             warn("material %s: %s" % (mat.name, note))
                     except ValueError as e:
                         warn("material %s: %s, ignoring normal input" % (mat.name, e))
-                return tuple(s.default_value[:3]), mapping, normal, bump
-    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None, None
+                principled = None
+                if n.type == "BSDF_PRINCIPLED":
+                    values, mr, notes = principled_params(n, surface, images)
+                    for note in notes:
+                        warn("material %s: %s" % (mat.name, note))
+                    principled = (values, mr) if values else None
+                return tuple(s.default_value[:3]), mapping, normal, bump, principled
+    return (tuple(mat.diffuse_color[:3]) if mat else (0.8, 0.8, 0.8)), None, None, None, None
 
 
 def warn(m):
@@ -611,7 +696,7 @@ def collect(dg):
     """Collect materials, triangles and point, spot and area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
     objects = 0
-    material_ids, images, mappings, normals, bumps = {}, {}, {}, {}, {}
+    material_ids, images, mappings, normals, bumps, packed = {}, {}, {}, {}, {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -678,7 +763,7 @@ def collect(dg):
             continue
         me.calc_loop_triangles()
         names = []
-        layers, normal_layers, frames = {}, {}, {}
+        layers, normal_layers, frames, mr_layers = {}, {}, {}, {}
         active = next((uv for uv in me.uv_layers if uv.active_render), me.uv_layers.active)
         for slot in ob.material_slots or []:
             mt = slot.material
@@ -692,7 +777,11 @@ def collect(dg):
             else:
                 n = "default"
             if n not in mats:
-                mats[n], mappings[n], normals[n], bumps[n] = material(mt, images)
+                mats[n], mappings[n], normals[n], bumps[n], principled = material_params(mt, images)
+                # A principled material's entry is (r, g, b, metallic, roughness); legacy entries stay (r, g, b).
+                if principled:
+                    mats[n] += principled[0]
+                    packed[n] = principled[1]
             if mappings.get(n):
                 texture, mode, layer, overlay, screen = mappings[n]
                 uv = me.uv_layers.get(layer) if layer else active
@@ -700,6 +789,13 @@ def collect(dg):
                     layers[n] = (texture, mode, uv.name, overlay, screen)
                 else:
                     warn("mesh %s: missing UV layer for %s, using default value" % (me.name, n))
+            if packed.get(n):
+                texture, mode, layer = packed[n]
+                uv = me.uv_layers.get(layer) if layer else active
+                if uv:
+                    mr_layers[n] = (texture, mode, uv.name)
+                else:
+                    warn("mesh %s: missing Metallic/Roughness UV layer for %s, using default values" % (me.name, n))
             if normals.get(n):
                 normal_layers[n] = normal_layer(me, n, active, normals[n])
             names.append(n)
@@ -724,7 +820,7 @@ def collect(dg):
         rows = bump_rows(mw) if any(bumps.get(n) for n in names) else None
         if any(bumps.get(n) for n in names) and rows is None:
             warn("object %s: invalid bump transform, ignoring bump" % ob.name)
-        invalid_noise, invalid_frames, invalid_bumps = set(), set(), set()
+        invalid_noise, invalid_frames, invalid_bumps, invalid_mr = set(), set(), set(), set()
         omitted = Counter()
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers)
@@ -762,6 +858,16 @@ def collect(dg):
                 if suffix and screen:
                     suffix += " screen " + f(*screen)
                 line += suffix
+            if n in mr_layers:
+                texture, mode, layer = mr_layers[n]
+                data = me.uv_layers[layer].data
+                uv = [c for i in t.loops for c in data[i].uv]
+                if all(abs(c) <= COORD_MAX for c in uv):
+                    line += " mr %s %s " % (texture, mode) + f(*uv)
+                elif n not in invalid_mr:
+                    warn("mesh %s: invalid Metallic/Roughness UVs for %s, using default values on affected faces"
+                         % (me.name, n))
+                    invalid_mr.add(n)
             if n in normal_layers and columns is not None:
                 suffix = normal_suffix(me, t, normal_layers[n], frames, corners, columns)
                 if suffix is None and n not in invalid_frames:
@@ -856,7 +962,7 @@ def main(out):
     cam_line = camera_line(scene)
     mats, tris, lights, images = collect_for_render(scene)
     lines = ["# exported by export_blender.py", cam_line, "world " + f(*world_rgb(scene))]
-    lines += ["mat %s %s" % (n, f(*c)) for n, c in mats.items()]
+    lines += ["mat %s %s" % (n, f(*c[:3])) + (" principled " + f(*c[3:]) if len(c) > 3 else "") for n, c in mats.items()]
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
         fh.write("\n".join(lines) + "\n")

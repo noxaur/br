@@ -90,6 +90,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_NORM normalize
 #include "normal.inc"
 #include "spot.inc"
+#include "principled.inc"
 // Bump gets a private copy of the noise. A second caller of the shared one
 // changes how sampleImage's overlay compiles and moves textured renders by an ulp.
 #define noiseStep bumpNoiseStep
@@ -400,7 +401,28 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 albedo=float3(screenChannel(albedo.x,ramp.x,c[0].x),screenChannel(albedo.y,ramp.y,c[0].x),
                               screenChannel(albedo.z,ramp.z,c[0].x));
             }
-            weight*=albedo;
+            // Principled metallic-roughness (data[0].w: one float4 per triangle). metallic<0 is the
+            // legacy diffuse path. Read before the light loop, whose shadow rays clobber uv.
+            float metallic=-1,a2=0;
+            if(int po=as_type<int>(data[0].w)) {
+                float4 pr=data[po+i];
+                metallic=pr.x;
+                if(metallic>=0) {
+                    float rough=pr.y;
+                    if(int pm=as_type<int>(pr.z)) {
+                        float3 mr=sampleImage(data+as_type<int>(data[4].w),corners+3*(pm-1),uv);
+                        metallic=mr.y;
+                        rough=mr.x;
+                    }
+                    metallic=clamp(metallic,0.f,1.f);
+                    rough=clamp(rough,0.f,1.f);
+                    float alpha=max(.01f,rough*rough);
+                    a2=alpha*alpha;
+                }
+            }
+            bool principled=metallic>=0;
+            float3 wo=-d;
+            if(!principled) weight*=albedo;
             uint dim=129u+uint(bounce);
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
@@ -424,15 +446,29 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                 if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
-                if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0)
-                    sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
+                // the surface supplies f(wo,l) without the cosine.
+                if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
+                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l).f*light[1].xyz*(cosine/(r*r));
+                    else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                }
             }
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
             float az,u;
             strata(key,mask,uint(s),uint(1+bounce),az,u);
-            float a=2*M_PI_F*az;
-            d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
-            if((index || mapped) && dot(ng,d)<=0) break;
+            if(principled) {
+                // az picks the lobe and is remapped to the azimuth; u drives the polar angle.
+                d=principledSample(metallic,a2,n,tangent,cross(n,tangent),wo,az,u);
+                Principled e=principledEval(albedo,metallic,a2,n,wo,d);
+                if(!(e.pdf>0)) break;
+                if((index || mapped) && dot(ng,d)<=0) break;
+                weight*=e.f*(dot(n,d)/e.pdf);
+                if(!(max(weight.x,max(weight.y,weight.z))>0)) break;
+            } else {
+                float a=2*M_PI_F*az;
+                d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
+                if((index || mapped) && dot(ng,d)<=0) break;
+            }
             if(mapped) {
                 weight*=bumpShadowing(ns,n,d);
                 if(all(weight<=0)) break;

@@ -51,6 +51,15 @@ pub struct Triangle {
     pub screen: Option<usize>,
     pub normal_map: Option<usize>,
     pub bump: Option<usize>,
+    /// Index into `Scene::mappings` of the metallic (green) and roughness
+    /// (red) texture. Only on triangles with a principled material.
+    pub mr: Option<usize>,
+}
+/// Constant metallic and roughness of a principled material, in [0,1].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Principled {
+    pub metallic: f32,
+    pub roughness: f32,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Shape {
@@ -100,6 +109,8 @@ pub struct Scene {
     pub fov: f64,
     pub world: V,
     pub materials: Vec<V>,
+    /// Parallel to `materials`; `None` keeps the legacy diffuse BSDF.
+    pub principled: Vec<Option<Principled>>,
     pub triangles: Vec<Triangle>,
     pub lights: Vec<Light>,
     pub pixels: Vec<[f32; 3]>,
@@ -541,7 +552,22 @@ impl Parser {
                 {
                     return Err(format!("invalid material {name}"));
                 }
+                let principled = match f.word() {
+                    "" => None,
+                    "principled" => {
+                        let [m, r] = f.numbers();
+                        if f.bad || !(0. ..=1.).contains(&m) || !(0. ..=1.).contains(&r) {
+                            return Err(format!("invalid principled material {name}"));
+                        }
+                        Some(Principled {
+                            metallic: m as f32,
+                            roughness: r as f32,
+                        })
+                    }
+                    _ => return Err(error("trailing data")),
+                };
                 s.materials.push(c);
+                s.principled.push(principled);
             }
             "tri" => {
                 let name = f.word();
@@ -560,7 +586,7 @@ impl Parser {
                             break;
                         }
                         _ if t.normal_map.is_some() => return Err(error("trailing data")),
-                        "n" if t.smooth.is_none() && t.mapping.is_none() => {
+                        "n" if t.smooth.is_none() && t.mapping.is_none() && t.mr.is_none() => {
                             let mut normals = [V::ZERO; 3];
                             for v in &mut normals {
                                 let q = f.vec();
@@ -572,12 +598,24 @@ impl Parser {
                             }
                             t.smooth = push(&mut s.normals, normals);
                         }
-                        "uv" if t.mapping.is_none() => {
+                        "uv" if t.mapping.is_none() && t.mr.is_none() => {
                             t.mapping =
                                 push(&mut s.mappings, f.mapping(&self.images, self.remaining)?)
                         }
-                        "screen" if t.mapping.is_some() && t.screen.is_none() => {
+                        "screen" if t.mapping.is_some() && t.screen.is_none() && t.mr.is_none() => {
                             t.screen = push(&mut s.screens, f.screen()?)
+                        }
+                        "mr" if t.mr.is_none() => {
+                            if s.principled[material].is_none() {
+                                return Err(error("mr requires a principled material"));
+                            }
+                            let mut m = f.mapping(&self.images, self.remaining)?;
+                            if m.overlay.is_some() {
+                                return Err(error("invalid mr mapping"));
+                            }
+                            // Non-color data: never decode sRGB.
+                            m.image.srgb = false;
+                            t.mr = push(&mut s.mappings, m);
                         }
                         "normal" | "object_normal" => {
                             let m = f.mapping(&self.images, self.remaining)?;

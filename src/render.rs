@@ -1,5 +1,6 @@
 use crate::{
     bvh::{Bvh, Hit},
+    principled::Bsdf,
     sampling::Sampler,
     texture,
 };
@@ -159,11 +160,23 @@ impl World<'_> {
             if let Some(i) = tri.bump {
                 n = texture::bumped(&s.bumps[i], h, n, ng, dp as f32);
             }
+            // Red is roughness and green is metallic. glTF packs roughness in green
+            // and metallic in blue, so its textures need repacking.
+            let bsdf = s.principled[tri.material].map(|c| {
+                let (m, r) = tri.mr.map_or((c.metallic as f64, c.roughness as f64), |i| {
+                    let t = texture::sample(&s.pixels, &s.mappings[i], h);
+                    (t.1.clamp(0., 1.), t.0.clamp(0., 1.))
+                });
+                Bsdf::new(albedo, m, r)
+            });
+            let view = -d;
             let mapped = tri.normal_map.is_some() || tri.bump.is_some();
             let smooth = mapped || tri.smooth.is_some();
             o = p + ng * (1e-7 * p.map(f64::abs).largest().max(1.));
             let mut dim = 129 + bounce as u64;
-            throughput = throughput * albedo;
+            if bsdf.is_none() {
+                throughput = throughput * albedo;
+            }
             for l in &s.lights {
                 let mut w = l.position - o;
                 let mut intensity = l.power;
@@ -202,7 +215,12 @@ impl World<'_> {
                 if mapped {
                     cosine *= texture::shadow(ns, n, dir);
                 }
-                light = light + throughput * intensity * (cosine / (r2 * PI));
+                // Legacy keeps its exact expression; principled uses f(v, l).
+                light = light
+                    + match &bsdf {
+                        None => throughput * intensity * (cosine / (r2 * PI)),
+                        Some(b) => throughput * b.eval(n, view, dir).0 * intensity * (cosine / r2),
+                    };
             }
             if throughput.largest() <= 0.
                 || !cfg!(feature = "trace-black") && bounce + 1 == depth && s.world == V::ZERO
@@ -210,7 +228,15 @@ impl World<'_> {
                 break;
             }
             let (phi, r2) = st.get(si, bounce + 1);
-            d = hemisphere(n, phi * TAU, r2);
+            if let Some(b) = &bsdf {
+                let Some((l, w)) = b.sample(n, view, phi, r2, hemisphere) else {
+                    break;
+                };
+                d = l;
+                throughput = throughput * w;
+            } else {
+                d = hemisphere(n, phi * TAU, r2);
+            }
             if smooth && ng.dot(d) <= 0. {
                 break;
             }
