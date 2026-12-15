@@ -1,0 +1,732 @@
+{
+ "backends": {
+  "cpu": {
+   "exe": "build/br",
+   "exe_sha256": null,
+   "exe_sha256_candidate": "4aa0ba7b2e6dcd520fa21470c26d6e8c88c82117ed6840ec528e43714d246bca",
+   "exe_status": "not recorded by the generation run; candidate = hash of build/br in logs/binary_hashes.txt (single binary, built 14:49 before frames)"
+  },
+  "cuda": {
+   "exe": "build/br-cuda",
+   "exe_sha256": null,
+   "exe_sha256_candidate": "b55d8446b78a722c0a6f2d511009b183468eb9278f32cc842a286b0555d16f35",
+   "exe_status": "not recorded by the generation run; candidate inferred from build/br-cuda mtime (14:50:22) preceding the first frame (14:51:11). nvcc rebuilds of identical source gave different hashes (b55d.., e2c0..), so the build is not bit-reproducible"
+  }
+ },
+ "files": {
+  "Makefile": {
+   "bytes": 701,
+   "role": "source",
+   "sha256": "996101767242afe19d18df44f0d61ffd3c54f2009b91e00dc299d32eb15b8e0a"
+  },
+  "build/offset.br": {
+   "bytes": 3830,
+   "role": "scene",
+   "sha256": "526025a18a6fa3cca00e682957744f47874ea9a02c1abe575651fe359eee3a11"
+  },
+  "build/room.br": {
+   "bytes": 3667,
+   "role": "scene",
+   "sha256": "f78704f842b158795f29f03906d1b12b1b37ff94a0f70f2c3b8c729bcf3a068a"
+  },
+  "ref/A/offset_A.pfm": {
+   "bytes": 3686416,
+   "role": "ref",
+   "sha256": "a2d9882340efc4960ba2165da25f66321ac1082acc60b33c23075a94e9bbd308"
+  },
+  "ref/A/room_A.pfm": {
+   "bytes": 3686416,
+   "role": "ref",
+   "sha256": "8915479e113ea1af641a3ca54f4abf4432cf8ade035c66bff41f65977957571f"
+  },
+  "ref/B/offset_B.pfm": {
+   "bytes": 3686416,
+   "role": "ref",
+   "sha256": "53d92ba78402d1f2602ada492267bc14b1f4d68c83e200282fa4e24f908165a1"
+  },
+  "ref/B/room_B.pfm": {
+   "bytes": 3686416,
+   "role": "ref",
+   "sha256": "77f733743fa7ba3890f43579940c632f93daf2f4b2f3a2425879bac86641b2f6"
+  },
+  "src/br.cpp": {
+   "bytes": 10683,
+   "role": "source",
+   "sha256": "4b5e1ecb5209b50e4e75251e43485da68e1a5eff26efc4d9c7f955e03ea7b054"
+  },
+  "src/cuda.cu": {
+   "bytes": 5482,
+   "role": "source",
+   "sha256": "d8b3cec0c27ee5682bc6235ea75cfb4d853a886f022ef0d9319408b0e4ccaf1f"
+  },
+  "src/device.h": {
+   "bytes": 3902,
+   "role": "source",
+   "sha256": "041b56e17b6f018faa1c5daf62e1cbc4d9349b76f0b87584ed2f28bcee426fb8"
+  },
+  "src/metal.mm": {
+   "bytes": 2332,
+   "role": "source",
+   "sha256": "f43d1f786cf24089875bf3f3b9e3ab9979f8c73d5203a79935b109e329db9e61"
+  },
+  "src/trace.metal.inc": {
+   "bytes": 2738,
+   "role": "source",
+   "sha256": "1544073bda3e18906e4063111849f70bcb0b334f4a770e6bd9f586931b3f7dcf"
+  }
+ },
+ "frames": [
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_offset_640x480_d4_spp128_s37.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "898caff2ead1873d",
+   "h": 480,
+   "scene": "offset",
+   "seed": 37,
+   "sha256": "898caff2ead1873d9f1916d3ccd0c734df646a0b35c2bac021cd8996ad0377e4",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_offset_640x480_d4_spp128_s101.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "4d0f2852d20b4e1a",
+   "h": 480,
+   "scene": "offset",
+   "seed": 101,
+   "sha256": "4d0f2852d20b4e1aab49367f7b7aee5967237ee26beebe4b5d5aa1f489f981ac",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_offset_640x480_d4_spp128_s202.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "850b753b0eee2150",
+   "h": 480,
+   "scene": "offset",
+   "seed": 202,
+   "sha256": "850b753b0eee2150333e17b215e3beea32a9f87bc5ed4fa969cd04c919bbc60b",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_offset_640x480_d4_spp128_s303.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "8701a533f0d10f01",
+   "h": 480,
+   "scene": "offset",
+   "seed": 303,
+   "sha256": "8701a533f0d10f01249ef26f9d292e44a613f7298925baed2f7e45c9ec24b125",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_room_640x480_d4_spp128_s37.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "dc957b50e7b6e8f8",
+   "h": 480,
+   "scene": "room",
+   "seed": 37,
+   "sha256": "dc957b50e7b6e8f8701e95f69db976410d355b02b77b6fd2d7fd628bc43eee8d",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_room_640x480_d4_spp128_s101.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "48ee67b29b09634f",
+   "h": 480,
+   "scene": "room",
+   "seed": 101,
+   "sha256": "48ee67b29b09634fcba83116784801aa14bf6599220f79eaeef195db96544795",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_room_640x480_d4_spp128_s202.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "4794a1a7eee50a62",
+   "h": 480,
+   "scene": "room",
+   "seed": 202,
+   "sha256": "4794a1a7eee50a62343db99383892f4849f97d53c75faba0bda5fc5e081d9bd4",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cpu",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cpu/cpu_room_640x480_d4_spp128_s303.pfm",
+   "gen_log": "logs/cpu_frames.csv",
+   "gen_log_sha256_16": "3d86a6fa42fc6f06",
+   "h": 480,
+   "scene": "room",
+   "seed": 303,
+   "sha256": "3d86a6fa42fc6f060da76e069057ad7e610194e86439c131bf12360610b06902",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp8_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "9d43c81f75208fa7",
+   "h": 480,
+   "scene": "offset",
+   "seed": 37,
+   "sha256": "9d43c81f75208fa75dcd5003eb7fcdce1a42b470e6c4ea464e34f238487cb5c0",
+   "spp": 8,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp8_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "398ec9f2aac347d7",
+   "h": 480,
+   "scene": "offset",
+   "seed": 101,
+   "sha256": "398ec9f2aac347d7f5a71e013c4ca3915b8046a7465431cd61c35e6239135eb7",
+   "spp": 8,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp32_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "8f9a73be40ec5040",
+   "h": 480,
+   "scene": "offset",
+   "seed": 37,
+   "sha256": "8f9a73be40ec50407c1ba75f1d1daf941d467a894ef1e36436455b60f7cdc81e",
+   "spp": 32,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp32_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "649d1ed3fb1a43d7",
+   "h": 480,
+   "scene": "offset",
+   "seed": 101,
+   "sha256": "649d1ed3fb1a43d7adf3f0e96b001f7126dcd89ee82b9b14d259f50cdc0e256e",
+   "spp": 32,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp128_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "1d2af056d8f6fe53",
+   "h": 480,
+   "scene": "offset",
+   "seed": 37,
+   "sha256": "1d2af056d8f6fe53d09cdfc8cae91a2aa2c6251ac37ded358b3a20737a482bba",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp128_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "25abe221500f1563",
+   "h": 480,
+   "scene": "offset",
+   "seed": 101,
+   "sha256": "25abe221500f15631c824f7b5f5091f5c571bd3dd3f9ea041c10bd2c1e8b12bd",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp128_s202.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "8b1bccde2390b667",
+   "h": 480,
+   "scene": "offset",
+   "seed": 202,
+   "sha256": "8b1bccde2390b667bbc35cd61171e8596552484836f706a7b08a06963b5036af",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp128_s303.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "97daf4e854eeb216",
+   "h": 480,
+   "scene": "offset",
+   "seed": 303,
+   "sha256": "97daf4e854eeb2165f8867b54714246f00a02b02a37692f1a4af2af7fce01d6a",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp512_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "3383b5d07cfd4dcd",
+   "h": 480,
+   "scene": "offset",
+   "seed": 37,
+   "sha256": "3383b5d07cfd4dcd3d74121bad1bd4a236e68f9fec18908a0049aa18f5a91eb1",
+   "spp": 512,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp512_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "6fd92baeb7a3daf0",
+   "h": 480,
+   "scene": "offset",
+   "seed": 101,
+   "sha256": "6fd92baeb7a3daf0b9e935d5cdef1cf60224440c20732a2922b30d44c7fd9223",
+   "spp": 512,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp2048_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "4977800163312b41",
+   "h": 480,
+   "scene": "offset",
+   "seed": 37,
+   "sha256": "4977800163312b4181a20e2125c2d3598319534405d98c379358065965aec6fd",
+   "spp": 2048,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_offset_640x480_d4_spp2048_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "9102732200495104",
+   "h": 480,
+   "scene": "offset",
+   "seed": 101,
+   "sha256": "9102732200495104cc3a1e0536c5fdace875289dbcd41d6d6bad61b33161af50",
+   "spp": 2048,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp8_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "0ab660637a843476",
+   "h": 480,
+   "scene": "room",
+   "seed": 37,
+   "sha256": "0ab660637a843476ab97ad78a30e0e369274bcb5172c246cb0312e70f0fb5284",
+   "spp": 8,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp8_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "10b2600542b337c6",
+   "h": 480,
+   "scene": "room",
+   "seed": 101,
+   "sha256": "10b2600542b337c66175c61a6c12afd2c4780b97ef4deaf1d739542595c7c589",
+   "spp": 8,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp32_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "ccc4ba72e44fb637",
+   "h": 480,
+   "scene": "room",
+   "seed": 37,
+   "sha256": "ccc4ba72e44fb637292110deeccd0c87d47d298e74211df34edafc2709049923",
+   "spp": 32,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp32_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "63d8f8aa0fa92a9e",
+   "h": 480,
+   "scene": "room",
+   "seed": 101,
+   "sha256": "63d8f8aa0fa92a9eb22bb6d6a77824157b753ff088bb08adafb736615a3cfd37",
+   "spp": 32,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp128_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "afbb33a27697a514",
+   "h": 480,
+   "scene": "room",
+   "seed": 37,
+   "sha256": "afbb33a27697a5144602616e683ab66363e5585dc3de4819441e2ef92ed6e198",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp128_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "e44cb4763a67928e",
+   "h": 480,
+   "scene": "room",
+   "seed": 101,
+   "sha256": "e44cb4763a67928eccbc91c8a13006b569d09ea80a4385dc9433af563992e760",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp128_s202.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "51e0574cbfc9831e",
+   "h": 480,
+   "scene": "room",
+   "seed": 202,
+   "sha256": "51e0574cbfc9831e38f938ba317f71560a89a815587b5f1815afa53e2a174d12",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp128_s303.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "dc69f5ca51ad27e2",
+   "h": 480,
+   "scene": "room",
+   "seed": 303,
+   "sha256": "dc69f5ca51ad27e2b1f8209e0fd9c83fcddacaec4eb73b601f02e97c1e0efdd4",
+   "spp": 128,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp512_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "c5ae72257060b2a6",
+   "h": 480,
+   "scene": "room",
+   "seed": 37,
+   "sha256": "c5ae72257060b2a6d244db5cf3ae6e035c28b7c34099774f7ed05b1830adba2b",
+   "spp": 512,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp512_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "d7e9654aaf10e374",
+   "h": 480,
+   "scene": "room",
+   "seed": 101,
+   "sha256": "d7e9654aaf10e374ca6cfdee141a219371ff56aa8da3a6c9cb451254ae63340b",
+   "spp": 512,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp2048_s37.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "ba8f9f050bd9c447",
+   "h": 480,
+   "scene": "room",
+   "seed": 37,
+   "sha256": "ba8f9f050bd9c44702b1d013e6c3fad8872981d36a524bbbcee0a81b47f0ab59",
+   "spp": 2048,
+   "w": 640
+  },
+  {
+   "backend": "cuda",
+   "bytes": 3686416,
+   "depth": 4,
+   "file": "frames/cuda/cuda_room_640x480_d4_spp2048_s101.pfm",
+   "gen_log": "logs/cuda_frames.csv",
+   "gen_log_sha256_16": "8091febdbc7f5fa2",
+   "h": 480,
+   "scene": "room",
+   "seed": 101,
+   "sha256": "8091febdbc7f5fa2a0a28b4f37ea2deec66c92ff5d7ff42f4aae6272c162de84",
+   "spp": 2048,
+   "w": 640
+  }
+ ],
+ "gates": {
+  "bias_floor_abs": 0.001,
+  "bias_frame_abs": 0.001,
+  "bias_mean_abs": 0.0003,
+  "observed": {
+   "offset": {
+    "bias_frame_abs_max": 0.00012512424038050627,
+    "conv_bias_floor": [
+     0.0002350486466402286,
+     0.0
+    ],
+    "conv_fit_a": [
+     0.09590404694490733,
+     0.09593286816718728
+    ],
+    "conv_floor_total": [
+     0.003555726181259233,
+     0.003537349743712543
+    ],
+    "conv_slope": [
+     -0.4967011064720874,
+     -0.4966946307438482
+    ],
+    "cross_128_max": 0.03884263072679296,
+    "l2_128_max": 0.027714716738874774,
+    "l2_128_min": 0.02757066100135734
+   },
+   "room": {
+    "bias_frame_abs_max": 0.0002109072541008456,
+    "conv_bias_floor": [
+     0.0003431591703571225,
+     0.0
+    ],
+    "conv_fit_a": [
+     0.135527681416759,
+     0.1355261228544189
+    ],
+    "conv_floor_total": [
+     0.004423621151333761,
+     0.004401033312565057
+    ],
+    "conv_slope": [
+     -0.4963043680956691,
+     -0.496442476776298
+    ],
+    "cross_128_max": 0.04614337257017065,
+    "l2_128_max": 0.032925779179191775,
+    "l2_128_min": 0.0327593742177438
+   }
+  },
+  "policy": "regression gates, not proofs of accuracy: l2_128_hi=1.01*max observed cpu+cuda 128spp L2 (vs A and B); l2_128_lo=0.95*min observed (guards reference leakage/mislabelled spp); cross_128_hi=1.02*max observed cpu-vs-cuda paired-seed L2; conv_a_max/conv_floor_total_max=1.15*observed cuda fit; bias/slope limits are fixed round numbers with observed values listed under 'observed'.",
+  "scenes": {
+   "offset": {
+    "conv_a_max": 0.11032,
+    "conv_floor_total_max": 0.0040891,
+    "cross_128_hi": 0.039619,
+    "l2_128_hi": 0.027992,
+    "l2_128_lo": 0.026192
+   },
+   "room": {
+    "conv_a_max": 0.15586,
+    "conv_floor_total_max": 0.0050872,
+    "cross_128_hi": 0.047066,
+    "l2_128_hi": 0.033255,
+    "l2_128_lo": 0.031121
+   }
+  },
+  "slope_max": -0.45
+ },
+ "image": {
+  "depth": 4,
+  "h": 480,
+  "header": "PF\n640 480\n-1.0\n",
+  "w": 640
+ },
+ "refs": {
+  "A": {
+   "blend_sha256": {
+    "offset": "55349d365a052d48fe304a8f09c38c9f6f5abc01d65e8c28e6cd2a0a9a88dd88",
+    "room": "f3b43ee421ee6a06e93caab5f2f10f02c9ca99e761d78eb147d938ac32ab3895"
+   },
+   "exr_sha256": {
+    "offset": "43aadc6dd4469b0c1bcd1f80d6abc119d31fc315d749a262c13a216970503190",
+    "room": "3dea333f57d0dcdc707cabe0ed1e44c2a43472081ab7d06b2db8e152e9faa19a"
+   },
+   "files": {
+    "offset": "ref/A/offset_A.pfm",
+    "room": "ref/A/room_A.pfm"
+   },
+   "generator_sha256": "07195f861724ede9ed48bcea0c7e58f88d68a081d5452b92e389337440bfdbfd",
+   "renderer": "Cycles CPU, Blender 5.3.0 (hash 02f0899d78e3 built 2026-11-11 11:29:21)",
+   "seed": 1001,
+   "settings": "ref_hires.py: box filter, Blender default filter_width, max_bounces=diffuse_bounces=3, no denoise/adaptive, black world",
+   "spp": 2048
+  },
+  "B": {
+   "blend_sha256": {
+    "offset": "658190feb9f904ac7a73de8129d36059b73c3a0915216f11c09d172e04519028",
+    "room": "21ac5a7c95f5ec723bfb6ee3d0d3a422979460633c0e00bc49abbfa196c942ea"
+   },
+   "exr_sha256": {
+    "offset": "3a853504db3d5f40217b3997519dfe6c7e0f04429370d46749f003e29f59086d",
+    "room": "016ad4fbba4a9c2427f6ed16018510f257b4ebf0fdbc993f8175dcfd4ae0ed8a"
+   },
+   "files": {
+    "offset": "ref/B/offset_B.pfm",
+    "room": "ref/B/room_B.pfm"
+   },
+   "generator_sha256": "07195f861724ede9ed48bcea0c7e58f88d68a081d5452b92e389337440bfdbfd",
+   "renderer": "Cycles CPU, Blender 5.3.0 (hash 02f0899d78e3 built 2026-11-11 11:29:21)",
+   "seed": 2002,
+   "settings": "ref_hires.py: box filter, Blender default filter_width, max_bounces=diffuse_bounces=3, no denoise/adaptive, black world",
+   "spp": 2048
+  }
+ },
+ "scenes": {
+  "offset": "build/offset.br",
+  "room": "build/room.br"
+ },
+ "schema": "br-regress-manifest/1",
+ "suites": {
+  "128": {
+   "groups": [
+    {
+     "ladder": false,
+     "name": "128spp",
+     "seeds": [
+      37,
+      101,
+      202,
+      303
+     ],
+     "spps": [
+      128
+     ]
+    }
+   ]
+  },
+  "all": {
+   "groups": [
+    {
+     "ladder": false,
+     "name": "128spp",
+     "seeds": [
+      37,
+      101,
+      202,
+      303
+     ],
+     "spps": [
+      128
+     ]
+    },
+    {
+     "ladder": true,
+     "name": "convergence",
+     "seeds": [
+      37,
+      101
+     ],
+     "spps": [
+      8,
+      32,
+      128,
+      512,
+      2048
+     ]
+    }
+   ]
+  },
+  "convergence": {
+   "groups": [
+    {
+     "ladder": true,
+     "name": "convergence",
+     "seeds": [
+      37,
+      101
+     ],
+     "spps": [
+      8,
+      32,
+      128,
+      512,
+      2048
+     ]
+    }
+   ]
+  },
+  "smoke": {
+   "groups": [
+    {
+     "ladder": false,
+     "name": "smoke",
+     "seeds": [
+      37
+     ],
+     "spps": [
+      128
+     ]
+    }
+   ]
+  }
+ }
+}
