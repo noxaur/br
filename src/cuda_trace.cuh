@@ -142,7 +142,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float u, v;
         sobol2(key, mask, s, dim, u, v);
         dim += 128u;
-        tl = tl + mk(light[2]) * (u - .5f) + mk(light[3]) * (v - .5f);
+        float x = u - .5f, y = v - .5f;
+        if (light[0].w == 2) {
+          float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
+          x = radius * __cosf(angle);
+          y = radius * __sinf(angle);
+        }
+        tl = tl + mk(light[2]) * x + mk(light[3]) * y;
       }
       float d2 = dot(tl, tl), dist = sqrtf(d2);
       P3 wl = tl * (1.0f / dist);

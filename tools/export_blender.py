@@ -1,4 +1,4 @@
-"""Blender headless exporter -> .br scene (evaluated meshes, diffuse, point and rectangular area lights).
+"""Blender headless exporter -> .br scene (evaluated meshes, diffuse, point and area lights).
 
 Usage: blender -b file.blend -P tools/export_blender.py -- out.br
 
@@ -9,6 +9,7 @@ Format (whitespace separated, one record per line, '#' comments):
   tex name width height encoding (follow with height rows of hex RGB32F)
   tri mat ax ay az bx by bz cx cy cz [n nax nay naz nbx nby nbz ncx ncy ncz] [uv texture filter au av bu bv cu cv]
   point x y z Ir Ig Ib           (radiant intensity, W/sr)
+  ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
 All surfaces are two-sided Lambertian. Units: Blender units, linear RGB.
 """
@@ -140,7 +141,7 @@ def camera_line(scene):
 
 
 def collect(dg):
-    """Collect materials, triangles and point and rectangular area lights from an evaluated depsgraph."""
+    """Collect materials, triangles and point and area lights from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
     material_ids, images, mappings = {}, {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
@@ -165,23 +166,27 @@ def collect(dg):
                 c = ob.data.color
                 e = ob.data.energy * 2 ** getattr(ob.data, "exposure", 0) * POINT_W_TO_SR
                 lights.append("point " + f(*mw.translation, c[0] * e, c[1] * e, c[2] * e))
-            elif ob.data.type == "AREA" and ob.data.shape in {"SQUARE", "RECTANGLE"}:
+            elif ob.data.type == "AREA" and ob.data.shape in {"SQUARE", "RECTANGLE", "DISK", "ELLIPSE"}:
                 light = ob.data
                 axes = mw.to_3x3()
                 u = axes.col[0] * light.size
-                v = axes.col[1] * (light.size_y if light.shape == "RECTANGLE" else light.size)
+                v = axes.col[1] * (light.size_y if light.shape in {"RECTANGLE", "ELLIPSE"} else light.size)
                 if not u.cross(v).length or not axes.col[2].length:
                     warn("degenerate area light %s ignored" % ob.name)
                     continue
                 # Preserve local -Z even for reflected instances.
                 if axes.determinant() < 0:
                     u = -u
+                ellipse = light.shape in {"DISK", "ELLIPSE"}
                 power = light.energy * 2 ** getattr(light, "exposure", 0)
                 if not getattr(light, "normalize", True):
                     power *= u.length * v.length
+                    if ellipse:
+                        power *= math.pi / 4
                 if light.spread < math.pi - 1e-6:
                     warn("area light %s approximated with 180 degree spread" % ob.name)
-                lights.append("area " + f(*mw.translation, *u, *v, *(c * power for c in light.color)))
+                record = "ellipse " if ellipse else "area "
+                lights.append(record + f(*mw.translation, *u, *v, *(c * power for c in light.color)))
             else:
                 warn("light %s (%s) ignored" % (ob.name, ob.data.type))
             continue
