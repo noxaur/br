@@ -9,7 +9,8 @@ are skipped; the skips are listed only with --verbose or when another check fail
 --cuda (make check-cuda): runs tools/cuda_preflight.py first and stops there if it fails, then does
 everything in --full plus building build/br-cuda and running inputs, verify and cuda_dense on it.
 Stages run in order and stop at the first failure: preflight, prerequisites, builds, references, checks.
-A failing step prints its command, the end of its output and a fix, and the exit status is 1.
+A failing step prints its command, the end of its output and a fix, and the exit status is 1. A failing
+preflight prints only its own FAIL lines, unless it crashed or timed out.
 Set BLENDER to choose the Blender executable and BR_CHECK_JOBS to a positive integer to limit parallelism.
 """
 import argparse
@@ -36,6 +37,7 @@ class Check(NamedTuple):
     needs: list
     fix: str
     timeout: int = 900
+    forward: bool = False  # on an ordinary failure, print only the step's own FAIL lines
 
 
 def blender():
@@ -53,7 +55,7 @@ NEEDS = {
 
 PREFLIGHT = Check("cuda-preflight", [PY, "tools/cuda_preflight.py"], [],
                   "fix each FAIL line above (python3 tools/cuda_preflight.py --verbose shows every check), "
-                  "then rerun make check-cuda. make test and make check need no CUDA", 300)
+                  "then rerun make check-cuda. make test and make check need no CUDA", 300, forward=True)
 BUILD = Check("build", MAKE + ["build/br"], [], "fix the compile error above, then rerun", 1800)
 BUILD_CUDA = Check("build-cuda", MAKE + ["build/br-cuda"], [],
                    "fix the CUDA build error above; python3 tools/cuda_preflight.py --verbose shows the toolchain "
@@ -113,6 +115,11 @@ def run(check, env):
                               stderr=subprocess.STDOUT, text=True, errors="replace", timeout=check.timeout)
         ok, out = proc.returncode == 0, proc.stdout
         status = "exit status %d" % proc.returncode
+        if check.forward and proc.returncode == 1 and "Traceback" not in out:
+            # The step already printed one actionable line per problem; wrapping them adds only noise.
+            fails = [line for line in out.splitlines() if line.startswith("FAIL ")]
+            if fails:
+                return "\n".join(fails)
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""
         ok = False
@@ -169,15 +176,17 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
                 return 1
             if verbose:
                 say("ok   %s" % check.name)
-        todo, skips, problems = [], [], []
+        todo, missing = [], {}
         for check in builds + checks:
-            missing = [NEEDS[n][1] for n in check.needs if not NEEDS[n][0]()]
-            if not missing:
-                todo.append(check)
-            elif strict:
-                problems.append("FAIL %s: %s" % (check.name, "; ".join(missing)))
+            lacks = [NEEDS[n][1] for n in check.needs if not NEEDS[n][0]()]
+            if lacks:
+                # One line per distinct reason, naming every check it affects.
+                missing.setdefault("; ".join(lacks), []).append(check.name)
             else:
-                skips.append("skip %s: %s" % (check.name, "; ".join(missing)))
+                todo.append(check)
+        lines = ["%s %s: %s" % ("FAIL" if strict else "skip", ", ".join(names), reason)
+                 for reason, names in missing.items()]
+        problems, skips = (lines, []) if strict else ([], lines)
         if problems:
             for line in problems:
                 say(line)

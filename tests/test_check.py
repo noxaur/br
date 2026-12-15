@@ -69,24 +69,64 @@ class Modes(unittest.TestCase):
         r = Recorder()
         status, out = execute("full", r, needs)
         self.assertEqual((status, r.calls), (1, []))
-        self.assertIn("FAIL references: Blender is not on PATH", out)
+        self.assertIn("FAIL references, bump-exports, volume-exports: Blender is not on PATH", out)
         self.assertIn("fix:", out)
+        self.assertEqual(out.count("Blender is not on PATH"), 1, out)
 
     def test_skips_are_quiet_on_success_and_shown_with_failures(self):
         needs = dict(PRESENT, blender=(lambda: False, "Blender is not on PATH"))
         self.assertEqual(execute("test", Recorder(), needs), (0, ""))
         status, out = execute("test", Recorder(fail={"clippy"}), needs)
         self.assertEqual(status, 1)
-        self.assertIn("skip bump-exports", out)
+        self.assertIn("skip bump-exports, volume-exports", out)
         self.assertIn("FAIL clippy", out)
         _, out = execute("test", Recorder(), needs, verbose=True)
-        self.assertIn("skip volume-exports", out)
+        self.assertIn("skip bump-exports, volume-exports: Blender is not on PATH", out)
         self.assertIn("ok   build", out)
 
     def test_names_limit_checks_but_not_builds(self):
         r = Recorder()
         self.assertEqual(execute("cuda", r, names=["cuda-dense"])[0], 0)
         self.assertEqual(r.calls, ["cuda-preflight", "build", "build-cuda", "references", "cuda-dense"])
+
+
+class Forward(unittest.TestCase):
+    """run() passes a preflight's own FAIL lines through and keeps full diagnostics when it crashes."""
+
+    def step(self, code):
+        return check.PREFLIGHT._replace(cmd=[sys.executable, "-c", code], timeout=60)
+
+    def test_ordinary_failure_prints_only_fail_lines(self):
+        code = ("import sys; print('FAIL nvcc     NVCC is set but empty', file=sys.stderr); "
+                "print('cuda preflight failed. Rerun with --verbose', file=sys.stderr); sys.exit(1)")
+        self.assertEqual(check.run(self.step(code), dict(os.environ)), "FAIL nvcc     NVCC is set but empty")
+
+    def test_crash_keeps_command_output_and_fix(self):
+        out = check.run(self.step("raise RuntimeError('boom')"), dict(os.environ))
+        self.assertTrue(out.startswith("FAIL cuda-preflight (exit status 1"), out)
+        self.assertIn("RuntimeError: boom", out)
+        self.assertIn("  fix: ", out)
+
+    def test_unexpected_status_keeps_diagnostics(self):
+        out = check.run(self.step("import sys; print('FAIL x'); sys.exit(3)"), dict(os.environ))
+        self.assertIn("FAIL cuda-preflight (exit status 3", out)
+        self.assertIn("  $ ", out)
+
+    def test_other_steps_are_not_forwarded(self):
+        step = check.BUILD._replace(cmd=[sys.executable, "-c", "print('FAIL x'); raise SystemExit(1)"], timeout=60)
+        self.assertIn("FAIL build (exit status 1", check.run(step, dict(os.environ)))
+
+    @unittest.skipUnless(os.name == "posix", "needs a POSIX shell environment")
+    def test_cli_empty_nvcc_prints_only_fail_lines(self):
+        env = dict(os.environ, NVCC="")
+        p = subprocess.run([sys.executable, str(ROOT / "tools/check.py"), "--cuda"], env=env,
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 1)
+        lines = p.stderr.splitlines()
+        self.assertTrue(lines and all(line.startswith("FAIL ") for line in lines), p.stderr)
+        self.assertIn("FAIL nvcc", p.stderr)
+        self.assertNotIn("cuda-preflight", p.stderr)
+        self.assertNotIn("--verbose", p.stderr)
 
 
 class Jobs(unittest.TestCase):
