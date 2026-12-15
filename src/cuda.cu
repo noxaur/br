@@ -4,74 +4,18 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 
-struct P3 { float x, y, z; };
-__device__ __forceinline__ P3 mk(float x, float y, float z) { P3 r = {x, y, z}; return r; }
-__device__ __forceinline__ P3 mk(V v) { return mk(v.x, v.y, v.z); }
-__device__ __forceinline__ P3 operator+(P3 a, P3 b) { return mk(a.x + b.x, a.y + b.y, a.z + b.z); }
-__device__ __forceinline__ P3 operator-(P3 a, P3 b) { return mk(a.x - b.x, a.y - b.y, a.z - b.z); }
-__device__ __forceinline__ P3 operator*(P3 a, P3 b) { return mk(a.x * b.x, a.y * b.y, a.z * b.z); }
-__device__ __forceinline__ P3 operator*(P3 a, float s) { return mk(a.x * s, a.y * s, a.z * s); }
-__device__ __forceinline__ float dot(P3 a, P3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-__device__ __forceinline__ P3 cross(P3 a, P3 b) {
-  return mk(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
-}
-__device__ __forceinline__ P3 norm(P3 a) { return a * rsqrtf(fmaxf(dot(a, a), 1e-30f)); }
+#include "cuda_trace.cuh"
+#include "gpu_bvh.h"
 
-__device__ __forceinline__ unsigned hash(unsigned x) {  // lowbias32
-  x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x;
-}
-
-// Scrambled Sobol sampler (CPU V3 port, 32-bit hashes for CUDA/Metal parity).
-// Dimension pair d (0: pixel jitter, 1 + b: bounce b) of sample i is a point of
-// the 2D Sobol (0,2)-sequence. Per pixel and pair, five hashes q0..q4: q2
-// shuffles the sample index with a nested (Owen) permutation of its low bits,
-// q3/q4 Owen-scramble the coordinates and q0/q1 apply a digital shift. Masking
-// the shuffled index keeps the first 2^k samples on an aligned Sobol block, so
-// each pair stays stratified across a pixel's samples.
-__device__ __forceinline__ unsigned sobol1(unsigned i) {
-  unsigned r = 0;
-  for (unsigned v = 1u << 31; i; i >>= 1, v ^= v >> 1)
-    if (i & 1) r ^= v;
-  return r;
-}
-// Laine-Karras hash: each output bit depends only on that bit and lower bits.
-__device__ __forceinline__ unsigned lk(unsigned x, unsigned seed) {
-  x += seed;
-  x ^= x * 0x6c50b47cu;
-  x ^= x * 0xb82f1e52u;
-  x ^= x * 0xc7afe638u;
-  x ^= x * 0x8d22f6e6u;
-  return x;
-}
-__device__ __forceinline__ unsigned owen(unsigned x, unsigned seed) { return __brev(lk(__brev(x), seed)); }
-__device__ __forceinline__ unsigned sobolKey(unsigned seed, unsigned pix) { return hash(seed ^ hash(pix)); }
-// Two coordinates in [0,1) (top 24 bits) for dimension pair d of sample i.
-__device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, unsigned d, float& u, float& v) {
-  unsigned q0 = hash(key ^ hash(5u * d + 1u)), q1 = hash(key ^ hash(5u * d + 2u));
-  unsigned q2 = hash(key ^ hash(5u * d + 3u)), q3 = hash(key ^ hash(5u * d + 4u));
-  unsigned q4 = hash(key ^ hash(5u * d + 5u));
-  unsigned j = owen(i, q2) & mask;
-  unsigned a = owen(__brev(j), q3) ^ q0, b = owen(sobol1(j), q4) ^ q1;
-  u = (a >> 8) * (1.0f / 16777216.0f);
-  v = (b >> 8) * (1.0f / 16777216.0f);
-}
+struct Linear { const V* tri; int ntri; };
 
 // Nearest hit (any=false) or any hit before tmax (any=true). Returns triangle index or -1.
-__device__ int trace(const V* tri, int ntri, P3 o, P3 d, float tmax, bool any, float& tout) {
+__device__ int trace(Linear scene, P3 o, P3 d, float tmax, bool any, float& tout) {
+  const V* tri = scene.tri;
   int best = -1;
-  for (int i = 0; i < ntri; ++i) {
+  for (int i = 0; i < scene.ntri; ++i) {
     P3 a = mk(tri[4 * i]), e1 = mk(tri[4 * i + 1]), e2 = mk(tri[4 * i + 2]);
-    P3 p = cross(d, e2);
-    float det = dot(e1, p);
-    if (fabsf(det) < 1e-12f) continue;
-    float inv = 1.0f / det;
-    P3 s = o - a;
-    float u = dot(s, p) * inv;
-    if (u < -1e-6f || u > 1.0f + 1e-6f) continue;  // tiny slack closes shared-edge cracks
-    P3 q = cross(s, e1);
-    float v = dot(d, q) * inv;
-    if (v < -1e-6f || u + v > 1.0f + 1e-6f) continue;
-    float t = dot(e2, q) * inv;
+    float t = isect(a, e1, e2, o, d);
     if (t > 1e-4f && t < tmax) { tmax = t; best = i; if (any) break; }
   }
   tout = tmax;
@@ -79,51 +23,17 @@ __device__ int trace(const V* tri, int ntri, P3 o, P3 d, float tmax, bool any, f
 }
 
 __global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
-  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= job.width || y >= job.height) return;
-  int pix = y * job.width + x;
-  unsigned key = sobolKey((unsigned)job.seed, (unsigned)pix);
-  float jx, jy;
-  sobol2(key, mask, (unsigned)s, 0u, jx, jy);
-  const V* tri = data + 5;
-  const V* lit = data + 5 + 4 * job.ntri;
-  P3 eye = mk(data[0]), fw = mk(data[1]), rt = mk(data[2]), up = mk(data[3]), world = mk(data[4]);
-  float sx = 2.0f * (x + jx) / job.width - 1.0f, sy = 2.0f * (y + jy) / job.height - 1.0f;
-  P3 o = eye, d = norm(fw + rt * sx + up * sy), T = mk(1, 1, 1), L = mk(0, 0, 0);
-  const float invPi = 0.31830988618f;
-  for (int b = 0;; ++b) {
-    float t;
-    int h = trace(tri, job.ntri, o, d, 3.0e38f, false, t);
-    if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
-    if (b >= job.depth) break;
-    P3 n = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));
-    if (dot(n, d) > 0.0f) n = n * -1.0f;  // two-sided: face the incoming ray
-    P3 alb = mk(tri[4 * h + 3]);
-    P3 p = o + d * t + n * 1e-4f;
-    for (int l = 0; l < job.nlight; ++l) {
-      P3 tl = mk(lit[2 * l]) - p;
-      float d2 = dot(tl, tl), dist = sqrtf(d2);
-      P3 wl = tl * (1.0f / dist);
-      float c = dot(n, wl), ts;
-      if (c <= 0.0f || d2 <= 0.0f) continue;
-      if (trace(tri, job.ntri, p, wl, dist * (1.0f - 1e-4f), true, ts) >= 0) continue;
-      L = L + T * alb * mk(lit[2 * l + 1]) * (c * invPi / d2);
-    }
-    T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
-    if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
-    float r1, r2;  // r1: azimuth, r2: radius squared
-    sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, r1, r2);
-    float r = sqrtf(r2), ph = 6.28318530718f * r1;
-    P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
-    P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
-    d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
-    o = p;
-  }
-  acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;
+  shade(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
 }
 
-static void ck(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) { fprintf(stderr, "cuda: %s: %s\n", what, cudaGetErrorString(e)); exit(1); }
+static bool use_bvh(int ntri) {
+  if (ntri <= 0 || ntri >= (1 << 27)) return false;  // packed leaf offset
+  if (const char* mode = getenv("BR_CUDA_ACCEL")) {
+    if (!strcmp(mode, "linear")) return false;
+    if (!strcmp(mode, "bvh")) return true;
+    throw std::runtime_error("BR_CUDA_ACCEL must be linear or bvh");
+  }
+  return ntri >= 96;  // RTX 5060 crossover
 }
 
 void render(Job job, const V* data, V* pixels) {
@@ -135,11 +45,27 @@ void render(Job job, const V* data, V* pixels) {
   ck(cudaMemset(da, 0, np * 3 * sizeof(float)), "memset");
   unsigned mask = 1;  // CPU V3: smallest 2^k - 1 >= spp - 1, at least 1
   while (mask < (unsigned)job.spp - 1) mask = mask << 1 | 1;
-  dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
-  for (int s = 0; s < job.spp; ++s) {  // one launch per sample keeps kernels short
-    sample<<<gs, bs>>>(job, dd, da, s, mask);
-    ck(cudaGetLastError(), "launch");
+  bool dense = use_bvh(job.ntri);
+  if (dense) {
+    static_assert(sizeof(V) == sizeof(float4));
+    Bvh tree(data + 5, job.ntri, 4);
+    float4 *nodes, *tris;
+    size_t nb = tree.node.size() * sizeof(V), tb = tree.tri.size() * sizeof(V);
+    ck(cudaMalloc(&nodes, nb), "malloc bvh");
+    ck(cudaMalloc(&tris, tb), "malloc bvh triangles");
+    ck(cudaMemcpy(nodes, tree.node.data(), nb, cudaMemcpyHostToDevice), "copy bvh");
+    ck(cudaMemcpy(tris, tree.tri.data(), tb, cudaMemcpyHostToDevice), "copy bvh triangles");
+    launch_bvh(job, dd, {nodes, tris}, da, mask);
+    ck(cudaFree(nodes), "free bvh");
+    ck(cudaFree(tris), "free bvh triangles");
+  } else {
+    dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
+    for (int s = 0; s < job.spp; ++s) {  // one launch per sample keeps kernels short
+      sample<<<gs, bs>>>(job, dd, da, s, mask);
+      ck(cudaGetLastError(), "launch");
+    }
   }
+  if (getenv("BR_CUDA_STATS")) fprintf(stderr, "accel=%s\n", dense ? "bvh" : "linear");
   float* h = (float*)malloc(np * 3 * sizeof(float));
   if (!h) { fprintf(stderr, "cuda: out of host memory\n"); exit(1); }
   ck(cudaMemcpy(h, da, np * 3 * sizeof(float), cudaMemcpyDeviceToHost), "copy pixels");

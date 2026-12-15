@@ -46,7 +46,7 @@ All three backends use scrambled Sobol sampling and render **exactly the request
 
 - **CPU** builds a parallel BVH using a binned surface-area heuristic.
 - **Metal** scans small scenes directly and uses a software BVH from 128 triangles. Force either path with `BR_ACCEL=linear` or `BR_ACCEL=bvh`. Small frames can split each pixel across up to 64 threads and sum partial results in a second dispatch. `BR_SLICES=1` disables splitting. Both modes use the same sample indices, with small rounding differences from the order of addition. Large jobs can hit Metal command timeouts.
-- **CUDA** scans triangles directly and launches one kernel per sample. Dense scenes can be expensive. The default build uses `nvcc -O3 -std=c++17`. Override `NVCCFLAGS` to supply target-specific compiler flags.
+- **CUDA** launches one kernel per sample. Below 96 triangles it scans directly. Larger scenes use a host-built BVH in a separate CUDA module so lazy loading skips its JIT cost on small scenes. Use `BR_CUDA_ACCEL=linear|bvh` to force traversal and `BR_CUDA_STATS=1` to print the selected path. The default build uses `nvcc -O3 -std=c++17`. Override `NVCCFLAGS` to supply target-specific compiler flags.
 
 ## Scene interchange
 
@@ -92,7 +92,7 @@ python3 tests/bench_cpu.py
 python3 tests/bench.py
 ```
 
-Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, run `python3 tests/inputs.py build/br-cuda` and `python3 tests/verify.py build/br-cuda` after `make references` and the CUDA build. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
+Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, run `python3 tests/inputs.py build/br-cuda` and `python3 tests/verify.py build/br-cuda` after `make references` and the CUDA build. Run `python3 tests/cuda_dense.py` for byte comparisons across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
 
 To inspect geometric coverage independently of lighting, run `python3 tests/silhouette/brcov.py pixel build/room.br 174 320` after generating references. The arguments are row and column, with row zero at the bottom. Run `python3 -m unittest discover -s tests/silhouette/tests` for the coverage tests.
 
