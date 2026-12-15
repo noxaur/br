@@ -73,6 +73,20 @@ __device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& u
   return dot(e2, q) * inv;
 }
 
+// Local-ray triangle test of the Screen base color: only triangles of one object,
+// skipping one. Updates tmax/best/uv on a closer hit; returns true when any should stop.
+__device__ __forceinline__ bool localTest(const int* objects, int object, int skip, int i, P3 a, P3 e1, P3 e2,
+                                          P3 o, P3 d, bool any, float& tmax, int& best, float2& uv) {
+  if (i == skip || objects[i] != object) return false;
+  float2 hit;
+  float t = isect(a, e1, e2, o, d, hit);
+  if (t > 1e-4f && (t < tmax || (t == tmax && i < best))) {
+    tmax = t; best = i; uv = hit;
+    return any;
+  }
+  return false;
+}
+
 __device__ __forceinline__ float decodeSRGB(float c) {
   return c <= .04045f ? c/12.92f : powf((c+.055f)/1.055f, 2.4f);
 }
@@ -80,6 +94,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_SHADER(...) __VA_ARGS__
 #define BR_FN __device__ inline
 #include "overlay.inc"
+#include "screen.inc"
 #define BR_VEC P3
 #define BR_FRAME const V*
 #define BR_GET(v) mk(v)
@@ -177,6 +192,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w),
                                    corners + 3 * (mapping - 1), uv)
                      : mk(tri[4 * h + 3]);
+    const V* mp = corners + 3 * (mapping - 1);
+    bool screen = mapping && (int(mp[1].w) & 4);
     P3 p = o + d * t + n * 1e-4f;
     P3 ng = n;
     int index = __float_as_int(tri[4 * h + 3].w);
@@ -187,6 +204,46 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     }
     int normalMap = __float_as_int(tri[4 * h + 1].w);
     P3 ns = n;
+    if (screen) {
+      // Screen base color (textures.h Screen). p is the surface point lifted 1e-4 along ng.
+      const V* c = mp + ((int(mp[1].w) & 2) ? 6 : 3);
+      const int* objects = (const int*)(data + __float_as_int(data[3].w));
+      int object = objects[h];
+      float value = 0, reach = c[0].w;
+      float2 huv;
+      int k = object >= 0 ? traceLocal(scene, objects, object, -1, p + ng * (c[0].y - 1e-4f), ng * c[0].z, false, reach, huv) : -1;
+      if (k >= 0) {
+        P3 hn = norm(cross(mk(tri[4 * k + 1]), mk(tri[4 * k + 2])));
+        int hi = __float_as_int(tri[4 * k + 3].w);
+        if (hi) {
+          const V* hs = corners + 3 * (hi - 1);
+          P3 q = mk(hs[0]) * (1 - huv.x - huv.y) + mk(hs[1]) * huv.x + mk(hs[2]) * huv.y;
+          if (dot(q, q) > 1e-12f) hn = norm(q);
+        }
+        value = screenMapRange(reach, c[1].x, c[1].y, c[1].z, c[1].w, c[4].z) * fabsf(dot(hn, ng));
+        int samples = int(c[4].y);
+        if (value != 0 && samples > 0 && c[4].x > 0) {
+          P3 aux = fabsf(ns.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
+          P3 au = norm(cross(aux, ns)), av = cross(ns, au);
+          int open = 0;
+          for (int a = 0; a < samples; ++a) {
+            float r2, ph;
+            sobol2(key, mask, (unsigned)s, 0x40000000u + 64u * (unsigned)b + (unsigned)a, r2, ph);
+            float r = sqrtf(r2);
+            ph *= 6.28318530718f;
+            P3 w = norm(au * (r * __cosf(ph)) + av * (r * __sinf(ph)) + ns * sqrtf(fmaxf(0.0f, 1.0f - r2)));
+            float limit = c[4].x;
+            float2 auv;
+            if (traceLocal(scene, objects, object, h, p, w, true, limit, auv) < 0) ++open;
+          }
+          value *= float(open) / samples;
+        }
+      }
+      float f = c[0].x;
+      alb = mk(screenChannel(alb.x, screenRamp(value, c[2].x, c[2].y, c[3].x, c[3].y), f),
+               screenChannel(alb.y, screenRamp(value, c[2].x, c[2].z, c[3].x, c[3].z), f),
+               screenChannel(alb.z, screenRamp(value, c[2].x, c[2].w, c[3].x, c[3].w), f));
+    }
     if (normalMap) {
       const V* m = corners + 3 * (abs(normalMap) - 1);
       P3 rgb = sampleImage(data + __float_as_int(data[4].w), m, uv);

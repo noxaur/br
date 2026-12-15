@@ -32,6 +32,10 @@ std::vector<V> load(const char *path,Job& job) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open scene");
     std::vector<V> data(5), lights, corners;
+    // Object of each triangle for local rays, -1 for none (object records).
+    std::vector<int> objects;
+    int object=-1;
+    bool screens=false;
     Textures<V> textures;
     auto bits=[](int i) { float f; std::memcpy(&f,&i,sizeof(i)); return f; };
     std::unordered_map<std::string,V> mats;
@@ -58,6 +62,11 @@ std::vector<V> load(const char *path,Job& job) {
             data[2]=scale(right,h*job.width/job.height);
             data[3]=scale(cross(right,data[1]),h);
         } else if (op=="world") data[4]=vec(true);
+        else if (op=="object") {
+            double id;
+            if (!(row>>id) || !(id>=-1 && id<=INT32_MAX && id==int(id))) throw std::runtime_error("invalid object in "+line);
+            object=int(id);
+        }
         else if (op=="tex") textures.header(row);
         else if (op=="row") textures.scanline(row);
         else if (op=="mat" && row>>name) {
@@ -91,9 +100,24 @@ std::vector<V> load(const char *path,Job& job) {
                 };
                 if (marker=="uv") {
                     a.w=bits(int(corners.size()/3)+1);
+                    size_t start=corners.size();
                     addMapping(textures.mapping(row));
                     marker.clear();
                     row>>marker;
+                    if (marker=="screen") {
+                        // Flag 4 in the mapping flags; six vectors follow the mapping (and overlay) block.
+                        Screen c(row);
+                        corners[start+1].w+=4;
+                        corners.push_back({c.factor,c.offset,c.sign,c.length});
+                        corners.push_back({c.fromMin,c.fromMax,c.toMin,c.toMax});
+                        corners.push_back({c.stops[0],c.stops[1],c.stops[2],c.stops[3]});
+                        corners.push_back({c.stops[4],c.stops[5],c.stops[6],c.stops[7]});
+                        corners.push_back({c.aoDistance,c.aoSamples,c.clamp,0});
+                        corners.push_back({0,0,0,0});
+                        screens=true;
+                        marker.clear();
+                        row>>marker;
+                    }
                 }
                 if (!marker.empty() && marker!="bump") {
                     if (marker!="normal" && marker!="object_normal") throw std::runtime_error("unexpected triangle suffix");
@@ -125,6 +149,7 @@ std::vector<V> load(const char *path,Job& job) {
                 } else if (!marker.empty()) throw std::runtime_error("unexpected triangle suffix");
             }
             data.insert(data.end(),{a,e1,e2,albedo});
+            objects.push_back(object);
             ++job.ntri;
         } else if (op=="point" || op=="area" || op=="ellipse") {
             // Fixed stride before the corner normals. Center.w is 0 for points, 1 for rectangles, 2 for ellipses.
@@ -146,6 +171,14 @@ std::vector<V> load(const char *path,Job& job) {
     data.insert(data.end(),lights.begin(),lights.end());
     if (textures.remaining) throw std::runtime_error("incomplete texture");
     data.insert(data.end(),corners.begin(),corners.end());
+    if (screens) {
+        // Triangle objects, four per vector; data[3].w holds the offset.
+        if (data.size()+objects.size()/4+1>INT32_MAX) throw std::runtime_error("scene too large");
+        data[3].w=bits(int(data.size()));
+        objects.resize((objects.size()+3)/4*4,-1);
+        for (size_t i=0;i<objects.size();i+=4)
+            data.push_back({bits(objects[i]),bits(objects[i+1]),bits(objects[i+2]),bits(objects[i+3])});
+    }
     if (!textures.pixels.empty()) {
         if (data.size()>INT32_MAX) throw std::runtime_error("scene too large");
         data[4].w=bits(int(data.size()));

@@ -98,6 +98,33 @@ template<class Pixel> struct Textures {
     }
 };
 
+// Legacy MixRGB Screen of the base color over a two-stop linear ColorRamp of
+// IsHit * MapRange(hit distance) * |dot(hit normal, Ng)| * AO, where the hit comes
+// from a Raycast restricted to the shading object (Cycles only_local) and AO
+// counts unoccluded same-object rays. Both loaders read the record through here.
+struct Screen {
+    float factor, offset, sign, length;     // origin P + Ng*offset, direction sign*Ng
+    float fromMin, fromMax, toMin, toMax;   // Map Range of the hit distance
+    float stops[8];                         // ColorRamp: position, r, g, b per stop
+    float aoDistance, aoSamples, clamp;
+
+    template<class Row> explicit Screen(Row& row) {
+        double x[19];
+        for (double& v : x) row >> v;
+        bool ok = !!row;
+        for (double v : x) ok = ok && std::abs(v) <= 1e12;
+        ok = ok && x[0] >= 0 && x[0] <= 1 && (x[2] == 1 || x[2] == -1) && x[3] > 0 && x[4] != x[5] &&
+             (x[8] == 0 || x[8] == 1) && x[9] >= 0 && x[10] >= 0 && x[10] <= 64 && x[10] == int(x[10]) &&
+             x[11] >= 0 && x[11] < x[15] && x[15] <= 1;
+        if (!ok) throw std::runtime_error("invalid screen parameters");
+        factor = float(x[0]); offset = float(x[1]); sign = float(x[2]); length = float(x[3]);
+        fromMin = float(x[4]); fromMax = float(x[5]); toMin = float(x[6]); toMax = float(x[7]);
+        clamp = float(x[8]); aoDistance = float(x[9]); aoSamples = float(x[10]);
+        for (int i = 0; i < 8; ++i) stops[i] = float(x[11 + i]);
+        if (fromMin == fromMax || !(stops[0] < stops[4])) throw std::runtime_error("invalid screen parameters");
+    }
+};
+
 struct FrameVector { float x,y,z,w; };
 // Tangent maps store signed tangents, then normals (strength in w), then inverse
 // transpose columns. Object maps store normals (corner strengths in w), then columns.
