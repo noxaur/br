@@ -25,7 +25,10 @@ args is [] for --check, ["--fixture", NAME] for a fixture job (NAME a simple
 identifier; no files travel), otherwise [input, output, width, height, spp,
 depth, seed] with Omarchy paths. run ships the commit archive and the input scene,
 the Mac builds that exact commit in isolated scratch and renders with Metal,
-and the frame replaces the output atomically, only once it fully arrived. As
+and the frame appears at the output atomically, only once it fully arrived,
+and private to this user (mode 0600). Like the br CLI, run never overwrites:
+it refuses an output that already exists, and if a file appears there while
+the job runs, that file is kept and run raises RuntimeError. As
 on every device, a scene inside this checkout is read from the commit (only
 its path travels); a scene outside the checkout is shipped. Failures raise RuntimeError; a passed deadline
 raises TimeoutError.
@@ -338,6 +341,8 @@ def run(host, sha, backend, args, timeout):
         output = Path(os.path.abspath(args[1]))
         if output.is_dir():
             raise RuntimeError(f"output {output} is a directory; name a .pfm file")
+        if os.path.lexists(output):
+            raise RuntimeError(f"output {output} already exists; remove it or pick a new path")
         if not output.parent.is_dir():
             raise RuntimeError(f"output directory {output.parent} does not exist")
         in_commit, payload = _scene(args[0])
@@ -376,28 +381,28 @@ def run(host, sha, backend, args, timeout):
 
 
 def _receive_frame(sock, size, output, deadline):
-    """Stream the frame to a temp file beside output, then rename it over output.
+    """Stream the frame to a private temp file beside output, then link it in.
 
-    The previous file is untouched unless the whole frame arrived."""
+    os.link fails if anything, a dangling symlink included, took the output
+    path meanwhile, so a file that appeared mid-job is never overwritten. The
+    temp file (mode 0600 from mkstemp) is always removed; output appears only
+    once the whole frame arrived."""
     fd, tmp = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".part", dir=output.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             _recv_into(sock, size, deadline, handle.write)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp, 0o644 & ~_umask())
-        os.replace(tmp, output)
+        try:
+            os.link(tmp, output)
+        except FileExistsError:
+            raise RuntimeError(f"output {output} appeared while the Mac job ran; kept it and "
+                               "discarded the new frame; remove it or pick a new path") from None
     finally:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
-
-
-def _umask():
-    mask = os.umask(0)
-    os.umask(mask)
-    return mask
 
 
 # ---------------------------------------------------------------- Mac side

@@ -82,6 +82,7 @@ class FakeApi:
         self.gate = None
         self.started = threading.Event()
         self.error = None
+        self.during = None
         self.frame = b"PF\n2 1\n-1\n" + bytes(24)
 
     def archive_commit(self, sha):
@@ -99,6 +100,8 @@ class FakeApi:
         self.started.set()
         if self.gate is not None and not self.gate.wait(timeout):
             raise TimeoutError("render took too long")
+        if self.during is not None:
+            self.during()
         if self.error:
             raise RuntimeError(self.error)
         if len(args) == 7:
@@ -139,6 +142,7 @@ class BridgeTests(unittest.TestCase):
         out = self.dir / "out.pfm"
         self.assertIsNone(job_reverse.run(self.host, SHA, "metal", self.render_args(out), 30))
         self.assertEqual(out.read_bytes(), self.api.frame)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
         archive, sha, backend, args, timeout, scene = self.api.calls[0]
         self.assertEqual((archive, sha, backend), (b"archive-of-" + SHA.encode(), SHA, "metal"))
         self.assertEqual(scene, self.scene.read_bytes())
@@ -166,22 +170,42 @@ class BridgeTests(unittest.TestCase):
             job_reverse.run(self.host, "HEAD", "metal", [], 30)
         self.assertEqual(self.api.calls, [])
 
-    def test_output_is_replaced_only_on_success(self):
+    def parts(self):
+        return [p.name for p in self.dir.iterdir() if p.name.endswith(".part")]
+
+    def test_existing_output_is_refused_before_sending(self):
         out = self.dir / "out.pfm"
         out.write_bytes(b"previous")
+        dangling = self.dir / "link.pfm"
+        dangling.symlink_to(self.dir / "nowhere.pfm")
+        for target in (out, dangling):
+            with self.subTest(target=target.name), \
+                    self.assertRaisesRegex(RuntimeError, "already exists"):
+                job_reverse.run(self.host, SHA, "metal", self.render_args(target), 30)
+        self.assertEqual(out.read_bytes(), b"previous")
+        self.assertFalse(os.path.exists(self.dir / "nowhere.pfm"))
+        self.assertEqual(self.api.calls, [])
+
+    def test_failed_job_leaves_no_output(self):
+        out = self.dir / "out.pfm"
         self.api.error = "render failed"
         with self.assertRaisesRegex(RuntimeError, "render failed"):
             job_reverse.run(self.host, SHA, "metal", self.render_args(out), 30)
-        self.assertEqual(out.read_bytes(), b"previous")
-        self.api.error = None
-        job_reverse.run(self.host, SHA, "metal", self.render_args(out), 30)
-        self.assertEqual(out.read_bytes(), self.api.frame)
-        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith(".part")], [])
+        self.assertFalse(os.path.lexists(out))
+        self.assertEqual(self.parts(), [])
+
+    def test_output_that_appears_mid_job_is_kept(self):
+        out = self.dir / "out.pfm"
+        self.api.during = lambda: out.write_bytes(b"someone else")
+        with self.assertRaisesRegex(RuntimeError, "appeared while the Mac job ran"):
+            job_reverse.run(self.host, SHA, "metal", self.render_args(out), 30)
+        self.assertEqual(out.read_bytes(), b"someone else")
+        self.assertEqual(self.parts(), [])
 
     def test_scene_in_checkout_comes_from_the_commit(self):
-        for value in (str(ROOT / "tests" / "plane.br"), "tests/plane.br"):
+        for i, value in enumerate((str(ROOT / "tests" / "plane.br"), "tests/plane.br")):
             with self.subTest(value=value):
-                out = self.dir / "c.pfm"
+                out = self.dir / f"c{i}.pfm"
                 job_reverse.run(self.host, SHA, "metal",
                                 [value, str(out), "2", "1", "1", "1", "0"], 30)
                 self.assertEqual(self.api.calls[-1][5], "tests/plane.br")
