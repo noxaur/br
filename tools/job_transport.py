@@ -10,8 +10,7 @@ Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's
     local_run(archive, sha, backend, args, timeout, *, cancel=None) -> None
     archive_commit(sha) -> bytes
 
-host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py
-(another agent owns it; it mirrors probe and run), or a trusted SSH destination such as
+host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py, or a trusted SSH destination such as
 BR_OMARCHY_HOST, on any backend its worker supports. SSH runs in BatchMode with strict host
 keys and no forwarding, so it never prompts, never learns a host key and never hands the remote
 anything but the job.
@@ -25,8 +24,7 @@ The worker's output is not passed through; a failure carries its last 8 KiB in t
 exception message, so the caller reports one actionable error.
 
 Every job extracts `git archive SHA` into a fresh private scratch directory, so uncommitted edits
-in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py (owned by
-another agent) runs there as `python3 tools/job_worker.py probe` or
+in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py runs there as `python3 tools/job_worker.py probe` or
 `python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`. Probes ship only the worker and the
 tools/compute_queue.py and tools/contention.py it needs. A commit that predates the worker gets
 those three files from the controller's checkout; a commit that has a worker uses its own.

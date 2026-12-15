@@ -58,20 +58,20 @@ The launcher holds a file lock that the renderer inherits. If the launcher crash
 ./br run --commit HEAD~3 --timeout 600 --verbose scenes/room.br build/old.pfm 320 240 64 4 37
 ```
 
-`--device` is `auto` (default), `local`, `omarchy` or `mac`, and `--backend` is `auto`, `cpu`, `cuda` or `metal`. With `auto`, every reachable device is probed and the job goes to the free queue slot with the best backend. A pinned device or backend is never replaced; if it cannot run the job, `br run` says why. `--commit` defaults to `HEAD`. `--timeout` (default 3600 s) covers probing, queue waits, the build and the render. On expiry, Ctrl-C or a dropped connection, every process the job started is stopped and the scratch tree is removed. The output frame must not exist yet; it is written only when the job succeeds.
+`--device` is `auto` (default), `local`, `omarchy` or `mac`, and `--backend` is `auto`, `cpu`, `cuda` or `metal`. With `auto`, the launcher probes configured devices in parallel. It prefers compatible slots with no queued jobs and less than 50% load, then shorter queues and lower load. Ties favor GPUs, then local execution. A pinned device or backend is never replaced; if it cannot run the job, `br run` says why. `--commit` defaults to `HEAD`. `--timeout` (default 3600 s) covers probing, queue waits, the build and the render. On expiry, Ctrl-C or a dropped connection, every process the job started is stopped and the scratch tree is removed. The output frame must not exist yet; it is written only when the job succeeds.
 
 The job takes one of three forms:
 
-- Render arguments, as for `./br`. The scene is shipped with the job and the frame comes back to the given path.
+- Render arguments, as for `./br`. Scenes inside the repository come from the selected commit. For a generated scene, use a file outside the checkout with the local or Mac-initiated worker. Direct SSH needs a committed scene. The frame comes back to the given path.
 - `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
 - `--fixture NAME` runs one check with no input or output file. `inputs` runs `tests/inputs.py`, `dense` runs the backend's traversal check above, and `spotlights` and `principled` run `tests/spotlights.py` and `tests/principled.py`. A commit without the script fails with a message naming it.
 
 The Mac runs only `metal`, and `metal` runs only on the Mac. Omarchy runs `cpu`, and `cuda` when an NVIDIA GPU is present and nvcc resolves the way Cargo finds it (`NVCC_<target>`, `HOST_NVCC`, `NVCC`, then `PATH`, `/opt/cuda/bin` or `/usr/local/cuda/bin`). A set but empty override counts as missing. Set `BR_OMARCHY_HOST=user@host` to reach Omarchy over SSH from elsewhere.
 
-Only the Mac can open SSH connections to Omarchy, so the Mac dials in and serves Metal jobs back. The Mac needs no SSH server. Leave this running on the Mac, from a checkout of this repository:
+Only the Mac can open SSH connections to Omarchy, so the Mac dials in and serves Metal jobs back. The Mac needs no SSH server. Run this from a trusted snapshot on the Mac and leave it running. The connected Omarchy account can execute code from submitted commits on the Mac, so use only a trusted account and trusted commits.
 
 ```sh
-python3 tools/job_reverse.py connect USER@OMARCHY
+/opt/homebrew/bin/python3 tools/job_reverse.py connect USER@OMARCHY
 ```
 
 It forwards a private socket to `~/.cache/br/mac.sock` on Omarchy (mode 0700 directory, no network port) and reconnects when SSH drops. On Omarchy, `--device mac` uses that socket when it exists. `BR_MAC_HOST=user@trustedhost` instead names a Mac that accepts SSH directly, and `BR_MAC_HOST=unix:/path/to/mac.sock` names another socket. SSH runs in batch mode with strict host keys and never prompts.
