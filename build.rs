@@ -31,14 +31,40 @@ fn main() {
     }
 }
 
+/// The nvcc cc-rs compiles with: NVCC_<target>, NVCC_<target with underscores>,
+/// HOST_NVCC (TARGET_NVCC when cross compiling), NVCC, then nvcc from PATH.
+/// tools/cuda_preflight.py resolves it the same way.
+#[cfg(feature = "cuda")]
+fn nvcc() -> std::ffi::OsString {
+    use std::env;
+    let target = env::var("TARGET").unwrap_or_default();
+    let kind = if env::var("HOST").ok().as_deref() == Some(&target) {
+        "HOST"
+    } else {
+        "TARGET"
+    };
+    let keys = [
+        format!("NVCC_{target}"),
+        format!("NVCC_{}", target.replace(['-', '.'], "_")),
+        format!("{kind}_NVCC"),
+        "NVCC".to_string(),
+    ];
+    for key in &keys {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
+    keys.iter()
+        .find_map(env::var_os)
+        .unwrap_or_else(|| "nvcc".into())
+}
+
 /// cc-rs links cudart_static but only searches <nvcc>/../targets/<arch>-linux/lib.
 /// Toolkits with other layouts, such as NVIDIA's pip wheels, keep it where nvcc
 /// itself links from, so add each directory nvcc would pass that contains it.
+/// tools/cuda_preflight.py checks the same directories.
 #[cfg(feature = "cuda")]
 fn cudart_search() {
-    use std::{env, path::Path, process::Command};
-    println!("cargo::rerun-if-env-changed=NVCC");
-    let nvcc = env::var_os("NVCC").unwrap_or_else(|| "nvcc".into());
+    use std::{path::Path, process::Command};
+    let nvcc = nvcc();
     let Ok(out) = Command::new(&nvcc)
         .args(["--dryrun", "-x", "cu", "/dev/null", "-o", "/dev/null"])
         .output()
