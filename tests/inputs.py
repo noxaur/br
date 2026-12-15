@@ -25,6 +25,9 @@ def check(exe):
             assert rgb==read(frame,33,33)
         for arg in ['-1','1x','2147483648']:
             assert subprocess.run(command[:-1]+[arg],capture_output=True).returncode>0
+        if Path(exe).name in ('br-cuda', 'br-metal'):
+            scene.write_text('camera 0 0 1 0 0 0 0 1 0 45\nworld 1e40 0 0\n')
+            assert subprocess.run(command, capture_output=True).returncode > 0
         if Path(exe).name=='br' and sys.platform == 'darwin':
             # Preserve libc++ number extraction on the Apple CPU path.
             camera = 'camera 0 0 1 0 0 0 0 1 0 45\n'

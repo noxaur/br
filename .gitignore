@@ -8,3 +8,4 @@ __pycache__/
 *.blend
 *.blend[0-9]*
 /results/quality/metal-smoke.json
+/target/

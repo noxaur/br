@@ -204,7 +204,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     int normalMap = __float_as_int(tri[4 * h + 1].w);
     P3 ns = n;
     if (screen) {
-      // Screen base color (textures.h Screen). p is the surface point lifted 1e-4 along ng.
+      // Screen base color (scene.rs Screen). p is the surface point lifted 1e-4 along ng.
       const V* c = mp + ((int(mp[1].w) & 2) ? 6 : 3);
       const int* objects = (const int*)(data + __float_as_int(data[3].w));
       int object = objects[h];

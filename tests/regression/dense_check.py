@@ -12,7 +12,7 @@ Two tiers. HARD (always enforced): input/log validity (exit 3) and paired byte i
 EXPLORATORY (reported as OUTLIERS for investigation, exit 0, enforced only with --enforce-noise-gates): the Cycles noise diagnostics.
 Exit codes: 0 pass or pass_with_outliers, 1 identity failure (or outlier with --enforce-noise-gates), 2 usage, 3 invalid input.
   scene   : strict .br parse (same record grammar as the production loaders), tri-record count > 96 (--min-tris),
-            non-degenerate count (what br.cpp prints as `tris N`) vs record count (what device.h prints as `triangles=N`),
+            non-degenerate count (what CPU prints as `tris N`) vs record count (what GPU prints as `triangles=N`),
             degenerate triangles rejected unless --allow-degenerate, every tri's material defined, >= 1 point light.
   files   : sha256 of every input; exact 640x480 little-endian PFM header + byte count; finite; non-negative;
             A != B (independent: different declared seeds, differing bytes, L2(A,B) >= --min-ab-l2);
@@ -93,7 +93,7 @@ def read_pfm(path):
 
 # ------------------------------------------------------------------ scene
 def parse_scene(path, min_tris, allow_degenerate):
-    """Same record grammar as br.cpp / device.h. Returns counts; raises Invalid on anything the production loaders reject
+    """Same record grammar as the renderer. Returns counts; raises Invalid on anything the production loaders reject
     or that would make the triangle count ambiguous."""
     try:
         text = Path(path).read_text()
@@ -177,8 +177,8 @@ def parse_scene(path, min_tris, allow_degenerate):
     if nondeg < min_tris and records >= min_tris:
         prob.append(f"only {nondeg} non-degenerate triangles, need >= {min_tris}")
     if degenerate and not allow_degenerate:
-        prob.append(f"{len(degenerate)} degenerate (zero-area) triangles at lines {degenerate[:8]}: br.cpp drops them (prints tris {nondeg}) "
-                    f"but device.h keeps them (prints triangles={records}); fix the scene or pass --allow-degenerate")
+        prob.append(f"{len(degenerate)} degenerate (zero-area) triangles at lines {degenerate[:8]}: CPU drops them (prints tris {nondeg}) "
+                    f"but GPU keeps them (prints triangles={records}); fix the scene or pass --allow-degenerate")
     if prob:
         raise Invalid([f"{path}: {x}" for x in prob])
     return dict(path=str(path), sha256=sha256_file(path), tri_records=records, tri_nondegenerate=nondeg, degenerate_lines=degenerate,
@@ -189,10 +189,10 @@ def stderr_count(text, scene):
     """cpu br prints `tris N` (non-degenerate), device CLIs print `triangles=N` (all records). Returns (style, n, expected)."""
     m = re.search(r"\btris (\d+) lights (\d+)", text)
     if m:
-        return "br.cpp", int(m[1]), scene["tri_nondegenerate"]
+        return "CPU", int(m[1]), scene["tri_nondegenerate"]
     m = re.search(r"\btriangles=(\d+)", text)
     if m:
-        return "device.h", int(m[1]), scene["tri_records"]
+        return "GPU", int(m[1]), scene["tri_records"]
     return None, None, None
 
 
@@ -429,7 +429,7 @@ def run(a):
             prob.append(f"{label}:{role}: {path} has neither `tris N lights M` nor `triangles=N`")
         elif n != exp:
             prob.append(f"{label}:{role}: {style} reports {n} triangles, scene parse gives {exp} "
-                        f"({'non-degenerate' if style == 'br.cpp' else 'all tri records'})")
+                        f"({'non-degenerate' if style == 'CPU' else 'all tri records'})")
     cmd_info = {}
     for (label, role), cmd in cmds.items():
         info, p = check_cmd(cmd, label, role, sets[label][role], a.scene, a)
@@ -495,7 +495,7 @@ def print_report(r, top):
         return
     s = r["scene"]
     p(f"   scene {s['path']} sha256={s['sha256'][:16]} tri_records={s['tri_records']} non_degenerate={s['tri_nondegenerate']} "
-      f"(br.cpp prints tris {s['tri_nondegenerate']}, device.h prints triangles={s['tri_records']}) lights={s['lights']} materials={s['materials']}")
+      f"(CPU prints tris {s['tri_nondegenerate']}, GPU prints triangles={s['tri_records']}) lights={s['lights']} materials={s['materials']}")
     p(f"   refs A seed={r['refs']['A']['seed']} {r['refs']['A']['sha256'][:16]}  B seed={r['refs']['B']['seed']} {r['refs']['B']['sha256'][:16]}  "
       f"ref_spp={r['refs']['spp']} L2(A,B)={r['refs']['l2_AB']:.4g}")
     st = r["settings"]

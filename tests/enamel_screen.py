@@ -375,7 +375,12 @@ def cached_reference(case, spp, regenerate):
 
 
 def render(exe, scene, out, spp, mode):
-    env = dict(os.environ, BR_ACCEL=mode, BR_CUDA_ACCEL=mode)
+    env = os.environ.copy()
+    for key in ("BR_ACCEL", "BR_CUDA_ACCEL"):
+        if mode == "auto":
+            env.pop(key, None)
+        else:
+            env[key] = mode
     subprocess.run([exe, scene, out, str(W), str(H), str(spp), "2", "37"], env=env, check=True,
                    stderr=subprocess.DEVNULL)
     from verify import read

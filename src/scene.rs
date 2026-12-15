@@ -1,0 +1,667 @@
+use crate::{Result, Vec3 as V};
+use rayon::prelude::*;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+};
+
+#[derive(Clone, Copy)]
+pub struct Image {
+    pub offset: usize,
+    pub width: usize,
+    pub height: usize,
+    pub srgb: bool,
+}
+pub struct Mapping {
+    pub image: Image,
+    pub closest: bool,
+    pub extend: bool,
+    pub uv: [f32; 6],
+    pub overlay: Option<[Frame; 3]>,
+}
+pub type Frame = [f32; 4];
+pub struct NormalMap {
+    pub mapping: Mapping,
+    pub object: bool,
+    pub frame: [Frame; 9],
+}
+pub struct Screen {
+    pub factor: f32,
+    pub offset: f32,
+    pub sign: f32,
+    pub length: f32,
+    pub range: Frame,
+    pub clamp: bool,
+    pub distance: f32,
+    pub samples: u32,
+    pub stops: [Frame; 2],
+}
+#[derive(Default)]
+pub struct Triangle {
+    pub a: V,
+    pub e1: V,
+    pub e2: V,
+    pub normal: V,
+    pub material: usize,
+    pub object: i32,
+    pub smooth: Option<usize>,
+    pub mapping: Option<usize>,
+    pub screen: Option<usize>,
+    pub normal_map: Option<usize>,
+    pub bump: Option<usize>,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shape {
+    Point,
+    Rectangle,
+    Ellipse,
+}
+pub struct Light {
+    pub position: V,
+    pub power: V,
+    pub u: V,
+    pub v: V,
+    pub back: V,
+    pub shape: Shape,
+}
+#[derive(Default)]
+pub struct Scene {
+    pub eye: V,
+    pub target: V,
+    pub up: V,
+    pub fov: f64,
+    pub world: V,
+    pub materials: Vec<V>,
+    pub triangles: Vec<Triangle>,
+    pub lights: Vec<Light>,
+    pub pixels: Vec<[f32; 3]>,
+    pub normals: Vec<[V; 3]>,
+    pub mappings: Vec<Mapping>,
+    pub normal_maps: Vec<NormalMap>,
+    pub bumps: Vec<[Frame; 6]>,
+    pub screens: Vec<Screen>,
+}
+
+// Numeric extraction consumes a decimal prefix, even without a separator.
+// Keep a sticky failure so record-specific diagnostics take precedence.
+struct Fields<'a> {
+    rest: &'a str,
+    gpu: bool,
+    bad: bool,
+}
+fn space(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
+}
+impl<'a> Fields<'a> {
+    fn skip(&mut self) {
+        self.rest = self.rest.trim_start_matches(space);
+    }
+    fn word(&mut self) -> &'a str {
+        self.skip();
+        let n = self.rest.find(space).unwrap_or(self.rest.len());
+        let (s, tail) = self.rest.split_at(n);
+        self.rest = tail;
+        s
+    }
+    fn number(&mut self) -> f64 {
+        if self.bad {
+            return 0.;
+        }
+        self.skip();
+        let s = self.rest.as_bytes();
+        let mut i = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+        #[cfg(target_os = "macos")]
+        if s[i..].starts_with(b"0x") || s[i..].starts_with(b"0X") {
+            let digits = &self.rest[i + 2..];
+            let n = digits.bytes().take_while(u8::is_ascii_hexdigit).count();
+            if let Ok(v) = u64::from_str_radix(&digits[..n], 16) {
+                self.rest = &digits[n..];
+                return if s[0] == b'-' { -(v as f64) } else { v as f64 };
+            }
+        }
+        while s.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if s.get(i) == Some(&b'.') {
+            i += 1;
+            while s.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        if matches!(s.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(s.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            while s.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        let (token, tail) = self.rest.split_at(i);
+        self.rest = tail;
+        match token.parse::<f64>() {
+            Ok(v) if v.is_finite() => {
+                #[cfg(target_os = "macos")]
+                if v.abs() < f64::MIN_POSITIVE
+                    && token
+                        .split(['e', 'E'])
+                        .next()
+                        .unwrap()
+                        .contains(['1', '2', '3', '4', '5', '6', '7', '8', '9'])
+                {
+                    self.bad = true;
+                }
+                v
+            }
+            Ok(v) => {
+                self.bad = true;
+                f64::MAX.copysign(v)
+            }
+            Err(_) => {
+                self.bad = true;
+                0.
+            }
+        }
+    }
+    fn vec(&mut self) -> V {
+        let v = V(self.number(), self.number(), self.number());
+        if self.gpu {
+            // The device grammar reads positions, colors and lights as float.
+            // Reject out-of-range fields before packing them into shader inputs.
+            let v = v.map(|x| x as f32 as f64);
+            self.bad |= !v.array().into_iter().all(f64::is_finite);
+            v
+        } else {
+            v
+        }
+    }
+    fn triangle(&mut self, material: usize, object: i32) -> Triangle {
+        // Device edges are differences of rounded positions. Rounding an
+        // edge after subtraction can change visibility on shared seams.
+        let (a, b, c) = (self.vec(), self.vec(), self.vec());
+        let edge = |b: V| {
+            if self.gpu {
+                (b - a).map(|x| x as f32 as f64)
+            } else {
+                b - a
+            }
+        };
+        let (e1, e2) = (edge(b), edge(c));
+        let n = e1.cross(e2);
+        Triangle {
+            a,
+            e1,
+            e2,
+            normal: if n.dot(n) > 0. { n.unit() } else { V::ZERO },
+            object,
+            material,
+            ..Default::default()
+        }
+    }
+    fn numbers<const N: usize>(&mut self) -> [f64; N] {
+        std::array::from_fn(|_| self.number())
+    }
+    fn bounded(&mut self, max: f64, error: &str) -> Result<f32> {
+        let v = self.number();
+        if self.bad || v.abs() > max {
+            return Err(error.into());
+        }
+        Ok(v as f32)
+    }
+    fn mapping(&mut self, images: &HashMap<String, Image>, remaining: usize) -> Result<Mapping> {
+        let image = *images
+            .get(self.word())
+            .filter(|_| remaining == 0)
+            .ok_or("invalid texture mapping")?;
+        let filter = self.word();
+        if filter.is_empty() {
+            return Err("invalid texture mapping".into());
+        }
+        let overlay = filter.strip_prefix("overlay_");
+        let filter = overlay.unwrap_or(filter);
+        if !matches!(
+            filter,
+            "closest" | "linear" | "closest_extend" | "linear_extend"
+        ) {
+            return Err("invalid texture filter".into());
+        }
+        let mut uv = [0.; 6];
+        for x in &mut uv {
+            *x = self.bounded(1e30, "invalid UV")?;
+        }
+        let overlay = if overlay.is_some() {
+            let [factor, detail, rough] = self.numbers();
+            if self.bad
+                || !(0. ..=1.).contains(&factor)
+                || !integer(detail, 0., 8.)
+                || !(0. ..=1.).contains(&rough)
+            {
+                return Err("invalid overlay parameters".into());
+            }
+            let mut rows = [[0.; 4]; 3];
+            for (row, w) in rows.iter_mut().zip([factor, detail, rough]) {
+                for x in &mut row[..3] {
+                    *x = self.bounded(1e30, "invalid noise position")?;
+                }
+                row[3] = w as f32;
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        Ok(Mapping {
+            image,
+            uv,
+            overlay,
+            closest: filter.starts_with("closest"),
+            extend: filter.ends_with("_extend"),
+        })
+    }
+    fn normal_map(&mut self, mapping: Mapping, object: bool) -> Result<NormalMap> {
+        if mapping.overlay.is_some() {
+            return Err("invalid normal mapping".into());
+        }
+        let mut value = || self.bounded(1e12, "invalid normal map");
+        let mut frame = [[0.; 4]; 9];
+        let mut strength = [value()?; 3];
+        if object {
+            strength[1] = value()?;
+            strength[2] = value()?;
+        }
+        let start = if object { 0 } else { 3 };
+        let mut largest = 0f32;
+        for (i, row) in frame[..start + 6].iter_mut().enumerate() {
+            let (x, y, z) = (value()?, value()?, value()?);
+            let v = V::from([x, y, z]);
+            let l2 = v.dot(v);
+            if l2 == 0. || i < start + 3 && (l2 - 1.).abs() > 1e-3 {
+                return Err("invalid normal frame".into());
+            }
+            let w = if i < start {
+                let sign = value()?;
+                if sign.abs() != 1. {
+                    return Err("invalid tangent sign".into());
+                }
+                sign
+            } else if i < start + 3 {
+                strength[i - start]
+            } else {
+                largest = largest.max(x.abs()).max(y.abs()).max(z.abs());
+                0.
+            };
+            *row = [x, y, z, w];
+        }
+        let columns = &mut frame[start + 3..start + 6];
+        for row in &mut *columns {
+            for x in &mut row[..3] {
+                *x /= largest;
+            }
+        }
+        let col = |i: usize| {
+            let [x, y, z, _] = columns[i];
+            V::from([x, y, z])
+        };
+        if col(0).dot(col(1).cross(col(2))) == 0. {
+            return Err("singular normal transform".into());
+        }
+        Ok(NormalMap {
+            mapping,
+            object,
+            frame,
+        })
+    }
+    fn screen(&mut self) -> Result<Screen> {
+        let x = self.numbers::<19>();
+        if self.bad
+            || x.iter().any(|v| v.abs() > 1e12)
+            || !(0. ..=1.).contains(&x[0])
+            || x[2].abs() != 1.
+            || x[3] <= 0.
+            || x[4] as f32 == x[5] as f32
+            || !integer(x[8], 0., 1.)
+            || x[9] < 0.
+            || !integer(x[10], 0., 64.)
+            || x[11] < 0.
+            || x[11] as f32 >= x[15] as f32
+            || x[15] > 1.
+        {
+            return Err("invalid screen parameters".into());
+        }
+        let x = x.map(|v| v as f32);
+        let four = |i: usize| std::array::from_fn(|k| x[i + k]);
+        Ok(Screen {
+            factor: x[0],
+            offset: x[1],
+            sign: x[2],
+            length: x[3],
+            range: four(4),
+            clamp: x[8] != 0.,
+            distance: x[9],
+            samples: x[10] as u32,
+            stops: [four(11), four(15)],
+        })
+    }
+    fn bump(&mut self) -> Option<[Frame; 6]> {
+        let x = self.numbers::<23>();
+        if self.bad
+            || x[0] <= 0.
+            || x[0] > 1e12
+            || x[1].abs() > 1e12
+            || x[2] <= 0.
+            || x[2] > 1e30
+            || !integer(x[3], 0., 8.)
+            || !(0. ..=1.).contains(&x[4])
+            || x[5..].iter().any(|v| v.abs() > 1e30)
+        {
+            return None;
+        }
+        let x = x.map(|v| v as f32);
+        Some(std::array::from_fn(|i| {
+            [
+                x[5 + i * 3],
+                x[6 + i * 3],
+                x[7 + i * 3],
+                if i < 5 { x[i] } else { 0. },
+            ]
+        }))
+    }
+}
+fn integer(v: f64, lo: f64, hi: f64) -> bool {
+    (lo..=hi).contains(&v) && v.fract() == 0.
+}
+fn push<T>(items: &mut Vec<T>, v: T) -> Option<usize> {
+    items.push(v);
+    Some(items.len() - 1)
+}
+
+#[derive(Default)]
+struct Parser {
+    scene: Scene,
+    materials: HashMap<String, usize>,
+    images: HashMap<String, Image>,
+    width: usize,
+    remaining: usize,
+    camera: bool,
+    object: i32,
+    gpu: bool,
+}
+impl Parser {
+    fn header(&mut self, f: &mut Fields) -> Result<()> {
+        let name = if self.remaining > 0 { "" } else { f.word() };
+        let [w, h] = f.numbers();
+        let color = f.word();
+        if self.remaining > 0
+            || f.bad
+            || !matches!(color, "linear" | "srgb")
+            || !integer(w, 1., 16777216.)
+            || !integer(h, 1., 16777216.)
+            || self.scene.pixels.len() as f64 + w * h > i32::MAX as f64
+            || self.images.contains_key(name)
+        {
+            return Err(format!("invalid texture {name}"));
+        }
+        self.width = w as usize;
+        self.remaining = h as usize;
+        self.images.insert(
+            name.into(),
+            Image {
+                offset: self.scene.pixels.len(),
+                width: self.width,
+                height: self.remaining,
+                srgb: color == "srgb",
+            },
+        );
+        Ok(())
+    }
+    fn row(&mut self, f: &mut Fields) -> Result<()> {
+        let hex = f.word().as_bytes();
+        if self.remaining == 0 || hex.len() != self.width * 24 {
+            return Err("invalid texture row".into());
+        }
+        for pixel in hex.as_chunks::<24>().0 {
+            let mut rgb = [0.; 3];
+            for (c, bytes) in rgb.iter_mut().zip(pixel.as_chunks::<8>().0) {
+                let mut bits = 0;
+                for &b in bytes {
+                    bits = bits * 16 + (b as char).to_digit(16).ok_or("invalid texture hex")?;
+                }
+                *c = f32::from_bits(bits);
+                if !(0. ..=1.).contains(c) {
+                    return Err("invalid texture color".into());
+                }
+            }
+            self.scene.pixels.push(rgb);
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+    // Plain triangle runs have no side tables. Parse in order into disjoint
+    // slots. A suffix or invalid field falls back to the full record grammar.
+    fn triangles(&mut self, lines: &[&str], ln: usize) -> Result<()> {
+        if lines.len() >= 4096 {
+            let start = self.scene.triangles.len();
+            let object = self.object;
+            let materials = &self.materials;
+            let triangles = &mut self.scene.triangles;
+            let fallback = std::sync::atomic::AtomicBool::new(false);
+            triangles.par_extend(lines.par_iter().map(|line| {
+                let mut f = Fields {
+                    rest: &line[4..],
+                    gpu: false,
+                    bad: false,
+                };
+                let material = materials.get(f.word());
+                let tri = f.triangle(material.copied().unwrap_or_default(), object);
+                f.skip();
+                if material.is_none() || f.bad || !f.rest.is_empty() || tri.normal == V::ZERO {
+                    fallback.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                tri
+            }));
+            if !fallback.into_inner() {
+                return Ok(());
+            }
+            triangles.truncate(start);
+        }
+        for (i, line) in lines.iter().enumerate() {
+            self.record(line, ln + i + 1)?;
+        }
+        Ok(())
+    }
+    fn record(&mut self, line: &str, ln: usize) -> Result<()> {
+        let mut f = Fields {
+            gpu: self.gpu,
+            rest: line.split_once('#').map_or(line, |x| x.0),
+            bad: false,
+        };
+        let kind = f.word();
+        let error = |s: &str| format!("line {ln}: {s}");
+        let s = &mut self.scene;
+        match kind {
+            "" => return Ok(()),
+            "camera" if !self.camera => {
+                s.eye = f.vec();
+                s.target = f.vec();
+                s.up = f.vec();
+                s.fov = f.number();
+                self.camera = true;
+            }
+            "world" => {
+                s.world = f.vec();
+                if self.gpu && s.world.smallest() < 0. {
+                    return Err("negative background".into());
+                }
+            }
+            "object" => {
+                let id = f.number();
+                if f.bad || !integer(id, -1., i32::MAX as f64) {
+                    return Err(error("invalid object"));
+                }
+                self.object = id as i32;
+            }
+            "tex" => self.header(&mut f)?,
+            "row" => self.row(&mut f)?,
+            "mat" => {
+                let name = f.word();
+                let c = f.vec();
+                if c.smallest() < 0.
+                    || c.largest() > 1.
+                    || self
+                        .materials
+                        .insert(name.into(), s.materials.len())
+                        .is_some()
+                {
+                    return Err(format!("invalid material {name}"));
+                }
+                s.materials.push(c);
+            }
+            "tri" => {
+                let name = f.word();
+                let material = *self
+                    .materials
+                    .get(name)
+                    .ok_or_else(|| format!("line {ln}: unknown material {name}"))?;
+                let mut t = f.triangle(material, self.object);
+                while !f.bad {
+                    let marker = f.word();
+                    match marker {
+                        "" => break,
+                        "bump" => {
+                            t.bump =
+                                push(&mut s.bumps, f.bump().ok_or_else(|| error("invalid bump"))?);
+                            break;
+                        }
+                        _ if t.normal_map.is_some() => return Err(error("trailing data")),
+                        "n" if t.smooth.is_none() && t.mapping.is_none() => {
+                            let mut normals = [V::ZERO; 3];
+                            for v in &mut normals {
+                                let q = f.vec();
+                                let l = q.dot(q);
+                                if f.bad || l <= 0. || !l.is_finite() {
+                                    return Err(error("invalid normal"));
+                                }
+                                *v = if self.gpu { q } else { q.unit() };
+                            }
+                            t.smooth = push(&mut s.normals, normals);
+                        }
+                        "uv" if t.mapping.is_none() => {
+                            t.mapping =
+                                push(&mut s.mappings, f.mapping(&self.images, self.remaining)?)
+                        }
+                        "screen" if t.mapping.is_some() && t.screen.is_none() => {
+                            t.screen = push(&mut s.screens, f.screen()?)
+                        }
+                        "normal" | "object_normal" => {
+                            let m = f.mapping(&self.images, self.remaining)?;
+                            t.normal_map = push(
+                                &mut s.normal_maps,
+                                f.normal_map(m, marker == "object_normal")?,
+                            );
+                        }
+                        _ => return Err(error("trailing data")),
+                    }
+                }
+                if self.gpu || t.normal != V::ZERO {
+                    s.triangles.push(t);
+                }
+            }
+            "point" | "area" | "ellipse" => {
+                let position = f.vec();
+                let (shape, u, v) = match kind {
+                    "area" => (Shape::Rectangle, f.vec(), f.vec()),
+                    "ellipse" => (Shape::Ellipse, f.vec(), f.vec()),
+                    _ => (Shape::Point, V::ZERO, V::ZERO),
+                };
+                let power = f.vec();
+                let back = u.cross(v);
+                if shape != Shape::Point && (back.dot(back) == 0. || !back.dot(back).is_finite()) {
+                    return Err("invalid area light".into());
+                }
+                s.lights.push(Light {
+                    position,
+                    power,
+                    u,
+                    v,
+                    back: back.unit(),
+                    shape,
+                });
+            }
+            _ => return Err(format!("line {ln}: unknown record {kind}")),
+        }
+        if f.bad {
+            return Err(format!("line {ln}: malformed {kind}"));
+        }
+        if !f.word().is_empty() {
+            return Err(error("trailing data"));
+        }
+        Ok(())
+    }
+}
+impl Scene {
+    pub fn load(path: &Path, gpu: bool) -> Result<Self> {
+        let file = File::open(path).map_err(|_| format!("cannot open scene {}", path.display()))?;
+        let large = !gpu
+            && file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() >= 1 << 20);
+        let mut reader = BufReader::with_capacity(if large { 2 << 20 } else { 65536 }, file);
+        let mut p = Parser {
+            object: -1,
+            gpu,
+            ..Default::default()
+        };
+        let mut block = String::new();
+        let mut ln = 0;
+        let read_error = |_| format!("cannot read scene {}", path.display());
+        loop {
+            block.clear();
+            if reader.read_line(&mut block).map_err(read_error)? == 0 {
+                break;
+            }
+            if large {
+                // Complete lines from this buffer only. A split record stays in
+                // the reader for the next read_line, including UTF-8 boundaries.
+                let bytes = reader.buffer();
+                if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
+                    block.push_str(
+                        std::str::from_utf8(&bytes[..=end])
+                            .map_err(|_| format!("cannot read scene {}", path.display()))?,
+                    );
+                    reader.consume(end + 1);
+                }
+            }
+            let mut lines = block.lines().peekable();
+            while let Some(line) = lines.next() {
+                ln += 1;
+                p.record(line, ln)?;
+                if large
+                    && line.starts_with("tri ")
+                    && lines.peek().is_some_and(|s| s.starts_with("tri "))
+                {
+                    let mut batch = Vec::new();
+                    while let Some(row) = lines.next_if(|s| s.starts_with("tri ")) {
+                        batch.push(row);
+                    }
+                    p.triangles(&batch, ln)?;
+                    ln += batch.len();
+                }
+            }
+        }
+        let s = p.scene;
+        if p.remaining != 0 {
+            return Err("incomplete texture".into());
+        }
+        if !p.camera || s.fov <= 0. || s.fov >= 180. {
+            return Err("missing or invalid camera".into());
+        }
+        if s.world.smallest() < 0. {
+            return Err("negative background".into());
+        }
+        if s.lights.iter().any(|l| l.power.smallest() < 0.) {
+            return Err("negative intensity".into());
+        }
+        Ok(s)
+    }
+}

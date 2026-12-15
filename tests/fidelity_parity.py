@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Independent validator for Blender/Cycles <-> br parity data. Reuses nothing from tests/fidelity*.py,
-tools/export_blender.py or src/br.cpp: PFM/EXR readers, metrics, regions, .br parser, camera model and
+tools/export_blender.py or src/scene.rs: PFM/EXR readers, metrics, regions, .br parser, camera model and
 rasterizer are all re-implemented here. Python 3.8+, numpy, OpenEXR (python) for raw EXR.
 
   audit-refs  raw EXR vs PFM (orientation, bit equality), finiteness, alpha, ref A/B noise and bias,
               Object-Index region audit
-  br-check    strict .br parse (same rules as br.cpp, re-implemented), stats, optional canonical diff vs
+  br-check    strict .br parse (same rules as the CPU renderer, re-implemented), stats, optional canonical diff vs
               another .br (A2: "byte identical or equivalent geometry")
   compare     paired before/after linear metrics: rel L2 per seed, mean image, signed bias, noise floors,
               odd/even cross-term debiased systematic error, regions, flags (A1/A2-style gates)
@@ -313,7 +313,7 @@ class Br:
 
 
 def parse_br(path, strict=True):
-    """Re-implementation of the br.cpp scene grammar. Returns Br with numpy arrays and a list of problems."""
+    """Re-implementation of the CPU scene grammar. Returns Br with numpy arrays and a list of problems."""
     b = Br()
     b.path, b.problems = str(path), []
     b.cam, b.world, b.mats, b.mat_order, b.lights = None, None, {}, [], []
@@ -333,7 +333,7 @@ def parse_br(path, strict=True):
         try:
             if k == "camera":
                 if b.cam is not None:
-                    bad("second camera record (br.cpp throws unknown record)")
+                    bad("second camera record (the CPU renderer reports an unknown record)")
                     continue
                 v = list(map(float, rest))
                 if len(v) != 10:
@@ -481,7 +481,7 @@ def cmd_br_check(a):
             for pr in b.problems[:5]:
                 flags.add("error", "br-parse", "%s/%s: %s" % (tag, sc, pr))
             if st["degenerate_tris"]:
-                flags.add("info", "br-degenerate", "%s/%s: %d zero-area triangles (br.cpp drops them silently)" % (tag, sc, st["degenerate_tris"]))
+                flags.add("info", "br-degenerate", "%s/%s: %d zero-area triangles (the CPU renderer drops them silently)" % (tag, sc, st["degenerate_tris"]))
             if st["mats_unused"]:
                 flags.add("info", "br-unused-mat", "%s/%s: unused materials %s" % (tag, sc, st["mats_unused"]))
             if not st["lights"]:

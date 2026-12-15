@@ -1,4 +1,4 @@
-// Shared scalar parts of the Screen base color (textures.h Screen). Metal embeds
+// Shared scalar parts of the Screen base color (scene.rs Screen). Metal embeds
 // the same functions as source text. The ray queries live in each backend.
 BR_SHADER(
 // Float Map Range, linear, as Cycles evaluates it. Loaders reject fromMin == fromMax.

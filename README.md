@@ -2,7 +2,7 @@
 
 # br
 
-A headless diffuse path tracer with a portable C++17 CPU executable, Apple Metal compute backend and a CUDA backend tested on an RTX 5060. The first scene is an open room with a gray block, red wall and a single point light.
+A headless diffuse path tracer with a Rust CPU renderer, Apple Metal compute backend and a CUDA backend tested on an RTX 5060. The first scene is an open room with a gray block, red wall and a single point light.
 
 ## Render a frame
 
@@ -12,7 +12,9 @@ make
 python3 tools/preview.py build/frame.pfm build/frame.png
 ```
 
-CPU needs a C++17 compiler and threads. The preview tool uses the Python standard library. It applies optional exposure in stops as its third argument, clips highlights and encodes sRGB. Lighting comparisons use the original linear frame.
+Install Rust through rustup and run `make`. The toolchain file pins nightly-2026-12-15 for the `future` preview edition. The CPU renderer uses Rayon. The GPU targets also need a C++17 compiler and the corresponding device SDK. Cargo builds the device code through the optional `cc` build dependency. Use `make fmt` for Rust formatting while cargo-fmt lacks support for the preview edition.
+
+The preview tool uses the Python standard library. It applies optional exposure in stops as its third argument, clips highlights and encodes sRGB. Lighting comparisons use the original linear frame.
 
 ```sh
 # Apple, using runtime Metal shader compilation
@@ -24,7 +26,7 @@ make build/br-cuda
 ./br cuda scenes/room.br build/gpu.pfm 640 480 128 4 37
 ```
 
-All executables take `scene.br output.pfm width height spp depth seed`. Width and height are 1–16384, samples per pixel 1–1000000, depth 1–128 and seed 0–2147483647. The CPU accepts an optional final thread count (1–256) and defaults to the hardware concurrency reported by C++, or one if unknown. Timings go to stderr. Output is RGB PFM, bottom row first, little-endian float32, scale −1, with linear RGB values that can exceed one.
+All executables take `scene.br output.pfm width height spp depth seed`. Width and height are 1–16384, samples per pixel 1–1000000, depth 1–128 and seed 0–2147483647. The CPU accepts an optional final thread count (1–256) and defaults to Rust’s available parallelism, or one if unknown. Timings go to stderr. Output is RGB PFM, bottom row first, little-endian float32, scale −1, with linear RGB values that can exceed one.
 
 Depth counts shaded surfaces. Depth one evaluates direct lighting and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, tests visibility to each point light and one uniformly sampled position on each area light, then draws cosine-weighted directions.
 

@@ -1,7 +1,7 @@
 """Check CPU parser block boundaries, BVH split limits and scheduling.
 
 Run with python3 tests/cpu_boundaries.py build/br [build/br-trace-black].
-The optional second executable is the same source built with -DBR_TRACE_BLACK.
+The optional second executable is the same source built with --features trace-black.
 """
 from pathlib import Path
 import subprocess
@@ -43,6 +43,14 @@ def check(root, exe, generic=None):
             assert render(threads=threads, depth=depth) == first
         if generic:
             assert render(generic, depth=depth) == first
+
+    # A suffix in a large triangle run must fall back to the ordered parser
+    # and report the original line, even when the run spans reader buffers.
+    scene.write_text(header + grid + face + ' invalid\n')
+    bad = subprocess.run([exe, scene, frame, '1', '1', '1', '1', '0', '3'],
+                         capture_output=True, text=True)
+    line = (header + grid).count('\n') + 1
+    assert bad.returncode == 1 and f'line {line}: trailing data' in bad.stderr, bad.stderr
 
 
 if __name__ == '__main__':

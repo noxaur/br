@@ -1,11 +1,21 @@
-CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra
-NVCCFLAGS ?= -O3 -std=c++17
-build/br: src/br.cpp src/textures.h src/screen.inc src/overlay.inc src/normal.inc src/bump.inc | build
-	$(CXX) $(CXXFLAGS) -pthread $< -o $@
-build/br-metal: src/metal.mm src/device.h src/textures.h src/screen.inc src/overlay.inc src/normal.inc src/bump.inc src/device_types.h src/gpu_bvh.h src/trace.metal.inc | build
-	$(CXX) $(CXXFLAGS) -fobjc-arc -framework Foundation -framework Metal $< -o $@
-build/br-cuda: src/cuda.cu src/cuda_bvh.cu src/cuda_trace.cuh src/device.h src/textures.h src/screen.inc src/overlay.inc src/normal.inc src/bump.inc src/device_types.h src/gpu_bvh.h | build
-	nvcc $(NVCCFLAGS) $(filter %.cu,$^) -o $@
+# Use separate Cargo output directories so concurrent builds cannot swap backends.
+.PHONY: build/br build/br-cuda build/br-metal fmt
+build/br: | build
+	cargo build --release --locked --bin br --target-dir target
+	cp -f target/release/br $@
+
+build/br-cuda: | build
+	cargo build --release --locked --features cuda --bin br-gpu --target-dir target/cuda
+	cp -f target/cuda/release/br-gpu $@
+
+build/br-metal: | build
+	cargo build --release --locked --features metal --bin br-gpu --target-dir target/metal
+	cp -f target/metal/release/br-gpu $@
+
+# cargo-fmt does not yet understand Cargo's preview edition metadata.
+fmt:
+	rustfmt --edition 2024 build.rs src/lib.rs src/main.rs src/gpu.rs
+
 build:
 	mkdir -p $@
 
