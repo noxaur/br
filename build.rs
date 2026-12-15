@@ -14,6 +14,7 @@ fn main() {
                 }
                 build.compile(name);
             }
+            cudart_search();
         }
         #[cfg(feature = "metal")]
         {
@@ -26,6 +27,39 @@ fn main() {
             println!("cargo::rustc-link-lib=objc");
             println!("cargo::rustc-link-lib=framework=Metal");
             println!("cargo::rustc-link-lib=framework=Foundation");
+        }
+    }
+}
+
+/// cc-rs links cudart_static but only searches <nvcc>/../targets/<arch>-linux/lib.
+/// Toolkits with other layouts, such as NVIDIA's pip wheels, keep it where nvcc
+/// itself links from, so add each directory nvcc would pass that contains it.
+#[cfg(feature = "cuda")]
+fn cudart_search() {
+    use std::{env, path::Path, process::Command};
+    println!("cargo::rerun-if-env-changed=NVCC");
+    let nvcc = env::var_os("NVCC").unwrap_or_else(|| "nvcc".into());
+    let Ok(out) = Command::new(&nvcc)
+        .args(["--dryrun", "-x", "cu", "/dev/null", "-o", "/dev/null"])
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    let Some(libraries) = text.lines().find_map(|l| l.strip_prefix("#$ LIBRARIES=")) else {
+        return;
+    };
+    // Even pieces lie outside double quotes and split on spaces; odd pieces are quoted.
+    let words = libraries.split('"').enumerate().flat_map(|(i, piece)| {
+        if i % 2 == 1 {
+            vec![piece]
+        } else {
+            piece.split_whitespace().collect()
+        }
+    });
+    for dir in words.filter_map(|w| w.strip_prefix("-L")) {
+        if Path::new(dir).join("libcudart_static.a").is_file() {
+            println!("cargo::rustc-link-search=native={dir}");
         }
     }
 }
