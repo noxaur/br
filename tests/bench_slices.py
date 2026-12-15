@@ -13,11 +13,13 @@ import re
 import statistics
 import subprocess
 import sys
-import time
 from verify import read, error, check
 
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+from tools.compute_queue import run_job
+
 dest = Path('build')
-subprocess.run(['make','-B','build/br-metal'],check=True)
+run_job('cpu',['make','-B','build/br-metal'],check=True)
 cand = 'build/br-metal'
 base = sys.argv[1] if len(sys.argv)>1 else None
 variants = {'A': (base or cand, {} if base else {'BR_SLICES':'1'}), 'B': (cand, {})}
@@ -28,10 +30,9 @@ with (dest/'slices.csv').open('w') as log:
     def trial(scene, v, seed):
         exe, env = variants[v]
         path = dest/'slices.pfm'
-        start = time.perf_counter()
-        proc = subprocess.run([exe,dest/(scene+'.br'),path,'96','72','512','4',str(seed)],
-                              env=dict(os.environ,**env),check=True,stderr=subprocess.PIPE,text=True)
-        wall = 1000*(time.perf_counter()-start)
+        proc,elapsed = run_job('gpu',[exe,dest/(scene+'.br'),path,'96','72','512','4',str(seed)],
+                               env=dict(os.environ,**env),check=True,stderr=subprocess.PIPE,text=True)
+        wall = 1000*elapsed
         gpu = float(re.search(r'gpu_ms=([\d.]+)',proc.stderr)[1])
         slices = (re.search(r'slices=(\d+)',proc.stderr) or [0,'-'])[1]
         pixels = read(path)

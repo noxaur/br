@@ -16,13 +16,14 @@ are kept as OUT/frames/VARIANT-SCENE-SEED.pfm.
 """
 import csv
 import hashlib
-import os
 import re
 import statistics
 import subprocess
 import sys
-import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tools.compute_queue import run_job
 
 FLAGS = ['-O3', '-std=c++17', '-Wall', '-Wextra', '-pthread']
 
@@ -47,9 +48,8 @@ def main():
         times = []
         for _ in range(3):
             exe[name].unlink(missing_ok=True)
-            t = time.perf_counter()
-            subprocess.run(['c++', *FLAGS, src, '-o', exe[name]], check=True)
-            times.append((time.perf_counter() - t) * 1000)
+            _, elapsed = run_job('cpu', ['c++', *FLAGS, src, '-o', exe[name]], check=True)
+            times.append(elapsed * 1000)
         compile_ms[name] = round(statistics.median(times), 1)
         print('compiled', name, compile_ms[name], 'ms', flush=True)
     names = list(variants)
@@ -65,12 +65,10 @@ def main():
                     frame = out / 'frames' / ('%s-%s-%d.pfm' % (name, scene, seed))
                     cmd = [exe[name], refs / (scene + '.br'), frame, str(w), str(h), spp[name], '4',
                            str(seed), threads]
-                    t = time.perf_counter()
-                    p = subprocess.Popen(cmd, stderr=subprocess.PIPE)
-                    err = p.stderr.read().decode()
-                    _, status, ru = os.wait4(p.pid, 0)
-                    wall = (time.perf_counter() - t) * 1000
-                    p.returncode = os.waitstatus_to_exitcode(status)
+                    # rusage=True: run_job also returns the os.wait4 rusage (peak RSS).
+                    p, elapsed, ru = run_job('cpu', cmd, rusage=True, stderr=subprocess.PIPE)
+                    err = p.stderr.decode()
+                    wall = elapsed * 1000
                     if p.returncode:
                         raise SystemExit('%s failed: %s' % (cmd, err))
                     ms = dict(re.findall(r'(parse|bvh|render) ([\d.]+) ms', err))
