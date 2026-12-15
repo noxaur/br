@@ -88,6 +88,10 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     let mut corners = Vec::new();
     let index = |c: &[Frame]| count(c.len() / 3 + 1);
     let mut objects = Vec::new();
+    // One frame per triangle when any material is principled: metallic
+    // (−1 for legacy diffuse), roughness, one-based mr mapping index or 0.
+    let principled = scene.principled.iter().any(Option::is_some);
+    let mut surfaces = Vec::new();
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len());
     for t in scene.triangles {
         let (mut a, mut e1, mut e2) = (frame(t.a), frame(t.e1), frame(t.e2));
@@ -125,6 +129,17 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             e2[3] = bits(index(&corners)?);
             corners.extend(scene.bumps[i]);
         }
+        if principled {
+            let mut surface = [-1., 0., bits(0), 0.];
+            if let Some(p) = scene.principled[t.material] {
+                surface[..2].copy_from_slice(&[p.metallic, p.roughness]);
+                if let Some(i) = t.mr {
+                    surface[2] = bits(index(&corners)?);
+                    mapping(&mut corners, &scene.mappings[i], false);
+                }
+            }
+            surfaces.push(surface);
+        }
         data.extend([a, e1, e2, color]);
         if !scene.screens.is_empty() {
             objects.push(bits(t.object));
@@ -150,6 +165,10 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     if !scene.pixels.is_empty() {
         data[4][3] = bits(count(data.len())?);
         data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
+    }
+    if principled {
+        data[0][3] = bits(count(data.len())?);
+        data.extend(surfaces);
     }
     count(data.len())?;
     Ok(data)
