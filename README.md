@@ -83,17 +83,20 @@ The text format uses whitespace, one record per line, and # for comments. Coordi
 camera eyeX eyeY eyeZ targetX targetY targetZ upX upY upZ verticalFovDegrees
 world R G B
 mat name R G B
-tri name Ax Ay Az Bx By Bz Cx Cy Cz
+tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz]
 point X Y Z intensityR intensityG intensityB
 ```
 
-Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, smooth shading, texture mapping, specular transport, emissive geometry, volumetrics or denoising.
+The optional `n` suffix gives three nonzero world-space shading normals in corner order. Blender exports evaluated split normals on smooth faces, including sharp edges and custom normals, using the inverse transpose of each instance transform. Flat faces and singular transforms use the original triangle record. Renderers normalize the three vectors, interpolate them at the hit, and normalize again for diffuse lighting and sampling. The geometric normal determines the visible side, ray offset and which directions can leave the surface.
+
+Use one camera, optional constant world (default black), two-sided Lambertian reflectances in [0,1], and nonnegative isotropic radiant intensities in W/sr. Use ordinary room-scale coordinates. Fixed GPU intersection tolerances can fail on tiny or very large geometry. There is no OptiX backend, texture mapping, specular transport, emissive geometry, volumetrics or denoising.
 
 ## Verify and profile
 
 ```sh
 make check
 python3 tests/exporter_regression.py
+python3 tests/smooth_normals.py build/br build/br-metal  # NumPy, Cycles, select built backends
 python3 tests/cpu_boundaries.py build/br
 
 # Apple Metal

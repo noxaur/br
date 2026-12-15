@@ -357,6 +357,11 @@ def parse_br(path, strict=True):
                 b.mats[rest[0]] = v
                 b.mat_order.append(rest[0])
             elif k == "tri":
+                if len(rest) == 20 and rest[10] == "n":
+                    ns = np.array(rest[11:], dtype=float).reshape(3, 3)
+                    if not np.isfinite(ns).all() or (np.linalg.norm(ns, axis=1) == 0).any():
+                        bad("invalid corner normal")
+                    rest = rest[:10]
                 if len(rest) != 10:
                     bad("tri needs mat + 9 numbers, has %d tokens" % len(rest))
                     continue
