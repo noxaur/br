@@ -144,6 +144,7 @@ python3 tests/normal_map_exports.py build/br build/br-metal  # n-gon tangents, m
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings
 python3 tests/volume_exports.py  # volume-only faces omitted with a warning
 python3 tests/spot_exports.py  # spot record layout, clamped angle and singular transforms
+python3 tests/spotlights.py build/br build/br-metal  # spot cone, blend, direction and falloff fixtures; --blender rechecks Cycles
 cargo test --release --locked --lib  # spot record parsing and cone attenuation
 python3 tests/layered_bump.py build/br build/br-metal  # optional: Bump alone and over Normal Maps against Cycles
 python3 tests/area_lights.py build/br  # add built GPU executables to compare with Cycles
