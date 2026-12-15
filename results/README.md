@@ -47,6 +47,22 @@ Bias shows the worst channel. Against the Cycles block means, br's relative L2 w
 
 Exporting the Liberty Prime asset wrote emission for eight materials, which matches a node dump of its graphs. Six are Emission shaders, Marrow is a Principled BSDF with constant emission, and Weathered steel uses the blue-channel form on all 24,638 of its triangles. Two materials warn and export without emission. Totality's color is the square of its texture, and its strength depends on Light Path Diffuse Depth. Motes take Blackbody color from Point Info on a point cloud, and point clouds are not exported. Emitters are found only by BSDF-sampled rays, so small bright emitters are noisy. The exporter still writes a Principled BSDF with metallic 0 as Lambertian and drops its dielectric specular layer. The `reflect` scene sets Specular IOR Level to 0 to match. Marrow's emission is exact, but its reflection is an approximation. It keeps the default level of 0.5 and a Subsurface Weight of 0.94, and br does not render subsurface scattering.
 
+## Mesh light sampling
+
+`python3 tests/mesh_lights.py build/br [build/br-metal build/br-cuda]` checks emissive meshes used as lights. It needs only Python 3, so `./br run --fixture mesh_lights` runs it on any backend. It renders three 64×64 fixtures in `tests/mesh_lights` at 1024 spp and seed 37. `small` has a 0.1×0.1 quad of radiance (400, 320, 200) whose winding faces away from the floor, beside a dim panel. `shadow` has an emitter over a black blocker. `corner` has an emitter beside a leaning diffuse wall. For `small` and `shadow`, a closed form gives each floor pixel from Lambert's formula, with the emitter clipped exactly against the blocker's shadow. Both cases render at depths 1 and 4, which must agree. `corner` renders at depths 1, 2 and 4 against Cycles at Max Bounces 0, 1 and 3. Light counted twice or lost on the emitter's back face fails the energy checks. On `small`, the lit floor's relative L2 error must be at most half of what BSDF sampling alone would give.
+
+`python3 tests/mesh_lights.py --blender -v` with Blender 5.3 built the fixtures from their records and rendered 4096 spp Cycles CPU frames. Cycles agreed with the closed form within a lit-floor bias of 1.3e-5 on `small` and 3.9e-6 on `shadow`. Its 106 umbra pixels were exactly black. The relative L2 error between Cycles and the closed form was 5.8e-4 on `small` and 7.7e-5 on `shadow`. That is the floor set by evaluating each pixel at 4×4 points.
+
+| Case | d878460 CPU lit rel L2 | vs BSDF-only prediction | Lit energy | Cycles block L2 |
+| --- | ---: | ---: | ---: | ---: |
+| small | 0.718 | 0.90 | +3.7% | 0.0135 |
+| shadow | 0.221 | 0.54 | −0.40% | 0.0015 |
+| corner, depths 1/2/4 | — | — | — | 0.0030 / 0.0037 / 0.0036 |
+
+d878460 finds emitters only with BSDF rays. It is unbiased, but on `small` it fails the noise limit, and its lit energy misses the 1% limit by noise alone. Its `corner` frames match Cycles at every depth. The existing CUDA build of the same renderer gave 0.83 and +1.1% on `small`. The ratio is below 1 because br's sampler is stratified and the prediction assumes independent samples. Over seeds 1000–1007 at 1024 spp, depth 4, `--compare` measured an RMS relative L2 of 0.675 on `small` and 0.218 on `shadow`. Each frame took a median of 112–118 ms wall time on a shared 16-thread Linux CPU. A self-comparison of the same binary moved MSE × time by up to ±15% at 256 spp, so smaller differences are within timing noise.
+
+Limitations: the fixtures use diffuse receivers and constant-emission quads only. They do not cover textured (`blue`) emitters, glossy receivers or emitters in many triangles. The glossy area benchmark is separate. Times are for whole processes at 64×64, where startup is about 3 ms. The noise limit is relative to BSDF sampling at equal spp, so it does not depend on the machine.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.
