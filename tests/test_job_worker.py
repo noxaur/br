@@ -31,6 +31,35 @@ case "$BEHAVIOR" in
 esac
 printf 'PF\\n1 1\\n-1.0\\n' > "$2"
 """
+# Stand-ins for tools/job_fingerprint.py and tools/job_cache.py with their interfaces. They log each
+# call to $CACHE_LOG and keep executables in $BR_JOB_CACHE_DIR by key.
+FINGERPRINT = """
+import hashlib, json, os
+def cache_key(root, backend, source_digest):
+    with open(os.environ["CACHE_LOG"], "a") as log:
+        log.write(json.dumps(["key", str(root), backend, source_digest]) + "\\n")
+    if os.environ.get("FAKE_NO_KEY"):
+        return None
+    return hashlib.sha256(("%s %s" % (backend, source_digest)).encode()).hexdigest()
+"""
+CACHE = """
+import json, os, shutil
+from pathlib import Path
+def materialize(key, executable, build):
+    with open(os.environ["CACHE_LOG"], "a") as log:
+        log.write(json.dumps(["materialize", key, str(executable)]) + "\\n")
+    if key is None:
+        build()
+        return "bypass"
+    stored = Path(os.environ["BR_JOB_CACHE_DIR"]) / key
+    if stored.is_file():
+        executable.parent.mkdir(exist_ok=True)
+        shutil.copy2(stored, executable)
+        return "hit"
+    build()
+    shutil.copy2(executable, stored)
+    return "miss"
+"""
 
 
 def gone(pid, wait=3.0):
@@ -63,14 +92,21 @@ class Checkout(unittest.TestCase):
         # The transport overlays only these three files onto older commits.
         for name in ("job_worker.py", "compute_queue.py", "contention.py"):
             shutil.copy(ROOT / "tools" / name, self.root / "tools" / name)
+        (self.root / "tools/job_fingerprint.py").write_text(FINGERPRINT)
+        (self.root / "tools/job_cache.py").write_text(CACHE)
+        cache = self.tmp / "cache"
+        cache.mkdir(mode=0o700)
         queue = self.tmp / "queue"
         queue.mkdir(mode=0o700)
         self.env = dict(os.environ, BR_QUEUE_DIR=str(queue), LOG=str(self.tmp / "log"),
-                        PIDFILE=str(self.tmp / "pid"), BR_CONTENTION_WINDOW="0.01", PYTHONDONTWRITEBYTECODE="1")
-        self.env.pop("BR_JOB_VERBOSE", None)
+                        PIDFILE=str(self.tmp / "pid"), BR_CONTENTION_WINDOW="0.01", PYTHONDONTWRITEBYTECODE="1",
+                        CACHE_LOG=str(self.tmp / "cache.log"), BR_JOB_CACHE_DIR=str(cache),
+                        BUILD_LOG=str(self.tmp / "build.log"))
+        for name in ("BR_JOB_VERBOSE", "BR_JOB_SCRATCH", "BR_JOB_SOURCE_DIGEST", "BR_JOB_CACHE"):
+            self.env.pop(name, None)
         self.makefile()
 
-    def makefile(self, build="cp renderer.sh $@ && chmod +x $@"):
+    def makefile(self, build="echo $@ >> $$BUILD_LOG && cp renderer.sh $@ && chmod +x $@"):
         (self.root / "renderer.sh").write_text(RENDERER)
         (self.root / "Makefile").write_text("build/br build/br-cuda build/br-metal:\n\tmkdir -p build\n\t%s\n" % build)
 
@@ -294,6 +330,115 @@ class RunTests(Checkout):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("fixture inputs refused: tests is a symlink in this commit", result.stderr)
         self.assertFalse((self.root / "build").exists())
+
+
+@unittest.skipUnless(LINUX, "the fake checkout builds on the Linux CPU backend")
+class CacheTests(Checkout):
+    """A verified scratch job reuses a cached executable; nothing else touches the cache."""
+
+    DIGEST = "ab" * 32
+
+    def job(self, *args, digest=DIGEST, scratch="1", **env):
+        if scratch:
+            env["BR_JOB_SCRATCH"] = scratch
+        if digest:
+            env["BR_JOB_SOURCE_DIGEST"] = digest
+        self.script("inputs.py", "import os, sys\nopen(os.environ['LOG'], 'a').write("
+                    "'%s %s\\n' % (os.environ.get('BR_JOB_SOURCE_DIGEST'), os.environ.get('BR_JOB_SCRATCH')))\n")
+        return self.worker("run", "cpu", "30", *args, cwd=self.root, **env)
+
+    def builds(self):
+        path = self.tmp / "build.log"
+        return path.read_text().split() if path.exists() else []
+
+    def calls(self):
+        path = self.tmp / "cache.log"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def fresh(self):
+        shutil.rmtree(self.root / "build", ignore_errors=True)
+
+    def test_hit_skips_the_build_and_still_runs_the_job(self):
+        first = self.job(BR_JOB_VERBOSE="1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertRegex(first.stderr, r"cache miss build/br \([0-9a-f]{12}\)")
+        self.assertEqual(self.builds(), ["build/br"])
+        self.fresh()
+        second = self.job(BR_JOB_VERBOSE="1")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("cache hit build/br", second.stderr)
+        self.assertNotIn("ok   build", second.stderr)
+        self.assertEqual(self.builds(), ["build/br"], "a cache hit must not build")
+        self.assertTrue(os.access(self.root / "build/br", os.X_OK))
+        # The checks ran both times, and neither they nor the build saw the job's variables.
+        self.assertEqual((self.tmp / "log").read_text(), "None None\n" * 2)
+        quiet = self.job()
+        self.assertEqual((quiet.returncode, quiet.stderr), (0, ""))
+
+    def test_key_follows_the_source_digest_and_backend(self):
+        self.assertEqual(self.job().returncode, 0)
+        self.fresh()
+        other = "cd" * 32
+        self.assertEqual(self.job(digest=other).returncode, 0)
+        self.assertEqual(self.builds(), ["build/br", "build/br"], "a new source digest must rebuild")
+        keys = [c for c in self.calls() if c[0] == "key"]
+        self.assertEqual([(Path(c[1]), c[2], c[3]) for c in keys],
+                         [(self.root.resolve(), "cpu", self.DIGEST), (self.root.resolve(), "cpu", other)])
+        materialized = [c for c in self.calls() if c[0] == "materialize"]
+        self.assertNotEqual(materialized[0][1], materialized[1][1])
+        self.assertEqual(materialized[0][2], str(self.root.resolve() / "build/br"))
+
+    def test_unverified_or_opted_out_jobs_never_touch_the_cache(self):
+        cases = [dict(scratch=None), dict(scratch="0"), dict(digest=None), dict(digest="AB" * 32),
+                 dict(digest="ab" * 31), dict(BR_JOB_CACHE="0")]
+        for case in cases:
+            with self.subTest(**case):
+                self.fresh()
+                result = self.job(**case)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.builds()), len(cases))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(list((self.tmp / "cache").iterdir()), [])
+
+    def test_no_key_builds_without_the_cache(self):
+        for _ in range(2):
+            self.fresh()
+            result = self.job(FAKE_NO_KEY="1", BR_JOB_VERBOSE="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("cache bypass build/br\n", result.stderr)
+        self.assertEqual(self.builds(), ["build/br", "build/br"])
+        self.assertEqual([c[0] for c in self.calls()], ["key", "key"])
+
+    def test_missing_modules_build_as_before(self):
+        for name in ("job_cache.py", "job_fingerprint.py"):
+            (self.root / "tools" / name).unlink()
+        result = self.job()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.builds(), ["build/br"])
+
+    def test_build_directory_must_be_real(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (self.root / "build").symlink_to(elsewhere)
+        result = self.job()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("build in this commit is not a real directory", result.stderr)
+        self.assertEqual((self.builds(), list(elsewhere.iterdir())), ([], []))
+        (self.root / "build").unlink()
+        (self.root / "build").write_text("")
+        self.assertIn("not a real directory", self.job().stderr)
+        (self.root / "build").unlink()
+        self.assertEqual(self.job().returncode, 0)
+
+    def test_failed_build_is_not_cached(self):
+        self.makefile("echo $@ >> $$BUILD_LOG && echo 'error[E0308]' && false")
+        result = self.job()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL build build/br", result.stderr)
+        self.assertEqual(list((self.tmp / "cache").iterdir()), [])
+        self.makefile()
+        self.assertEqual(self.job().returncode, 0)
+        self.assertEqual(self.builds(), ["build/br", "build/br"])
 
 
 class NvccTests(unittest.TestCase):

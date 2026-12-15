@@ -24,14 +24,17 @@ The worker's output is not passed through; a failure carries its last 8 KiB in t
 exception message, so the caller reports one actionable error.
 
 Every job extracts `git archive SHA` into a fresh private scratch directory, so uncommitted edits
-in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py runs there as `python3 tools/job_worker.py probe` or
-`python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`. Probes ship only the worker and the
-tools/compute_queue.py and tools/contention.py it needs. A commit that predates the worker gets
-those three files from the controller's checkout; a commit that has a worker uses its own.
-A --fixture job always runs the controller's three files, which accept any NAME and run the
-commit's tests/NAME.py, so fixtures work on commits whose worker predates NAME or that have no
-worker. They go to a separate private directory next to the commit, never over its files, and the
-worker runs from there with the commit as its working directory and BR_JOB_SCRATCH=1.
+in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py runs as
+`python3 tools/job_worker.py probe` or `python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`.
+Every job ships the controller's WORKER_FILES: the worker, tools/compute_queue.py and
+tools/contention.py it needs, and tools/job_cache.py and tools/job_fingerprint.py for its private
+executable cache. A probe has no commit and runs them from an empty scratch root. A run always
+uses them, never the commit's own copies, so render, --check and --fixture jobs work the same on
+commits whose worker predates a fixture name, the cache or the worker itself (for example the Metal
+revision 00fbeda). They go to a separate private directory next to the commit, never over its files,
+and the worker runs from there with the commit as its working directory, BR_JOB_SCRATCH=1 and
+BR_JOB_SOURCE_DIGEST set to the SHA-256 of the exact archive bytes the scratch side received and
+checked against SHA. Neither variable is inherited from the caller's environment.
 
 The scratch side is the BOOTSTRAP program below, fed over stdin by python3 -c locally or over SSH.
 It holds a lock for the job's life, runs the worker in its own process group with a deadline, and
@@ -54,7 +57,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "tools/job_worker.py"
-WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py")
+WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py", "tools/job_cache.py",
+                "tools/job_fingerprint.py")
 BACKENDS = ("cpu", "cuda", "metal")
 SSH_OPTIONS = (
     "-T", "-e", "none",
@@ -74,7 +78,7 @@ KILL_GRACE = 3.0
 CHUNK = 1 << 16
 
 BOOTSTRAP = r'''
-import fcntl, json, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
+import fcntl, hashlib, json, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
 
 GRACE = 3.0
 EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin")
@@ -99,10 +103,14 @@ def exact(stream, n):
 
 
 class Frames:
-    """The archive arrives as 4-byte big-endian length frames ended by an empty frame."""
+    """The archive arrives as 4-byte big-endian length frames ended by an empty frame.
+
+    digest hashes every payload byte read, including any drained after the tar's end.
+    """
 
     def __init__(self, stream):
         self.stream, self.left, self.done = stream, 0, False
+        self.digest = hashlib.sha256()
 
     def read(self, n=-1):
         out = bytearray()
@@ -113,7 +121,9 @@ class Frames:
                     self.done = True
                     break
             want = self.left if n is None or n < 0 else min(self.left, n - len(out))
-            out += exact(self.stream, want)
+            chunk = exact(self.stream, want)
+            self.digest.update(chunk)
+            out += chunk
             self.left -= want
         return bytes(out)
 
@@ -181,6 +191,7 @@ def extract(tar, root):
 
 
 def receive(stream, root, sha):
+    """Extract the archive into root, check it is sha and return the SHA-256 of its bytes."""
     frames = Frames(stream)
     with tarfile.open(fileobj=frames, mode="r|") as tar:
         extract(tar, root)
@@ -188,6 +199,7 @@ def receive(stream, root, sha):
     frames.drain()
     if comment != sha:
         raise Failure("the archive is commit %s, expected %s" % (comment, sha))
+    return frames.digest.hexdigest()
 
 
 def place(files, dest, flags):
@@ -260,16 +272,18 @@ def main():
         root, out = os.path.join(job, "root"), os.path.join(job, "out")
         os.mkdir(root, 0o700)
         os.mkdir(out, 0o700)
-        if header.get("sha"):
-            receive(stdin, root, header["sha"])
+        digest = receive(stdin, root, header["sha"]) if header.get("sha") else None
         command, env = [sys.executable, header["worker"]], dict(os.environ, PATH=mac_path(os.environ))
-        if header["mode"] == "run" and header["args"][:1] == ["--fixture"]:
+        for name in ("BR_JOB_SCRATCH", "BR_JOB_SOURCE_DIGEST"):  # only a verified job sets these
+            env.pop(name, None)
+        if header["mode"] == "run" and digest:
+            # The supplied worker runs beside the commit, never over its files.
             supplied = os.path.join(job, "worker")
             os.mkdir(supplied, 0o700)
             place(files, supplied, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
             command = [sys.executable, os.path.join(supplied, header["worker"])]
-            env["BR_JOB_SCRATCH"] = "1"
-        elif not header.get("sha") or not os.path.exists(os.path.join(root, header["worker"])):
+            env["BR_JOB_SCRATCH"], env["BR_JOB_SOURCE_DIGEST"] = "1", digest
+        else:  # a probe: no commit, so the worker files are the whole root
             place(files, root, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
 
         def watch():
