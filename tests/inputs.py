@@ -78,7 +78,10 @@ def check(exe):
         scene.write_text(camera + header + row + tri + uv + '\nworld 1 1 1\n')
         subprocess.run(command,check=True)
         assert all(abs(c-.21404114) < 1e-5 for c in read(frame,33,33))
-        for bad in (header, row, header + row + header, header + row[:-2],
+        overlay = header + row + tri + uv.replace('linear', 'overlay_linear_extend')
+        for bad in (overlay, overlay + ' .42 2 .65' + ' 0'*8,
+                    overlay + ' .42 2.5 .65' + ' 0'*9, overlay + ' 1 9 0' + ' 0'*9,
+                    overlay + ' 1 2 0' + ' 0'*8 + ' nan', header, row, header + row + header, header + row[:-2],
                     header + row.replace('3f800000', '7fc00000'),
                     header + row + tri + uv[:-3], tri + uv,
                     header + row + tri + uv.replace('linear', 'bad')):

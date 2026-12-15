@@ -661,11 +661,17 @@ struct Strata {
   }
 };
 
+#define BR_SHADER(...) __VA_ARGS__
+#define BR_FN inline
+#include "overlay.inc"
+#undef BR_FN
+#undef BR_SHADER
 V sampleTexture(const Scene& s, const Mapping& m, Hit h) {
   const auto& im = m.image;
   auto coord = [&](int k, int size) {
     double x = m.uv[k] + (m.uv[k+2]-m.uv[k])*h.u + (m.uv[k+4]-m.uv[k])*h.v;
-    return (x-floor(x))*size - (m.closest ? 0 : .5);
+    double p = (m.extend ? clamp(x,0.,1.) : x-floor(x))*size - (m.closest ? 0 : .5);
+    return m.extend ? clamp(p,0.,double(size-1)) : p;
   };
   double x = coord(0, im.width), y = coord(1, im.height);
   int i = int(floor(x)), j = int(floor(y));
@@ -681,7 +687,16 @@ V sampleTexture(const Scene& s, const Mapping& m, Hit h) {
   if (!m.closest) rgb = (rgb*(1-x) + pixel(i+1,j)*x)*(1-y) +
          (pixel(i,j+1)*(1-x) + pixel(i+1,j+1)*x)*y;
   auto decode = [](double c) { return c <= .04045 ? c/12.92 : pow((c+.055)/1.055, 2.4); };
-  return im.srgb ? V{decode(rgb.x),decode(rgb.y),decode(rgb.z)} : rgb;
+  if (im.srgb) rgb = V{decode(rgb.x),decode(rgb.y),decode(rgb.z)};
+  if (m.overlay) {
+    auto pos = [&](int k) {
+      const float* p = m.position+k;
+      return p[0] + (p[3]-p[0])*h.u + (p[6]-p[0])*h.v;
+    };
+    float amount = overlayAmount(pos(0),pos(1),pos(2),m.factor,int(m.detail),m.rough);
+    rgb = V{overlayChannel(rgb.x,amount),overlayChannel(rgb.y,amount),overlayChannel(rgb.z,amount)};
+  }
+  return rgb;
 }
 
 V radiance(const Scene& s, V o, V d, int depth, const Strata& st, uint32_t si) {

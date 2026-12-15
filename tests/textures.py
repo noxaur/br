@@ -10,7 +10,7 @@ ROOT = Path("build/textures").resolve()
 W, H = 120, 96
 
 
-def generate():
+def generate(scale):
     import bpy
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -68,7 +68,22 @@ def generate():
             uv = tree.nodes.new("ShaderNodeUVMap")
             uv.uv_map = "paint"
             tree.links.new(uv.outputs[0], tex.inputs["Vector"])
-        tree.links.new(tex.outputs["Color"], diffuse.inputs["Color"])
+        color = tex.outputs["Color"]
+        if scale:
+            tex.extension = "EXTEND"
+            mix = tree.nodes.new("ShaderNodeMixRGB")
+            mix.blend_type = "OVERLAY"
+            mix.inputs[0].default_value = .42
+            noise = tree.nodes.new("ShaderNodeTexNoise")
+            noise.inputs["Scale"].default_value = scale
+            noise.inputs["Detail"].default_value = 2
+            noise.inputs["Roughness"].default_value = .65
+            coords = tree.nodes.new("ShaderNodeTexCoord")
+            tree.links.new(coords.outputs["Object"], noise.inputs["Vector"])
+            tree.links.new(color, mix.inputs[1])
+            tree.links.new(noise.outputs[0], mix.inputs[2])
+            color = mix.outputs[0]
+        tree.links.new(color, diffuse.inputs["Color"])
         tree.links.new(diffuse.outputs[0], tree.nodes.new("ShaderNodeOutputMaterial").inputs[0])
     path.unlink()
     scene.render.filepath = str(ROOT / "ref.exr")
@@ -78,17 +93,20 @@ def generate():
     np.save(ROOT / "ref.npy", np.array(image.pixels[:]).reshape(H, W, 4)[:, :, :3])
 
 
-def compare(exes):
+def compare(exes, scale):
     from verify import read
 
     ROOT.mkdir(parents=True, exist_ok=True)
     scene = ROOT / "seam.br"
-    subprocess.run(["blender", "-b", "-t", "4", "--python-exit-code", "1", "-P", __file__], check=True)
+    subprocess.run(["blender", "-b", "-t", "4", "--python-exit-code", "1", "-P", __file__, "--", str(scale)], check=True)
     subprocess.run(["blender", "-b", ROOT / "seam.blend", "--python-exit-code", "1",
                     "-P", "tools/export_blender.py", "--", scene], check=True)
     lines = scene.read_text().splitlines()
     assert sum(line.startswith("tex ") for line in lines) == 2
     assert sum(" uv " in line for line in lines) == 4
+    if scale:
+        assert sum("overlay_linear_extend" in line for line in lines) == 2
+        assert sum("overlay_closest_extend" in line for line in lines) == 2
     ref = np.load(ROOT / "ref.npy")
     for exe in exes:
         previous = None
@@ -98,7 +116,7 @@ def compare(exes):
             subprocess.run([exe, scene, out, str(W), str(H), "256", "2", "37"], env=env, check=True)
             rgb = np.array(read(out, W, H)).reshape(H, W, 3)
             error = np.linalg.norm(rgb-ref) / np.linalg.norm(ref)
-            print(exe, mode, "relative L2", error, flush=True)
+            print(exe, mode, "noise scale", scale, "relative L2", error, flush=True)
             assert error < .02
             if previous is not None:
                 assert np.array_equal(rgb, previous)
@@ -107,6 +125,8 @@ def compare(exes):
 
 if __name__ == "__main__":
     if "bpy" in sys.modules:
-        generate()
+        generate(int(sys.argv[-1]))
     else:
-        compare(sys.argv[1:] or ["build/br"])
+        # Coarse noise exposes wrong transforms or skipped Overlay even after filtering.
+        for scale in (0, 3, 148):
+            compare(sys.argv[1:] or ["build/br"], scale)

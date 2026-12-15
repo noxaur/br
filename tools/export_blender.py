@@ -65,7 +65,7 @@ def image_link(socket, images):
     node = link.from_node
     if (node.type != "TEX_IMAGE" or link.from_socket.name != "Color" or node.mute or
             not node.image or node.image.source not in {"FILE", "GENERATED"} or
-            node.projection != "FLAT" or node.extension != "REPEAT" or
+            node.projection != "FLAT" or node.extension not in {"REPEAT", "EXTEND"} or
             node.interpolation not in {"Linear", "Closest"}):
         raise ValueError("unsupported base color link")
     vector = node.inputs["Vector"]
@@ -79,7 +79,37 @@ def image_link(socket, images):
     image = node.image.original
     if image not in images:
         images[image] = ("t%d" % len(images), image_pixels(image))
-    return images[image][0], node.interpolation.lower(), layer
+    mode = node.interpolation.lower() + ("_extend" if node.extension == "EXTEND" else "")
+    return images[image][0], mode, layer
+
+
+def base_link(socket, images):
+    mix = socket.links[0].from_node
+    if mix.type != "MIX_RGB":
+        return (*image_link(socket, images), None)
+    factor, first, second = mix.inputs
+    if (mix.mute or mix.use_clamp or mix.blend_type != "OVERLAY" or mix.use_alpha or factor.is_linked or
+            not first.is_linked or not second.is_linked):
+        raise ValueError("unsupported legacy Mix")
+    link = second.links[0]
+    noise = link.from_node
+    if (noise.type != "TEX_NOISE" or noise.mute or link.from_socket.identifier != "Fac" or
+            noise.noise_dimensions != "3D" or getattr(noise, "noise_type", None) != "FBM" or
+            not noise.normalize or
+            any(s.is_linked for s in noise.inputs if s.name != "Vector")):
+        raise ValueError("unsupported Overlay noise")
+    vector = noise.inputs["Vector"]
+    if (not vector.is_linked or vector.links[0].from_node.type != "TEX_COORD" or
+            vector.links[0].from_node.mute or vector.links[0].from_node.object or
+            vector.links[0].from_socket.name != "Object"):
+        raise ValueError("unsupported Overlay coordinates")
+    scale, detail, rough, lacunarity, distortion = (
+        noise.inputs[k].default_value for k in ("Scale", "Detail", "Roughness", "Lacunarity", "Distortion"))
+    if (distortion or lacunarity != 2 or not 0 <= detail <= 8 or not detail.is_integer() or
+            not 0 <= rough <= 1 or not 0 <= factor.default_value <= 1):
+        raise ValueError("unsupported Overlay parameters")
+    texture, mode, layer = image_link(first, images)
+    return texture, "overlay_" + mode, layer, (scale, factor.default_value, detail, rough)
 
 
 def material(mat, images):
@@ -97,7 +127,7 @@ def material(mat, images):
                 mapping = None
                 if s.is_linked:
                     try:
-                        mapping = image_link(s, images)
+                        mapping = base_link(s, images)
                     except ValueError as e:
                         warn("material %s: %s, using default value" % (mat.name, e))
                 return tuple(s.default_value[:3]), mapping
@@ -210,10 +240,10 @@ def collect(dg):
             if n not in mats:
                 mats[n], mappings[n] = material(mt, images)
             if mappings.get(n):
-                texture, mode, layer = mappings[n]
+                texture, mode, layer, overlay = mappings[n]
                 uv = me.uv_layers.get(layer) if layer else active
                 if uv:
-                    layers[n] = (texture, mode, uv.data)
+                    layers[n] = (texture, mode, uv.data, overlay)
                 else:
                     warn("mesh %s: missing UV layer for %s, using default value" % (me.name, n))
             names.append(n)
@@ -238,8 +268,12 @@ def collect(dg):
                 if all(v.length_squared > 0 for v in ns):
                     line += " n " + f(*(c for v in ns for c in v))
             if n in layers:
-                texture, mode, data = layers[n]
+                texture, mode, data, overlay = layers[n]
                 line += " uv %s %s " % (texture, mode) + f(*(c for i in t.loops for c in data[i].uv))
+                if overlay:
+                    scale, factor, detail, rough = overlay
+                    # Preserve object coordinates across transforms and instances.
+                    line += " " + f(factor, detail, rough, *(scale*c for i in t.vertices for c in me.vertices[i].co))
             tris.append(line)
         ob.to_mesh_clear()
     return mats, tris, lights, list(images.values())

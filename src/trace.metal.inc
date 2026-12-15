@@ -78,11 +78,22 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
     return best;
 }
 
+)MSL"
+#define BR_SHADER(...) BR_STRING(__VA_ARGS__)
+#define BR_STRING(...) #__VA_ARGS__
+#define BR_FN inline
+#include "overlay.inc"
+#undef BR_FN
+#undef BR_SHADER
+#undef BR_STRING
+R"MSL(
 float3 sampleImage(device const float4 *pixels,device const float4 *m,float2 hit) {
     float2 uv=m[0].xy+(m[1].xy-m[0].xy)*hit.x+(m[2].xy-m[0].xy)*hit.y;
     int2 size=int2(m[0].z,m[1].z);
     bool closest=m[2].z!=0;
-    float2 p=fract(uv)*float2(size)-(closest?0.f:.5f);
+    int flags=int(m[1].w);
+    float2 p=((flags&1)?saturate(uv):fract(uv))*float2(size)-(closest?0.f:.5f);
+    if(flags&1) p=clamp(p,float2(0),float2(size-1));
     int2 a=int2(floor(p));
     a=select(a,size-1,a<0);
     a=select(a,int2(0),a>=size);
@@ -95,6 +106,11 @@ float3 sampleImage(device const float4 *pixels,device const float4 *m,float2 hit
                mix(pixels[b.y*size.x+a.x].xyz,pixels[b.y*size.x+b.x].xyz,f.x),f.y);
     }
     if(m[2].w!=0) c=select(pow((c+.055f)/1.055f,float3(2.4f)),c/12.92f,c<=.04045f);
+    if(flags&2) {
+        float3 q=m[3].xyz+(m[4].xyz-m[3].xyz)*hit.x+(m[5].xyz-m[3].xyz)*hit.y;
+        float amount=overlayAmount(q.x,q.y,q.z,m[3].w,int(m[4].w),m[5].w);
+        c=float3(overlayChannel(c.x,amount),overlayChannel(c.y,amount),overlayChannel(c.z,amount));
+    }
     return c;
 }
 
