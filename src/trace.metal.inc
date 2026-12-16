@@ -54,24 +54,83 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
     v=float(b>>8)*0x1p-24f;
 }
 // END STRATA
-
+)MSL"
+#ifdef BR_SHARP
+R"MSL(// Panel shadow queries only. Project along the dominant ray axis. Evaluate
+// each edge in canonical order so both triangles use the same rounded
+// determinant (up to sign), without expanding either across a real gap.
+inline float panelSide(float3 a, float3 b) {
+    bool reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
+    float3 first = reverse ? b : a, last = reverse ? a : b;
+    float value = first.x * last.y - first.y * last.x;
+    return reverse ? -value : value;
+}
+inline float3 panelPermute(float3 p, int axis) {
+    if (axis == 0) return float3(p.y, p.z, p.x);
+    if (axis == 1) return float3(p.z, p.x, p.y);
+    return p;
+}
+inline bool panelInside(float3 a, float3 b, float3 c, float3 o, float3 d) {
+    int axis = abs(d.x) > abs(d.y) ? 0 : 1;
+    if (abs(d.z) > abs(axis == 0 ? d.x : d.y)) axis = 2;
+    d = panelPermute(d, axis);
+    float3 shear = float3(d.x / d.z, d.y / d.z, 0.f);
+    a = panelPermute(a - o, axis);
+    b = panelPermute(b - o, axis);
+    c = panelPermute(c - o, axis);
+    a = a - shear * a.z;
+    b = b - shear * b.z;
+    c = c - shear * c.z;
+    float u = panelSide(b,c), v = panelSide(c,a), w = panelSide(a,b);
+    return ((u >= 0 && v >= 0 && w >= 0) || (u <= 0 && v <= 0 && w <= 0))
+        && (u != 0 || v != 0 || w != 0);
+}
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(
 // light: a light-visibility query, which passes through noshadow triangles (e2.w = -1, scene.rs Special).
 // shadow: any hit ends the query. Regular path rays pass light=false.
-int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
-    int best=-1;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
+)MSL"
+#else /* BR_SHARP */
+R"MSL(int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv,float tmin,int skip) {
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(    int best=-1;
     for(int i=0;i<count;i++,tris+=4) {
         float3 e=tris[1].xyz,f=tris[2].xyz,p=cross(d,f);
         float det=dot(e,p);
         if(abs(det)<1e-9f) continue;
-        float3 t=o-tris[0].xyz;
+)MSL"
+#ifdef BR_SHARP
+R"MSL(        if(skip>=0) {
+            float3 a=tris[0].xyz;
+            if(i!=skip && as_type<int>(tris[2].w)>=0 && panelInside(a,a+e,a+f,o,d)) {
+                float r=dot(f,cross(o-a,e))/det;
+                if(r>tmin && r<limit) return i;
+            }
+            continue;
+        }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(        float3 t=o-tris[0].xyz;
         float u=dot(t,p)/det;
         if(u<0 || u>1) continue;
         float3 q=cross(t,e);
         float v=dot(d,q)/det;
         if(v<0 || u+v>1) continue;
         float dist=dot(f,q)/det;
-        if(dist>1e-5f && dist<limit) {
-            if(light && as_type<int>(tris[2].w)<0) continue;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(        if(dist>1e-5f && dist<limit) {
+)MSL"
+#else /* BR_SHARP */
+R"MSL(        if(i!=skip && dist>tmin && dist<limit) {
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(            if(light && as_type<int>(tris[2].w)<0) continue;
             if(shadow) return i;
             best=i;
             limit=dist;
@@ -93,7 +152,9 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_NORM normalize
 #include "normal.inc"
 #include "spot.inc"
+#define BR_SEP " "
 #include "principled.inc"
+#undef BR_SEP
 // Bump gets a private copy of the noise. A second caller of the shared one
 // changes how sampleImage's overlay compiles and moves textured renders by an ulp.
 #define noiseStep bumpNoiseStep
@@ -158,14 +219,34 @@ bool slab(float4 lo,float4 hi,float3 o,float3 inv,float limit,thread float &tn) 
     return tn<=fmin(fmin(mx.x,mx.y),mx.z) && tn<=limit*1.00001f;
 }
 
-bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,bool light,thread float2 &uv) {
-    int r=~ref;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,bool light,thread float2 &uv) {
+)MSL"
+#else /* BR_SHARP */
+R"MSL(bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,bool light,thread float2 &uv,float tmin,int skip) {
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(    int r=~ref;
     for(int k=r>>4,end=k+(r&15);k<end;k++) {
         device const float4 *tri=tris+3*k;
         float3 e=tri[1].xyz,f=tri[2].xyz,p=cross(d,f);
         float det=dot(e,p);
         if(abs(det)<1e-9f) continue;
-        float3 t=o-tri[0].xyz;
+)MSL"
+#ifdef BR_SHARP
+R"MSL(        if(skip>=0) {
+            float3 a=tri[0].xyz;
+            int id=as_type<int>(tri[0].w);
+            if(id!=skip && as_type<int>(tri[2].w)>=0 && panelInside(a,a+e,a+f,o,d)) {
+                float r=dot(f,cross(o-a,e))/det;
+                if(r>tmin && r<limit) { best=id; return true; }
+            }
+            continue;
+        }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(        float3 t=o-tri[0].xyz;
         float u=dot(t,p)/det;
         if(u<0 || u>1) continue;
         float3 q=cross(t,e);
@@ -173,8 +254,15 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
         if(v<0 || u+v>1) continue;
         float dist=dot(f,q)/det;
         int i=as_type<int>(tri[0].w);
-        if(dist>1e-5f && (dist<limit || (dist==limit && i<best))) {
-            if(light && as_type<int>(tri[2].w)<0) continue;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(        if(dist>1e-5f && (dist<limit || (dist==limit && i<best))) {
+)MSL"
+#else /* BR_SHARP */
+R"MSL(        if(i!=skip && dist>tmin && (dist<limit || (dist==limit && i<best))) {
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(            if(light && as_type<int>(tri[2].w)<0) continue;
             if(shadow) { best=i; return true; }
             best=i;
             limit=dist;
@@ -186,8 +274,15 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
 
 float invDir(float x) { return 1/(abs(x)<1e-30f ? copysign(1e-30f,x) : x); }
 
-int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
-    int best=-1,stack[64],sp=0,node=0;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
+)MSL"
+#else /* BR_SHARP */
+R"MSL(int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv,float tmin,int skip) {
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(    int best=-1,stack[64],sp=0,node=0;
     float3 inv=float3(invDir(d.x),invDir(d.y),invDir(d.z));
     for(;;) {
         device const float4 *n=nodes+4*node;
@@ -200,15 +295,31 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
         // together. When both are leaves, visit the left one first as usual.
         bool l0=h0 && r0<0,l1=h1 && r1<0;
         if(l0 || l1) {
-            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,light,uv)) break;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,light,uv)) break;
             if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,light,uv)) break;
-            h0=h0 && !l0;
+)MSL"
+#else /* BR_SHARP */
+R"MSL(            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,light,uv,tmin,skip)) break;
+            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,light,uv,tmin,skip)) break;
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(            h0=h0 && !l0;
             h1=h1 && !l1;
         }
 #else
-        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,light,uv)) break; h0=false; }
+)MSL"
+#ifndef BR_SHARP
+R"MSL(        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,light,uv)) break; h0=false; }
         if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,light,uv)) break; h1=false; }
-#endif
+)MSL"
+#else /* BR_SHARP */
+R"MSL(        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,light,uv,tmin,skip)) break; h0=false; }
+        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,light,uv,tmin,skip)) break; h1=false; }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(#endif
         if(h0 && h1) {
             if(t1<t0) { int x=r0; r0=r1; r1=x; }
             stack[sp++]=r1;
@@ -222,12 +333,30 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
 }
 // HIT: regular closest hit (shadow=false) or any-hit light visibility (shadow=true). LIGHT_HIT: closest
 // hit of a light-visibility query (mesh light samples). Both visibility queries skip noshadow triangles.
-#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,shadow,uv)
+)MSL"
+#ifndef BR_SHARP
+R"MSL(#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,shadow,uv)
 #define LIGHT_HIT(o,d,limit) hitBvh(nodes,bvhTris,o,d,limit,false,true,uv)
-#else
-#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,shadow,uv)
+)MSL"
+#else /* BR_SHARP */
+R"MSL(#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,shadow,uv,1e-5f,-1)
+#define LIGHT_HIT(o,d,limit) hitBvh(nodes,bvhTris,o,d,limit,false,true,uv,1e-5f,-1)
+#define PANEL_HIT(w,limit) hitBvh(nodes,bvhTris,surface,w,limit,true,true,uv,panelMin,i)
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(#else
+)MSL"
+#ifndef BR_SHARP
+R"MSL(#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,shadow,uv)
 #define LIGHT_HIT(o,d,limit) hit(tris,j.ntri,o,d,limit,false,true,uv)
-#endif
+)MSL"
+#else /* BR_SHARP */
+R"MSL(#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,shadow,uv,1e-5f,-1)
+#define LIGHT_HIT(o,d,limit) hit(tris,j.ntri,o,d,limit,false,true,uv,1e-5f,-1)
+#define PANEL_HIT(w,limit) hit(tris,j.ntri,surface,w,limit,true,true,uv,panelMin,i)
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(#endif
 
 // Local rays of the Screen base color: only triangles of one object, skipping one triangle.
 // Separate from hit()/hitBvh() so scenes without Screen keep their codegen.
@@ -408,7 +537,69 @@ float3 attenuate(float3 f,float3 tr) {
     uint3 keep=select(uint3(0xffffffffu),uint3(0),as_type<uint3>(tr)==0u);
     return as_type<float3>(as_type<uint3>(f)&keep)*tr;
 }
-// expm1 and log1p, which Metal lacks: short series near 0, where exp(x)-1 and log(1+x) lose digits.
+)MSL"
+#ifdef BR_SHARP
+R"MSL(// f*b*c for a light term along w, attenuated by media over [0,dist] as in the exhaustive light loop: the
+// plain product with T exactly 1, else T scaling the factors exactly; 0 for a sealed path.
+float3 lightTerm(device const float4 *media,int nm,float3 o,float3 w,float dist,float3 f,float3 b,float c) {
+#ifdef BR_MEDIA
+    if(nm) {
+        float3 tr=transmittance(media,nm,o,w,dist);
+        if(sealed(tr)) return 0;
+        if(!untouched(tr)) return exactProduct(f,b,c,tr);
+    }
+#endif
+    return f*b*c;
+}
+// SCRATCH: term += lightTerm(f,b,c) as before; when the factors may reach 2^115 the exact product of
+// weight*f, b, c and T goes straight to sum instead (weight folded in, so a term too large only before the
+// path weight stays finite), and a sealed light adds nothing.
+void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device const float4 *media,int nm,
+                   float3 o,float3 w,float dist,float3 f,float3 b,float c) {
+    if(!hugeFactors(f,b,c)) { term+=lightTerm(media,nm,o,w,dist,f,b,c); return; }
+    float3 tr=1;
+#ifdef BR_MEDIA
+    if(nm) tr=transmittance(media,nm,o,w,dist);
+#endif
+    if(!sealed(tr)) sum+=exactProduct(weight*f,b,c,tr);
+}
+// SCRATCH: principled rectangle or ellipse (light[0].w 1 or 2) direct light as in render.rs rect_mis and
+// cuda_trace.cuh: area sample (l, already relative to surface) plus one VNDF sample of the bounce pair, power-heuristic
+// weighted, accumulated into term. Shared by the exhaustive loop and the grouped loop, where an eligible light
+// leaves the pick. Terms whose factors may reach 2^115 (hugeFactors) go to sum as exact products (lightTermInto).
+#define BR_RECT_ELIGIBLE (principled && a2 < .0001f && (light[0].w==1 || light[0].w==2) && \
+    principledRectMis(a2,dot(n,wo),light[0].xyz-surface,light[2].xyz,light[3].xyz,light[4].xyz,light[0].w))
+#define BR_RECT_TERM(term) { \
+    float guard=4.f*0x1p-23f; \
+    float3 c=light[0].xyz-surface,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz; \
+    float area=length(cross(ax,ay))*(light[0].w==2 ? .785398163f : 1.f),r=length(l); \
+    if(r>1e-5f) { \
+        float3 wl=l/r; \
+        float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl); \
+        if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl); \
+        float panelMin=0.f, limit=r-guard*r; \
+        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && limit>panelMin && PANEL_HIT(wl,limit)<0) { \
+            float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl)); \
+            lightTermInto(term,sum,weight,media,nm,surface,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
+                          light[1].xyz,cosine/(r*r)*w); \
+        } \
+    } \
+    float bu,bv; \
+    strata(key,mask,uint(s),uint(1+bounce),bu,bv); \
+    float3 tu=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0))); \
+    float3 wb=principledSampleVndf(a2,n,tu,cross(n,tu),wo,bu,bv); \
+    float nb=dot(n,wb),pb=principledVndfPdf(a2,n,wo,wb),t=principledRectHit(c,ax,ay,back,wb,light[0].w); \
+    if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) { \
+        float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area; \
+        if(mapped) g*=bumpShadowing(ns,n,wb); \
+        float panelMin=0.f, limit=t-guard*t; \
+        if(g>0 && limit>panelMin && PANEL_HIT(wb,limit)<0) \
+            lightTermInto(term,sum,weight,media,nm,surface,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
+    } \
+}
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(// expm1 and log1p, which Metal lacks: short series near 0, where exp(x)-1 and log(1+x) lose digits.
 float expm1Small(float x) {
     return abs(x)<.1f ? x*(1+x*(.5f+x*(1.f/6+x*(1.f/24+x*(1.f/120+x*(1.f/720)))))) : exp(x)-1;
 }
@@ -903,7 +1094,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             device const float4 *tri=tris+4*i;
             float3 n=normalize(cross(tri[1].xyz,tri[2].xyz));
             if(dot(d,n)>0) n=-n;
-            o+=dist*d+n*1e-4f;
+)MSL"
+#ifdef BR_SHARP
+R"MSL(            float3 surface=o+dist*d; // Physical origin for eligible panel samples.
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(            o+=dist*d+n*1e-4f;
             float3 ng=n;
             int index=as_type<int>(tri[3].w);
             if(index) {
@@ -982,9 +1178,16 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     metallic=clamp(metallic,0.f,1.f);
                     rough=clamp(rough,0.f,1.f);
-                    float alpha=max(.01f,rough*rough);
+)MSL"
+#ifndef BR_SHARP
+R"MSL(                    float alpha=max(.01f,rough*rough);
                     a2=alpha*alpha;
-                    // The energy LUT sits just before the frames. pr.w=1: multiscatter compensation.
+)MSL"
+#else /* BR_SHARP */
+R"MSL(                    a2=max(rough*rough*(rough*rough),1.4210855e-14f); // SCRATCH: as principled.rs (Metal untested)
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                    // The energy LUT sits just before the frames. pr.w=1: multiscatter compensation.
                     ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d),pr.w!=0);
                 }
             }
@@ -1012,8 +1215,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     int k=4*g+m;
                     if(k>=j.nlight) continue;
                     device const float4 *light=lights+5*k;
-                    float3 l=light[0].xyz-o;
-                    bool spot=light[0].w==3, area=light[0].w && !spot;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(                    float3 l=light[0].xyz-o;
+)MSL"
+#else /* BR_SHARP */
+R"MSL(                    bool panel=BR_RECT_ELIGIBLE; float3 l=light[0].xyz-(panel ? surface : o);
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                    bool spot=light[0].w==3, area=light[0].w && !spot;
                     if(area) {
                         float u,v;
                         strata(key,mask,uint(s),dim,u,v);
@@ -1025,7 +1235,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         }
                         l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                     }
-                    float r=length(l);
+)MSL"
+#ifdef BR_SHARP
+R"MSL(                    if(panel) {  // SCRATCH: exhaustive term once; never a pick candidate
+                        float3 term=0;
+                        BR_RECT_TERM(term)
+                        sum+=weight*term;
+                        continue;
+                    }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                    float r=length(l);
                     if(r<=1e-5f) continue;
                     l/=r;
                     float cosine=dot(n,l);
@@ -1130,8 +1350,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // Light k's selection probability, read only with pointCap > 0. A light with p 0 still draws its
                 // Sobol dimensions below and adds nothing.
                 float pointK=pointCap>0 ? (pointMode==1 ? 1.f/float(j.nlight) : (k<2 ? pointP[k] : 0.f)) : 0.f;
-                float3 l=light[0].xyz-o;
-                bool spot=light[0].w==3, area=light[0].w && !spot;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(                float3 l=light[0].xyz-o;
+)MSL"
+#else /* BR_SHARP */
+R"MSL(                bool panel=BR_RECT_ELIGIBLE; float3 l=light[0].xyz-(panel ? surface : o);
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                bool spot=light[0].w==3, area=light[0].w && !spot;
                 // Non-Principled (Lambert) vertices sample rectangles by solid angle: ratio = omega / area, else 0.
                 float ratio=0;
                 if(area) {
@@ -1140,8 +1367,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     dim+=128u;
                     if(principled || light[0].w!=1 || !rectSolidAngle(light,o,u,v,l,ratio)) {
                         ratio=0;
-                        l=light[0].xyz-o;
-                        float2 offset=float2(u,v)-.5f;
+)MSL"
+#ifndef BR_SHARP
+R"MSL(                        l=light[0].xyz-o;
+)MSL"
+#else /* BR_SHARP */
+R"MSL(                        l=light[0].xyz-(panel ? surface : o);
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                        float2 offset=float2(u,v)-.5f;
                         if(light[0].w==2) {
                             float radius=.5f*sqrt(u), angle=2*M_PI_F*v;
                             offset=radius*float2(cos(angle),sin(angle));
@@ -1149,7 +1383,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                     }
                 }
-                float r=length(l);
+)MSL"
+#ifdef BR_SHARP
+R"MSL(                // Rectangles and ellipses on Principled hits (render.rs rect_mis): BR_RECT_TERM. Both or neither:
+                // principledRectMis decides per hit and light.
+                if(panel) {
+                    float3 term=0;
+                    BR_RECT_TERM(term)
+                    sum+=weight*term;
+                    continue;
+                }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
                 float cosine=dot(n,l);
@@ -1176,8 +1422,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // of a term only before attenuation).
                     float3 tr=transmittance(media,nm,o,l,r);
                     if(untouched(tr)) {
-                        if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
-                        else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
+)MSL"
+#ifndef BR_SHARP
+R"MSL(                        if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+)MSL"
+#else /* BR_SHARP */
+R"MSL(                        if(principled) {  // SCRATCH: exact product when the factors may reach 2^115
+                            float3 a=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f;
+                            float geo=cosine/(r*r);
+                            sum+=a2 < .0001f && hugeFactors(a,light[1].xyz,geo) ? exactProduct(a,light[1].xyz,geo,1) : a*light[1].xyz*geo;
+                        }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                        else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
                         else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                     } else if(!sealed(tr)) {
                         float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
@@ -1185,8 +1442,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                                           cosine/(M_PI_F*r*r),tr);
                     }
 #else
-                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
-                    else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
+)MSL"
+#ifndef BR_SHARP
+R"MSL(                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+)MSL"
+#else /* BR_SHARP */
+R"MSL(                    if(principled) {  // SCRATCH: exact product when the factors may reach 2^115
+                        float3 a=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f;
+                        float geo=cosine/(r*r);
+                        sum+=a2 < .0001f && hugeFactors(a,light[1].xyz,geo) ? exactProduct(a,light[1].xyz,geo,1) : a*light[1].xyz*geo;
+                    }
+)MSL"
+#endif /* BR_SHARP */
+R"MSL(                    else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
 #endif
                 }
