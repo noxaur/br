@@ -242,7 +242,7 @@ def choose(results, device_opt, backend_opt):
         (device, host), info = next(iter(results.items()))
         where = device if host is None else f"{device} ({host})"
         if isinstance(info, Exception):
-            if re.search(r"disk quota exceeded|no space left on device|\b(?:EDQUOT|ENOSPC|TMPDIR)\b",
+            if re.search(r"disk quota exceeded|no space left on device|\b(?:EDQUOT|ENOSPC)\b|TMPDIR cannot hold",
                          str(info), re.I):
                 raise DispatchError(f"{device} scratch setup failed: {brief(info)}")
             raise DispatchError(f"device {where} is unreachable: {brief(info)}; "

@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import subprocess
@@ -666,9 +665,10 @@ class Transport(unittest.TestCase):
                            (str(shared), "private directory")):
             with self.subTest(tmpdir=value):
                 os.environ["TMPDIR"] = value
-                with self.assertRaisesRegex(RuntimeError, "TMPDIR=%s cannot hold br job scratch: .*%s.*"
-                                                          "fix or unset TMPDIR" % (re.escape(value), why)):
+                with self.assertRaisesRegex(RuntimeError, "TMPDIR cannot hold br job scratch: .*%s.*"
+                                                          "fix or unset TMPDIR" % why) as caught:
                     jt.run(None, self.sha, "cpu", self.render_args(), 30)
+                self.assertNotIn(value, str(caught.exception))
         self.assertEqual(self.workers(), [])
         self.assertFalse(self.jobs.exists())
         self.assertEqual(self.entries(self.system), [])
@@ -761,7 +761,8 @@ class Transport(unittest.TestCase):
                 message = str(caught.exception)
                 self.assertEqual(message, "local job: no space is left on the device while extracting the commit "
                                           "in %s (ENOSPC); free space there, or set TMPDIR to a private directory "
-                                          "on a filesystem with room" % where)
+                                          "on a filesystem with room" % ("$TMPDIR" if tmpdir else "job scratch"))
+                self.assertNotIn(where, message)
                 self.assertEqual(self.entries(Path(where)), ["mutex"])  # the partial job is removed
         self.assertEqual(self.workers(), [])
         self.assertEqual(list(self.out.iterdir()), [])

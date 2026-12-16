@@ -171,7 +171,7 @@ def private(path):
         pass
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise Failure(path + " must be a private directory owned by you (mode 700)")
+        raise Failure("br job scratch must be a private directory owned by you (mode 700)")
     return path
 
 
@@ -241,9 +241,9 @@ def scratch_base():
                 raise Unsafe("it is not an existing directory")
             return private(os.path.join(explicit, name)), True
         except (Unsafe, OSError, Failure) as e:
-            raise full(e, explicit, "creating job scratch") or Failure(
-                "TMPDIR=%s cannot hold br job scratch: %s; fix or unset TMPDIR" % (
-                    explicit, e.strerror if isinstance(e, OSError) and e.strerror else e))
+            raise full(e, "$TMPDIR", "creating job scratch") or Failure(
+                "TMPDIR cannot hold br job scratch: %s; fix or unset TMPDIR" %
+                (e.strerror if isinstance(e, OSError) else e))
     if sys.platform.startswith("linux"):
         try:
             return home_base(), False
@@ -255,7 +255,7 @@ def scratch_base():
     try:
         return private(base), False
     except OSError as e:
-        raise full(e, base, "creating job scratch") or e
+        raise full(e, "system temporary storage", "creating job scratch") or e
 
 
 def remove(path):
@@ -501,7 +501,7 @@ def main():
     except Failure as e:
         reply = ({"ok": False, "error": str(e), "timeout": e.timeout}, None)
     except Exception as e:
-        disk = full(e, base or "job scratch", doing)
+        disk = full(e, "$TMPDIR" if os.environ.get("TMPDIR") else "job scratch", doing)
         if disk:
             reply = ({"ok": False, "error": str(disk), "timeout": False}, None)
         else:
