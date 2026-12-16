@@ -26,6 +26,8 @@ from verify import read
 exe = sys.argv[1] if len(sys.argv)>1 else 'build/br-metal'
 base = sys.argv[2] if len(sys.argv)>2 else None
 metal = Path(exe).name=='br-metal'
+# Ambient overrides must not turn the default render into its own control.
+environment = {k:v for k,v in os.environ.items() if not k.startswith('BR_')}
 temp = Path(tempfile.mkdtemp(prefix='br-slices-'))
 
 # Camera looking obliquely down at a diffuse half-plane z=0, lit by a close point light and a
@@ -109,11 +111,11 @@ class Case:
         return [self.exe,str(self.scene),str(self.out),*map(str,(self.w,self.h,self.spp,self.depth,self.seed))]
 
     def replay(self):
-        return ' '.join([*(f'{k}={shlex.quote(v)}' for k,v in self.env.items()),*map(shlex.quote,self.command())])
+        return 'env -u BR_SLICES -u BR_GROUP -u BR_ACCEL ' + ' '.join([*(f'{k}={shlex.quote(v)}' for k,v in self.env.items()),*map(shlex.quote,self.command())])
 
     def run(self):
         self.out.unlink(missing_ok=True)
-        proc = subprocess.run(self.command(),env=dict(os.environ,**self.env),capture_output=True,text=True)
+        proc = subprocess.run(self.command(),env=dict(environment,**self.env),capture_output=True,text=True)
         if proc.returncode:
             fail(self,f'exit {proc.returncode}: {proc.stderr.strip()[-300:]}')
         data = self.out.read_bytes()
@@ -169,6 +171,25 @@ for w,h,spp in CASES:
 if span < .3:
     fail(Case(33,33,64),f'frames are nearly flat (red range {span:.3g})')
 
+# Keep the tight center-pixel test for uneven sample counts. At the origin
+# the point light contributes 4 / 2**2 and the sky contributes WORLD.
+plane = Path('tests/plane.br')
+for spp in (3,5,7,100):
+    case = Case(33,33,spp,scene=plane)
+    _, rgb = case.run()
+    center = 3*(16*33+16)
+    for i,sky in enumerate((.2,.4,.8)):
+        expected = .5*(sky+1/math.pi)
+        if abs(rgb[center+i]-expected) >= .002:
+            fail(case,f'center channel {i}: {rgb[center+i]} expected {expected} within .002')
+
+if base:
+    for spp,env in [(64,{'BR_SLICES':'1'}),(1,{})]:
+        case = Case(33,33,spp,scene=plane,**env)
+        ref = Case(33,33,spp,scene=plane,exe=base)
+        if case.run()[0]!=ref.run()[0]:
+            fail(case,f'plane differs from the unsliced build, replay with {ref.replay()}')
+
 # Exact replays: same job, same bytes; independent of threadgroup size. Sliced-size jobs with
 # occlusion and depth-4 transport, so the frames carry real noise; a different seed must move them.
 for w,h,spp,depth in [(1,1,1000,1),(33,33,100,4),(96,72,64,4)]:
@@ -188,7 +209,7 @@ if metal:
     for bad in ['0','2','64','65','x','']:
         case = Case(33,33,64,BR_SLICES=bad)
         case.out.unlink(missing_ok=True)
-        proc = subprocess.run(case.command(),env=dict(os.environ,**case.env),capture_output=True)
+        proc = subprocess.run(case.command(),env=dict(environment,**case.env),capture_output=True)
         if proc.returncode<=0:
             fail(case,f'accepted (exit {proc.returncode})')
         if case.out.exists():
