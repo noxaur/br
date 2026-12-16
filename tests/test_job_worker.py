@@ -25,6 +25,7 @@ with admitted(sys.argv[2], True):
 # The renderer records its arguments, writes the frame, then follows $BEHAVIOR.
 RENDERER = """#!/bin/sh
 echo "$@" > "$LOG"
+[ "$1" = --grouped-lights ] && shift
 case "$BEHAVIOR" in
   fail) echo "scene error on line 3" >&2; exit 3 ;;
   hang) sleep 60 & echo $! > "$PIDFILE"; wait ;;
@@ -171,7 +172,13 @@ class WorkerTests(Checkout):
                  (("run", "cpu", "5", "--fixture", "\u0661"), "bad fixture name"),
                  (("run", "cpu", "5", "--fixture", "a" * 65), "at most 64 characters"),
                  (("run", "vulkan", "5", "--fixture", "x;rm"), "bad fixture name"),
-                 (("run", "cpu", "5", "--fixture", "inputs", "x"), "--fixture takes one name")]
+                 (("run", "cpu", "5", "--fixture", "inputs", "x"), "--fixture takes one name"),
+                 (("run", "cuda", "5", "--grouped-lights"), "--grouped-lights applies to a render"),
+                 (("run", "cuda", "5", "--grouped-lights", "--fixture", "inputs"), "applies to a render"),
+                 (("run", "cpu", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "only on the cuda backend"),
+                 (("run", "metal", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "only on the cuda backend"),
+                 # This checkout has no src/gpu.rs, like a commit from before the flag.
+                 (("run", "cuda", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "predates --grouped-lights")]
         if LINUX:
             cases += [(("run", "metal", "5"), "use --device mac"),
                       (("run", "cpu", "5", "missing.br", "f.pfm", "1", "1", "1", "1", "1"), "scene not found"),
@@ -200,6 +207,27 @@ class RunTests(Checkout):
         self.assertTrue((self.tmp / "out/frame.pfm").read_bytes().startswith(b"PF"))
         self.assertEqual((self.tmp / "log").read_text().split(),
                          [str(self.tmp / "scene.br"), str(self.tmp / "out/frame.pfm"), "4", "3", "2", "1", "7"])
+
+    def test_grouped_lights_renders_with_the_cuda_renderer(self):
+        fake = self.tmp / "fakebin"
+        fake.mkdir()
+        for name, body in (("nvidia-smi", "echo 'GPU 0: Fake'"), ("nvcc", "exit 0")):
+            (fake / name).write_text("#!/bin/sh\n%s\n" % body)
+            (fake / name).chmod(0o755)
+        (self.root / "src").mkdir()
+        (self.root / "src/gpu.rs").write_text("fn br_render_grouped(job: Job, buffers: Buffers) -> i32;\n")
+        (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
+        (self.tmp / "out").mkdir()
+        path = "%s%s%s" % (fake, os.pathsep, self.env["PATH"])
+        result = self.worker("run", "cuda", "30", "--grouped-lights", "scene.br", "out/frame.pfm",
+                             "4", "3", "2", "1", "7", PATH=path)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual((self.tmp / "log").read_text().split(),
+                         ["--grouped-lights", str(self.tmp / "scene.br"), str(self.tmp / "out/frame.pfm"),
+                          "4", "3", "2", "1", "7"])
+        self.assertEqual((self.tmp / "build.log").read_text().split(), ["build/br-cuda"])
+        self.assertTrue((self.tmp / "out/frame.pfm").read_bytes().startswith(b"PF"))
+        self.assertEqual((self.tmp / "scene.br").read_text(), "camera 0 0 1 0 0 0 0 1 0 45\n")
 
     def test_missing_output_directory_fails_before_building(self):
         result = self.render()

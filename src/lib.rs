@@ -24,15 +24,35 @@ pub struct Options {
     pub depth: usize,
     pub seed: u64,
     pub threads: usize,
+    /// `--grouped-lights`, accepted only first and only by the CUDA renderer.
+    pub grouped_lights: bool,
 }
+
+pub const GROUPED_LIGHTS: &str = "--grouped-lights";
 
 impl Options {
     pub fn parse(cpu: bool) -> Result<Self> {
-        let args: Vec<_> = env::args_os().collect();
-        if !(args.len() == 8 || cpu && args.len() == 9) {
+        let mut args: Vec<_> = env::args_os().collect();
+        let grouped_lights = args.get(1).is_some_and(|a| a == GROUPED_LIGHTS);
+        if grouped_lights {
+            args.remove(1);
+        }
+        let cuda = !cpu && cfg!(feature = "cuda");
+        if grouped_lights && !cuda {
             eprintln!(
-                "usage: {} scene.br output.pfm width height spp depth seed{}",
+                "{GROUPED_LIGHTS} needs the CUDA renderer (build/br-cuda {GROUPED_LIGHTS} ...); \
+                 the {} renderer does not support it",
+                if cpu { "CPU" } else { "Metal" }
+            );
+            process::exit(2);
+        }
+        if !(args.len() == 8 || cpu && args.len() == 9)
+            || args[1..].iter().any(|a| a == GROUPED_LIGHTS)
+        {
+            eprintln!(
+                "usage: {} {}scene.br output.pfm width height spp depth seed{}",
                 args[0].display(),
+                if cuda { "[--grouped-lights] " } else { "" },
                 if cpu { " [threads]" } else { "" }
             );
             process::exit(2);
@@ -58,6 +78,7 @@ impl Options {
             } else {
                 std::thread::available_parallelism().map_or(1, usize::from)
             },
+            grouped_lights,
         })
     }
 

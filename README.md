@@ -64,7 +64,7 @@ The launcher holds a file lock that the renderer inherits. If the launcher crash
 The job takes one of three forms:
 
 - Render arguments, as for `./br`. Scenes inside the repository come from the selected commit. For a generated scene, use a file outside the checkout with the local or Mac-initiated worker. Direct SSH needs a committed scene. The frame comes back to the given path.
-- `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
+- `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` (which also runs `tests/cuda_grouped.py`) on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
 - `--fixture NAME` runs `python3 tests/NAME.py` from that commit with the built renderer and no input or output file. `principled_spot` runs `tests/principled_spot.py`; `emission` is valid for any commit that contains `tests/emission.py`. `dense` is the exception and runs the backend's traversal check above. `NAME` is ASCII letters, digits and underscores, starts with a letter or underscore and has at most 64 characters. The script must be a regular file in a real `tests` directory; symlinks are refused. A bad name, or a script missing from the commit, fails before the build with an error naming the path and commit.
 
 The Mac runs only `metal`, and `metal` runs only on the Mac. Omarchy runs `cpu`, and `cuda` when an NVIDIA GPU is present and nvcc resolves the way Cargo finds it (`NVCC_<target>`, `HOST_NVCC`, `NVCC`, then `PATH`, `/opt/cuda/bin` or `/usr/local/cuda/bin`). A set but empty override counts as missing. Set `BR_OMARCHY_HOST=user@host` to reach Omarchy over SSH from elsewhere.
@@ -114,6 +114,23 @@ All three backends use scrambled Sobol sampling and render **exactly the request
 - **CPU** builds a parallel BVH using a binned surface-area heuristic.
 - **Metal** scans small scenes directly and uses a software BVH from 128 triangles. Force either path with `BR_ACCEL=linear` or `BR_ACCEL=bvh`. Small frames can split each pixel across up to 64 threads and sum partial results in a second dispatch. `BR_SLICES=1` disables splitting. Both modes use the same sample indices, with small rounding differences from the order of addition. Large jobs can hit Metal command timeouts.
 - **CUDA** launches one kernel per sample. Below 96 triangles it scans directly. Larger scenes use a host-built BVH in a separate CUDA module so lazy loading skips its JIT cost on small scenes. Use `BR_CUDA_ACCEL=linear|bvh` to force traversal and `BR_CUDA_STATS=1` to print the selected path. The default build uses `nvcc -O3 -std=c++17`. Override `NVCCFLAGS` to supply target-specific compiler flags.
+
+## Grouped CUDA lights
+
+For CUDA scenes with many point, spot, rectangular or elliptical lights, try `--grouped-lights` before the scene path. Exhaustive sampling remains the default, regardless of the number of lights.
+
+```sh
+./br cuda --grouped-lights scenes/room.br build/grouped.pfm 640 480 128 4 37
+./br run --backend cuda --grouped-lights scenes/room.br build/job.pfm 640 480 128 4 37
+```
+
+The flag also works directly with `build/br-cuda`. For `br run`, select `--backend cuda` explicitly and use a commit that supports the flag. CPU, Metal, automatic backend selection, `--check` and `--fixture` reject it.
+
+CUDA groups up to four analytic lights in scene order. For each group it estimates the unoccluded contribution of every light and traces one shadow ray if any can contribute. The selection probability mixes the largest absolute RGB channel of each contribution with a 1/32 uniform share among contributors. A visible sample is weighted by the reciprocal of its probability. The selection uses a separate hash, preserving the Sobol sequence and emissive triangle sampling.
+
+**Spend the saved time on more samples.** At a fixed sample count, grouping can increase noise. In an eight-seed RTX 5060 test on a synthetic gallery with 26 lights, grouping raised mean absolute error by 11% at 16 samples per pixel. With the scene already on the GPU, 31 grouped samples took about as long as 16 exhaustive samples and reduced that error by 10%. The gain depends on the scene and GPU.
+
+Check glossy highlights separately. Rare bright pixels can get worse even when average error falls. In a second scene, two such pixels also appeared with exhaustive sampling at the same sample indices. Grouping raised their red values by about 2.4%.
 
 ## Scene interchange
 
@@ -232,7 +249,7 @@ python3 tests/bench_cpu.py
 python3 tests/bench.py
 ```
 
-Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, `make cuda-preflight` checks nvcc, the runtime headers, the `libcudart_static.a` that Cargo links and GPU access. It is silent when all pass and otherwise prints one `FAIL` line with a fix for each problem. `python3 tools/cuda_preflight.py --verbose` also shows passing and skipped checks. `tests/cuda_dense.py` compares bytes across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
+Run from the project root with Python 3.9+ and Blender with Cycles on PATH (tested with Blender 5.3). The paired benchmarks use macOS `/usr/bin/time -l`. For CUDA, `make cuda-preflight` checks nvcc, the runtime headers, the `libcudart_static.a` that Cargo links and GPU access. It is silent when all pass and otherwise prints one `FAIL` line with a fix for each problem. `python3 tools/cuda_preflight.py --verbose` also shows passing and skipped checks. `tests/cuda_dense.py` compares bytes across traversal modes. Add `--baseline PATH` to compare against a previous CUDA executable and `--scene FILE` for additional scenes. It then runs `tests/cuda_grouped.py`, which checks `--grouped-lights` on generated scenes. Frames must match across linear and BVH traversal and between repeated runs, full and partial groups and groups that add nothing must match the exhaustive energy per channel, shadowed pixels must stay black, and single-light, mesh-only and light-free frames must match the exhaustive ones. The optional fidelity and regression analysis scripts also use NumPy. Raw EXR audits require the OpenEXR Python bindings.
 
 To inspect geometric coverage independently of lighting, run `python3 tests/silhouette/brcov.py pixel build/room.br 174 320` after generating references. The arguments are row and column, with row zero at the bottom. Run `python3 -m unittest discover -s tests/silhouette/tests` for the coverage tests.
 

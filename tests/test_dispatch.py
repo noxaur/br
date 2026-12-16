@@ -552,6 +552,57 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(old.read_text(), "keep")
         self.assertFalse(link.exists())
 
+    # ---- --grouped-lights
+
+    def test_grouped_lights_prefixes_the_cuda_render(self):
+        fake = FakeTransport({None: info(["cpu", "cuda"])})
+        status, err, _ = self.go(self.render("--backend", "cuda", "--grouped-lights"), fake)
+        self.assertEqual(status, 0, err)
+        host, sha, backend, args, _ = fake.runs[0]
+        self.assertEqual((host, sha, backend), (None, self.sha, "cuda"))
+        self.assertEqual(args, ["--grouped-lights", str(self.repo / "scene.br"),
+                                str(self.tmp / "out.pfm"), "64", "48", "4", "5", "0"])
+        fake.runs.clear()
+        self.go(self.render("--backend", "cuda"), fake)
+        self.assertNotIn("--grouped-lights", fake.runs[0][3])
+
+    def test_grouped_lights_never_falls_back_to_another_backend(self):
+        fake = FakeTransport({None: info(["cpu"])})
+        status, err, _ = self.go(self.render("--backend", "cuda", "--grouped-lights",
+                                             "--device", "local"), fake)
+        self.assertEqual((status, fake.runs), (1, []))
+        self.assertIn("cannot run backend cuda", err)
+
+    def test_grouped_lights_needs_explicit_cuda_and_a_render(self):
+        self.fixture_files("inputs.py")
+        sock = self.mac_socket()
+        fake = FakeTransport({None: info(["cpu", "cuda"]), sock: info(["metal"])})
+        for argv in (self.render("--grouped-lights"),
+                     self.render("--grouped-lights", "--backend", "auto"),
+                     self.render("--grouped-lights", "--backend", "cpu"),
+                     self.render("--grouped-lights", "--backend", "metal", "--device", "mac"),
+                     self.render("--grouped-lights", "--backend", "cuda", "--device", "mac"),
+                     ["--grouped-lights", "--backend", "cuda", "--check"],
+                     ["--grouped-lights", "--backend", "cuda", "--fixture", "inputs"]):
+            status, err, _ = self.go(argv, fake)
+            self.assertEqual(status, 2, argv)
+            self.assertIn("--", err)
+        self.assertEqual(fake.runs, [])
+        _, err, _ = self.go(self.render("--grouped-lights", "--backend", "cpu"), fake)
+        self.assertIn("--backend cuda", err)
+        _, err, _ = self.go(["--grouped-lights", "--backend", "cuda", "--check"], fake)
+        self.assertIn("not --check or --fixture", err)
+
+    def test_grouped_lights_wrapper_requires_br_cuda(self):
+        for argv, why in ((["--grouped-lights", "s.br", "o.pfm", "1", "1", "1", "1", "0"], "cpu"),
+                          (["cpu", "--grouped-lights", "s.br"], "cpu"),
+                          (["metal", "--grouped-lights", "s.br"], "metal"),
+                          (["cuda", "s.br", "--grouped-lights"], "usage: br cuda --grouped-lights")):
+            proc = subprocess.run([sys.executable, str(ROOT / "br"), *argv],
+                                  capture_output=True, text=True)
+            self.assertEqual((proc.returncode, proc.stdout), (2, ""), argv)
+            self.assertIn(why, proc.stderr)
+
     def test_cli_usage_errors_exit_2(self):
         for argv in (["run"], ["run", "--check", "a"], ["run", "a", "b"],
                      ["run", "--check", "--timeout", "0"], ["run", "--check", "--timeout", "nan"],

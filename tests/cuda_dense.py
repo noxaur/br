@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Compare full CUDA PFMs against linear traversal and optionally a pre-BVH executable."""
+"""Compare full CUDA PFMs against linear traversal and optionally a pre-BVH executable, then run
+tests/cuda_grouped.py on the same executable."""
 import argparse
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
+import cuda_grouped
 from metal_dense import FULL, CORE, CAM, write_scene
 
 
@@ -66,6 +68,7 @@ def main():
         for scene in [Path("scenes/room.br"), *args.scene]:
             count = sum(line.split()[:1] == ["tri"] for line in scene.read_text().splitlines())
             compare(scene, count)
+    cuda_grouped.main([args.exe])
 
 
 if __name__ == "__main__":
