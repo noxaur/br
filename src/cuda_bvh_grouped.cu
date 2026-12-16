@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include "cuda_bvh.cuh"
 
-__global__ void sample_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, int s, unsigned mask) {
+// The media callee (cuda_trace.cuh inScatter) would otherwise lift the whole kernel to ~200
+// registers, slowing scenes without media by ~2%. 168 covers the 162-164 it used before media.
+__global__ void __maxnreg__(168) sample_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, int s, unsigned mask) {
   shade<TreeView, true>(tree, job, data, acc, s, mask);
 }
 

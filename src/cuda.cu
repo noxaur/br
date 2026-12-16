@@ -6,7 +6,7 @@
 #include "cuda_linear.cuh"
 
 __global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
-  shade(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
+  shade(Linear{data + 6, job.ntri}, job, data, acc, s, mask);
 }
 
 // Shared by both entry points; grouped picks the visibility estimator (cuda_trace.cuh shade),
