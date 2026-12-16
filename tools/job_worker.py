@@ -3,7 +3,7 @@
 
   python3 tools/job_worker.py probe
   python3 tools/job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]
-  python3 tools/job_worker.py run cuda TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed
+  python3 tools/job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT --fixture NAME
 
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
@@ -20,8 +20,10 @@ emission. NAME is ASCII letters, digits and underscores, starts with a letter or
 most 64 characters. dense is special: tests/metal_dense.py (Metal; --cpu on CPU) or
 tests/cuda_dense.py (CUDA). The script must be a regular file, not a symlink, in a real tests
 directory. A bad or missing name fails with a fix before anything is built.
---grouped-lights renders with build/br-cuda --grouped-lights. It is refused, before anything is built,
-on any backend but cuda and on a commit whose src/gpu.rs does not call br_render_grouped.
+--grouped-lights renders with build/br-cuda or build/br-metal --grouped-lights. It is refused, before
+anything is built, on the cpu backend and on a commit whose renderer for the backend predates it:
+src/gpu.rs must call br_render_grouped and the backend's own source (src/cuda.cu or src/metal.mm) must
+define it, so a commit with only the CUDA grouped path cannot run a Metal grouped job.
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
@@ -69,7 +71,7 @@ EXES = {"cpu": "build/br", "cuda": "build/br-cuda", "metal": "build/br-metal"}
 GROUPED = "--grouped-lights"
 USAGE = ("usage: job_worker.py probe\n"
          "       job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]\n"
-         "       job_worker.py run cuda TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed\n"
+         "       job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run BACKEND TIMEOUT --fixture NAME")
 
 # Each check is (script, extra args). Missing scripts (older commits) are skipped.
@@ -287,18 +289,29 @@ def parse_render(args):
     return [str(scene.resolve()), str(frame.resolve()), *args[2:]]
 
 
+# The source that must define br_render_grouped for each backend that renders --grouped-lights.
+GROUPED_SOURCES = {"cuda": ("CUDA", "src/cuda.cu"), "metal": ("Metal", "src/metal.mm")}
+
+
 def check_grouped(backend, root=None):
     """Fail with status 2 unless this commit's backend renders --grouped-lights."""
     root = ROOT if root is None else root
-    if backend != "cuda":
-        raise Failure("%s runs only on the cuda backend, not %s; use --backend cuda" % (GROUPED, backend), 2)
-    try:
-        known = b"br_render_grouped" in (root / "src/gpu.rs").read_bytes()
-    except OSError:
-        known = False
-    if not known:
-        raise Failure("this commit's CUDA renderer predates %s, so it cannot honor it; pick a newer --commit "
-                      "or render without %s" % (GROUPED, GROUPED), 2)
+    if backend not in GROUPED_SOURCES:
+        raise Failure("%s runs only on the cuda and metal backends, not %s; use --backend cuda or "
+                      "--backend metal" % (GROUPED, backend), 2)
+    name, source = GROUPED_SOURCES[backend]
+
+    def has(path):
+        try:
+            return b"br_render_grouped" in (root / path).read_bytes()
+        except OSError:
+            return False
+
+    # The host must call it and this backend must export it: a CUDA-only commit calls it from
+    # src/gpu.rs too, but its Metal build would not link.
+    if not (has("src/gpu.rs") and has(source)):
+        raise Failure("this commit's %s renderer predates %s, so it cannot honor it; pick a newer --commit "
+                      "or render without %s" % (name, GROUPED, GROUPED), 2)
 
 
 def check_backend(backend):

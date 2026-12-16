@@ -13,7 +13,8 @@ An independent brute-force Python tracer predicts, per pixel, material and per-l
 3x3 neighbourhood is unambiguous are asserted. Shadowed pixels must be exactly 0.0.
 Checks: auto vs BR_ACCEL=linear vs bvh byte-identical (also at depth 3), BR_SLICES=1 vs split, stderr reports the
 selected accel/slices, BVH_MIN=128 boundary, tiny forced-BVH trees, repeated seeds, seed sensitivity, exact HDR
-background, near-axis needle camera, bad env values rejected.
+background, near-axis needle camera, bad env values rejected. On Metal it then runs tests/metal_grouped.py
+(--grouped-lights) on the same executable.
 Rays cannot be made exactly axis-parallel through the CLI (pixel jitter), so the needle camera (fov 0.002 deg)
 gives near-axis rays instead."""
 import argparse, array, math, os, re, subprocess, sys, tempfile, traceback
@@ -380,6 +381,12 @@ def main():
                 try: t()
                 except Exception: check(False, 'test crashed:\n' + traceback.format_exc())
             print('%d renderer runs' % R.n)
+            if not a.cpu:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                try:
+                    import metal_grouped
+                    metal_grouped.main([a.exe])
+                except Exception: check(False, 'metal_grouped failed:\n' + traceback.format_exc())
     print('FAILED: %d checks' % len(FAILS) if FAILS else 'PASS')
     return 1 if FAILS else 0
 

@@ -575,38 +575,60 @@ class DispatchTests(unittest.TestCase):
         self.go(self.render("--backend", "cuda"), fake)
         self.assertNotIn("--grouped-lights", fake.runs[0][3])
 
+    def test_grouped_lights_prefixes_the_metal_render(self):
+        sock = self.mac_socket()
+        fake = FakeTransport({None: info(["cpu", "cuda"]), sock: info(["metal"])})
+        for extra in ((), ("--device", "mac")):
+            with self.subTest(extra=extra):
+                fake.runs.clear()
+                out = self.tmp / "out.pfm"
+                status, err, _ = self.go(self.render("--backend", "metal", "--grouped-lights", *extra), fake)
+                self.assertEqual(status, 0, err)
+                host, sha, backend, args, _ = fake.runs[0]
+                self.assertEqual((host, sha, backend), (sock, self.sha, "metal"))
+                self.assertEqual(args, ["--grouped-lights", str(self.repo / "scene.br"),
+                                        str(out), "64", "48", "4", "5", "0"])
+
     def test_grouped_lights_never_falls_back_to_another_backend(self):
         fake = FakeTransport({None: info(["cpu"])})
         status, err, _ = self.go(self.render("--backend", "cuda", "--grouped-lights",
                                              "--device", "local"), fake)
         self.assertEqual((status, fake.runs), (1, []))
         self.assertIn("cannot run backend cuda", err)
+        status, err, _ = self.go(self.render("--backend", "metal", "--grouped-lights"), fake)
+        self.assertEqual((status, fake.runs), (1, []))
 
-    def test_grouped_lights_needs_explicit_cuda_and_a_render(self):
+    def test_grouped_lights_needs_explicit_gpu_backend_and_a_render(self):
         self.fixture_files("inputs.py")
         sock = self.mac_socket()
         fake = FakeTransport({None: info(["cpu", "cuda"]), sock: info(["metal"])})
         for argv in (self.render("--grouped-lights"),
                      self.render("--grouped-lights", "--backend", "auto"),
                      self.render("--grouped-lights", "--backend", "cpu"),
-                     self.render("--grouped-lights", "--backend", "metal", "--device", "mac"),
                      self.render("--grouped-lights", "--backend", "cuda", "--device", "mac"),
+                     self.render("--grouped-lights", "--backend", "metal", "--device", "omarchy"),
                      ["--grouped-lights", "--backend", "cuda", "--check"],
-                     ["--grouped-lights", "--backend", "cuda", "--fixture", "inputs"]):
+                     ["--grouped-lights", "--backend", "metal", "--check"],
+                     ["--grouped-lights", "--backend", "cuda", "--fixture", "inputs"],
+                     ["--grouped-lights", "--backend", "metal", "--device", "mac", "--fixture", "inputs"]):
             status, err, _ = self.go(argv, fake)
             self.assertEqual(status, 2, argv)
             self.assertIn("--", err)
         self.assertEqual(fake.runs, [])
         _, err, _ = self.go(self.render("--grouped-lights", "--backend", "cpu"), fake)
-        self.assertIn("--backend cuda", err)
+        self.assertIn("--backend cuda or --backend metal", err)
+        _, err, _ = self.go(self.render("--grouped-lights"), fake)
+        self.assertIn("not auto", err)
         _, err, _ = self.go(["--grouped-lights", "--backend", "cuda", "--check"], fake)
         self.assertIn("not --check or --fixture", err)
 
-    def test_grouped_lights_wrapper_requires_br_cuda(self):
+    def test_grouped_lights_wrapper_requires_br_cuda_or_metal(self):
         for argv, why in ((["--grouped-lights", "s.br", "o.pfm", "1", "1", "1", "1", "0"], "cpu"),
-                          (["cpu", "--grouped-lights", "s.br"], "cpu"),
-                          (["metal", "--grouped-lights", "s.br"], "metal"),
-                          (["cuda", "s.br", "--grouped-lights"], "usage: br cuda --grouped-lights")):
+                          (["cpu", "--grouped-lights", "s.br"], "br metal --grouped-lights"),
+                          (["cuda", "s.br", "--grouped-lights"], "usage: br cuda --grouped-lights"),
+                          (["metal", "s.br", "--grouped-lights"], "usage: br metal --grouped-lights"),
+                          (["metal", "--grouped-lights", "s.br", "--grouped-lights"],
+                           "usage: br metal --grouped-lights")):
             proc = subprocess.run([sys.executable, str(ROOT / "br"), *argv],
                                   capture_output=True, text=True)
             self.assertEqual((proc.returncode, proc.stdout), (2, ""), argv)

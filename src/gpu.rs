@@ -24,18 +24,11 @@ struct Buffers {
     node_count: usize,
     triangles: *const Frame,
 }
+// br_render_grouped is the grouped light path (--grouped-lights), which both
+// the CUDA (cuda.cu) and Metal (metal.mm) backends export with br_render's ABI.
 unsafe extern "C" {
     fn br_render(job: Job, buffers: Buffers) -> i32;
-}
-// The grouped light path exists only in the CUDA backend; Options rejects
-// --grouped-lights everywhere else, so other builds never reach it.
-#[cfg(feature = "cuda")]
-unsafe extern "C" {
     fn br_render_grouped(job: Job, buffers: Buffers) -> i32;
-}
-#[cfg(not(feature = "cuda"))]
-unsafe fn br_render_grouped(_: Job, _: Buffers) -> i32 {
-    unreachable!("--grouped-lights is CUDA-only")
 }
 
 fn frame(v: Vec3) -> Frame {

@@ -23,7 +23,9 @@ tools/job_transport.py:
 
 args is [] for --check, ["--fixture", NAME] for a fixture job (NAME a simple
 identifier; no files travel), otherwise [input, output, width, height, spp,
-depth, seed] with Omarchy paths. run ships the commit archive and the input scene,
+depth, seed] with Omarchy paths, optionally prefixed once by "--grouped-lights"
+to render with the grouped light path. A grouped prefix anywhere else, or on
+--check or a fixture, is refused before anything is sent. run ships the commit archive and the input scene,
 the Mac builds that exact commit in isolated scratch and renders with Metal,
 and the frame appears at the output atomically, only once it fully arrived,
 and private to this user (mode 0600). Like the br CLI, run never overwrites:
@@ -38,14 +40,26 @@ worker travels back.
 Probes are answered while jobs run; each connection is its own SSH channel.
 
 Wire format, one exchange per connection: a JSON header line, then the raw
-byte payloads it announces.
-  probe  -> {"op": "probe"}                    <- {"ok": true, "info": {...}}
-  run    -> {"op": "run", "sha", "backend", "numbers": [5 ints] | null,
+byte payloads it announces. Every request carries "v".
+  probe  -> {"op": "probe", "v": 1}            <- {"ok": true, "info": {...}}
+  run    -> {"op": "run", "v": 1, "sha", "backend", "numbers": [5 ints] | null,
              "fixture": NAME | null, "in_commit": REL | null, "timeout",
              "archive": N, "input": M}
              + N + M bytes
          <- {"ok": true, "output": K[, "cache": "hit" | "miss" | "bypass"]} + K bytes
   error  <- {"ok": false, "error": "...", "timeout": bool}
+A grouped render is the same run request with "v": 2 and "grouped": true, and
+one more step: Omarchy sends no payload until the Mac acknowledges the header.
+  grouped -> {"op": "run", "v": 2, "grouped": true, ...same fields...}
+          <- {"ok": true, "ready": true}  (or an error, and nothing more)
+          -> N + M bytes  <- the run reply above
+v2 means exactly that and nothing else, and every other request stays v1 byte
+for byte. A Mac worker from before v2 answers any v but 1 with a version
+mismatch right after the header and closes without reading on; because nothing
+was sent yet, Omarchy always reads that answer, however large the job, and the
+grouped job fails loudly instead of rendering exhaustively. This worker refuses
+"grouped" on v1, v2 without "grouped": true, and v2 for a probe, --check or a
+fixture, all before the acknowledgement.
 """
 import argparse
 import json
@@ -68,6 +82,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 VERSION = 1
+# Sent only for --grouped-lights renders; older workers reject it outright.
+GROUPED_VERSION = 2
+GROUPED = "--grouped-lights"
 HEADER_MAX = 64 * 1024
 ARCHIVE_MAX = 1 << 30
 INPUT_MAX = 1 << 30
@@ -284,9 +301,23 @@ def probe(host, timeout):
 
 
 def _job(args):
-    """Returns (numbers, fixture): both None for --check."""
+    """Returns (numbers, fixture, grouped); numbers and fixture are both None for --check."""
     if not isinstance(args, (list, tuple)):
         raise RuntimeError("args must be a list")
+    args = list(args)
+    grouped = args[:1] == [GROUPED]
+    if grouped:
+        args = args[1:]
+        if len(args) != 7:
+            raise RuntimeError(f"{GROUPED} applies to a render: "
+                               f"[{GROUPED}, input, output, width, height, spp, depth, seed]")
+    if GROUPED in args:
+        raise RuntimeError(f"{GROUPED} must come first, once, before the input")
+    numbers, fixture = _plain_job(args)
+    return numbers, fixture, grouped
+
+
+def _plain_job(args):
     if len(args) == 0:
         return None, None
     if len(args) == 2 and args[0] == "--fixture":
@@ -338,18 +369,19 @@ def run(host, sha, backend, args, timeout):
         raise RuntimeError(f"the Mac runs only the metal backend, not {backend!r}")
     if not isinstance(sha, str) or not SHA.match(sha):
         raise RuntimeError(f"commit must be a full 40-hex SHA, got {sha!r}")
-    numbers, fixture = _job(args)
+    numbers, fixture, grouped = _job(args)
+    render = list(args[1:] if grouped else args)
     output = in_commit = None
     payload = b""
     if numbers is not None:
-        output = Path(os.path.abspath(args[1]))
+        output = Path(os.path.abspath(render[1]))
         if output.is_dir():
             raise RuntimeError(f"output {output} is a directory; name a .pfm file")
         if os.path.lexists(output):
             raise RuntimeError(f"output {output} already exists; remove it or pick a new path")
         if not output.parent.is_dir():
             raise RuntimeError(f"output directory {output.parent} does not exist")
-        in_commit, payload = _scene(args[0])
+        in_commit, payload = _scene(render[0])
     archive = transport().archive_commit(sha)
     if not isinstance(archive, (bytes, bytearray)) or len(archive) > ARCHIVE_MAX:
         raise RuntimeError(f"archive of {sha[:12]} is missing or too large to ship")
@@ -358,10 +390,24 @@ def run(host, sha, backend, args, timeout):
     try:
         left = _remaining(deadline)
         server_timeout = left - min(REPORT_MARGIN, left * 0.03)
-        _send_header(sock, {"op": "run", "v": VERSION, "sha": sha, "backend": backend,
-                            "numbers": numbers, "fixture": fixture, "in_commit": in_commit,
-                            "timeout": server_timeout,
-                            "archive": len(archive), "input": len(payload)}, deadline)
+        header = {"op": "run", "v": VERSION, "sha": sha, "backend": backend,
+                  "numbers": numbers, "fixture": fixture, "in_commit": in_commit,
+                  "timeout": server_timeout,
+                  "archive": len(archive), "input": len(payload)}
+        if grouped:
+            header = dict(header, v=GROUPED_VERSION, grouped=True)
+        _send_header(sock, header, deadline)
+        if grouped:
+            ack = _recv_header(sock, deadline)
+            if not ack.get("ok"):
+                if str(ack.get("error", "")).startswith("protocol version mismatch"):
+                    raise RuntimeError(f"Mac job: the Mac worker predates {GROUPED} and refused "
+                                       f"the job ({ack.get('error')}); update the Mac checkout "
+                                       "and restart its worker")
+                _raise_reply(ack, "Mac job")
+            if ack.get("ready") is not True:
+                raise RuntimeError(f"Mac job: the Mac worker did not acknowledge the {GROUPED} "
+                                   "job; update the Mac checkout and restart its worker")
         _send(sock, archive, deadline)
         _send(sock, payload, deadline)
         reply = _recv_header(sock, deadline)
@@ -484,14 +530,20 @@ class _Handler(socketserver.BaseRequestHandler):
             self._reply({"ok": False, "error": f"bad request: {exc}"})
             return
         try:
-            op = header.get("op")
-            if header.get("v") != VERSION:
+            op, version = header.get("op"), header.get("v")
+            # bool is an int subclass: True == 1 must not pass for v1.
+            if type(version) is not int or version not in (VERSION, GROUPED_VERSION):
                 self._reply({"ok": False, "error": f"protocol version mismatch: Omarchy "
-                             f"{header.get('v')!r}, Mac {VERSION}; update both checkouts"})
+                             f"{version!r}, Mac {VERSION}; update both checkouts"})
+            elif version == VERSION and "grouped" in header:
+                self._reply({"ok": False, "error": "bad request: grouped needs protocol v2"})
+            elif version == GROUPED_VERSION and (op != "run" or header.get("grouped") is not True):
+                self._reply({"ok": False, "error": "bad request: protocol v2 is only for "
+                             "grouped renders"})
             elif op == "probe":
                 self._probe()
             elif op == "run":
-                self._run(header)
+                self._run(header, grouped=version == GROUPED_VERSION)
             else:
                 self._reply({"ok": False, "error": f"unknown op {op!r}"})
         except Exception as exc:  # noqa: BLE001 - report, never crash the worker
@@ -512,7 +564,7 @@ class _Handler(socketserver.BaseRequestHandler):
         info["backends"] = [b for b in info.get("backends", []) if b == "metal"]
         self._reply({"ok": True, "info": info})
 
-    def _run(self, header):
+    def _run(self, header, grouped=False):
         server = self.server
         sha, backend, numbers = header.get("sha"), header.get("backend"), header.get("numbers")
         fixture, in_commit = header.get("fixture"), header.get("in_commit")
@@ -537,12 +589,18 @@ class _Handler(socketserver.BaseRequestHandler):
                 return self._reply({"ok": False, "error": "render job needs one scene"})
             if fixture is not None:
                 return self._reply({"ok": False, "error": "a render job is not a fixture"})
+        elif grouped:
+            return self._reply({"ok": False, "error": f"{GROUPED} applies to a render, "
+                                "not --check or a fixture"})
         elif n_input or in_commit is not None:
             return self._reply({"ok": False, "error": "--check and fixtures take no scene"})
         elif fixture is not None and not (isinstance(fixture, str) and FIXTURE.match(fixture)):
             return self._reply({"ok": False, "error": "bad fixture name"})
         deadline = time.monotonic() + timeout
         receive_deadline = deadline + REPORT_MARGIN
+        if grouped:
+            # Omarchy holds the payload until this arrives; see the module docstring.
+            self._reply({"ok": True, "ready": True}, receive_deadline)
         archive = _recv_bytes(self.request, n_archive, receive_deadline)
         scratch = Path(tempfile.mkdtemp(prefix="job-", dir=server.scratch))
         try:
@@ -554,7 +612,10 @@ class _Handler(socketserver.BaseRequestHandler):
                     with open(scene, "wb") as handle:
                         _recv_into(self.request, n_input, receive_deadline, handle.write)
                 args = [str(scene), str(frame), *(str(n) for n in numbers)]
-            kind = "render" if numbers else f"fixture {fixture}" if fixture else "check"
+                if grouped:
+                    args = [GROUPED, *args]
+            kind = ("grouped render" if grouped else "render") if numbers else \
+                f"fixture {fixture}" if fixture else "check"
             server.log(f"job {sha[:12]} metal {kind}")
             started = time.monotonic()
             cancel = threading.Event()

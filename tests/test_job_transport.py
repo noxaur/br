@@ -263,22 +263,23 @@ class Transport(unittest.TestCase):
         # The remote worker, not the transport, decides whether a backend works there.
         self.check_render("omarchy", "cuda")
 
-    def test_grouped_lights_cuda_render(self):
-        for host in (None, "omarchy"):
-            with self.subTest(host=host):
-                name = "grouped-%s.png" % (host or "local")
-                jt.run(host, self.sha, "cuda", ["--grouped-lights", *self.render_args(name)], 30)
+    def test_grouped_lights_gpu_render(self):
+        for backend, host in (("cuda", None), ("cuda", "omarchy"), ("metal", None), ("metal", "mac")):
+            with self.subTest(backend=backend, host=host):
+                name = "grouped-%s-%s.png" % (backend, host or "local")
+                jt.run(host, self.sha, backend, ["--grouped-lights", *self.render_args(name)], 30)
                 self.assertEqual((self.out / name).read_bytes(), b"two|8 6 4 3 1|grouped")
                 argv = self.workers()[-1]["argv"]
-                self.assertEqual(argv[:2] + argv[3:5], ["run", "cuda", "--grouped-lights", "scenes/a.br"])
+                self.assertEqual(argv[:2] + argv[3:5], ["run", backend, "--grouped-lights", "scenes/a.br"])
                 self.assertEqual(Path(argv[5]).name, "output.png")
                 self.assertEqual(argv[6:], ["8", "6", "4", "3", "1"])
         self.assertEqual(self.scratch(), [])
 
     def test_grouped_lights_is_refused_before_any_job(self):
-        cases = [("cpu", ["--grouped-lights", *self.render_args()], "cuda backend"),
-                 ("metal", ["--grouped-lights", *self.render_args()], "cuda backend"),
+        cases = [("cpu", ["--grouped-lights", *self.render_args()], "cuda or metal backend"),
                  ("cuda", ["--grouped-lights"], "takes input"),
+                 ("metal", ["--grouped-lights", "--fixture", "inputs"], "takes input"),
+                 ("metal", [*self.render_args()[:6], "--grouped-lights"], "must come first"),
                  ("cuda", ["--grouped-lights", "--fixture", "inputs"], "takes input"),
                  ("cuda", [*self.render_args()[:6], "--grouped-lights"], "must come first"),
                  ("cuda", ["--grouped-lights", "--grouped-lights", *self.render_args()[1:]], "must come first")]
@@ -287,8 +288,6 @@ class Transport(unittest.TestCase):
                 with self.subTest(backend=backend, args=args, host=host):
                     with self.assertRaisesRegex(RuntimeError, message):
                         jt.run(host, self.sha, backend, args, 30)
-        with self.assertRaisesRegex(RuntimeError, "args must be"):
-            jt.run("unix:/nonexistent", self.sha, "metal", ["--grouped-lights", *self.render_args()], 30)
         self.assertEqual(self.workers(), [])
         self.assertEqual(list(self.out.iterdir()), [])
 
@@ -506,11 +505,15 @@ class Transport(unittest.TestCase):
         with mock.patch.object(jt, "_reverse", return_value=fake):
             self.assertEqual(jt.probe("unix:/run/br.sock", 9)["queue"]["gpu"], 2)
             self.assertEqual(jt.run("unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9), "hit")
+            # tools/job_reverse.py gets grouped Metal renders with the same prefixed args.
+            grouped = ["--grouped-lights", *self.render_args()]
+            self.assertEqual(jt.run("unix:/run/br.sock", self.sha, "metal", grouped, 9), "hit")
             for odd in (None, "secret", ["hit"]):
                 fake.run = lambda *a, odd=odd: odd
                 self.assertIsNone(jt.run("unix:/run/br.sock", self.sha, "metal", [], 9))
         self.assertEqual(calls, [("probe", "unix:/run/br.sock", 9),
-                                 ("run", "unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9)])
+                                 ("run", "unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9),
+                                 ("run", "unix:/run/br.sock", self.sha, "metal", grouped, 9)])
         self.assertFalse(self.ssh_log.exists())
 
     # deadlines and cleanup
