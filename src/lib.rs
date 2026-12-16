@@ -75,11 +75,9 @@ impl Options {
                 (r.next().unwrap(), r.next().unwrap())
             });
         if !(args.len() == 8 || cpu && args.len() == 9)
-            || args[1..].iter().any(|a| {
-                a == GROUPED_LIGHTS
-                    || a == SAMPLE_RANGE
-                    || a.to_string_lossy().starts_with(FP64_ACCUM)
-            })
+            || args[1..]
+                .iter()
+                .any(|a| a == GROUPED_LIGHTS || a == SAMPLE_RANGE || a == FP64_ACCUM)
         {
             eprintln!(
                 "usage: {} {}{}[{SAMPLE_RANGE} start total] scene.br output.pfm width height spp \

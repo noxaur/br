@@ -5,17 +5,14 @@
 
 #include "cuda_linear.cuh"
 
-template<bool ClampHits, class Acc>
-__global__ void sample(Job job, const V* data, Acc* acc, int s, unsigned mask) {
+template<bool ClampHits>
+__global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
   shade<Linear, false, ClampHits>(Linear{data + 6, job.ntri}, job, data, acc, s, mask);
 }
 
-// --fp64-accum: turn each row of n double sums into n float means in place, in the first half of
-// the same row, so the host reads back no more than the float path. One block per row walks it
-// left to right in tiles of blockDim doubles. Tile t writes floats t*B.., which overlap only
-// doubles below (t+1)*B/2, all read by tile t or earlier, and every thread's read of tile t
-// precedes the barrier before any write of it. Later tiles read doubles from (t+1)*B up, which no
-// write of tile t touches. The barrier is outside the tail guard so every thread reaches it.
+// --fp64-accum: one block per row turns n double sums into n float means in the row's first half,
+// tile by tile left to right. A tile's writes cover only doubles already read; the unconditional
+// barrier orders every read of a tile before any write of it.
 constexpr int kResolveThreads = 256;
 __global__ void __launch_bounds__(kResolveThreads) resolveFp64(char* rows, size_t pitch, int n, double spp) {
   const double* in = (const double*)(rows + blockIdx.x * pitch);
@@ -24,7 +21,6 @@ __global__ void __launch_bounds__(kResolveThreads) resolveFp64(char* rows, size_
     int i = base + threadIdx.x;
     double v = i < n ? in[i] : 0.0;
     __syncthreads();
-    // Divide in double, then round once: a finite double above FLT_MAX becomes +inf.
     if (i < n) out[i] = __double2float_rn(v / spp);
   }
 }
@@ -36,7 +32,7 @@ static int render(Job job, Buffers buffers, bool grouped) {
   size_t np = (size_t)job.width * job.height;
   bool fp64 = job.fp64_accum != 0;
   size_t accBytes = np * 3 * (fp64 ? sizeof(double) : sizeof(float));
-  V* dd; void* da;
+  V* dd; float* da;
   ck(cudaMalloc(&dd, nd * sizeof(V)), "malloc data");
   ck(cudaMalloc(&da, accBytes), "malloc acc");
   ck(cudaMemcpy(dd, data, nd * sizeof(V), cudaMemcpyHostToDevice), "copy data");
@@ -65,14 +61,12 @@ static int render(Job job, Buffers buffers, bool grouped) {
   } else if (grouped) {
     launch_grouped(job, dd, da, mask, clampHits);
   } else {
-    if (fp64) launchSamples(job, mask, "launch", clampHits ? sample<true, double> : sample<false, double>, dd, (double*)da);
-    else launchSamples(job, mask, "launch", clampHits ? sample<true, float> : sample<false, float>, dd, (float*)da);
+    launchSamples(job, mask, "launch", clampHits ? sample<true> : sample<false>, dd, da);
   }
   if (getenv("BR_CUDA_STATS")) fprintf(stderr, "accel=%s\n", dense ? "bvh" : "linear");
   float* h = (float*)malloc(np * 3 * sizeof(float));
   if (!h) { fprintf(stderr, "cuda: out of host memory\n"); exit(1); }
   if (fp64) {
-    // Means are already divided by spp (resolveFp64); copy each row's float half into packed rows.
     int n = 3 * job.width;
     size_t rowFloats = size_t(n) * sizeof(float), pitch = size_t(n) * sizeof(double);
     resolveFp64<<<job.height, kResolveThreads>>>((char*)da, pitch, n, double(job.spp));
