@@ -124,6 +124,14 @@ impl Bsdf {
         let a2 = self.a2;
         (2. * PI * a2 * (nv + (a2 + (1. - a2) * nv * nv).sqrt())).recip()
     }
+    /// Upper bound of `vndf_pdf` over the l whose half vector is at least an
+    /// angle with squared sine `s2` from n: D falls with that angle, so
+    /// G1 D / (4 nv) <= a2 / (2 pi (a2 + (1 - a2) s2)^2 (nv + lambda)).
+    pub fn vndf_pdf_cone(&self, nv: f64, s2: f64) -> f64 {
+        let a2 = self.a2;
+        let k = a2 + (1. - a2) * s2;
+        a2 / (2. * PI * k * k * (nv + (a2 + (1. - a2) * nv * nv).sqrt()))
+    }
     /// Solid-angle density of l under spec-only GGX VNDF sampling of the view
     /// direction v (Heitz 2018) reflected about h: G1(v) D(h) / (4 n·v). Zero
     /// where VNDF never samples (n·v ≤ 0, n·h ≤ 0, v·h ≤ 0).

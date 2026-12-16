@@ -789,7 +789,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
         // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
         if (principled && light[0].w == 1 &&
-            principledRectMis(a2, dot(n, wo), mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]))) {
+            principledRectMis(a2, n, wo, mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]))) {
           P3 c = mk(light[0]) - p, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
           P3 nrm = cross(ax, ay);
           float area = sqrtf(dot(nrm, nrm)), d2 = dot(tl, tl), dist = sqrtf(d2), ts;

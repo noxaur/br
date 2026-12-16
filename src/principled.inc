@@ -158,18 +158,33 @@ BR_FN BR_VEC principledSampleVndf(float a2, BR_VEC n, BR_VEC tu, BR_VEC tv, BR_V
     return BR_NORM(h*(2*voh) - wo);
 }
 // Whether the VNDF strategy joins the area sample of a rectangle (centre c relative to the hit, full-width
-// axes ax, ay, unit back) at view cosine co, decided per hit and light, never per sample. With d a lower
-// bound of the distance to any light point, every area sample has density r^2/(A cos) >= d^2/A. Where that
-// is at least the VNDF peak 1/(2 pi a2 (co + sqrt(a2 + (1-a2) co^2))) at h = n, the light density dominates
-// over the whole light, light sampling alone stays bounded and MIS would give VNDF at most half the weight.
-BR_FN bool principledRectMis(float a2, float co, BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back) {
+// axes ax, ay, unit back) at shading normal n and view wo, decided per hit and light, never per sample. With
+// d a lower bound of the distance to any light point, every area sample has density r^2/(A cos) >= d^2/A.
+// Where that is at least the largest VNDF density over the light, the light density dominates over the
+// whole light, light sampling alone stays bounded and MIS would give VNDF at most half the weight. That
+// largest density is the peak 1/(2 pi a2 (co + sqrt(a2 + (1-a2) co^2))) at h = n, or outside the light's
+// bounding sphere (radius rad, seen under angle beta) D at the smallest half-vector angle the light
+// allows: reflections of wo about h and about n differ by a rotation of twice their angle, so h is at
+// least (angle(c, m) - beta)/2 from n, m the mirror direction, and D falls with that angle.
+BR_FN bool principledRectMis(float a2, BR_VEC n, BR_VEC wo, BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back) {
     BR_VEC nrm = cross(ax,ay);
-    float area = sqrt(dot(nrm,nrm));
+    float co = dot(n,wo), area = sqrt(dot(nrm,nrm));
     if (!(co > 0) || !(area > 0)) return false;
-    float d = sqrt(dot(c,c)) - .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay))), dp = dot(back,c);
+    float dc = sqrt(dot(c,c)), rad = .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay)));
+    float d = dc - rad, dp = dot(back,c);
     dp = dp < 0 ? 0 - dp : dp;
     d = d > dp ? d : dp;
-    return !(d > 0 && area <= d*d*(6.28318530718f*a2*(co + sqrt(a2 + (1-a2)*co*co))));
+    float lam = co + sqrt(a2 + (1-a2)*co*co), inv = 6.28318530718f*a2*lam;  // 1/peak
+    if (dc > rad) {
+        float sb = rad/dc, ca = dot(c, n*(2*co) - wo)/dc, cb = 1 - sb*sb;
+        cb = sqrt(cb > 0 ? cb : 0.f);
+        if (ca < cb) {
+            float sa = 1 - ca*ca, s2 = .5f*(1 - (ca*cb + sqrt(sa > 0 ? sa : 0.f)*sb));
+            float k = a2 + (1-a2)*(s2 > 0 ? s2 < 1 ? s2 : 1.f : 0.f);
+            inv = 6.28318530718f*lam*k*k/a2;
+        }
+    }
+    return !(d > 0 && area <= d*d*inv);
 }
 // Distance along unit wi from the hit to the front of that rectangle, 0 for a miss.
 BR_FN float principledRectHit(BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, BR_VEC wi) {

@@ -1036,7 +1036,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
                 // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
                 if(principled && light[0].w==1 &&
-                   principledRectMis(a2,dot(n,wo),light[0].xyz-o,light[2].xyz,light[3].xyz,light[4].xyz)) {
+                   principledRectMis(a2,n,wo,light[0].xyz-o,light[2].xyz,light[3].xyz,light[4].xyz)) {
                     float3 c=light[0].xyz-o,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz,term=0;
                     float area=length(cross(ax,ay)),r=length(l);
                     if(r>1e-5f) {

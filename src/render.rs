@@ -96,10 +96,26 @@ impl World<'_> {
         // over the whole light, so the light-only specular estimate is bounded by
         // L F G2 / G1 <= L and MIS could give the BSDF strategy at most half the
         // weight anywhere. Then the light is sampled alone (the existing path).
+        //
+        // The largest VNDF density over the light: outside the light's bounding
+        // sphere (radius rad, seen under angle beta), every light direction lies
+        // within beta of c. Reflecting v about h and about n differ by a rotation
+        // of twice their angle, so h is at least (angle(c, m) - beta) / 2 from n,
+        // with m the mirror direction, and D falls with that angle. Inside the
+        // sphere, or with m within beta of c, the peak at h = n.
         let nv = n.dot(view);
         let c = l.position - o;
-        let d = (c.length() - 0.5 * (l.u.length() + l.v.length())).max(l.back.dot(c).abs());
-        if !(nv > 0. && nv.is_finite()) || d > 0. && b.vndf_pdf_max(nv) * area <= d * d {
+        let (dc, rad) = (c.length(), 0.5 * (l.u.length() + l.v.length()));
+        let d = (dc - rad).max(l.back.dot(c).abs());
+        let (sb, ca) = (rad / dc, c.dot(n * (2. * nv) - view) / dc);
+        let cb = (1. - sb * sb).max(0.).sqrt();
+        let peak = if dc > rad && ca < cb {
+            let cab = ca * cb + (1. - ca * ca).max(0.).sqrt() * sb;
+            b.vndf_pdf_cone(nv, (0.5 * (1. - cab)).clamp(0., 1.))
+        } else {
+            b.vndf_pdf_max(nv)
+        };
+        if !(nv > 0. && nv.is_finite()) || d > 0. && peak * area <= d * d {
             return None;
         }
         let visible = |dir: V, dist: f64| {
