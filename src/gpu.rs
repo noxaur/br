@@ -99,8 +99,9 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     let emissive = scene.emission.iter().any(Option::is_some);
     let mut emitted = Vec::new();
     let mut ranges = std::collections::HashMap::new();
-    // Light-sampled constant emitters: a header {count, 1/total} then {cdf, triangle} per emitter.
-    let emitters = br::emitters::Emitters::new(&scene);
+    // Light-sampled constant emitters: a header {count} then {cdf, triangle, area density} per
+    // emitter in ascending triangle order. The device uniforms are multiples of 2^-24.
+    let emitters = br::emitters::Emitters::new(&scene, 24);
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len());
     for t in scene.triangles {
         let (mut a, mut e1, mut e2) = (frame(t.a), frame(t.e1), frame(t.e2));
@@ -228,14 +229,14 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     }
     if !emitters.is_empty() {
         data[2][3] = bits(count(data.len())?);
-        data.push([
-            bits(count(emitters.triangles.len())?),
-            emitters.total.recip() as f32,
-            0.,
-            0.,
-        ]);
-        for (&i, &c) in emitters.triangles.iter().zip(&emitters.cdf) {
-            data.push([c as f32, bits(count(i)?), 0., 0.]);
+        data.push([bits(count(emitters.triangles.len())?), 0., 0., 0.]);
+        for ((&i, &c), &p) in emitters
+            .triangles
+            .iter()
+            .zip(&emitters.cdf)
+            .zip(&emitters.density)
+        {
+            data.push([c as f32, bits(count(i)?), p as f32, 0.]);
         }
     }
     count(data.len())?;

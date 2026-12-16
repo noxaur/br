@@ -169,6 +169,15 @@ __device__ __forceinline__ float misPower(float a, float b) {
   float r = b / a;
   return 1.0f / (1.0f + r * r);
 }
+// Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
+__device__ __forceinline__ float emitterDensity(const V* em, int h) {
+  int lo = 0, hi = __float_as_int(em[0].x) - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (__float_as_int(em[1 + mid].y) < h) lo = mid + 1; else hi = mid;
+  }
+  return __float_as_int(em[1 + lo].y) == h ? em[1 + lo].z : 0.0f;
+}
 
 template<class Scene>
 __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float* acc, int s, unsigned mask) {
@@ -189,7 +198,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   P3 c = fw + rt * sx + up * sy, ex = norm(c + rt * (2.0f / job.width)) - d, ey = norm(c + up * (2.0f / job.height)) - d;
   float rayDP = 0, rayDD = .5f * (sqrtf(dot(ex, ex)) + sqrtf(dot(ey, ey)));
   const float invPi = 0.31830988618f;
-  // Light-sampled constant emitters (data[2].w, emitters.rs): {count, 1/total} then {cdf, triangle} each.
+  // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+  // each, cdf on the 2^-24 grid of sobol2, so each step is the exact selection probability.
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
   for (int b = 0;; ++b) {
@@ -209,10 +219,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
         if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
         le = le * strength;
-      } else if (b > 0 && em && e.x + e.y + e.z > 0.0f) {
-        // BSDF hit on a light-sampled emitter: weight against its area pdf in solid angle.
-        float facing = fabsf(dot(norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2]))), d));
-        le = le * misPower(bsdfPdf, (e.x + e.y + e.z) * em[0].y * t * t / facing);
+      } else if (b > 0 && em) {
+        // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
+        // Triangles missing from the table (zero probability) keep full weight.
+        float density = emitterDensity(em, h);
+        if (density > 0.0f) {
+          float facing = fabsf(dot(norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2]))), d));
+          le = le * misPower(bsdfPdf, density * t * t / facing);
+        }
       }
       L = L + T * le;
     }
@@ -357,24 +371,27 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
         float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = dot(n, wl);
-        if (d2 > 0.0f && facing > 0.0f && c > 0.0f && !((index || mapped) && dot(ng, wl) <= 0)) {
-          float shadow = mapped ? bumpShadowingOnce(ns, n, wl) : 1.0f, ts;
-          float2 suv;
-          if (shadow > 0.0f && trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, suv) < 0) {
-            V e = data[__float_as_int(data[1].w) + li];
-            float lp = (e.x + e.y + e.z) * em[0].y * d2 / facing;
-            P3 f;
-            float bp;
-            if (principled) {
-              Principled pe = principledEval(alb, metallic, a2, n, wo, wl, ms);
-              f = pe.f;
-              bp = pe.pdf;
-            } else {
-              f = alb * invPi;
-              bp = c * invPi;
-            }
-            L = L + T * f * mk(e) * (c * shadow * misPower(lp, bp) / lp);
+        float shadow = mapped && c > 0.0f ? bumpShadowingOnce(ns, n, wl) : 1.0f, ts;
+        float2 suv;
+        // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
+        // lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
+        // distance in front of the emitter is the closest hit, so it shadows without a margin.
+        int k;
+        if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
+            ((k = trace(scene, p, wl, dist * 1.001f, false, ts, suv)) < 0 || k == li || ts >= dist)) {
+          V e = data[__float_as_int(data[1].w) + li];
+          float lp = em[1 + lo].z * d2 / facing;
+          P3 f;
+          float bp;
+          if (principled) {
+            Principled pe = principledEval(alb, metallic, a2, n, wo, wl, ms);
+            f = pe.f;
+            bp = pe.pdf;
+          } else {
+            f = alb * invPi;
+            bp = c * invPi;
           }
+          L = L + T * f * mk(e) * (c * shadow * misPower(lp, bp) / lp);
         }
       }
     }

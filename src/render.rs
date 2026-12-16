@@ -106,7 +106,7 @@ impl World<'_> {
             1.
         };
         let e = s.emission[t.material].as_ref().map_or(V::ZERO, |e| e.color);
-        let light_pdf = self.emitters.area_pdf(e) * r2 / facing;
+        let light_pdf = self.emitters.density[k] * r2 / facing;
         e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf)
     }
     fn smooth(&self, h: Hit, ng: V) -> V {
@@ -213,12 +213,12 @@ impl World<'_> {
             // also light-sampled, so BSDF hits on them take the power heuristic weight.
             if let Some(e) = &s.emission[tri.material] {
                 let mut le = self.emitted(e, tri, h);
+                let density = self.emitters.density_of(h.index);
                 if let Some(pdf) = bsdf_pdf
-                    && emitters::sampled(e)
-                    && !self.emitters.is_empty()
+                    && density > 0.
                 {
                     let facing = tri.normal.dot(d).abs();
-                    le = le * mis(pdf, self.emitters.area_pdf(e.color) * h.t * h.t / facing);
+                    le = le * mis(pdf, density * h.t * h.t / facing);
                 }
                 light = light + throughput * le;
             }
@@ -375,7 +375,8 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
         scene: s,
         bvh,
         emissive: s.emission.iter().any(Option::is_some),
-        emitters: Emitters::new(s),
+        // The CPU sampler's uniforms are multiples of 2^-53.
+        emitters: Emitters::new(s, 53),
     };
     let fw = (s.target - s.eye).unit();
     let right = fw.cross(s.up).unit();

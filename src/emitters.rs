@@ -3,29 +3,24 @@
 //!
 //! A triangle is sampled when its material has constant emission (no `blue`
 //! Map Range) with a positive channel sum and it has positive area. One is
-//! picked with probability proportional to area × (Er + Eg + Eb), then a
-//! point uniformly over its area, so the area density of a point on any
-//! sampled triangle is (Er + Eg + Eb) / total and needs no per-triangle data.
-//! Light and BSDF samples are combined with the power heuristic.
-use crate::{Emission, Scene, Triangle, Vec3 as V};
+//! picked with probability close to area × (Er + Eg + Eb) / total, then a
+//! point uniformly over its area. The renderers draw uniforms on a grid of
+//! 2^-bits, so the cumulative probabilities are rounded to that grid and
+//! each slot's probability is exactly its step. Its area density is that
+//! step over its area. A triangle whose step rounds to zero is never light
+//! sampled and keeps the full weight of BSDF hits. Light and BSDF samples
+//! are combined with the power heuristic.
+use crate::{Scene, Triangle, Vec3 as V};
 
 pub struct Emitters {
-    /// Triangle indices into `Scene::triangles`, in scene order.
+    /// Triangle indices into `Scene::triangles`, ascending.
     pub triangles: Vec<usize>,
-    /// Inclusive normalized cumulative selection probabilities; the last is 1.
+    /// Inclusive cumulative selection probabilities, strictly increasing
+    /// multiples of 2^-bits; the last is 1.
     pub cdf: Vec<f64>,
-    /// Sum of area × channel sum over the sampled triangles.
-    pub total: f64,
-}
-
-/// Selection weight of an emission color.
-pub fn power(e: V) -> f64 {
-    e.0 + e.1 + e.2
-}
-
-/// The emission of `e` is sampled as a light when it is constant and nonzero.
-pub fn sampled(e: &Emission) -> bool {
-    e.blue.is_none() && power(e.color) > 0.
+    /// Area density of a point on each slot's triangle: its selection
+    /// probability over its area.
+    pub density: Vec<f64>,
 }
 
 /// Power heuristic weight of the strategy with density `a` against `b`.
@@ -46,31 +41,42 @@ pub fn point(t: &Triangle, u: f64, v: f64) -> V {
 }
 
 impl Emitters {
-    pub fn new(scene: &Scene) -> Self {
-        let mut triangles = Vec::new();
-        let mut cdf = Vec::new();
+    /// Table for uniforms u = m / 2^bits, m integer: 53 for the CPU sampler
+    /// and 24 for the device samplers. bits is at most 53.
+    pub fn new(scene: &Scene, bits: i32) -> Self {
+        let mut candidates = Vec::new();
         let mut total = 0.;
         for (i, t) in scene.triangles.iter().enumerate() {
             let Some(e) = &scene.emission[t.material] else {
                 continue;
             };
-            let w = 0.5 * t.e1.cross(t.e2).length() * power(e.color);
-            if sampled(e) && w > 0. && w.is_finite() {
+            let area = 0.5 * t.e1.cross(t.e2).length();
+            let w = area * (e.color.0 + e.color.1 + e.color.2);
+            if e.blue.is_none() && w > 0. && w.is_finite() {
                 total += w;
-                triangles.push(i);
-                cdf.push(total);
+                candidates.push((i, area, total));
             }
         }
-        for c in &mut cdf {
-            *c /= total;
-        }
-        if let Some(last) = cdf.last_mut() {
-            *last = 1.;
+        let scale = 2f64.powi(bits);
+        let (mut triangles, mut cdf, mut density) = (Vec::new(), Vec::new(), Vec::new());
+        let mut prev = 0.;
+        for (j, &(i, area, acc)) in candidates.iter().enumerate() {
+            let k = if j + 1 == candidates.len() {
+                scale
+            } else {
+                (acc / total * scale).round().min(scale)
+            };
+            if k > prev {
+                triangles.push(i);
+                cdf.push(k / scale);
+                density.push((k - prev) / scale / area);
+                prev = k;
+            }
         }
         Self {
             triangles,
             cdf,
-            total,
+            density,
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -84,20 +90,22 @@ impl Emitters {
             .partition_point(|&c| c <= u)
             .min(self.cdf.len() - 1);
         let lo = if k == 0 { 0. } else { self.cdf[k - 1] };
-        let span = self.cdf[k] - lo;
-        let r = if span > 0. { (u - lo) / span } else { 0. };
+        let r = (u - lo) / (self.cdf[k] - lo);
         (k, r.clamp(0., 1. - f64::EPSILON / 2.))
     }
-    /// Area density of sampling a point on a sampled triangle with emission `e`.
-    pub fn area_pdf(&self, e: V) -> f64 {
-        power(e) / self.total
+    /// Area density of light-sampling a point on scene triangle `i`; zero
+    /// when it is never light sampled.
+    pub fn density_of(&self, i: usize) -> f64 {
+        self.triangles
+            .binary_search(&i)
+            .map_or(0., |k| self.density[k])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MapRange;
+    use crate::{Emission, MapRange};
 
     fn tri(a: V, b: V, c: V, material: usize) -> Triangle {
         Triangle {
@@ -142,60 +150,88 @@ mod tests {
                 tri(o, x, x * 2., 1),        // degenerate
                 tri(o, x, y, 4),             // black emission
                 tri(o, x * 0.1, y * 0.1, 1), // area 0.005, power 6
+                tri(o, x * 1e-7, y, 2),      // area 5e-8, power 0.5: a step below 2^-25
             ],
             ..Default::default()
         }
+    }
+    fn area(t: &Triangle) -> f64 {
+        0.5 * t.e1.cross(t.e2).length()
     }
 
     #[test]
     fn selects_constant_emitters_by_power() {
         let s = scene();
-        let e = Emitters::new(&s);
-        assert_eq!(e.triangles, [1, 3, 6]);
-        let weights = [6., 1., 0.03];
+        let e = Emitters::new(&s, 53);
+        assert_eq!(e.triangles, [1, 3, 6, 7]);
+        let weights = [6., 1., 0.03, 2.5e-8];
         let total: f64 = weights.iter().sum();
-        assert!((e.total - total).abs() < 1e-12);
         let mut acc = 0.;
         for (c, w) in e.cdf.iter().zip(weights) {
             acc += w / total;
             assert!((c - acc).abs() < 1e-12);
         }
         assert_eq!(*e.cdf.last().unwrap(), 1.);
-        // Selection probability / area = channel sum / total for each emitter,
-        // so the area densities integrate to one over the sampled triangles.
+        // Each density is the slot's exact step over its area, so the
+        // densities integrate to one over the sampled triangles.
         let mut integral = 0.;
         for (k, &i) in e.triangles.iter().enumerate() {
-            let t = &s.triangles[i];
-            let area = 0.5 * t.e1.cross(t.e2).length();
-            let p = e.cdf[k] - if k == 0 { 0. } else { e.cdf[k - 1] };
-            let color = s.emission[t.material].unwrap().color;
-            assert!((p / area - e.area_pdf(color)).abs() < 1e-9 * e.area_pdf(color));
-            integral += e.area_pdf(color) * area;
+            let step = e.cdf[k] - if k == 0 { 0. } else { e.cdf[k - 1] };
+            assert_eq!(e.density_of(i), e.density[k]);
+            assert_eq!(e.density[k], step / area(&s.triangles[i]));
+            integral += e.density[k] * area(&s.triangles[i]);
         }
         assert!((integral - 1.).abs() < 1e-12);
-        assert!(Emitters::new(&Scene::default()).is_empty());
+        for i in [0, 2, 4, 5, 99] {
+            assert_eq!(e.density_of(i), 0.);
+        }
+        assert!(Emitters::new(&Scene::default(), 24).is_empty());
     }
 
+    // On the device grid the tiny triangle's step rounds to zero. It is
+    // dropped, so it is never light sampled and BSDF hits keep full weight,
+    // and every remaining step is a positive multiple of 2^-24.
     #[test]
-    fn pick_follows_the_cdf_and_remaps_uniformly() {
-        let e = Emitters::new(&scene());
-        let n = 100_000;
-        let mut counts = [0usize; 3];
-        let mut mean = [0f64; 3];
-        for i in 0..n {
-            let u = (i as f64 + 0.5) / n as f64;
-            let (k, r) = e.pick(u);
+    fn device_grid_drops_zero_steps() {
+        let s = scene();
+        let e = Emitters::new(&s, 24);
+        assert_eq!(e.triangles, [1, 3, 6]);
+        assert_eq!(e.density_of(7), 0.);
+        let mut prev = 0.;
+        for (k, &c) in e.cdf.iter().enumerate() {
+            let m = c * 16777216.;
+            assert!(m == m.round() && c > prev && c as f32 as f64 == c);
+            assert_eq!(
+                e.density[k],
+                (c - prev) / area(&s.triangles[e.triangles[k]])
+            );
+            prev = c;
+        }
+        assert_eq!(prev, 1.);
+    }
+
+    // Every grid uniform picks exactly the slot its step covers, so the
+    // selection probabilities are the steps, and the remapped uniform covers
+    // [0, 1) evenly within each slot.
+    #[test]
+    fn pick_is_exact_on_the_grid() {
+        let e = Emitters::new(&scene(), 10);
+        let n = 1 << 10;
+        let mut counts = vec![0usize; e.cdf.len()];
+        let mut mean = vec![0f64; e.cdf.len()];
+        for m in 0..n {
+            let (k, r) = e.pick(m as f64 / n as f64);
             assert!((0. ..1.).contains(&r));
             counts[k] += 1;
             mean[k] += r;
         }
-        for k in 0..3 {
-            let p = e.cdf[k] - if k == 0 { 0. } else { e.cdf[k - 1] };
-            assert!((counts[k] as f64 / n as f64 - p).abs() < 2. / n as f64);
-            assert!((mean[k] / counts[k] as f64 - 0.5).abs() < 0.01);
+        let mut prev = 0.;
+        for (k, &c) in e.cdf.iter().enumerate() {
+            assert_eq!(counts[k] as f64 / n as f64, c - prev);
+            let steps = counts[k] as f64;
+            assert!((mean[k] / steps - (steps - 1.) / (2. * steps)).abs() < 1e-12);
+            prev = c;
         }
-        assert_eq!(e.pick(0.).0, 0);
-        assert_eq!(e.pick(1. - 1e-17).0, 2);
     }
 
     #[test]

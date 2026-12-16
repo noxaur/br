@@ -295,6 +295,15 @@ float misPower(float a,float b) {
     float r=b/a;
     return 1/(1+r*r);
 }
+// Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
+float emitterDensity(device const float4 *em,int h) {
+    int lo=0,hi=as_type<int>(em[0].x)-1;
+    while(lo<hi) {
+        int mid=(lo+hi)>>1;
+        if(as_type<int>(em[1+mid].y)<h) lo=mid+1; else hi=mid;
+    }
+    return as_type<int>(em[1+lo].y)==h ? em[1+lo].z : 0.f;
+}
 
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
@@ -321,7 +330,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
     int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
     float3 sum=0;
-    // Light-sampled constant emitters (data[2].w, emitters.rs): {count, 1/total} then {cdf, triangle} each.
+    // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+    // each, cdf on the 2^-24 grid of strata, so each step is the exact selection probability.
     device const float4 *em=as_type<int>(data[2].w) ? data+as_type<int>(data[2].w) : nullptr;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
     // so the sample set is the unsplit one for any slice count.
@@ -357,10 +367,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float strength=m.z+(blue-m.x)/(m.y-m.x)*(m.w-m.z);
                     if(k>0) strength=clamp(strength,min(m.z,m.w),max(m.z,m.w));
                     le*=strength;
-                } else if(bounce>0 && em && e.x+e.y+e.z>0) {
-                    // BSDF hit on a light-sampled emitter: weight against its area pdf in solid angle.
-                    float facing=abs(dot(normalize(cross(tris[4*i+1].xyz,tris[4*i+2].xyz)),d));
-                    le*=misPower(bsdfPdf,(e.x+e.y+e.z)*em[0].y*dist*dist/facing);
+                } else if(bounce>0 && em) {
+                    // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
+                    // Triangles missing from the table (zero probability) keep full weight.
+                    float density=emitterDensity(em,i);
+                    if(density>0) {
+                        float facing=abs(dot(normalize(cross(tris[4*i+1].xyz,tris[4*i+2].xyz)),d));
+                        le*=misPower(bsdfPdf,density*dist*dist/facing);
+                    }
                 }
                 sum+=weight*le;
             }
@@ -507,11 +521,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     l/=r;
                     float facing=abs(dot(normalize(cross(lt[1].xyz,lt[2].xyz)),l)),cosine=dot(n,l);
                     float shadow=mapped && cosine>0 ? bumpShadowing(ns,n,l) : 1.f;
-                    float limit=r*(1-1e-4f);
+                    // Visible when the closest hit up to just past the sample is the sampled triangle itself,
+                    // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
+                    // distance in front of the emitter is the closest hit, so it shadows without a margin.
+                    // HIT writes uv: this one shadows the hit's, which is no longer read.
+                    float limit=r*1.001f;
+                    float2 uv;
+                    int k=-1;
                     if(r2>0 && facing>0 && cosine>0 && shadow>0 && (!(index || mapped) || dot(ng,l)>0) &&
-                       HIT(o,l,limit,true)<0) {
+                       ((k=HIT(o,l,limit,false))<0 || k==li || limit>=r)) {
                         float4 e=data[as_type<int>(data[1].w)+li];
-                        float lp=(e.x+e.y+e.z)*em[0].y*r2/facing;
+                        float lp=em[1+lo].z*r2/facing;
                         float3 f;
                         float bp;
                         if(principled) {
