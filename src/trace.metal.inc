@@ -55,7 +55,9 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
 }
 // END STRATA
 
-int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,thread float2 &uv) {
+// light: a light-visibility query, which passes through noshadow triangles (e2.w = -1, scene.rs Special).
+// shadow: any hit ends the query. Regular path rays pass light=false.
+int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
     int best=-1;
     for(int i=0;i<count;i++,tris+=4) {
         float3 e=tris[1].xyz,f=tris[2].xyz,p=cross(d,f);
@@ -69,6 +71,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
         if(v<0 || u+v>1) continue;
         float dist=dot(f,q)/det;
         if(dist>1e-5f && dist<limit) {
+            if(light && as_type<int>(tris[2].w)<0) continue;
             if(shadow) return i;
             best=i;
             limit=dist;
@@ -155,7 +158,7 @@ bool slab(float4 lo,float4 hi,float3 o,float3 inv,float limit,thread float &tn) 
     return tn<=fmin(fmin(mx.x,mx.y),mx.z) && tn<=limit*1.00001f;
 }
 
-bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,thread float2 &uv) {
+bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,bool light,thread float2 &uv) {
     int r=~ref;
     for(int k=r>>4,end=k+(r&15);k<end;k++) {
         device const float4 *tri=tris+3*k;
@@ -171,6 +174,7 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
         float dist=dot(f,q)/det;
         int i=as_type<int>(tri[0].w);
         if(dist>1e-5f && (dist<limit || (dist==limit && i<best))) {
+            if(light && as_type<int>(tri[2].w)<0) continue;
             if(shadow) { best=i; return true; }
             best=i;
             limit=dist;
@@ -182,7 +186,7 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
 
 float invDir(float x) { return 1/(abs(x)<1e-30f ? copysign(1e-30f,x) : x); }
 
-int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,thread float2 &uv) {
+int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
     int best=-1,stack[64],sp=0,node=0;
     float3 inv=float3(invDir(d.x),invDir(d.y),invDir(d.z));
     for(;;) {
@@ -196,14 +200,14 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
         // together. When both are leaves, visit the left one first as usual.
         bool l0=h0 && r0<0,l1=h1 && r1<0;
         if(l0 || l1) {
-            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,uv)) break;
-            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,uv)) break;
+            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,light,uv)) break;
+            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,light,uv)) break;
             h0=h0 && !l0;
             h1=h1 && !l1;
         }
 #else
-        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,uv)) break; h0=false; }
-        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,uv)) break; h1=false; }
+        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,light,uv)) break; h0=false; }
+        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,light,uv)) break; h1=false; }
 #endif
         if(h0 && h1) {
             if(t1<t0) { int x=r0; r0=r1; r1=x; }
@@ -216,9 +220,13 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
     }
     return best;
 }
-#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,uv)
+// HIT: regular closest hit (shadow=false) or any-hit light visibility (shadow=true). LIGHT_HIT: closest
+// hit of a light-visibility query (mesh light samples). Both visibility queries skip noshadow triangles.
+#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,shadow,uv)
+#define LIGHT_HIT(o,d,limit) hitBvh(nodes,bvhTris,o,d,limit,false,true,uv)
 #else
-#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,uv)
+#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,shadow,uv)
+#define LIGHT_HIT(o,d,limit) hit(tris,j.ntri,o,d,limit,false,true,uv)
 #endif
 
 // Local rays of the Screen base color: only triangles of one object, skipping one triangle.
@@ -605,7 +613,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #endif
     device const float4 *corners=lights+5*j.nlight;
     // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
-    int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
+    // Image emitters (data[5].z=1) are only found by hits, so they keep it too.
+    int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w) && data[5].z==0);
     float3 sum=0;
     // Light-sampled emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
     // each, cdf on the 2^-24 grid of strata, so each step is the exact selection probability.
@@ -627,6 +636,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float rayDP=0;
         float3 weight=1;
         float bsdfPdf=0;  // solid-angle pdf of the BSDF sample that produced d (bounce > 0)
+        bool portaled=false;  // d left a portal: no light sample matches it, so the next hit takes no MIS
+        int diffuseDepth=0;  // sampled diffuse lobes so far (not portals, not specular lobes)
         for(int bounce=0;bounce<=last;bounce++) {
             float dist=INFINITY;
             float2 uv;
@@ -657,7 +668,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
             if(as_type<int>(data[1].w)) {
                 float3 le=emittedAt(data,corners,i,uv);
-                if(bounce>0 && em && max3(le.x,le.y,le.z)>0) {
+                if(bounce>0 && em && !portaled && max3(le.x,le.y,le.z)>0) {
                     // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
                     // Triangles missing from the table (zero probability) keep full weight.
                     float density=emitterDensity(em,i);
@@ -667,6 +678,27 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                 }
                 sum+=weight*le;
+            }
+            // Specials (scene.rs Special): color.w a negative one-based triplet into corners, {params, kind}.
+            int special=as_type<int>(tris[4*i+3].w);
+            if(special<0) {
+                float4 sp=corners[3*(-special-1)];
+                if(sp.w==2) {
+                    // Image emission, hit only: squared filtered linear texel times the diffuse-depth strength.
+                    float3 c=sampleImage(data+as_type<int>(data[4].w),corners+3*(as_type<int>(tris[4*i].w)-1),uv);
+                    sum+=weight*(c*c)*max(sp.z,sp.y+sp.x*float(diffuseDepth));
+                    break;
+                }
+                // Portal: same direction from the hit point translated by sp.xyz, throughput times the tint.
+                // It takes a depth step but no diffuse depth, no light sample and no scattering.
+                if(bounce==j.depth) break;
+                rayDP+=dist*rayDD;
+                o=o+dist*d;
+                o+=sp.xyz;
+                weight*=tris[4*i+3].xyz;
+                if(!(max3(weight.x,weight.y,weight.z)>0)) break;
+                portaled=true;
+                continue;
             }
             if(bounce==j.depth) break;
             rayDP+=dist*rayDD;
@@ -706,7 +738,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     device const float4 *ht=tris+4*k;
                     float3 hn=normalize(cross(ht[1].xyz,ht[2].xyz));
                     int hi=as_type<int>(ht[3].w);
-                    if(hi) {
+                    if(hi>0) {  // Negative indices identify special materials without smooth normals.
                         device const float4 *hs=corners+3*(hi-1);
                         float3 q=hs[0].xyz*(1-huv.x-huv.y)+hs[1].xyz*huv.x+hs[2].xyz*huv.y;
                         if(dot(q,q)>1e-12f) hn=normalize(q);
@@ -932,7 +964,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float2 uv;
                     int k=-1;
                     if(r2>0 && facing>0 && cosine>0 && shadow>0 && (!(index || mapped) || dot(ng,l)>0) &&
-                       ((k=HIT(o,l,limit,false))<0 || k==li || limit>=r)) {
+                       ((k=LIGHT_HIT(o,l,limit))<0 || k==li || limit>=r)) {
                         float lp=em[1+lo].z*r2/facing;
                         float3 f;
                         float bp;
@@ -955,6 +987,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
             float az,u;
             strata(key,mask,uint(s),uint(1+bounce),az,u);
+            // The lobe principledSample picks with az: diffuse unless az < .5+.5*metallic.
+            bool diffuseLobe=!principled || !(az<.5f+.5f*metallic);
             if(principled) {
                 // az picks the lobe and is remapped to the azimuth; u drives the polar angle.
                 d=principledSample(metallic,a2,n,tangent,cross(n,tangent),wo,az,u);
@@ -975,6 +1009,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(all(weight<=0)) break;
             }
             rayDD=max(rayDD,bumpWiden());
+            portaled=false;
+            diffuseDepth+=int(diffuseLobe);
         }
     }
     // One slice: final pixel. Otherwise a raw partial sum for resolve.

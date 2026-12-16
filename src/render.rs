@@ -5,7 +5,7 @@ use crate::{
     texture,
 };
 use br::{
-    Emission, Light, Options, Result, Scene, Screen, Shape, Triangle, Vec3 as V,
+    Emission, Light, Options, Result, Scene, Screen, Shape, Special, Triangle, Vec3 as V,
     emitters::{self, Emitters, mis},
     medium,
 };
@@ -17,6 +17,9 @@ struct World<'a> {
     bvh: &'a Bvh,
     emissive: bool,
     emitters: Emitters,
+    /// By triangle index, true for `noshadow` specials that light-sampling shadow
+    /// rays pass through. Empty when the scene has none.
+    no_shadow: Vec<bool>,
 }
 struct Surface {
     hit: Hit,
@@ -59,6 +62,10 @@ fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     (u * (angle.cos() * r) + n.cross(u) * (angle.sin() * r) + n * (1. - r2).max(0.).sqrt()).unit()
 }
 impl World<'_> {
+    /// Whether triangle `j` blocks a light-sampling shadow ray.
+    fn occludes(&self, j: usize) -> bool {
+        self.no_shadow.is_empty() || !self.no_shadow[j]
+    }
     /// Radiance leaving a hit on an emissive material, the same on both sides.
     fn emitted(&self, e: &Emission, tri: &Triangle, h: Hit) -> V {
         let Some(map) = &e.blue else {
@@ -118,7 +125,9 @@ impl World<'_> {
         }
         if self
             .bvh
-            .trace(&s.triangles, at.o, dir, r * (1. - 1e-7), true, |j| j != i)
+            .trace(&s.triangles, at.o, dir, r * (1. - 1e-7), true, |j| {
+                j != i && self.occludes(j)
+            })
             .is_some()
         {
             return V::ZERO;
@@ -181,7 +190,9 @@ impl World<'_> {
             let dir = w * r.recip();
             if self
                 .bvh
-                .trace(&s.triangles, x, dir, r * (1. - 1e-7), true, |_| true)
+                .trace(&s.triangles, x, dir, r * (1. - 1e-7), true, |j| {
+                    self.occludes(j)
+                })
                 .is_some()
             {
                 continue;
@@ -290,6 +301,8 @@ impl World<'_> {
         let mut dp = 0.;
         // Solid-angle density of the BSDF sample that produced d; None for the camera ray.
         let mut bsdf_pdf = None;
+        // Diffuse lobes sampled so far; portals and specular lobes leave it unchanged.
+        let mut diffuse_depth = 0u32;
         for bounce in 0..=depth {
             let hit = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true);
             if MEDIA {
@@ -318,6 +331,32 @@ impl World<'_> {
                     le = le * mis(pdf, density * h.t * h.t / facing);
                 }
                 light = light + throughput * le;
+            }
+            match s.special[tri.material].map(|sp| sp.kind) {
+                None => {}
+                Some(Special::ImageEmission { scale, bias, floor }) => {
+                    let rgb = tri
+                        .mapping
+                        .map_or(V::ZERO, |i| texture::sample(&s.pixels, &s.mappings[i], h));
+                    let strength =
+                        (floor as f64).max(bias as f64 + scale as f64 * diffuse_depth as f64);
+                    return light + throughput * (rgb * rgb) * strength;
+                }
+                Some(Special::Portal(offset)) => {
+                    // Translate without scattering. The jump is free, but the hit
+                    // used a depth step, and the next hit is not light sampled.
+                    if bounce == depth {
+                        break;
+                    }
+                    dp += h.t * spread;
+                    o = o + d * h.t + offset;
+                    throughput = throughput * s.materials[tri.material];
+                    bsdf_pdf = None;
+                    if throughput.largest() <= 0. {
+                        break;
+                    }
+                    continue;
+                }
             }
             if bounce == depth {
                 break;
@@ -398,7 +437,9 @@ impl World<'_> {
                 let dir = w * r.recip();
                 if self
                     .bvh
-                    .trace(&s.triangles, o, dir, r * (1. - 1e-7), true, |_| true)
+                    .trace(&s.triangles, o, dir, r * (1. - 1e-7), true, |j| {
+                        self.occludes(j)
+                    })
                     .is_some()
                 {
                     continue;
@@ -440,15 +481,17 @@ impl World<'_> {
             }
             let (phi, r2) = st.get(si, bounce + 1);
             if let Some(b) = &bsdf {
-                let Some((l, w, pdf)) = b.sample(n, view, phi, r2, hemisphere) else {
+                let Some((l, w, pdf, diffuse)) = b.sample_lobe(n, view, phi, r2, hemisphere) else {
                     break;
                 };
                 d = l;
                 throughput = throughput * w;
                 bsdf_pdf = Some(pdf);
+                diffuse_depth += u32::from(diffuse);
             } else {
                 d = hemisphere(n, phi * TAU, r2);
                 bsdf_pdf = Some(n.dot(d) * FRAC_1_PI);
+                diffuse_depth += 1;
             }
             if smooth && ng.dot(d) <= 0. {
                 break;
@@ -468,9 +511,22 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
     let world = World {
         scene: s,
         bvh,
-        emissive: s.emission.iter().any(Option::is_some),
+        // Image emitters are hit only, so the last bounce must still trace to them.
+        emissive: s.emission.iter().any(Option::is_some)
+            || s.special
+                .iter()
+                .flatten()
+                .any(|sp| matches!(sp.kind, Special::ImageEmission { .. })),
         // The CPU sampler's uniforms are multiples of 2^-53.
         emitters: Emitters::new(s, 53),
+        no_shadow: if s.special.iter().flatten().any(|sp| sp.no_shadow) {
+            s.triangles
+                .iter()
+                .map(|t| s.special[t.material].is_some_and(|sp| sp.no_shadow))
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     let fw = (s.target - s.eye).unit();
     let right = fw.cross(s.up).unit();

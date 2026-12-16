@@ -77,6 +77,10 @@ __device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& u
   return dot(e2, q) * inv;
 }
 
+// e2.w of a noshadow special triangle (gpu.rs); ordinary bump indices are nonnegative. Light
+// visibility queries (trace's shadow) skip these triangles; path and Screen rays do not.
+__device__ __forceinline__ bool passesShadow(float e2w) { return __float_as_int(e2w) == -1; }
+
 // Local-ray triangle test of the Screen base color: only triangles of one object,
 // skipping one. Updates tmax/best/uv on a closer hit; returns true when any should stop.
 __device__ __forceinline__ bool localTest(const int* objects, int object, int skip, int i, P3 a, P3 e1, P3 e2,
@@ -300,7 +304,7 @@ template<class Scene>
 static __device__ __noinline__ bool occluded(Scene scene, P3 o, P3 d, float tmax) {
   float ts;
   float2 uv;
-  return trace(scene, o, d, tmax, true, ts, uv) >= 0;
+  return trace(scene, o, d, tmax, true, ts, uv, true) >= 0;
 }
 
 // Direct single scattering of the analytic lights along o + t d, t in [0, tend], without the path
@@ -516,6 +520,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   // each, cdf on the 2^-24 grid of sobol2, so each step is the exact selection probability.
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
+  bool noMis = false;  // d left a portal: the next emitter hit keeps full weight, as a camera ray
+  int diffuseDepth = 0;  // sampled diffuse lobes so far (image emission strength)
   for (int b = 0;; ++b) {
     float t;
     float2 uv;
@@ -529,10 +535,30 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;  // opaque: nothing further can add light
     }
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
+    // Special materials (gpu.rs): color.w is the negated one-based triplet index of their record,
+    // read before any smooth-normal lookup. Image emission ends the path with rgb^2 times
+    // max(floor, bias + scale * diffuse depth). A portal moves the hit by a constant offset with
+    // the same direction, tints T and takes one bounce of depth, without scattering.
+    if (int sk = __float_as_int(tri[4 * h + 3].w); sk < 0) {
+      V sp = corners[3 * (-sk - 1)];
+      if (sp.w == 2.0f) {
+        int im = __float_as_int(tri[4 * h].w);
+        P3 rgb = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (im - 1), uv);
+        L = L + T * (rgb * rgb) * fmaxf(sp.z, sp.y + sp.x * (float)diffuseDepth);
+        break;
+      }
+      if (b >= job.depth) break;
+      rayDP += t * rayDD;
+      T = T * mk(tri[4 * h + 3]);
+      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+      o = o + d * t + mk(sp);
+      noMis = true;
+      continue;
+    }
     // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
     if (__float_as_int(data[1].w)) {
       P3 le = emittedAt(data, corners, h, uv);
-      if (b > 0 && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
+      if (b > 0 && !noMis && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
         // Triangles missing from the table (zero probability) keep full weight.
         float density = emitterDensity(em, h);
@@ -573,7 +599,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (k >= 0) {
         P3 hn = norm(cross(mk(tri[4 * k + 1]), mk(tri[4 * k + 2])));
         int hi = __float_as_int(tri[4 * k + 3].w);
-        if (hi) {
+        if (hi > 0) {  // special triangles (hi < 0) have no smooth normals
           const V* hs = corners + 3 * (hi - 1);
           P3 q = mk(hs[0]) * (1 - huv.x - huv.y) + mk(hs[1]) * huv.x + mk(hs[2]) * huv.y;
           if (dot(q, q) > 1e-12f) hn = norm(q);
@@ -660,7 +686,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
-        if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
+        if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) >= 0) continue;
         // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
         // surface supplies f(wo, wl) without the cosine. Media attenuate the light over the full
         // distance. They scale an input, not the sum, so scenes without media keep their FMAs.
@@ -695,7 +721,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             // No finite pdf represents an inf or NaN term: shadow-test it on its own, as br_render
             // does, and keep it out of the pick. Its contribution is the exact product of its factors
             // (and T with media), so it is finite whenever the light it adds is.
-            if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv) < 0) {
+            if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
               P3 a = principled ? T * principledEval(alb, metallic, a2, n, wo, wl[j], ms).f : T * alb;
               L = L + exactProduct(a, mk(light[1]), principled ? c / d2 : c * invPi / d2,
                                    nm ? transmittance(media, nm, p, wl[j], dist[j]) : mk(1, 1, 1));
@@ -732,7 +758,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           picked = r < run;
         }
         float ts;
-        if (trace(scene, p, wk, dk * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
+        if (trace(scene, p, wk, dk * (1.0f - 1e-4f), true, ts, uv, true) >= 0) continue;
         // The pick used unattenuated terms; only the traced one is attenuated.
         if (nm) fk = attenuate(fk, transmittance(media, nm, p, wk, dk));
         L = L + fk * (tot / qk);
@@ -765,9 +791,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
         // lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
         // distance in front of the emitter is the closest hit, so it shadows without a margin.
+        // A closest shadow query: noshadow triangles are passed through.
         int k;
         if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
-            ((k = trace(scene, p, wl, dist * 1.001f, false, ts, suv)) < 0 || k == li || ts >= dist)) {
+            ((k = trace(scene, p, wl, dist * 1.001f, false, ts, suv, true)) < 0 || k == li || ts >= dist)) {
           float lp = em[1 + lo].z * d2 / facing;
           P3 f;
           float bp;
@@ -792,6 +819,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, r1, r2);
     P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
+    // Diffuse lobe: always for legacy, u >= p(spec) for principled (principledSample's pick).
+    bool diffuse = !principled || !(r1 < .5f + .5f * metallic);
     if (principled) {
       d = principledSample(metallic, a2, n, tu, tv, wo, r1, r2);
       Principled e = principledEval(alb, metallic, a2, n, wo, d, ms);
@@ -812,6 +841,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     }
     rayDD = fmaxf(rayDD, bumpWiden());
     o = p;
+    noMis = false;
+    diffuseDepth += diffuse;
   }
   acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;
 }
