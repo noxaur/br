@@ -309,11 +309,25 @@ __device__ __forceinline__ P3 exactProduct(P3 a, P3 b, float c, P3 d) {
 // The pixel belongs to this thread. Divert huge Principled terms before
 // narrowing them to the per-path float sum. Each input must be finite.
 // A zero throughput or transmittance contributes zero.
-static __device__ __noinline__ void addWidePrincipled(float* acc, int pix, P3 a, P3 power, float g, P3 tr) {
+// Each healthy lane keeps its ordinary float expression, including its
+// original accumulator (panel term or L). A diverted lane keeps its old
+// accumulator here because its contribution has already gone to dst.
+static __device__ __noinline__ P3 addWidePrincipled(float* acc, int pix, P3 a, P3 power, float g, P3 tr,
+                                                   P3 test, P3 prior, P3 next) {
   double* dst = reinterpret_cast<double*>(acc) + 3 * pix;
-  dst[0] += double(a.x) * power.x * g * tr.x;
-  dst[1] += double(a.y) * power.y * g * tr.y;
-  dst[2] += double(a.z) * power.z * g * tr.z;
+  if (!(fabsf(test.x) < 0x1p115f)) {
+    dst[0] += double(a.x) * power.x * g * tr.x;
+    next.x = prior.x;
+  }
+  if (!(fabsf(test.y) < 0x1p115f)) {
+    dst[1] += double(a.y) * power.y * g * tr.y;
+    next.y = prior.y;
+  }
+  if (!(fabsf(test.z) < 0x1p115f)) {
+    dst[2] += double(a.z) * power.z * g * tr.z;
+    next.z = prior.z;
+  }
+  return next;
 }
 // a b d / pdf as one exact product: 1/pdf enters as the reciprocal of pdf's mantissa and a power of two, so
 // neither it nor a partial product such as sigma_s * sum / pdf overflows before d (the camera transmittance)
@@ -922,10 +936,6 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     // Test an open segment on the actual sampled line. The source triangle
     // cannot intersect that line again. Leave a small rounding interval at
     // both ends, relative to this segment, independent of world translation.
-    auto largePrincipled = [&](P3 a, P3 power, float g, P3 tr) {
-      if (job.fp64_accum) addWidePrincipled(acc, pix, a, power, g, tr);
-      else L = L + exactProduct(a, power, g, tr);
-    };
     auto panelVisible = [&](P3 wi, float r) {
       constexpr float guard = 4.0f * 0x1p-23f;
       float start = 0.f;
@@ -983,8 +993,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, x = fa * power * (cs / d2 * w);
               // SCRATCH: a narrow lobe times a huge light can overflow f * power before the small weight;
               // such a term (inf, NaN or >= 2^115) is the exact product of its factors instead.
-              if (hugeTerm(x)) largePrincipled(T * fa, mk(light[1]), cs / d2 * w, tr);
-              else term = term + x;
+              P3 next = term + x;
+              if (!hugeTerm(x)) term = next;
+              else if (job.fp64_accum) term = addWidePrincipled(acc, pix, T * fa, mk(light[1]), cs / d2 * w, tr, x, term, next);
+              else L = L + exactProduct(T * fa, mk(light[1]), cs / d2 * w, tr);
             }
           }
           float bu, bv;
@@ -1000,8 +1012,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
               if (nm) power = attenuate(power, tr);
               P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
-              if (hugeTerm(x)) largePrincipled(T * fb, mk(light[1]), g, tr);
-              else term = term + x;
+              P3 next = term + x;
+              if (!hugeTerm(x)) term = next;
+              else if (job.fp64_accum) term = addWidePrincipled(acc, pix, T * fb, mk(light[1]), g, tr, x, term, next);
+              else L = L + exactProduct(T * fb, mk(light[1]), g, tr);
             }
           }
           L = L + T * term;
@@ -1034,8 +1048,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           // SCRATCH: same product as before; one that reaches 2^115 or overflows is the exact product.
           P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, a = T * fa * power;
           float gc = c / d2;
-          if ((job.fp64_accum || a2 < .0001f) && hugeTerm(a * gc)) largePrincipled(T * fa, mk(light[1]), gc, tr);
-          else L = L + a * gc;
+          P3 next = L + a * gc;
+          if ((job.fp64_accum || a2 < .0001f) && hugeTerm(a * gc)) {
+            if (job.fp64_accum) L = addWidePrincipled(acc, pix, T * fa, mk(light[1]), gc, tr, a * gc, L, next);
+            else L = L + exactProduct(T * fa, mk(light[1]), gc, tr);
+          } else L = next;
         }
         else if (ratio > 0.0f) L = L + T * alb * power * (c * ratio * invPi);
         else L = L + T * alb * power * (c * invPi / d2);
@@ -1060,8 +1077,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, x = fa * power * (cs / d2 * w);
           // SCRATCH: a narrow lobe times a huge light can overflow f * power before the small weight;
           // such a term (inf, NaN or >= 2^115) is the exact product of its factors instead.
-          if (hugeTerm(x)) largePrincipled(T * fa, mk(light[1]), cs / d2 * w, tr);
-          else term = term + x;
+          P3 next = term + x;
+          if (!hugeTerm(x)) term = next;
+          else if (job.fp64_accum) term = addWidePrincipled(acc, pix, T * fa, mk(light[1]), cs / d2 * w, tr, x, term, next);
+          else L = L + exactProduct(T * fa, mk(light[1]), cs / d2 * w, tr);
         }
       }
       float bu, bv;
@@ -1077,8 +1096,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
           if (nm) power = attenuate(power, tr);
           P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
-          if (hugeTerm(x)) largePrincipled(T * fb, mk(light[1]), g, tr);
-          else term = term + x;
+          P3 next = term + x;
+          if (!hugeTerm(x)) term = next;
+          else if (job.fp64_accum) term = addWidePrincipled(acc, pix, T * fb, mk(light[1]), g, tr, x, term, next);
+          else L = L + exactProduct(T * fb, mk(light[1]), g, tr);
         }
       }
         return term;
@@ -1128,7 +1149,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
               P3 a = principled ? T * principledEval(alb, metallic, a2, n, wo, wl[j], ms).f : T * alb;
               P3 tr = nm ? transmittance(media, nm, p, wl[j], dist[j]) : mk(1, 1, 1);
-              if (principled) largePrincipled(a, mk(light[1]), c / d2, tr);
+              if (principled && job.fp64_accum) {
+                P3 next = L + (nm ? attenuate(f[j], tr) : f[j]);
+                L = addWidePrincipled(acc, pix, a, mk(light[1]), c / d2, tr, f[j], L, next);
+              } else if (principled) L = L + exactProduct(a, mk(light[1]), c / d2, tr);
               else L = L + exactProduct(a, mk(light[1]), c * invPi / d2, tr);
             }
             continue;
