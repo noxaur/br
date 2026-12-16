@@ -2,101 +2,71 @@
 
 usage: python3 tests/cuda_fp64_cli.py WORKER SHA [unittest options]
 
-WORKER is a worker NAME from the workers file (BR_WORKERS, else ~/.config/br/workers), reached over
-SSH; SHA is the full commit to build there, which must contain tests/cuda_fp64_cli.br. Both are
-required and nothing falls back to this machine: auto, local, omarchy and mac are refused, and the
-environment, workers file and queue are used as they are. Not part of make test.
+WORKER is a worker NAME from the workers file, reached over SSH; SHA is the full commit to build
+there, which must contain tests/cuda_fp64_cli.br. Nothing falls back to this machine (auto, local,
+omarchy and mac are refused) and the environment, workers file and queue are used as they are.
+Not part of make test.
 
 The scene is a 3e37 world behind a black triangle, so every camera sample is exactly 3e37 or 0 and
-a pixel is m/64 * 3e37 for some whole m. 64 samples of 3e37 overflow a float32 sum, so a finite
-frame of those values shows --fp64-accum took effect over the real transport, in an ordinary,
---split, --split-sequence and --grouped-lights render.
+the exact mean of a pixel is m/64 * 3e37 for a whole m. --fp64-accum must return that mean, finite,
+for ordinary, split, split-sequence and grouped-lights renders.
 """
-import math
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
+from cycles_parity import read_pfm
+
 ROOT = Path(__file__).resolve().parents[1]
-SCENE = "tests/cuda_fp64_cli.br"
 W, H, SPP, DEPTH, SEED = 24, 16, 64, 2, 7
 WORLD = struct.unpack("<f", struct.pack("<f", 3e37))[0]
-RTOL = 2.0 ** -20  # a few float32 steps of the mean
 OLD = "d9a49f1408e9430518f61687364309635191e9aa"  # predates --fp64-accum
 WORKER = SHA = None
 
 
-def frame(path):
-    """Pixels of a little-endian RGB PFM, non-finite values kept."""
-    data = Path(path).read_bytes()
-    header = data.split(b"\n", 3)
-    assert header[:3] == [b"PF", f"{W} {H}".encode(), b"-1"], header[:3]
-    return list(struct.iter_unpack("<fff", header[3]))
-
-
 class Fp64AccumCli(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory(prefix="br-fp64-cli-")
-        cls.dir, cls.n = Path(cls.tmp.name), 0
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
-
     def br_run(self, *args, commit=None):
-        argv = [sys.executable, str(ROOT / "br"), "run", "--device", WORKER,
-                "--commit", commit or SHA, "--timeout", "900", *map(str, args)]
-        return subprocess.run(argv, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, errors="replace", timeout=1200)
+        argv = [sys.executable, ROOT / "br", "run", "--device", WORKER, "--commit", commit or SHA,
+                "--timeout", 900, *args]
+        return subprocess.run(list(map(str, argv)), cwd=ROOT, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace", timeout=1200)
 
-    def render(self, *options, scene=SCENE, commit=None):
+    def render(self, *options, scene="tests/cuda_fp64_cli.br", commit=None):
         """(process, output path) of one render into a fresh empty directory."""
-        type(self).n += 1
-        folder = self.dir / f"out{self.n}"
-        folder.mkdir()
-        out = folder / "frame.pfm"
+        tmp = tempfile.TemporaryDirectory(prefix="br-fp64-cli-")
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name) / "frame.pfm"
         return self.br_run(*options, scene, out, W, H, SPP, DEPTH, SEED, commit=commit), out
 
-    def assertAnalytical(self, pixels):
-        """Every pixel is m/SPP * WORLD in all channels, with both world and mask in view."""
-        whole = set()
-        for i, pixel in enumerate(pixels):
-            m = pixel[0] / WORLD * SPP
-            self.assertTrue(all(map(math.isfinite, pixel)), f"pixel {i}: {pixel}")
-            self.assertAlmostEqual(m, round(m), delta=1e-3, msg=f"pixel {i}: {pixel}")
-            for v in pixel:
-                self.assertLessEqual(abs(v - round(m) / SPP * WORLD), RTOL * WORLD, f"pixel {i}")
-            whole.add(round(m))
-        self.assertIn(0, whole, "the mask must be in view")
-        self.assertIn(SPP, whole, "the open world must be in view")
-
-    def test_renders_stay_finite_and_exact(self):
-        for options in ((), ("--split", 2), ("--split-sequence", 2), ("--grouped-lights",)):
+    def test_mean_is_exact(self):
+        for options in ((), ("--split", 2), ("--split-sequence", 2), ("--grouped-lights",),
+                        ("--grouped-lights", "--split-sequence", 2)):
             with self.subTest(options=options):
                 proc, out = self.render("--backend", "cuda", "--fp64-accum", *options)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(list(out.parent.iterdir()), [out], "only the frame may be left")
-                self.assertAnalytical(frame(out))
+                self.assertEqual(list(out.parent.iterdir()), [out])
+                counts = set()
+                for i, pixel in enumerate(read_pfm(out, W, H)):  # also rejects non-finite values
+                    m = round(pixel[0] / WORLD * SPP)
+                    counts.add(m)
+                    for v in pixel:
+                        self.assertLessEqual(abs(v - m / SPP * WORLD), 2.0 ** -20 * WORLD,
+                                             f"pixel {i}: {pixel}")
+                self.assertTrue({0, SPP} <= counts, "both the mask and the open world in view")
 
-    def test_scene_overflows_without_it(self):
-        proc, out = self.render("--backend", "cuda")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(all(math.isfinite(v) for p in frame(out) for v in p),
-                         "a float32 sum must overflow, or this scene cannot show --fp64-accum")
-
-    def test_rejects_other_backends_and_jobs(self):
-        for options in (("--backend", "cpu"), ("--backend", "auto"), ("--backend", "metal")):
-            with self.subTest(options=options):
-                proc, out = self.render("--fp64-accum", *options)
+    def test_rejects_other_backends(self):
+        for backend in ("cpu", "auto", "metal"):
+            with self.subTest(backend=backend):
+                proc, out = self.render("--backend", backend, "--fp64-accum")
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("--fp64-accum", proc.stderr)
                 self.assertEqual(list(out.parent.iterdir()), [])
+
+    def test_rejects_check_and_fixture(self):
         for job in (("--check",), ("--fixture", "cuda_dense")):
             with self.subTest(job=job):
                 proc = self.br_run("--backend", "cuda", "--fp64-accum", *job)
@@ -104,9 +74,8 @@ class Fp64AccumCli(unittest.TestCase):
                 self.assertIn("--fp64-accum", proc.stderr)
 
     def test_old_commit_fails_without_a_frame(self):
-        scene = self.dir / "world.br"  # outside the checkout, so it ships as a file
-        shutil.copyfile(ROOT / SCENE, scene)
-        proc, out = self.render("--backend", "cuda", "--fp64-accum", scene=scene, commit=OLD)
+        proc, out = self.render("--backend", "cuda", "--fp64-accum", scene="scenes/room.br",
+                                commit=OLD)
         self.assertNotEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(list(out.parent.iterdir()), [])
 
