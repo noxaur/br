@@ -23,7 +23,15 @@ transmission leaves parallel to the incident ray and lands on the emitter, refle
 and sees the world. prism cases: a closed right-angle prism. The camera ray enters a leg face at normal incidence,
 meets the hypotenuse from inside at 45 degrees, and with total internal reflection leaves through the other leg
 onto the emitter; when the hypotenuse transmits, the ray escapes to the world. The critical angle is 41.8 degrees
-at IOR 1.5, 43.6 at 1.45 and 46.4 at 1.38. control has no glass. No external assets.
+at IOR 1.5, 43.6 at 1.45 and 46.4 at 1.38. control has no glass.
+
+area_* cases replace the emissive quad with one Blender Area light (LIGHTS), default Normalize, Spread 180 degrees
+and camera visibility off, so it is seen only through or in the glass. Cycles gives a smooth-glass ray that meets
+its front a radiance of power x color / (pi x area), with area |U||V| for a rectangle and pi/4 |U||V| for an
+ellipse; the light occludes nothing, so the world behind it adds, and its back shows only the world. behind
+lights sit 4 m beyond a normal-incidence slab facing the camera; reflect lights sit 3 m from a 75 degree slab
+along the ROI's mirror direction, facing the glass. area_occluded puts a black diffuse quad between the slab and
+the light, area_back turns the light away and area_air removes the glass. No external assets.
 """
 import json
 import math
@@ -60,6 +68,29 @@ CASES = {
     "tir_edge": ("prism", 0.0, ("glass", TINT, 1.45)),
     "subcritical": ("prism", 0.0, ("glass", WHITE, 1.38)),
 }
+# Area light cases: (Blender shape, power in W, "behind" or "reflect", faces the glass, black occluder).
+AREA_RGB, AREA_SIZE = (1.0, 0.6, 0.25), (1.6, 0.8)
+LIGHTS = {
+    "area_air": ("RECTANGLE", 10.0, "behind", True, False),
+    "area_rect": ("RECTANGLE", 10.0, "behind", True, False),
+    "area_ellipse": ("ELLIPSE", 10.0, "behind", True, False),
+    "area_rect_bright": ("RECTANGLE", 25.0, "behind", True, False),
+    "area_back": ("RECTANGLE", 10.0, "behind", False, False),
+    "area_occluded": ("RECTANGLE", 10.0, "behind", True, True),
+    "area_reflect_rect": ("RECTANGLE", 10.0, "reflect", True, False),
+    "area_reflect_ellipse": ("ELLIPSE", 10.0, "reflect", True, False),
+}
+CASES.update({
+    "area_air": ("slab", 0.0, None),
+    "area_rect": ("slab", 0.0, ("glass", WHITE, 1.5)),
+    "area_ellipse": ("slab", 0.0, ("glass", WHITE, 1.5)),
+    "area_rect_bright": ("slab", 0.0, ("glass", WHITE, 1.5)),
+    "area_back": ("slab", 0.0, ("glass", WHITE, 1.5)),
+    "area_occluded": ("slab", 0.0, ("glass", WHITE, 1.5)),
+    "area_reflect_rect": ("slab", 75.0, ("glass", WHITE, 1.5)),
+    "area_reflect_ellipse": ("slab", 75.0, ("glass", WHITE, 1.5)),
+})
+OCCLUDER = [(-2.0, 3.0, 0.0), (2.0, 3.0, 0.0), (2.0, 3.0, 2.0), (-2.0, 3.0, 2.0)]
 ROI_RADIUS = 1
 
 
@@ -96,6 +127,33 @@ def rois(case):
     return {"glass": (cx - r, cy - r, cx + r + 1, cy + r + 1), "frame": (0, 0, W, H)}
 
 
+def slab_normal(case):
+    a = math.radians(CASES[case][1])
+    return (math.sin(a), -math.cos(a), 0.0)
+
+
+def area_light(case):
+    """(centre, emission direction, radiance RGB) of the case's Area light in Cycles' convention."""
+    shape, power, place, facing, _ = LIGHTS[case]
+    if place == "behind":
+        centre, emit = (0.0, 4.0, 1.0), (0.0, -1.0, 0.0)
+    else:
+        p, d, n = target(case), _norm(_sub(target(case), EYE)), slab_normal(case)
+        mirror = tuple(x - 2 * _dot(d, n) * y for x, y in zip(d, n))
+        centre, emit = tuple(a + 3.0 * b for a, b in zip(p, mirror)), tuple(-x for x in mirror)
+    if not facing:
+        emit = tuple(-x for x in emit)
+    area = AREA_SIZE[0] * AREA_SIZE[1] * (math.pi / 4 if shape == "ELLIPSE" else 1.0)
+    return centre, emit, tuple(power * c / (math.pi * area) for c in AREA_RGB)
+
+
+def bound(case):
+    """Brightest radiance any ray can carry back: the emissive quad hides the world, an Area light adds to it."""
+    if case in LIGHTS:
+        return max(l + w for l, w in zip(area_light(case)[2], WORLD))
+    return max(max(EMIT), max(WORLD))
+
+
 def fresnel(cos_i, eta):
     """Unpolarized dielectric reflectance for a ray meeting a boundary with relative IOR eta (transmitted side over
     incident side)."""
@@ -113,6 +171,16 @@ def estimate(case):
     the prism.
     Only for checking the layout against Cycles; never frozen or scored."""
     shape, angle, mat = CASES[case]
+    if case in LIGHTS:
+        _, _, place, facing, occluded = LIGHTS[case]
+        light = area_light(case)[2] if facing else (0.0, 0.0, 0.0)
+        if mat is None:
+            return list(WORLD)
+        f = fresnel(-_dot(_norm(_sub(target(case), EYE)), slab_normal(case)), mat[2])
+        t, r = (1 - f) ** 2 / (1 - f * f), 2 * f / (1 + f)
+        if place == "reflect":
+            return [r * (l + w) + t * w for l, w in zip(light, WORLD)]
+        return [r * w + (0.0 if occluded else t * (l + w)) for l, w in zip(light, WORLD)]
     if mat is None:
         return list(EMIT)
     kind, rgb, ior = mat
@@ -154,7 +222,7 @@ def blender_main(case, seed, out_json, out_blend=None):
     import bmesh
     import bpy
     import numpy as np
-    from mathutils import Vector
+    from mathutils import Matrix, Vector
     shape, angle, mat = CASES[case]
     bpy.ops.wm.read_factory_settings(use_empty=True)
     s = bpy.context.scene
@@ -188,16 +256,38 @@ def blender_main(case, seed, out_json, out_blend=None):
         ob.location, ob.rotation_euler = location, rotation
         s.collection.objects.link(ob)
 
-    m, nt, o = material("Lamp")
-    e = nt.nodes.new("ShaderNodeEmission")
-    e.inputs["Color"].default_value = (*EMIT, 1)
-    e.inputs["Strength"].default_value = 1.0
-    nt.links.new(e.outputs[0], o.inputs["Surface"])
-    quad = SLAB_EMITTER if shape == "slab" else PRISM_EMITTER
-    me = bpy.data.meshes.new("Lamp")
-    me.from_pydata(quad, [], [(0, 1, 2, 3)])
-    me.materials.append(m)
-    s.collection.objects.link(bpy.data.objects.new("Lamp", me))
+    def quad(label, verts, m):
+        me = bpy.data.meshes.new(label)
+        me.from_pydata(verts, [], [(0, 1, 2, 3)])
+        me.materials.append(m)
+        s.collection.objects.link(bpy.data.objects.new(label, me))
+
+    if case in LIGHTS:
+        light_shape, power, _, _, occluded = LIGHTS[case]
+        centre, emit, _ = area_light(case)
+        ld = bpy.data.lights.new("Area", "AREA")
+        ld.shape, ld.energy, ld.color = light_shape, power, AREA_RGB
+        ld.size, ld.size_y = AREA_SIZE
+        ld.normalize, ld.spread = True, math.pi
+        ob = bpy.data.objects.new("Area", ld)
+        ob.visible_camera = False
+        z = Vector(emit).normalized() * -1  # Blender lights emit along local -Z
+        x = Vector((0, 0, 1)).cross(z).normalized()
+        ob.matrix_world = Matrix.Translation(centre) @ Matrix((x, z.cross(x), z)).transposed().to_4x4()
+        s.collection.objects.link(ob)
+        if occluded:
+            m, nt, o = material("Occluder")
+            b = nt.nodes.new("ShaderNodeBsdfDiffuse")
+            b.inputs["Color"].default_value = (0, 0, 0, 1)
+            nt.links.new(b.outputs[0], o.inputs["Surface"])
+            quad("Occluder", OCCLUDER, m)
+    else:
+        m, nt, o = material("Lamp")
+        e = nt.nodes.new("ShaderNodeEmission")
+        e.inputs["Color"].default_value = (*EMIT, 1)
+        e.inputs["Strength"].default_value = 1.0
+        nt.links.new(e.outputs[0], o.inputs["Surface"])
+        quad("Lamp", SLAB_EMITTER if shape == "slab" else PRISM_EMITTER, m)
 
     if mat:
         kind, rgb, ior = mat

@@ -80,7 +80,7 @@ def main(export_only):
                                   spread=round(max(abs(x - y) for x, y in zip(a, b)), 6))
             record["blender"] = runs[0]["blender"]
             record["cases"][case] = dict(rois=rois, frame_max=round(max(r["frame_max"] for r in runs), 6),
-                                         **export(blend, case))
+                                         bound=round(scene.bound(case), 6), **export(blend, case))
             print(case, "Cycles", rois["glass"]["rgb"], "estimate", [round(v, 6) for v in scene.estimate(case)],
                   record["cases"][case]["export_warnings"] or "")
     # Numeric arrays on one line.

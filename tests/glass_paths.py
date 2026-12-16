@@ -4,16 +4,20 @@
 
 Renders the frozen tests/glass_paths/CASE.br exports of closed, outward-wound glass meshes in front of a warm
 emitter under a cool world (see tests/glass_paths/scene.py): Fresnel at normal incidence and, with the slab turned
-75 and 86 degrees, at about 76 and 87 degrees along the ROI rays; matched Glass BSDF and Principled
-full-transmission tints at 0 and 75 degrees (Glass tints reflection and both transmissions by Color, Principled
-reflects white and tints each transmission by sqrt(Base Color)); IOR 1 and 1.001 at 60 degrees; and a right-angle prism whose hypotenuse is met from inside at 45 degrees, beyond the
-critical angle at IOR 1.5 and 1.45 and just inside it at 1.38. control has no glass.
+75 and 86 degrees, at about 76 and 87 degrees along the ROI rays; matched Glass BSDF and Principled full-
+transmission tints at 0 and 75 degrees (Glass tints reflection and both transmissions by Color, Principled reflects
+white and tints each transmission by sqrt(Base Color)); IOR 1 and 1.001 at 60 degrees; and a right-angle prism
+whose hypotenuse is met from inside at 45 degrees, beyond the critical angle at IOR 1.5 and 1.45 and just inside it
+at 1.38. control has no glass. area_* cases light the glass only with a camera-invisible rectangular or elliptical
+Blender Area light, seen through a normal-incidence slab (also at 2.5 times the power, turned away, behind a black
+occluder, and without glass) and in a 75 degree slab's reflection. Cycles adds power x color / (pi x area) to the
+world behind the light.
 
-Each case fails if the exporter warned when it was frozen, if any pixel is negative or above the brightest
-source (BOUND; the camera is outside every glass object and all tints are at most one), or if a channel of an
-ROI mean lies outside REL x |Cycles| + ABS + 3 x the Cycles seed-to-seed spread. No Blender is needed;
-tests/glass_paths/regenerate.py rebuilds the files. Silent on parity; one line per failure otherwise, exit
-status 1.
+Each case fails if the exporter warned when it was frozen, if any pixel is negative or above the brightest source
+times BOUND (the frozen per-case bound: the camera is outside every glass object, tints are at most one, and an
+Area light adds to the world behind it), or if a channel of an ROI mean lies outside REL x |Cycles| + ABS + 3 x the
+Cycles seed-to-seed spread. No Blender is needed; tests/glass_paths/regenerate.py rebuilds the files. Silent on
+parity; one line per failure otherwise, exit status 1.
 """
 import hashlib
 import json
@@ -28,7 +32,7 @@ HERE = Path(__file__).resolve().parent / "glass_paths"
 FRAME, CAMERA, WIDTH, HEIGHT, DEPTH = 1, "GlassCam", 48, 36, 8
 SPP, SEED = 8192, 7  # br may be less stratified than Cycles; keep its ROI noise well inside the limits
 LIMITS = {"glass": (0.01, 1e-3), "frame": (0.02, 1e-3)}
-BOUND = 1.0 * 1.02  # brightest source radiance, with room for per-pixel sampling noise
+BOUND = 1.02  # times the brightest source radiance, with room for per-pixel sampling noise
 
 
 def check_inputs(render):
@@ -74,8 +78,9 @@ def main(renderer, only=()):
                 failures.append(f"{case}: {error}")
                 continue
             low, high = min(min(p) for p in pixels), max(max(p) for p in pixels)
-            if low < 0 or high > BOUND:
-                failures.append(f"{case}: pixel range [{low:.5g}, {high:.5g}] outside [0, {BOUND}]")
+            if low < 0 or high > BOUND * frozen["bound"]:
+                failures.append(f"{case}: pixel range [{low:.5g}, {high:.5g}] "
+                                f"outside [0, {BOUND * frozen['bound']:.5g}]")
             for name, roi in frozen["rois"].items():
                 x0, y0, x1, y1 = roi["box"]
                 got = [sum(pixels[(h - 1 - y) * w + x][c] for y in range(y0, y1) for x in range(x0, x1))
