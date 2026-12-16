@@ -28,6 +28,10 @@ Format (whitespace separated, one record per line, '#' comments):
        around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
+      (point, spot, ellipse and area end with "novolume" when the light is hidden from volume scattering)
+  medium xmin ymin zmin xmax ymax zmax sr sg sb ar ag ab g alpha  (homogeneous medium filling a world-space
+       axis-aligned box: scattering and absorption coefficients per Blender unit, Draine phase with anisotropy g
+       and alpha, alpha 0 = Henyey-Greenstein; overlapping media add)
 Surfaces are two-sided Lambertian unless their material is principled. A Principled BSDF Surface exports as
 principled only when its constant Metallic is above zero or Metallic and Roughness read the green and red
 channels of one Non-Color Image Texture (Separate XYZ Y and X or Separate Color Green and Red); every other
@@ -35,7 +39,10 @@ Principled BSDF keeps the legacy diffuse export. Unsupported Metallic/Roughness 
 socket values. An Emission Surface exports base 0 0 0 and Color x Strength. A Principled Surface adds
 Emission Color x Emission Strength, or a Map Range of the blue channel of its Metallic/Roughness texture as
 the strength. Other emission links warn and drop the emission. Units: Blender units, linear RGB.
-Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted with a warning.
+Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted. When the object is a closed
+axis-aligned box and its Volume is a constant Volume Scatter (Henyey-Greenstein or Draine), Volume Absorption or
+an Add Shader of those, it exports as a medium record; any other volume-only faces warn and render transparent.
+Volumes behind a Surface and world volumes warn and are dropped.
 """
 import math
 import os
@@ -60,6 +67,22 @@ BLUE_LOST = "; its blue-channel Emission Strength is lost, so those faces do not
 
 # Isotropic radiant power is distributed over 4*pi steradians.
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
+
+# Cycles clamps Henyey-Greenstein and Draine anisotropy to this magnitude.
+PHASE_G_MAX = 1.0 - 1e-3
+
+# Medium boxes: vertices may sit this far (relative to the largest extent) off the box planes, and each face's
+# triangles must cover its rectangle within this relative area.
+BOX_TOL = 1e-5
+BOX_AREA_TOL = 1e-4
+
+# The loader accepts at most this many medium records and Draine alpha up to ALPHA_MAX.
+MEDIA_MAX = 16
+ALPHA_MAX = 1e6
+
+# Ray visibility a medium box must keep for br's volume model to match Cycles.
+BOX_VISIBILITY = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
+                  "visible_volume_scatter", "visible_shadow")
 
 
 def f(*v):
@@ -738,6 +761,126 @@ def volume_only(mat):
         return False
 
 
+def cycles_volume(mat):
+    """The active Cycles output's Volume link, or None when the Volume is unlinked or inactive."""
+    if not (mat and mat.use_nodes and mat.node_tree):
+        return None
+    output = mat.node_tree.get_output_node("CYCLES")
+    if not output or not output.inputs["Volume"].is_linked:
+        return None
+    try:
+        return active_link(output.inputs["Volume"])
+    except ValueError:
+        return None
+
+
+def constant_input(node, name):
+    s = node.inputs[name]
+    if s.is_linked:
+        raise ValueError("%s %s is linked" % (node.name, name))
+    v = s.default_value
+    v = tuple(v[:3]) if hasattr(v, "__len__") else (float(v),)
+    if not all(math.isfinite(x) for x in v):
+        raise ValueError("%s %s is not finite" % (node.name, name))
+    return v
+
+
+def medium_params(mat):
+    """Coefficients of a constant homogeneous volume: (sigma_s, sigma_a, g, alpha), or raise ValueError(reason).
+
+    Follows Cycles svm_node_closure_volume: Volume Scatter adds Color x max(Density, 0) to scattering, Volume
+    Absorption adds (1 - Color) x max(Density, 0) to absorption, and an Add Shader sums its inputs (an unlinked
+    input adds nothing). Scattering closures must share one phase function: Henyey-Greenstein is Draine with
+    alpha 0, and g is clamped as in Cycles."""
+    sigma_s, sigma_a, phases = [0.0] * 3, [0.0] * 3, set()
+    stack = [cycles_volume(mat)]
+    while stack:
+        link = stack.pop()
+        n = link.from_node
+        while n.type == "REROUTE":
+            link = active_link(n.inputs[0])
+            n = link.from_node
+        if n.type == "ADD_SHADER":
+            stack.extend(active_link(i) for i in n.inputs if i.is_linked)
+        elif n.bl_idname in {"ShaderNodeVolumeScatter", "ShaderNodeVolumeAbsorption"}:
+            color = constant_input(n, "Color")
+            density = max(constant_input(n, "Density")[0], 0.0)
+            if n.bl_idname == "ShaderNodeVolumeAbsorption":
+                if not all(0 <= c <= 1 for c in color):
+                    raise ValueError("%s Color is outside [0, 1]" % n.name)
+                sigma_a = [a + (1 - c) * density for a, c in zip(sigma_a, color)]
+                continue
+            if n.phase not in {"HENYEY_GREENSTEIN", "DRAINE"}:
+                raise ValueError("%s phase %s is not supported" % (n.name, n.phase.lower()))
+            if any(c < 0 for c in color):
+                raise ValueError("%s Color is negative" % n.name)
+            g = constant_input(n, "Anisotropy")[0]
+            g = math.copysign(min(abs(g), PHASE_G_MAX), g)
+            alpha = constant_input(n, "Alpha")[0] if n.phase == "DRAINE" else 0.0
+            if not 0 <= alpha <= ALPHA_MAX:
+                raise ValueError("%s Alpha is outside [0, %g]" % (n.name, ALPHA_MAX))
+            if density > 0 and any(color):
+                phases.add((g, alpha))
+                sigma_s = [s + c * density for s, c in zip(sigma_s, color)]
+        else:
+            raise ValueError("%s (%s) is not a Volume Scatter, Volume Absorption or Add Shader"
+                             % (n.name, n.bl_idname))
+    if len(phases) > 1:
+        raise ValueError("scattering closures use different phase functions")
+    g, alpha = phases.pop() if phases else (0.0, 0.0)
+    if not all(math.isfinite(x) and x <= STRENGTH_MAX for x in sigma_s + sigma_a):
+        raise ValueError("coefficients exceed %g" % STRENGTH_MAX)
+    return sigma_s, sigma_a, g, alpha
+
+
+def medium_box(corners):
+    """World-space (lo, hi) when the triangles, each a tuple of three world points, exactly bound an axis-aligned
+    box with outward winding, or raise ValueError(reason).
+
+    Every triangle must lie in one box face plane, wind outward and pair each edge with one reversed edge of
+    another triangle, and each face's triangles must cover that face once."""
+    if not corners:
+        raise ValueError("no triangles")
+    lo = [min(p[k] for t in corners for p in t) for k in range(3)]
+    hi = [max(p[k] for t in corners for p in t) for k in range(3)]
+    ext = [b - a for a, b in zip(lo, hi)]
+    if not all(math.isfinite(e) and e > 0 for e in ext) or max(map(abs, lo + hi)) > COORD_MAX:
+        raise ValueError("bounds are degenerate")
+    tol = BOX_TOL * max(ext)
+    covered = Counter()
+    edges = Counter()
+    for t in corners:
+        face = None
+        for k in range(3):
+            for side, plane in ((0, lo[k]), (1, hi[k])):
+                if all(abs(p[k] - plane) <= tol for p in t):
+                    face = (k, side)
+        if face is None:
+            raise ValueError("a triangle is not on a box face, so the mesh is not an axis-aligned box")
+        k, side = face
+        i, j = (k + 1) % 3, (k + 2) % 3
+        (a, b, c) = t
+        # Signed area of the projection onto the face plane, positive when the winding faces +axis k.
+        area = 0.5 * ((b[i] - a[i]) * (c[j] - a[j]) - (b[j] - a[j]) * (c[i] - a[i]))
+        if (area > 0) != (side == 1):
+            raise ValueError("a triangle faces into the box (flipped normals)")
+        covered[face] += abs(area)
+        keys = [tuple(round((p[m] - lo[m]) / tol) for m in range(3)) for p in t]
+        for e in range(3):
+            edges[(keys[e], keys[(e + 1) % 3])] += 1
+    if any(a >= b for a, b in zip(*[[float(x) for x in f(*v).split()] for v in (lo, hi)])):
+        raise ValueError("bounds are degenerate")
+    for (k, side), area in covered.items():
+        want = ext[(k + 1) % 3] * ext[(k + 2) % 3]
+        if abs(area - want) > BOX_AREA_TOL * want:
+            raise ValueError("box faces are not covered exactly once")
+    if len(covered) != 6:
+        raise ValueError("box faces are missing")
+    if any(n != 1 or edges.get((b, a)) != 1 for (a, b), n in edges.items()):
+        raise ValueError("the mesh is not closed")
+    return lo, hi
+
+
 def material(mat, images):
     """Return (color, base mapping, normal map, bump); see material_params for Metallic and Roughness."""
     return material_params(mat, images)[:4]
@@ -811,6 +954,9 @@ def world_rgb(scene):
     if not w:
         return (0.0, 0.0, 0.0)
     if w.use_nodes and w.node_tree:
+        output = w.node_tree.get_output_node("CYCLES")
+        if output and output.inputs["Volume"].is_linked:
+            warn("world volume is not exported")
         for n in w.node_tree.nodes:
             if n.type == "BACKGROUND":
                 if n.inputs["Color"].is_linked:
@@ -839,7 +985,8 @@ def camera_line(scene):
 
 
 def collect(dg):
-    """Collect materials, triangles and point, spot and area lights from an evaluated depsgraph."""
+    """Collect materials, triangles and the trailing records (point, spot, ellipse and area lights, and media)
+    from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
     objects = 0
     material_ids, images, mappings, normals, bumps, packed = {}, {}, {}, {}, {}, {}
@@ -861,10 +1008,12 @@ def collect(dg):
             continue
         mw = inst.matrix_world
         if ob.type == "LIGHT":
+            # Cycles leaves a light out of volume scattering when its object is hidden from volume scatter rays.
+            novolume = "" if getattr(ob, "visible_volume_scatter", True) else " novolume"
             if ob.data.type == "POINT":
                 c = ob.data.color
                 e = ob.data.energy * 2 ** getattr(ob.data, "exposure", 0) * POINT_W_TO_SR
-                lights.append("point " + f(*mw.translation, c[0] * e, c[1] * e, c[2] * e))
+                lights.append("point " + f(*mw.translation, c[0] * e, c[1] * e, c[2] * e) + novolume)
             elif ob.data.type == "SPOT":
                 # Cycles masks a point light by a smoothstep cone in the light's unscaled local frame,
                 # so pass the scaled object axes. Spot Size and Blend do not change the intensity.
@@ -880,7 +1029,7 @@ def collect(dg):
                 lights.append("spot " + f(*mw.translation, *axes.col[0], *axes.col[1], *-axes.col[2],
                                           # The float32 maximum of pi converts to just over 180 degrees.
                                           min(math.degrees(light.spot_size), 180), light.spot_blend,
-                                          *(c * e for c in light.color)))
+                                          *(c * e for c in light.color)) + novolume)
             elif ob.data.type == "AREA" and ob.data.shape in {"SQUARE", "RECTANGLE", "DISK", "ELLIPSE"}:
                 light = ob.data
                 axes = mw.to_3x3()
@@ -901,7 +1050,7 @@ def collect(dg):
                 if light.spread < math.pi - 1e-6:
                     warn("area light %s approximated with 180 degree spread" % ob.name)
                 record = "ellipse " if ellipse else "area "
-                lights.append(record + f(*mw.translation, *u, *v, *(c * power for c in light.color)))
+                lights.append(record + f(*mw.translation, *u, *v, *(c * power for c in light.color)) + novolume)
             else:
                 warn("light %s (%s) ignored" % (ob.name, ob.data.type))
             continue
@@ -926,6 +1075,8 @@ def collect(dg):
             else:
                 n = "default"
             if n not in mats:
+                if cycles_volume(mt):
+                    warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
                 color, mappings[n], normals[n], bumps[n], principled, emission = material_params(mt, images)
                 # Each entry is the rest of the mat record: color, then any principled and emission suffixes.
                 mats[n] = f(*color)
@@ -974,6 +1125,7 @@ def collect(dg):
             warn("object %s: invalid bump transform, ignoring bump" % ob.name)
         invalid_noise, invalid_frames, invalid_bumps, invalid_mr = set(), set(), set(), set()
         omitted = Counter()
+        reasons = medium_records(ob, me, names, co, lights)
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers)
         if tagged:
@@ -1037,12 +1189,43 @@ def collect(dg):
                     invalid_bumps.add(n)
             tris.append(line)
         for name, count in omitted.items():
-            warn("object %s: material %s is volume-only (Volume linked, Surface unlinked), omitting %d triangles; "
-                 "volumes are not supported, link a Surface shader to render these faces" % (ob.name, name, count))
+            if reasons[name]:
+                warn("object %s: material %s is volume-only (Volume linked, Surface unlinked), omitting %d triangles; "
+                     "its volume is not exported (%s), so these faces render transparent"
+                     % (ob.name, name, count, reasons[name]))
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
     return mats, tris, lights, list(images.values())
+
+
+def medium_records(ob, me, names, co, records):
+    """Append a medium record for each supported volume-only material of this object instance and return
+    {material name: reason it is not exported, or None when it is}. names holds None for volume-only slots."""
+    if not names or None not in names:
+        return {}
+    slots = Counter(min(t.material_index, len(names) - 1) for t in me.loop_triangles)
+    volumes = {ob.material_slots[i].material for i in slots if names[i] is None}
+    reasons = {}
+    for mt in volumes:
+        try:
+            sigma_s, sigma_a, g, alpha = medium_params(mt)
+            if len(volumes) > 1 or any(names[i] is not None for i in slots):
+                raise ValueError("the object also has other materials, so it does not bound one medium")
+            hidden = [a for a in BOX_VISIBILITY if not getattr(ob, a, True)]
+            hidden += [a for a in ("is_holdout", "is_shadow_catcher") if getattr(ob, a, False)]
+            if hidden:
+                raise ValueError("object ray visibility %s" % ", ".join(hidden))
+            lo, hi = medium_box([[co[i] for i in t.vertices] for t in me.loop_triangles])
+            if (any(sigma_s) or any(sigma_a)) and sum(r.startswith("medium ") for r in records) >= MEDIA_MAX:
+                raise ValueError("br accepts at most %d media" % MEDIA_MAX)
+        except ValueError as e:
+            reasons[mt.name] = str(e)
+            continue
+        reasons[mt.name] = None
+        if any(sigma_s) or any(sigma_a):
+            records.append("medium " + f(*lo, *hi, *sigma_s, *sigma_a, g, alpha))
+    return reasons
 
 
 class _CollectEngine(bpy.types.RenderEngine):
@@ -1127,7 +1310,9 @@ def main(out):
             fh.write(line + "\n")
     os.replace(tmp, out)
     count = sum(1 for line in tris if line.startswith("tri "))
-    print("export_blender: %d tris, %d mats, %d lights -> %s" % (count, len(mats), len(lights), out))
+    media = sum(1 for line in lights if line.startswith("medium "))
+    print("export_blender: %d tris, %d mats, %d lights, %d media -> %s"
+          % (count, len(mats), len(lights) - media, media, out))
 
 
 if __name__ == "__main__":
