@@ -9,6 +9,7 @@
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
 queue slot, and current load as fractions of capacity, for example
   {"backends": ["cpu", "cuda"], "queue": {"cpu": 0, "gpu": 1}, "load": {"cpu": 0.12, "gpu": 0.0}}
+A machine without make or cargo reports no backends and says what is missing in "missing".
 It needs only tools/job_worker.py, tools/compute_queue.py and tools/contention.py.
 
 run builds the backend in the checkout that contains this file (the exact commit the transport
@@ -263,8 +264,16 @@ def clamp(x):
 
 
 def probe():
-    report = {"backends": supported(), "queue": queue_counts(),
+    backends = supported()
+    try:
+        find_tools()  # a machine that cannot build runs nothing, so it offers nothing
+        missing = None
+    except Failure as e:
+        backends, missing = [], str(e)
+    report = {"backends": backends, "queue": queue_counts(),
               "load": {"cpu": clamp(cpu_load()), "gpu": clamp(gpu_load())}}
+    if missing:
+        report["missing"] = missing
     print(json.dumps(report, sort_keys=True))
     return 0
 

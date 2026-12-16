@@ -1,7 +1,7 @@
 """br run: send one render (or self-check) to the best device for it.
 
-  br run [--device auto|local|omarchy|mac] [--backend auto|cpu|cuda|metal]
-         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
+  br run [--device auto|local|omarchy|mac|NAME] [--backend auto|cpu|cuda|metal]
+         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights] [--split N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
 
 Devices
@@ -11,11 +11,23 @@ Devices
   mac      the Metal Mac: this machine on macOS, else BR_MAC_HOST, else the
            socket ~/.cache/br/mac.sock left by a connected Mac worker. The Mac
            only runs the metal backend, and metal only runs on the Mac.
+  NAME     a trusted worker from the workers file (tools/workers.py describes
+           it: BR_WORKERS, else ~/.config/br/workers), reached over SSH,
+           directly or into WSL2 behind a Windows OpenSSH server.
 
-With auto, every reachable device is probed and the free slot with the best
-backend wins: a busy slot (queued jobs or load) is used only when every slot
-is busy. A pinned device or backend is never silently replaced; if it cannot
-run the job, br run fails and says why.
+With auto, every configured device is probed in parallel (bounded by
+PROBE_TIMEOUT) and the free slot with the best backend wins: GPU before CPU,
+then the higher configured speed, then the lighter load. A busy slot (queued
+jobs or load) is used only when every slot is busy; an unreachable one never.
+If the chosen device cannot be reached when the job starts, the next best
+one is tried. A pinned device or backend is never silently replaced; if it
+cannot run the job, br run fails and says why.
+
+--split N renders the frame as N parts with disjoint sample budgets and seeds
+on every free device at once and merges them, so one expensive render
+finishes sooner; tools/split_render.py documents the exact sample plan and
+merge. Without --split nothing changes. A pinned --device keeps every part
+there; a pinned --backend keeps every part on that backend.
 
 The job builds the given commit (default HEAD) resolved to a SHA, so
 uncommitted edits are never shipped and never touched. A scene inside this
@@ -42,16 +54,29 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import split_render, workers as worker_config  # noqa: E402
+
 DEVICES = ("local", "omarchy", "mac")
 BACKENDS = ("cpu", "cuda", "metal")
 GPU = {"cuda", "metal"}
 DEFAULT_TIMEOUT = 3600.0
 PROBE_TIMEOUT = 10.0
+# Probes run in parallel, at most this many at once.
+PROBE_THREADS = 16
+# Devices tried in turn when the chosen one cannot be reached as the job starts.
+FALLBACKS = 3
+# Transport failures that mean the device was not reached, so another may run the job.
+UNREACHED = re.compile(r"could not connect|ended without a reply|connection (?:closed|reset|refused)|"
+                       r"broken pipe|no Mac worker is connected|did not answer|disconnected", re.I)
 # A slot whose load fraction reaches this is busy even with an empty queue.
 BUSY_LOAD = 0.5
 # --fixture NAME runs tests/NAME.py of the job's commit; the name is never a path.
@@ -62,6 +87,9 @@ ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
 # Build cache results transport.run may return; anything else is reported as unknown.
 CACHE_STATUSES = ("hit", "miss", "bypass")
 GROUPED = "--grouped-lights"
+# Render operand limits, as every renderer and tools/job_worker.py enforce them.
+LIMITS = (("width", 1, 16384), ("height", 1, 16384), ("spp", 1, 1000000), ("depth", 1, 128),
+          ("seed", 0, 2147483647))
 # Committed symlinks followed inside the commit before giving up.
 MAX_LINKS = 16
 
@@ -137,9 +165,38 @@ def is_omarchy():
         platform.release() + " " + platform.node()).lower()
 
 
-def host_of(device, env=None):
+class Fleet:
+    """The trusted workers file: extra SSH devices and per-device speeds."""
+
+    def __init__(self, entries=()):
+        self.entries = {w.name: w for w in entries}
+
+    @classmethod
+    def load(cls, env):
+        try:
+            return cls(worker_config.load(env))
+        except worker_config.ConfigError as exc:
+            raise DispatchError(str(exc), 2)
+
+    def speed(self, device):
+        entry = self.entries.get(device)
+        return entry.speed if entry else 1.0
+
+    def shell(self, device):
+        entry = self.entries.get(device)
+        return entry.via if entry else None
+
+    def extra(self):
+        """Configured SSH workers, in file order."""
+        return [w.name for w in self.entries.values() if w.destination != "builtin"]
+
+
+def host_of(device, env=None, fleet=None):
     """None means this machine. Raises DispatchError if the device is unconfigured."""
     env = os.environ if env is None else env
+    entry = fleet.entries.get(device) if fleet else None
+    if entry is not None and entry.destination != "builtin":
+        return entry.destination
     if device == "local":
         return None
     if device == "mac":
@@ -163,7 +220,9 @@ def host_of(device, env=None):
             return None
         raise DispatchError("device omarchy: set BR_OMARCHY_HOST to its SSH destination "
                             "(e.g. export BR_OMARCHY_HOST=me@omarchy)")
-    raise DispatchError(f"unknown device {device!r}", 2)
+    known = ", ".join(DEVICES + tuple(fleet.extra() if fleet else ()))
+    raise DispatchError(f"unknown device {device!r}; use auto or one of {known} (add workers "
+                        f"to {worker_config.path_of(env)[0] or 'the workers file'})", 2)
 
 
 def device_backends(device, host, reported):
@@ -173,42 +232,48 @@ def device_backends(device, host, reported):
     return [b for b in BACKENDS if b in reported and b in allowed]
 
 
-def candidates(device_opt, env=None):
+def candidates(device_opt, env=None, fleet=None):
     """[(device, host)] to probe, one entry per distinct machine."""
+    fleet = fleet or Fleet()
     if device_opt != "auto":
-        return [(device_opt, host_of(device_opt, env))]
+        return [(device_opt, host_of(device_opt, env, fleet))]
     out, seen = [], set()
     # Named devices first so a machine reachable as both is labelled by name.
-    for device in ("omarchy", "mac", "local"):
+    for device in ("omarchy", "mac", *fleet.extra(), "local"):
         try:
-            host = host_of(device, env)
+            host = host_of(device, env, fleet)
         except DispatchError:
             continue
-        if host not in seen:
-            seen.add(host)
+        if (host, fleet.shell(device)) not in seen:
+            seen.add((host, fleet.shell(device)))
             out.append((device, host))
     return out
 
 
-def probe_all(targets, deadline, log):
+def probe_all(targets, deadline, log, fleet=None):
     """Probe in parallel. Returns {(device, host): info or Exception}."""
     budget = max(0.1, min(PROBE_TIMEOUT, deadline - time.monotonic()))
     api = transport()
+    fleet = fleet or Fleet()
 
     def one(target):
+        shell = fleet.shell(target[0])
         try:
+            if shell:
+                return api.probe(target[1], budget, shell=shell)
             return api.probe(target[1], budget)
         except Exception as exc:  # noqa: BLE001 - any probe failure means unreachable
             return exc
 
-    with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(PROBE_THREADS, len(targets)))) as pool:
         results = dict(zip(targets, pool.map(one, targets)))
     for (device, host), info in results.items():
         if isinstance(info, Exception):
             log(f"{device}: unreachable: {brief(info)}")
         else:
             log(f"{device}: backends {','.join(info.get('backends', [])) or 'none'} "
-                f"queue {info.get('queue', {})} load {info.get('load', {})}")
+                f"queue {info.get('queue', {})} load {info.get('load', {})}"
+                + (f" ({info['missing']})" if info.get("missing") else ""))
     return results
 
 
@@ -228,17 +293,23 @@ def slots(results, backend_opt):
     return out
 
 
-def rank(slot):
+def rank(slot, fleet=None):
     device, host, backend, busy, queue, load = slot
-    # Free before busy; then shorter queue, lighter load, GPU over CPU, local over remote.
-    return (busy, queue, round(load, 2), backend not in GPU, host is not None, device)
+    speed = (fleet or Fleet()).speed(device)
+    # Free before busy; then shorter queue, GPU over CPU, the faster device, lighter load,
+    # local over remote.
+    return (busy, queue, backend not in GPU, -speed, round(load, 2), host is not None, device)
 
 
-def choose(results, device_opt, backend_opt):
+def ranked(results, backend_opt, fleet=None):
+    return sorted(slots(results, backend_opt), key=lambda slot: rank(slot, fleet))
+
+
+def choose(results, device_opt, backend_opt, fleet=None):
     """Pick the best slot or raise DispatchError explaining why none fits."""
-    usable = slots(results, backend_opt)
+    usable = ranked(results, backend_opt, fleet)
     if usable:
-        return min(usable, key=rank)
+        return usable[0]
     if device_opt != "auto":
         (device, host), info = next(iter(results.items()))
         where = device if host is None else f"{device} ({host})"
@@ -387,16 +458,15 @@ def scene_path(value, sha, root=ROOT):
 def render_args(values, sha, root=ROOT):
     """Validate the 7 render operands; return them as strings with absolute paths."""
     scene, frame, *numbers = values
-    names = ("width", "height", "spp", "depth", "seed")
     parsed = []
-    for name, text in zip(names, numbers):
+    # The renderers' own limits, checked before anything is probed, planned or sent.
+    for (name, low, high), text in zip(LIMITS, numbers):
         try:
             value = int(text)
         except ValueError:
             raise DispatchError(f"{name} must be an integer, got {text!r}", 2)
-        if name != "seed" and value <= 0 or name == "seed" and value < 0:
-            raise DispatchError(f"{name} must be {'>= 0' if name == 'seed' else '> 0'}, "
-                                f"got {value}", 2)
+        if not low <= value <= high:
+            raise DispatchError(f"{name} must be from {low} to {high}, got {value}", 2)
         parsed.append(str(value))
     # Never clobber: refuse anything already at the output path, symlinks included.
     frame = Path(os.path.abspath(frame))
@@ -411,7 +481,8 @@ def parse(argv):
     parser = argparse.ArgumentParser(
         prog="br run", description="Render on the best available device.",
         epilog="See the docstring of tools/dispatch.py for routing rules.")
-    parser.add_argument("--device", choices=("auto",) + DEVICES, default="auto")
+    parser.add_argument("--device", default="auto", metavar="auto|local|omarchy|mac|NAME",
+                        help="where to run; NAME is a worker from the workers file")
     parser.add_argument("--backend", choices=("auto",) + BACKENDS, default="auto")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
                         help=f"overall deadline including probes (default {DEFAULT_TIMEOUT:g})")
@@ -421,6 +492,8 @@ def parse(argv):
     parser.add_argument("--fixture", metavar="NAME", help="run a named noninteractive fixture job")
     parser.add_argument(GROUPED, dest="grouped_lights", action="store_true",
                         help="render with the grouped light path (needs --backend cuda or metal)")
+    parser.add_argument("--split", type=int, metavar="N",
+                        help="render N sample parts on every free device and merge them")
     parser.add_argument("job", nargs="*",
                         metavar="scene.br frame.pfm width height spp depth seed")
     opt = parser.parse_args(argv)
@@ -437,6 +510,13 @@ def parse(argv):
                      f"or --backend metal (not {opt.backend})")
     if opt.grouped_lights and not opt.job:
         parser.error(f"{GROUPED} applies to a render, not --check or --fixture")
+    if opt.device != "auto" and not worker_config.NAME.match(opt.device):
+        parser.error(f"--device {opt.device!r} is not a device name; use auto, local, omarchy, "
+                     f"mac or a worker NAME from the workers file")
+    if opt.split is not None and not opt.job:
+        parser.error("--split applies to a render, not --check or --fixture")
+    if opt.split is not None and not 1 <= opt.split <= split_render.MAX_PARTS:
+        parser.error(f"--split must be from 1 to {split_render.MAX_PARTS}")
     if not (math.isfinite(opt.timeout) and opt.timeout > 0):
         parser.error("--timeout must be a positive finite number of seconds")
     mac = opt.device == "mac" or opt.device == "local" and is_mac()
@@ -464,32 +544,147 @@ def dispatch(opt, *, log, root=ROOT, env=None):
         args = render_args(opt.job, sha, root)
         if opt.grouped_lights:
             args = [GROUPED, *args]
+    if opt.split is not None:
+        try:  # usage errors before probing
+            split_render.plan(int(args[-3]), int(args[-1]), opt.split)
+        except split_render.SplitError as exc:
+            raise DispatchError(str(exc), exc.status)
     if opt.commit == "HEAD" and dirty(root):
         log(f"uncommitted edits are not included; running {sha[:12]}")
     log(f"commit {sha}")
-    targets = candidates(opt.device, env)
+    env = os.environ if env is None else env
+    fleet = Fleet.load(env)
+    targets = candidates(opt.device, env, fleet)
     check_deadline("before probing devices")
-    results = probe_all(targets, deadline, log)
+    results = probe_all(targets, deadline, log, fleet)
     # Probes cut short by the deadline say nothing about the devices.
     check_deadline("while probing devices")
-    device, host, backend, busy, queue, load = choose(results, opt.device, opt.backend)
-    log(f"chose {device} {backend}" + (" (busy, every slot is)" if busy else ""))
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        check_deadline("before the job started")
-    try:
-        status = transport().run(host, sha, backend, args, remaining)
-    except TimeoutError as exc:
-        raise DispatchError(f"{device} {backend} exceeded the {opt.timeout:g}s deadline: {brief(exc)}",
-                            124)
-    except RuntimeError as exc:
-        if time.monotonic() >= deadline:
+    choice = choose(results, opt.device, opt.backend, fleet)
+    if opt.split is not None:
+        return split(opt, sha, args, results, fleet, deadline, log)
+    # A pinned device has one slot. With auto, an unreachable choice falls to the next machine.
+    tried = set()
+    order = [s for s in ranked(results, opt.backend, fleet)] if opt.device == "auto" else [choice]
+    for attempt, slot in enumerate(s for s in order if s[1] not in tried):
+        device, host, backend, busy, queue, load = slot
+        tried.add(host)
+        log(f"chose {device} {backend}" + (" (busy, every slot is)" if busy else ""))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            check_deadline("before the job started")
+        try:
+            status = run_on(fleet, device, host, sha, backend, args, remaining)
+        except TimeoutError as exc:
             raise DispatchError(f"{device} {backend} exceeded the {opt.timeout:g}s deadline: "
                                 f"{brief(exc)}", 124)
-        raise DispatchError(f"{device} {backend} failed: {summary(exc)}")
-    status = status if status in CACHE_STATUSES else "unknown"
-    log(f"cache {status} on {device} {backend}")
-    return device, backend
+        except RuntimeError as exc:
+            if time.monotonic() >= deadline:
+                raise DispatchError(f"{device} {backend} exceeded the {opt.timeout:g}s deadline: "
+                                    f"{brief(exc)}", 124)
+            more = [s for s in order if s[1] not in tried]
+            if opt.device == "auto" and UNREACHED.search(str(exc)) and more \
+                    and attempt + 1 < FALLBACKS:
+                log(f"{device} could not be reached ({brief(exc)}); trying the next device")
+                continue
+            raise DispatchError(f"{device} {backend} failed: {summary(exc)}")
+        status = status if status in CACHE_STATUSES else "unknown"
+        log(f"cache {status} on {device} {backend}")
+        return device, backend
+    raise DispatchError("no device could be reached")  # not reached: order is never empty
+
+
+def run_on(fleet, device, host, sha, backend, args, timeout, cancel=None):
+    """transport().run with the device's shell and an optional cancel event."""
+    extra = {}
+    if fleet.shell(device):
+        extra["shell"] = fleet.shell(device)
+    if cancel is not None:
+        extra["cancel"] = cancel
+    return transport().run(host, sha, backend, args, timeout, **extra)
+
+
+def split_workers(results, opt, fleet):
+    """One slot per reachable machine for a split: every free one, else the best busy one."""
+    best = {}
+    for slot in ranked(results, opt.backend, fleet):
+        best.setdefault((slot[0], slot[1]), slot)
+    pool = list(best.values())
+    free = [s for s in pool if not s[3]] or pool[:1]
+    if any(s[2] in GPU for s in free):
+        free = [s for s in free if s[2] in GPU]  # a CPU part would only be a straggler
+    return free
+
+
+def split(opt, sha, args, results, fleet, deadline, log):
+    """Render args as opt.split parts across free devices and publish the merged frame."""
+    grouped = args[:1] == [GROUPED]
+    scene, frame, width, height, spp, depth, seed = args[1:] if grouped else args
+    width, height, spp, seed = int(width), int(height), int(spp), int(seed)
+    parts = split_render.plan(spp, seed, opt.split)
+    pool = split_workers(results, opt, fleet)
+    labels = {f"{s[0]} {s[2]}": s for s in pool}
+    log(f"split {spp} samples into {len(parts)} parts over " + ", ".join(labels)
+        + (" (busy, every slot is)" if pool[0][3] else ""))
+    output = Path(frame)
+    folder = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.split-"))
+    stop = threading.Event()
+    statuses = {}
+
+    def attempt(label, part, path, cancel):
+        device, host, backend = labels[label][:3]
+        _, count, part_seed = part
+        job = [scene, str(path), str(width), str(height), str(count), depth, str(part_seed)]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the deadline passed")
+        try:
+            status = run_on(fleet, device, host, sha, backend,
+                            [GROUPED, *job] if grouped else job, remaining, cancel)
+        except RuntimeError as exc:
+            if cancel.is_set() or stop.is_set():
+                raise
+            raise RuntimeError(summary(exc)) from None
+        statuses[label] = status if status in CACHE_STATUSES else "unknown"
+
+    try:
+        scheduler = split_render.Scheduler(parts, list(labels), attempt, folder, log=log, stop=stop)
+        total = split_render.Accumulator(3 * width * height)
+
+        def fold(part, path):
+            # Parts fold into one double-precision sum in part order as they arrive, so only
+            # the sum and one part frame are ever in memory, and folded parts leave the disk.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("the deadline passed while merging parts")
+            total.add(part[1], split_render.read_pfm(path, width, height))
+            path.unlink()
+
+        try:
+            scheduler.run(fold)
+        except TimeoutError as exc:
+            raise DispatchError(f"the split render exceeded the {opt.timeout:g}s deadline: "
+                                f"{brief(exc)}", 124)
+        except split_render.Cancelled:
+            raise DispatchError("split render cancelled", 130)
+        except split_render.SplitError as exc:
+            raise DispatchError(f"split render failed: {exc}", exc.status)
+        except RuntimeError as exc:
+            raise DispatchError(f"split render failed: {brief(exc)}")
+        if time.monotonic() >= deadline:
+            raise DispatchError(f"the split render exceeded the {opt.timeout:g}s deadline "
+                                f"before its frame was written", 124)
+        try:
+            split_render.publish(output, split_render.frame_bytes(
+                width, height, total.values(spp)))
+        except split_render.SplitError as exc:
+            raise DispatchError(str(exc))
+        for label, status in statuses.items():
+            log(f"cache {status} on {label}")
+        log("parts per device: " + ", ".join(
+            f"{label} {scheduler.counts[label]}" for label in labels))
+        return "split", ",".join(labels)
+    finally:
+        stop.set()
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def run_command(argv, env=None):

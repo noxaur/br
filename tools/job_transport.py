@@ -3,9 +3,9 @@
 Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's own
 (exit status 124), raises TimeoutError instead:
 
-    probe(host, timeout) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
-                             'load': {'cpu': float, 'gpu': float}}
-    run(host, sha, backend, args, timeout) -> 'hit' | 'miss' | 'bypass' | None
+    probe(host, timeout, *, shell=None) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
+                                          'load': {'cpu': float, 'gpu': float}[, 'missing': str]}
+    run(host, sha, backend, args, timeout, *, cancel=None, shell=None) -> 'hit' | 'miss' | 'bypass' | None
     local_probe(timeout) -> dict
     local_run(archive, sha, backend, args, timeout, *, cancel=None) -> 'hit' | 'miss' | 'bypass' | None
     archive_commit(sha) -> bytes
@@ -13,7 +13,12 @@ Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's
 host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py, or a trusted SSH destination such as
 BR_OMARCHY_HOST, on any backend its worker supports. SSH runs in BatchMode with strict host
 keys and no forwarding, so it never prompts, never learns a host key and never hands the remote
-anything but the job.
+anything but the job. shell='wsl' or 'wsl:DISTRO' runs the job inside WSL2 behind a Windows OpenSSH
+server (cmd.exe or PowerShell as its shell): the command is wsl.exe -e /usr/bin/python3 with a short
+loader, and the bootstrap arrives as the first line of stdin. ssh's own stderr is kept out of the
+terminal and its last line goes into the error. Setting run's cancel event stops the job on any
+host and raises RuntimeError. A probe reports 'missing' and no backends when the worker lacks make
+or cargo.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
 input output width height spp depth seed, which a cuda or metal job may prefix with '--grouped-lights'
@@ -97,7 +102,8 @@ BOOTSTRAP = r'''
 import errno, fcntl, hashlib, json, os, pwd, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
 
 GRACE = 3.0
-EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin")
+# Homebrew and rustup on macOS; /usr/lib/wsl/lib holds nvidia-smi inside WSL2.
+EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/lib/wsl/lib")
 FULL = {errno.ENOSPC: "no space is left on the device"}
 if hasattr(errno, "EDQUOT"):
     FULL[errno.EDQUOT] = "the disk quota is exceeded"
@@ -663,13 +669,29 @@ def _job(sha, backend, args, backends, local, in_commit):
     return {"args": flags + args, "artifact": args[1]}, output
 
 
-def _ssh_command(host, timeout):
+# Through a Windows OpenSSH server the command line passes cmd.exe or PowerShell, which cap its
+# length, so WSL jobs read the bootstrap as the first line of stdin; this has no space or quote
+# either shell would reinterpret.
+WSL_LOADER = "exec(__import__('base64').b64decode(__import__('sys').stdin.buffer.readline()))"
+WSL_DISTRO = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _ssh_command(host, timeout, shell=None):
+    """(argv, label, stdin preamble) for one SSH job. shell is None, 'wsl' or 'wsl:DISTRO'."""
     if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_.@:/\[\]%+-]+", host) or host[0] == "-":
         _fail(f"not an SSH destination: {host!r}")
     code = base64.b64encode(BOOTSTRAP.encode()).decode()
-    remote = f"/usr/bin/python3 -c 'import base64;exec(base64.b64decode(\"{code}\"))'"
     connect = str(max(1, min(30, int(timeout))))
-    return ["ssh", *SSH_OPTIONS, "-o", f"ConnectTimeout={connect}", "--", host, remote], f"ssh {host}"
+    if shell is None:
+        remote, preamble = f"/usr/bin/python3 -c 'import base64;exec(base64.b64decode(\"{code}\"))'", b""
+    elif shell == "wsl" or (isinstance(shell, str) and shell.startswith("wsl:")
+                            and WSL_DISTRO.fullmatch(shell[4:])):
+        distro = f"-d {shell[4:]} " if shell != "wsl" else ""
+        remote, preamble = f'wsl.exe {distro}-e /usr/bin/python3 -c "{WSL_LOADER}"', code.encode() + b"\n"
+    else:
+        _fail(f"shell must be None, 'wsl' or 'wsl:DISTRO', got {shell!r}")
+    where = f"ssh {host}" + (f" ({shell})" if shell else "")
+    return ["ssh", *SSH_OPTIONS, "-o", f"ConnectTimeout={connect}", "--", host, remote], where, preamble
 
 
 def _stop(proc):
@@ -686,7 +708,7 @@ def _stop(proc):
             pass
 
 
-def _exchange(command, where, header, archive, timeout, output=None, cancel=None):
+def _exchange(command, where, header, archive, timeout, output=None, cancel=None, preamble=b""):
     """Feed one job to BOOTSTRAP via command; return the reply, writing any artifact to output.
 
     archive is None or an iterable of byte chunks; it is framed so stdin can stay open after it
@@ -696,13 +718,33 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
     files = _worker_files()
     header = dict(header, timeout=timeout, worker=WORKER, files=[[n, len(d)] for n, d in files])
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            start_new_session=True)
+                            stderr=subprocess.PIPE, start_new_session=True)
     expired = threading.Event()
     sent = {}
+    # ssh's own complaints (an offline host, a refused key) go into the error, not the terminal.
+    noise = bytearray()
+
+    def drain():
+        while chunk := proc.stderr.read1(1 << 12):
+            noise.extend(chunk)
+            del noise[:-2048]
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+
+    def said():
+        reader.join(1.0)
+        data = bytes(noise)
+        # wsl.exe and other Windows tools write UTF-16; never pass control bytes on.
+        text = data.decode("utf-16-le", "replace") if data.count(0) > len(data) // 4 else \
+            data.decode("utf-8", "replace")
+        text = "".join(c if c.isprintable() or c == "\n" else " " for c in text)
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        return f": {lines[-1][:300]}" if lines else ""
 
     def feed():
         try:
-            proc.stdin.write(json.dumps(header).encode() + b"\n")
+            proc.stdin.write(preamble + json.dumps(header).encode() + b"\n")
             for _, data in files:
                 proc.stdin.write(data)
             for chunk in archive or ():
@@ -715,7 +757,7 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
             sent["error"] = e
             try:
                 proc.stdin.close()  # the bootstrap fails fast on the truncated stream
-            except OSError:
+            except (OSError, ValueError):  # ValueError: the reply side already closed it
                 pass
 
     def expire():
@@ -752,8 +794,8 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
                 raise TimeoutError(f"{where}: timed out after {timeout:g}s")
             code = proc.wait()
             if code == 255 and where.startswith("ssh "):
-                _fail(f"{where}: could not connect (BatchMode, strict host keys)")
-            detail = f": {sent['error']}" if "error" in sent else ""
+                _fail(f"{where}: could not connect (BatchMode, strict host keys){said()}")
+            detail = f": {sent['error']}" if "error" in sent else said()
             _fail(f"{where}: the job ended without a reply (exit status {code}){detail}")
         if not reply.get("ok"):
             detail = f" ({sent['error']})" if "error" in sent else ""
@@ -777,6 +819,8 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
             _stop(proc)
         proc.stdout.close()
         writer.join(KILL_GRACE)
+        reader.join(KILL_GRACE)
+        proc.stderr.close()
 
 
 def _receive(stream, size, output, where, expired, timeout, cancelled):
@@ -834,6 +878,8 @@ def _probe_result(data, where):
         }
     except (KeyError, TypeError, ValueError):
         _fail(f"{where}: malformed probe {data!r}")
+    if isinstance(data.get("missing"), str):  # why a worker offers no backend
+        result["missing"] = data["missing"][:200]
     if (not all(b in BACKENDS for b in result["backends"])
             or not all(type(v) is int and v >= 0 for v in result["queue"].values())
             or not all(0.0 <= v <= 1.0 for v in result["load"].values())):
@@ -841,8 +887,8 @@ def _probe_result(data, where):
     return result
 
 
-def _probe(command, where, timeout):
-    reply = _exchange(command, where, {"mode": "probe"}, None, timeout)
+def _probe(command, where, timeout, preamble=b""):
+    reply = _exchange(command, where, {"mode": "probe"}, None, timeout, preamble=preamble)
     return _probe_result(reply.get("probe"), where)
 
 
@@ -888,25 +934,33 @@ def _reverse():
     return job_reverse
 
 
-def probe(host, timeout):
+def probe(host, timeout, *, shell=None):
+    """Probe a machine. shell='wsl' or 'wsl:DISTRO' reaches WSL2 behind a Windows SSH server."""
     if host is None:
         return local_probe(timeout)
     if isinstance(host, str) and host.startswith("unix:"):
         return _probe_result(_reverse().probe(host, timeout), host)
     timeout = _timeout(timeout)
-    command, where = _ssh_command(host, timeout)
-    return _probe(command, where, timeout)
+    command, where, preamble = _ssh_command(host, timeout, shell)
+    return _probe(command, where, timeout, preamble)
 
 
-def run(host, sha, backend, args, timeout):
-    """Run one job; return its cache result ('hit', 'miss' or 'bypass') or None."""
+def run(host, sha, backend, args, timeout, *, cancel=None, shell=None):
+    """Run one job; return its cache result ('hit', 'miss' or 'bypass') or None.
+
+    Setting the optional cancel event stops the job wherever it runs and raises RuntimeError.
+    shell is as for probe.
+    """
     if host is None:
-        return local_run(archive_commit(sha), sha, backend, args, timeout)
+        return local_run(archive_commit(sha), sha, backend, args, timeout, cancel=cancel)
     if isinstance(host, str) and host.startswith("unix:"):
-        status = _reverse().run(host, sha, backend, args, timeout)
+        if cancel is None:
+            status = _reverse().run(host, sha, backend, args, timeout)
+        else:
+            status = _reverse().run(host, sha, backend, args, timeout, cancel=cancel)
         return status if status in CACHE_STATUSES else None
     timeout = _timeout(timeout)
-    command, where = _ssh_command(host, timeout)
+    command, where, preamble = _ssh_command(host, timeout, shell)
     _commit(sha)
     job, output = _job(sha, backend, args, BACKENDS, False, _git_has(sha))
     git = subprocess.Popen(["git", "-C", str(ROOT), "archive", "--format=tar", sha],
@@ -920,7 +974,7 @@ def run(host, sha, backend, args, timeout):
 
     try:
         return cache_status(_exchange(command, where, dict(job, mode="run", sha=sha, backend=backend),
-                                      chunks(), timeout, output))
+                                      chunks(), timeout, output, cancel, preamble))
     finally:
         git.stdout.close()
         if git.poll() is None:
