@@ -591,6 +591,63 @@ float3 capHit(float3 rgb,float cap) {
     return mean>cap ? rgb*(cap/mean) : rgb;
 }
 
+// Solid-angle sampling of rectangle lights at Lambert vertices (render.rs rect_solid_angle, cuda_trace.cuh
+// rectSolidAngle): float32, line for line with CUDA. The kernel builds with fast math, so these use the
+// precise:: transcendentals and bit tests for NaN and infinity, which fast math may otherwise fold away.
+// Geometry is relative to the vertex.
+float rectLen(float3 a) { return precise::sqrt(dot(a,a)); }
+bool rectNan(float x) { return (as_type<uint>(x)&0x7fffffffu)>0x7f800000u; }
+// Interior angle between the planes with unit normals a and b, atan2 form (stable near 0 and pi).
+float rectAngle(float3 a,float3 b) { return precise::atan2(rectLen(cross(a,b)),-dot(a,b)); }
+// Solid angle of the triangle a b c seen from the origin (Van Oosterom and Strackee 1983): no cancellation
+// for small triangles, unlike a sum of spherical angles minus 2 pi.
+float rectTriangle(float3 a,float3 b,float3 c) {
+    float la=rectLen(a), lb=rectLen(b), lc=rectLen(c);
+    float den=la*lb*lc+dot(a,b)*lc+dot(a,c)*lb+dot(b,c)*la;
+    return 2.f*precise::atan2(abs(dot(a,cross(b,c))),den);
+}
+float3 rectNorm(float3 a) { return a*(1.f/rectLen(a)); }
+// Uniform solid-angle sample (Urena, Fajardo and King 2013) for the Sobol pair (u, v) area sampling would use.
+// tl gets the offset from p to the sampled point and ratio = omega / |U x V|. False, from p and the light alone
+// (never from u, v), keeps the area path: edges not at a right angle (|cos| > 1e-5), zero or non-finite edges,
+// p within 1e-5 of the light's size of its plane, or omega below 1e-2 sr. Same gates as CUDA.
+bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio) {
+    float3 eu=light[2].xyz, ev=light[3].xyz;
+    float exl=rectLen(eu), vl=rectLen(ev);
+    if(!(exl>0 && vl>0) || !finiteBits(exl*vl)) return false;
+    float3 x=eu*(1.f/exl);
+    float along=dot(x,ev);
+    if(!(abs(along)<=1e-5f*vl)) return false;
+    float3 vp=ev-x*along;
+    float eyl=rectLen(vp);
+    float3 y=vp*(1.f/eyl), z=cross(x,y);
+    float3 d=(light[0].xyz-p)-eu*.5f-ev*.5f;
+    float z0=dot(d,z);
+    if(z0>0) { z=-z; z0=-z0; }
+    if(!(z0<-1e-5f*(exl+eyl))) return false;
+    float x0=dot(d,x), y0=dot(d,y), x1=x0+exl, y1=y0+eyl;
+    float3 v00=float3(x0,y0,z0), v10=float3(x1,y0,z0), v11=float3(x1,y1,z0), v01=float3(x0,y1,z0);
+    float omega=rectTriangle(v00,v10,v11)+rectTriangle(v00,v11,v01);
+    if(!(omega>1e-2f) || !finiteBits(omega)) return false;
+    float3 n0=rectNorm(cross(v00,v10)), n2=rectNorm(cross(v11,v01)), n3=rectNorm(cross(v01,v00));
+    float k=6.28318530718f-rectAngle(n2,n3)-rectAngle(n3,n0);
+    float b0=n0.z, b1=n2.z, au=u*omega+k, sa=precise::sin(au), ca=precise::cos(au);
+    // cos of the sampled azimuth: the paper's sign(f)/sqrt(f^2 + b0^2), f = (cos b0 - b1)/sin, without the division.
+    float num=ca*b0-b1, den=precise::sqrt(num*num+b0*b0*sa*sa);
+    float cu=den>0 ? min(1.f,max(-1.f,copysign(1.f,num)*sa/den)) : 0.f;
+    float sc=precise::sqrt(max(0.f,(1.f-cu)*(1.f+cu)));
+    float xu=sc>0 ? -(cu*z0)/sc : cu>0 ? x1 : x0;
+    xu=rectNan(xu) ? x0 : min(x1,max(x0,xu));
+    float dd=precise::sqrt(xu*xu+z0*z0);
+    float h0=y0/precise::sqrt(dd*dd+y0*y0), h1=y1/precise::sqrt(dd*dd+y1*y1), hv=h0+v*(h1-h0);
+    float q=(1.f-hv)*(1.f+hv);
+    float yv=q>1e-12f ? hv*dd/precise::sqrt(q) : hv<0 ? y0 : y1;
+    yv=rectNan(yv) ? y0 : min(y1,max(y0,yv));
+    tl=x*xu+y*yv+z*z0;
+    ratio=omega/(exl*eyl);
+    return true;
+}
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -1070,22 +1127,31 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float pointK=pointCap>0 ? (pointMode==1 ? 1.f/float(j.nlight) : (k<2 ? pointP[k] : 0.f)) : 0.f;
                 float3 l=light[0].xyz-o;
                 bool spot=light[0].w==3, area=light[0].w && !spot;
+                // Non-Principled (Lambert) vertices sample rectangles by solid angle: ratio = omega / area, else 0.
+                float ratio=0;
                 if(area) {
                     float u,v;
                     strata(key,mask,uint(s),dim,u,v);
                     dim+=128u;
-                    float2 offset=float2(u,v)-.5f;
-                    if(light[0].w==2) {
-                        float radius=.5f*sqrt(u), angle=2*M_PI_F*v;
-                        offset=radius*float2(cos(angle),sin(angle));
+                    if(principled || light[0].w!=1 || !rectSolidAngle(light,o,u,v,l,ratio)) {
+                        ratio=0;
+                        l=light[0].xyz-o;
+                        float2 offset=float2(u,v)-.5f;
+                        if(light[0].w==2) {
+                            float radius=.5f*sqrt(u), angle=2*M_PI_F*v;
+                            offset=radius*float2(cos(angle),sin(angle));
+                        }
+                        l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                     }
-                    l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                 }
                 float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
                 float cosine=dot(n,l);
-                if(area) cosine*=max(0.f,dot(light[4].xyz,l));
+                if(ratio>0) {
+                    // The estimate is f L cos_n omega: only the emitter's facing test, no 1/r^2 or emitter cosine.
+                    if(!(dot(light[4].xyz,l)>0)) continue;
+                } else if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                 if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
@@ -1106,13 +1172,16 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float3 tr=transmittance(media,nm,o,l,r);
                     if(untouched(tr)) {
                         if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                        else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
                         else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                     } else if(!sealed(tr)) {
                         float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
-                        sum+=exactProduct(a,light[1].xyz,principled ? cosine/(r*r) : cosine/(M_PI_F*r*r),tr);
+                        sum+=exactProduct(a,light[1].xyz,principled ? cosine/(r*r) : ratio>0 ? cosine*ratio/M_PI_F :
+                                          cosine/(M_PI_F*r*r),tr);
                     }
 #else
                     if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                    else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
 #endif
                 }

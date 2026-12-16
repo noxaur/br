@@ -29,7 +29,7 @@ make build/br-cuda
 
 All executables take `scene.br output.pfm width height spp depth seed`. Width and height are 1–16384, samples per pixel 1–1000000, depth 1–128 and seed 0–2147483647. The CPU accepts an optional final thread count (1–256) and defaults to Rust’s available parallelism, or one if unknown. Timings go to stderr. Output is RGB PFM, bottom row first, little-endian float32, scale −1, with linear RGB values that can exceed one.
 
-Depth counts shaded surfaces. Depth one evaluates direct lighting and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, tests visibility to each point light and one uniformly sampled position on each area light, then draws cosine-weighted directions.
+Depth counts shaded surfaces. Depth one evaluates direct lighting and samples the world through a diffuse bounce. Depth four also shades up to three secondary surfaces. Each sample jitters the pinhole ray, tests visibility to each point light and one sampled position on each area light, then draws cosine-weighted directions. Rectangle lights seen from Lambertian surfaces are sampled uniformly in solid angle (see [Rectangle light sampling](#rectangle-light-sampling)); other area lights are sampled uniformly over their area.
 
 ## Compute queue
 
@@ -217,6 +217,18 @@ All three backends use scrambled Sobol sampling and render **exactly the request
 - **CPU** builds a parallel BVH using a binned surface-area heuristic.
 - **Metal** scans small scenes directly and uses a software BVH from 128 triangles. Force either path with `BR_ACCEL=linear` or `BR_ACCEL=bvh`. Small frames can split each pixel across up to 64 threads and sum partial results in a second dispatch. `BR_SLICES=1` disables splitting. Both modes use the same sample indices, with small rounding differences from the order of addition. Large jobs can hit Metal command timeouts.
 - **CUDA** launches one kernel per sample. Below 96 triangles it scans directly. Larger scenes use a host-built BVH in a separate CUDA module so lazy loading skips its JIT cost on small scenes. Use `BR_CUDA_ACCEL=linear|bvh` to force traversal and `BR_CUDA_STATS=1` to print the selected path. The default build uses `nvcc -O3 -std=c++17`. Override `NVCCFLAGS` to supply target-specific compiler flags.
+
+## Rectangle light sampling
+
+On Lambertian (non-Principled) surfaces, the CPU, CUDA and Metal renderers sample each rectangle light uniformly in the solid angle it subtends (Ureña, Fajardo and King 2013) instead of uniformly over its area. Close, large or grazing rectangles can then light a diffuse floor with less noise at the same sample count. The estimate is f · L · cos θ · Ω. For an exactly rectangular light this is unbiased, so the expected image is that of area sampling. Exported edges are float32 and usually miss a right angle by about 1e-7. The sampler then first makes V orthogonal to U. That keeps the light's area |U × V| but samples a rectangle whose points lie within 1e-5 of |V| of the exported parallelogram, so the expected image can differ slightly from area sampling's. The difference is not bounded by that offset where an occluder's edge or the light's own edge crosses it. The sample uses the same Sobol pair as area sampling, and the shadow ray goes to the sampled point, so other dimensions of the sequence do not move.
+
+A rectangle falls back to uniform area sampling, decided from the shading point and the light alone and never from the random numbers, when:
+
+- the cosine between its edges exceeds 1e-5 in magnitude (exported float32 edges are within about 1e-7), or an edge is zero or non-finite;
+- the shading point is not in front of the light's emitting side by more than 1e-5 times the sum of its edge lengths;
+- or the solid angle it subtends is 1e-2 sr or less, or not finite (small or distant lights).
+
+Principled surfaces, ellipses, in-scattering in media and the `--grouped-lights` estimator on CUDA and Metal keep area sampling. The GPUs evaluate the solid angle in float32 and the CPU in float64, so their noise differs slightly. Frames of Lambertian scenes with rectangle lights change at a given seed. Their expected values change only through the orthogonalization above. `tests/diffuse_panel.py` checks ten frozen diffuse-floor cases against Cycles (see [Test commands](#test-commands)).
 
 ## Grouped GPU lights
 
@@ -438,10 +450,15 @@ python3 tests/portal_paths.py build/br  # filtering, visibility, media and inval
 python3 tests/glass_parity.py build/br  # slabs, smooth spheres and a nested air bubble
 python3 tests/glass_paths.py build/br  # critical angles, grazing reflection, tint and area lights
 python3 tests/glass_points.py build/br  # point-light radius and visibility through glass
+# Diffuse floors under a rectangle light: frozen Cycles energy, tile bias, noise, dark and shadow masks over ten
+# cases, 6 seeds from master 1520157727 at 64 spp (part of make test). --case NAME, --seed N, --report OUT.json.
+python3 tests/diffuse_panel.py build/br
+python3 tests/diffuse_panel.py build/br-cuda  # or build/br-metal
 # Optional reference regeneration with Blender and Cycles
 python3 tests/glass_parity/regenerate.py --rerender
 python3 tests/glass_paths/regenerate.py
 python3 tests/glass_points/regenerate.py
+python3 tests/diffuse_panel/regenerate.py  # no arguments: every case, metrics.json and dark.json (Blender 5.3)
 python3 tests/glass_paths/clamp.py build/br  # live Cycles comparison of default and opt-in exports
 python3 tests/hit_clamp.py build/br  # frozen colored hit, transmission and portal controls
 python3 tests/hit_clamp/regenerate.py
