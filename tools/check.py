@@ -89,6 +89,9 @@ CHECKS = [
           "compare individual ray hits, tint and depth boundaries with the frozen Cycles controls"),
     Check("clamp-paths", [PY, "tests/clamp_paths.py", "build/br"], [],
           "check held-out Fresnel, world and transmission controls against Cycles"),
+    Check("clamp-selection", [PY, "tests/clamp_selection.py", "build/br"], [],
+          "compare sampled point-light clamping and its record grammar with the frozen Cycles cases; "
+          "--all adds the three-light tree diagnostics and --case GLOB selects a subset"),
     Check("clamp-export", [PY, "tests/glass_paths/clamp.py", "build/br"], ["blender"],
           "compare default and opt-in sample clamping with Cycles"),
     Check("cpu-boundaries", [PY, "tests/cpu_boundaries.py", "build/br"], [],
