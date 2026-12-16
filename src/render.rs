@@ -853,6 +853,7 @@ mod tests {
                 seed,
                 threads: 1,
                 grouped_lights: false,
+                fp64_accum: false,
                 sample_start: 0,
                 sample_total: spp,
             };
@@ -891,6 +892,7 @@ mod tests {
             seed,
             threads: 1,
             grouped_lights: false,
+            fp64_accum: false,
             sample_start: 0,
             sample_total: spp,
         };

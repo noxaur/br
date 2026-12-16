@@ -6,9 +6,10 @@
 struct TreeView { const float4* node; const float4* tri; };
 // One module each (build.rs), so lazy loading JITs only the kernels a render launches:
 // br_render's in cuda.cu and cuda_bvh.cu, br_render_grouped's in the *_grouped.cu twins.
-void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask, bool clampHits);
-void launch_grouped(Job job, const V* data, float* acc, unsigned mask, bool clampHits);
-void launch_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, unsigned mask, bool clampHits);
+// acc holds float sums, or double sums when job.fp64_accum (--fp64-accum).
+void launch_bvh(Job job, const V* data, TreeView tree, void* acc, unsigned mask, bool clampHits);
+void launch_grouped(Job job, const V* data, void* acc, unsigned mask, bool clampHits);
+void launch_bvh_grouped(Job job, const V* data, TreeView tree, void* acc, unsigned mask, bool clampHits);
 
 struct P3 { float x, y, z; };
 __device__ __forceinline__ P3 mk(float x, float y, float z) { P3 r = {x, y, z}; return r; }
@@ -577,8 +578,9 @@ __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng,
 // the exhaustive sum. A member with an inf or NaN f_j gets its own shadow ray, as in br_render.
 // The pick uses a hash keyed by seed, pixel, sample, bounce and group, so no Sobol dimension
 // moves: camera, area, Screen, emitter and BSDF draws match br_render.
-template<class Scene, bool Grouped, bool ClampHits>
-__device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float* acc, int s, unsigned mask) {
+// Acc: float, or double for --fp64-accum, which widens only the per-pixel sum of the float L.
+template<class Scene, bool Grouped, bool ClampHits, class Acc>
+__device__ __forceinline__ void shade(Scene scene, Job job, const V* data, Acc* acc, int s, unsigned mask) {
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
   if (x >= job.width || y >= job.height) return;
   int pix = y * job.width + x;
@@ -1005,7 +1007,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     noMis = false;
     diffuseDepth += diffuse;
   }
-  acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;
+  acc[3 * pix] += Acc(L.x); acc[3 * pix + 1] += Acc(L.y); acc[3 * pix + 2] += Acc(L.z);
 }
 
 static void ck(cudaError_t e, const char* what) {
