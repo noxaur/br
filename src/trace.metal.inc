@@ -324,9 +324,41 @@ float3 emittedAt(device const float4 *data,device const float4 *corners,int h,fl
 
 // Homogeneous box media (medium.rs, contract v1; cuda_trace.cuh has the same code). data[5] =
 // {offset, count}, then per medium {min, g} {max, alpha} {sigma_s, mean sigma_s} {sigma_t, mean
-// sigma_t} (gpu.rs). Without media count is 0 and the kernel skips every medium branch. Fast math
-// may assume finite values, so finiteness and zero tests below work on bits.
+// sigma_t} (gpu.rs). Without media count is 0 and the kernel skips every medium branch.
+// Fast math lets the compiler assume every value is finite, reassociate products and fold tests of a
+// product that overflowed: an infinite light term would enter the grouped pick (inf/inf = NaN) and a
+// sealed one would become inf*0. So media code decides from the finite factors of a light term, on
+// their exponent bits (hugeFactors), and a term that may reach 2^115 takes its own shadow ray: no finite
+// pdf represents an infinite term, and a picked term must leave room for the 1/p <= 2^9 of the grouped
+// estimate. Its contribution is the exact product of its factors and T (exactProduct), so a term too
+// large for float only before attenuation still comes out finite, and a channel with T = 0 gives 0.
 bool finiteBits(float x) { return (as_type<uint>(x)&0x7f800000u)!=0x7f800000u; }
+int exponentAbove1(float x) { return max(int((as_type<uint>(x)>>23)&0xffu)-127,0); }
+// True when a*b*c, a and b as their largest channel, or any partial product of it, may reach 2^115.
+bool hugeFactors(float3 a,float3 b,float c) {
+    return exponentAbove1(max3(abs(a.x),abs(a.y),abs(a.z)))+exponentAbove1(max3(abs(b.x),abs(b.y),abs(b.z)))+
+           exponentAbove1(abs(c))>=112;
+}
+// a*b*c*d of nonnegative factors with a single rounding: mantissas and exponents are combined on bits,
+// so no partial product overflows and no reassociation can make one. A factor 0 (or NaN) gives 0.
+float exactProduct(float a,float b,float c,float d) {
+    if(!(a>0 && b>0 && c>0 && d>0)) return 0;
+    float xs[4]={a,b,c,d}, m=1;
+    int e=0;
+    for(int k=0;k<4;k++) {
+        uint u=as_type<uint>(xs[k]);
+        e+=int(u>>23)-126;  // xs[k] = mantissa in [0.5,1) times 2^((u>>23)-126); fast math has no subnormals
+        m*=as_type<float>((u&0x007fffffu)|0x3f000000u);
+    }
+    uint u=as_type<uint>(m);
+    int x=int(u>>23)+e;
+    if(x>=255) return as_type<float>(0x7f800000u);
+    return x<=0 ? 0.f : as_type<float>((u&0x807fffffu)|(uint(x)<<23));
+}
+float3 exactProduct(float3 a,float3 b,float c,float3 d) {
+    return float3(exactProduct(a.x,b.x,c,d.x),exactProduct(a.y,b.y,c,d.y),exactProduct(a.z,b.z,c,d.z));
+}
+bool sealed(float3 tr) { return all(as_type<uint3>(tr)==0u); }
 bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t1) {
     if(d==0) return lo<=o && o<=hi;
     float a=(lo-o)/d, b=(hi-o)/d;
@@ -349,8 +381,7 @@ float3 transmittance(device const float4 *media,int nm,float3 o,float3 d,float t
     }
     return exp(-tau);
 }
-// f attenuated by tr; a channel with tr exactly 0 gives 0 even when f is infinite. The mask works on
-// bits, so fast math cannot fold it into f*tr.
+// f attenuated by tr; a channel with tr exactly 0 gives 0. Only for terms below 2^115 (hugeFactors).
 float3 attenuate(float3 f,float3 tr) {
     uint3 keep=select(uint3(0xffffffffu),uint3(0),as_type<uint3>(tr)==0u);
     return as_type<float3>(as_type<uint3>(f)&keep)*tr;
@@ -377,10 +408,10 @@ float scatterWeight(device const float4 *m,float3 o,float3 d,float tend,thread f
     return k*l<1e-6f ? s*l : s/k*-expm1Small(-k*l);
 }
 // Unshadowed, unattenuated in-scattering term of `light` at x for direction of travel d in medium m
-// (render.rs in_scatter); the area point uses pair 0x08000000+dm. False when it cannot contribute:
-// novolume (light[4].w=1), no distance or no geometric factor.
+// (render.rs in_scatter), f=power*q; the area point uses pair 0x08000000+dm. huge: see hugeFactors. False
+// when it cannot contribute: novolume (light[4].w=1), no distance or no geometric factor.
 bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,float3 d,uint key,uint mask,int s,
-                 uint dm,thread float3 &l,thread float &r,thread float3 &f) {
+                 uint dm,thread float3 &l,thread float &r,thread float3 &f,thread float &q,thread bool &huge) {
     l=light[0].xyz-x;
     bool spot=light[0].w==3, area=light[0].w && !spot;
     if(area) {
@@ -399,7 +430,9 @@ bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,floa
     l/=r;
     float g=area ? max(0.f,dot(light[4].xyz,l)) : spot ? spotAttenuation(light,-l) : 1.f;
     if(!(r2>0 && finiteBits(r2) && g>0)) return false;
-    f=light[1].xyz*(g*phaseDraine(m,dot(d,l))/r2);
+    q=g*phaseDraine(m,dot(d,l))/r2;
+    huge=r2<0x1p-100f || hugeFactors(light[1].xyz,1,q);
+    f=light[1].xyz*q;
     return true;
 }
 // Area and ellipse lights advance the pair by 128 whether or not they contribute.
@@ -460,14 +493,16 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
             if(li>=j.nlight) continue;
             device const float4 *light=lights+5*li;
             float3 wl,f;
-            float r;
-            bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f);
+            float r,q;
+            bool huge;
+            bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f,q,huge);
             dim+=areaStep(light);
             if(!ok) continue;
-            if(!(finiteBits(f.x) && finiteBits(f.y) && finiteBits(f.z))) {
-                // No finite pdf represents an inf or NaN term: its own shadow ray, out of the pick.
+            if(huge) {
+                // Its own shadow ray, out of the pick.
+                float3 tr=transmittance(media,nm,x,wl,r);
                 float limit=r*(1-1e-4f);
-                if(HIT(x,wl,limit,true)<0) sum+=attenuate(f,transmittance(media,nm,x,wl,r));
+                if(!sealed(tr) && HIT(x,wl,limit,true)<0) sum+=exactProduct(light[1].xyz,tr,q,1);
                 continue;
             }
             gw[n]=max3(abs(f.x),abs(f.y),abs(f.z));
@@ -496,23 +531,28 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
             dn+=areaStep(lights+5*(4*g+n));
         }
         float3 wk,fk;
-        float rk;
-        scatterTerm(lights+5*(4*g+kk),m,x,d,key,mask,s,dk,wk,rk,fk);
+        float rk,qk2;
+        bool hk;
+        scatterTerm(lights+5*(4*g+kk),m,x,d,key,mask,s,dk,wk,rk,fk,qk2,hk);
+        // Attenuate before dividing by the pick probability, so a sealed pick never forms inf*0.
+        float3 tk=transmittance(media,nm,x,wk,rk);
         float limit=rk*(1-1e-4f);
-        if(HIT(x,wk,limit,true)>=0) continue;
-        sum+=attenuate(fk*(tot/qk),transmittance(media,nm,x,wk,rk));
+        if(sealed(tk) || HIT(x,wk,limit,true)>=0) continue;
+        sum+=attenuate(fk,tk)*(tot/qk);
     }
 #else
     for(int n=0;n<j.nlight;n++) {
         device const float4 *light=lights+5*n;
         float3 wl,f;
-        float r;
-        bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f);
+        float r,q;
+        bool huge;
+        bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f,q,huge);
         dim+=areaStep(light);
         if(!ok) continue;
+        float3 tr=transmittance(media,nm,x,wl,r);
         float limit=r*(1-1e-4f);
-        if(HIT(x,wl,limit,true)>=0) continue;
-        sum+=attenuate(f,transmittance(media,nm,x,wl,r));
+        if(sealed(tr) || HIT(x,wl,limit,true)>=0) continue;
+        sum+=huge ? exactProduct(light[1].xyz,tr,q,1) : attenuate(f,tr);
     }
 #endif
     if(all(sum==0)) return 0;
@@ -734,16 +774,24 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                     if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0))) continue;
-                    float3 f=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r))
-                                        : weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    // f=a*power*geo, the same products as the exhaustive loop.
+                    float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
+                    float geo=principled ? cosine/(r*r) : cosine/(M_PI_F*r*r);
+                    float3 f=a*light[1].xyz*geo;
                     gf[m]=f; gl[m]=l; gr[m]=r;
                     // Bit test: fast math may fold isfinite() to true.
                     uint3 fb=as_type<uint3>(f)&0x7f800000u;
-                    if(any(fb==0x7f800000u)) {
+                    bool own=any(fb==0x7f800000u);
+                    // Media: the test above may be folded away, so decide from f's finite factors.
+                    if(nm) own=own || hugeFactors(a,light[1].xyz,geo);
+                    if(own) {
                         // No finite pdf represents an inf or NaN term: shadow-test it on its own and keep it
-                        // out of the pick.
+                        // out of the pick. With media its contribution is the exact product of its factors
+                        // and T, finite when the attenuated term is, and a sealed light adds nothing.
+                        float3 tr=1;
+                        if(nm) tr=transmittance(media,nm,o,l,r);
                         float limit=r;
-                        if(HIT(o,l,limit,true)<0) sum+=nm ? attenuate(f,transmittance(media,nm,o,l,r)) : f;
+                        if(!sealed(tr) && HIT(o,l,limit,true)<0) sum+=nm ? exactProduct(a,light[1].xyz,geo,tr) : f;
                         continue;
                     }
                     gw[m]=max3(abs(f.x),abs(f.y),abs(f.z));

@@ -231,6 +231,38 @@ static __device__ __noinline__ P3 transmittance(const V* media, int nm, P3 o, P3
 __device__ __forceinline__ P3 attenuate(P3 f, P3 tr) {
   return mk(tr.x > 0.0f ? f.x * tr.x : 0.0f, tr.y > 0.0f ? f.y * tr.y : 0.0f, tr.z > 0.0f ? f.z * tr.z : 0.0f);
 }
+// A light term at or above 2^115 (or inf or NaN) takes its own shadow ray: no finite pdf represents an
+// infinite term, and a picked term must leave room for the 1/p <= 2^9 of the grouped estimate. Its
+// contribution is then an exact product, so a term too large for float only before attenuation still
+// comes out finite, and a channel with T = 0 gives 0.
+__device__ __forceinline__ bool hugeTerm(P3 f) {
+  float w = fmaxf(fabsf(f.x), fmaxf(fabsf(f.y), fabsf(f.z)));
+  return !(isfinite(f.x) && isfinite(f.y) && isfinite(f.z)) || w >= 0x1p115f;
+}
+// a b c d of nonnegative factors with a single rounding: mantissas and exponents are multiplied and
+// summed separately, so no partial product overflows or underflows. A factor 0 (or NaN) gives 0.
+__device__ __forceinline__ float exactProduct(float a, float b, float c, float d) {
+  if (!(a > 0.0f && b > 0.0f && c > 0.0f && d > 0.0f)) return 0.0f;
+  float xs[4] = {a, b, c, d}, m = 1.0f;
+  int e = 0;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    unsigned u = __float_as_uint(xs[k]);
+    if (!(u >> 23)) {  // subnormal: scale into the normal range first
+      u = __float_as_uint(xs[k] * 16777216.0f);
+      e -= 24;
+    }
+    e += (int)(u >> 23) - 126;  // xs[k] = mantissa in [0.5, 1) times 2^((u >> 23) - 126)
+    m *= __uint_as_float((u & 0x007fffffu) | 0x3f000000u);
+  }
+  unsigned u = __float_as_uint(m);
+  int x = (int)(u >> 23) + e;
+  if (x >= 255) return __uint_as_float(0x7f800000u);
+  return x <= 0 ? 0.0f : __uint_as_float((u & 0x807fffffu) | ((unsigned)x << 23));
+}
+__device__ __forceinline__ P3 exactProduct(P3 a, P3 b, float c, P3 d) {
+  return mk(exactProduct(a.x, b.x, c, d.x), exactProduct(a.y, b.y, c, d.y), exactProduct(a.z, b.z, c, d.z));
+}
 // Draine(g, alpha) phase of medium m, normalised over the sphere; Henyey-Greenstein for alpha = 0.
 // mu = dot(direction of travel, direction to the light).
 __device__ __forceinline__ float phaseDraine(const V* m, float mu) {
@@ -292,9 +324,10 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   float pdf = wp / total * q;
   P3 x = o + d * t, sum = mk(0, 0, 0);
   unsigned dim = 129u + (unsigned)b;
-  // Unshadowed, unattenuated term of `light` at x (render.rs in_scatter), its area point drawn with
-  // pair 0x08000000 + dm. False when it cannot contribute: novolume (light[4].w = 1) or no geometry.
-  auto term = [&](const V* light, unsigned dm, P3& wl, float& dist, P3& f) {
+  // Unshadowed, unattenuated term f = power * q of `light` at x (render.rs in_scatter), its area point
+  // drawn with pair 0x08000000 + dm. False when it cannot contribute: novolume (light[4].w = 1) or no
+  // geometry.
+  auto term = [&](const V* light, unsigned dm, P3& wl, float& dist, P3& f, float& q) {
     P3 tl = mk(light[0]) - x;
     bool spot = light[0].w == 3, area = light[0].w && !spot;
     if (area) {
@@ -314,7 +347,8 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     wl = tl * (1.0f / dist);
     float g = area ? fmaxf(0.0f, dot(mk(light[4]), wl)) : spot ? spotOnce(light, wl * -1.0f) : 1.0f;
     if (!(d2 > 0.0f && isfinite(d2) && g > 0.0f)) return false;
-    f = mk(light[1]) * (g * phaseDraine(m, dot(d, wl)) / d2);
+    q = g * phaseDraine(m, dot(d, wl)) / d2;
+    f = mk(light[1]) * q;
     return true;
   };
   // Area and ellipse lights advance the pair by 128 whether or not they contribute.
@@ -323,11 +357,12 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     for (int j = 0; j < job.nlight; ++j) {
       const V* light = lit + 5 * j;
       P3 wl, f;
-      float dist;
-      bool ok = term(light, dim, wl, dist, f);
+      float dist, q;
+      bool ok = term(light, dim, wl, dist, f, q);
       dim += step(light);
       if (!ok || occluded(scene, x, wl, dist * (1.0f - 1e-4f))) continue;
-      sum = sum + attenuate(f, transmittance(media, nm, x, wl, dist));
+      P3 tr = transmittance(media, nm, x, wl, dist);
+      sum = sum + (hugeTerm(f) ? exactProduct(mk(light[1]), tr, q, mk(1, 1, 1)) : attenuate(f, tr));
     }
   } else {
     // Two passes per group keep only the four weights live: the picked member's term is evaluated
@@ -346,13 +381,13 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         if (li >= job.nlight) continue;
         const V* light = lit + 5 * li;
         P3 wl, f;
-        float dist;
-        bool ok = term(light, dim, wl, dist, f);
+        float dist, q;
+        bool ok = term(light, dim, wl, dist, f, q);
         dim += step(light);
         if (!ok) continue;
-        if (!(isfinite(f.x) && isfinite(f.y) && isfinite(f.z))) {
+        if (hugeTerm(f)) {
           if (!occluded(scene, x, wl, dist * (1.0f - 1e-4f)))
-            sum = sum + attenuate(f, transmittance(media, nm, x, wl, dist));
+            sum = sum + exactProduct(mk(light[1]), transmittance(media, nm, x, wl, dist), q, mk(1, 1, 1));
           continue;
         }
         w[j] = fmaxf(fabsf(f.x), fmaxf(fabsf(f.y), fabsf(f.z)));
@@ -384,10 +419,11 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         dj += step(lit + 5 * (4 * g + j));
       }
       P3 wk, fk;
-      float distk;
-      term(lit + 5 * (4 * g + k), dk, wk, distk, fk);
+      float distk, q;
+      term(lit + 5 * (4 * g + k), dk, wk, distk, fk, q);
       if (occluded(scene, x, wk, distk * (1.0f - 1e-4f))) continue;
-      sum = sum + attenuate(fk * (tot / qk), transmittance(media, nm, x, wk, distk));
+      // Attenuate before dividing by the pick probability.
+      sum = sum + attenuate(fk, transmittance(media, nm, x, wk, distk)) * (tot / qk);
     }
   }
   if (sum.x == 0.0f && sum.y == 0.0f && sum.z == 0.0f) return sum;
@@ -638,11 +674,19 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           float d2, c, ts;
           if (!lightGeometry(light, p, n, ng, ns, index, mapped, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
           f[j] = unoccluded(light, wl[j], c, d2);
-          if (!(isfinite(f[j].x) && isfinite(f[j].y) && isfinite(f[j].z))) {
+          if (!(isfinite(f[j].x) && isfinite(f[j].y) && isfinite(f[j].z)) || (nm && hugeTerm(f[j]))) {
             // No finite pdf represents an inf or NaN term: shadow-test it on its own, as
-            // br_render does, and keep it out of the pick.
-            if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv) < 0)
-              L = L + (nm ? attenuate(f[j], transmittance(media, nm, p, wl[j], dist[j])) : f[j]);
+            // br_render does, and keep it out of the pick. With media its contribution is the exact
+            // product of its factors and T, so it is finite when the attenuated term is.
+            if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv) < 0) {
+              if (nm) {
+                P3 a = principled ? T * principledEval(alb, metallic, a2, n, wo, wl[j], ms).f : T * alb;
+                L = L + exactProduct(a, mk(light[1]), principled ? c / d2 : c * invPi / d2,
+                                     transmittance(media, nm, p, wl[j], dist[j]));
+              } else {
+                L = L + f[j];
+              }
+            }
             continue;
           }
           w[j] = fmaxf(fabsf(f[j].x), fmaxf(fabsf(f[j].y), fabsf(f[j].z)));
