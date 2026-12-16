@@ -1,0 +1,6 @@
+# tests/cuda_fp64_cli.py: a 3e37 world behind a black triangle mask. Every camera sample returns
+# 3e37 or 0, so a pixel is m/spp * 3e37; 64 samples of it overflow a float32 sum.
+camera 0 0 3 0 0 0 0 1 0 40
+world 3e37 3e37 3e37
+mat black 0 0 0
+tri black -0.6 -0.5 0 0.6 -0.5 0 0 0.6 0
