@@ -76,7 +76,7 @@ PROBE_THREADS = 16
 FALLBACKS = 3
 # Transport failures that mean the device was not reached, so another may run the job.
 UNREACHED = re.compile(r"could not connect|ended without a reply|connection (?:closed|reset|refused)|"
-                       r"broken pipe|no Mac worker is connected|disconnected", re.I)
+                       r"broken pipe|no Mac worker is connected|did not answer|disconnected", re.I)
 # A slot whose load fraction reaches this is busy even with an empty queue.
 BUSY_LOAD = 0.5
 # --fixture NAME runs tests/NAME.py of the job's commit; the name is never a path.

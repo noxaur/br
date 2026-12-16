@@ -3,9 +3,9 @@
 Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's own
 (exit status 124), raises TimeoutError instead:
 
-    probe(host, timeout) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
-                             'load': {'cpu': float, 'gpu': float}}
-    run(host, sha, backend, args, timeout) -> 'hit' | 'miss' | 'bypass' | None
+    probe(host, timeout, *, shell=None) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
+                                          'load': {'cpu': float, 'gpu': float}[, 'missing': str]}
+    run(host, sha, backend, args, timeout, *, cancel=None, shell=None) -> 'hit' | 'miss' | 'bypass' | None
     local_probe(timeout) -> dict
     local_run(archive, sha, backend, args, timeout, *, cancel=None) -> 'hit' | 'miss' | 'bypass' | None
     archive_commit(sha) -> bytes
@@ -13,7 +13,12 @@ Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's
 host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py, or a trusted SSH destination such as
 BR_OMARCHY_HOST, on any backend its worker supports. SSH runs in BatchMode with strict host
 keys and no forwarding, so it never prompts, never learns a host key and never hands the remote
-anything but the job.
+anything but the job. shell='wsl' or 'wsl:DISTRO' runs the job inside WSL2 behind a Windows OpenSSH
+server (cmd.exe or PowerShell as its shell): the command is wsl.exe -e /usr/bin/python3 with a short
+loader, and the bootstrap arrives as the first line of stdin. ssh's own stderr is kept out of the
+terminal and its last line goes into the error. Setting run's cancel event stops the job on any
+host and raises RuntimeError. A probe reports 'missing' and no backends when the worker lacks make
+or cargo.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
 input output width height spp depth seed, which a cuda or metal job may prefix with '--grouped-lights'

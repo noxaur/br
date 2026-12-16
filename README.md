@@ -59,7 +59,7 @@ The launcher holds a file lock that the renderer inherits. If the launcher crash
 ./br run --commit HEAD~3 --timeout 600 --verbose scenes/room.br build/old.pfm 320 240 64 4 37
 ```
 
-`--device` is `auto` (default), `local`, `omarchy` or `mac`, and `--backend` is `auto`, `cpu`, `cuda` or `metal`. With `auto`, the launcher probes configured devices in parallel. It prefers compatible slots with no queued jobs and less than 50% load, then shorter queues and lower load. Ties favor GPUs, then local execution. A pinned device or backend is never replaced; if it cannot run the job, `br run` says why. `--commit` defaults to `HEAD`. `--timeout` (default 3600 s) covers probing, queue waits, the build and the render. On expiry, Ctrl-C or a dropped connection, every process the job started is stopped and the scratch tree is removed. The output frame must not exist yet; it is written only when the job succeeds.
+`--device` is `auto` (default), `local`, `omarchy`, `mac` or a worker named in the [workers file](#render-farm), and `--backend` is `auto`, `cpu`, `cuda` or `metal`. With `auto`, the launcher probes every configured device in parallel, at most 16 at a time and for at most 10 s. It prefers compatible slots with no queued jobs and less than 50% load, then shorter queues, GPUs over CPUs, the higher configured speed and lower load. Remaining ties favor local execution. Unreachable devices, and devices without `make` and `cargo`, are skipped. If the chosen device cannot be reached when the job starts, the next one is tried, up to three devices. A pinned device or backend is never replaced; if it cannot run the job, `br run` says why. `--commit` defaults to `HEAD`. `--timeout` (default 3600 s) covers probing, queue waits, the build and the render. On expiry, Ctrl-C or a dropped connection, every process the job started is stopped and the scratch tree is removed. The output frame must not exist yet; it is written only when the job succeeds.
 
 The job takes one of three forms:
 
@@ -96,6 +96,83 @@ python3 tools/job_worker.py run cpu 900 --fixture principled_spot
 ```
 
 Builds take the machine's CPU slot and renders and checks take the backend's slot in the shared compute queue, so `./br queue` on that machine lists them and `./br queue cancel ID` stops them. The worker exits 0 silently on success, 1 with the failing step, a build diagnostic or output tail, and a fix, 2 for usage or an unsupported backend, 124 on timeout and 130 when cancelled. When you run `job_worker.py` yourself, `BR_JOB_VERBOSE=1` lists each step and skipped script on stderr. `./br run` never passes the worker's output on, so use `./br run --verbose` for the cache result.
+
+## Render farm
+
+`br run` can spread work over a fixed list of trusted machines: the built-in devices plus workers you name in one file. There is no service, database or discovery. Each run probes the listed machines over SSH, then either picks one (as above) or, with `--split N`, gives one expensive frame to all of them.
+
+```sh
+# ~/.config/br/workers (or the file BR_WORKERS names); chmod 600
+# NAME      DESTINATION   [speed=X] [via=wsl[:DISTRO]]
+render-pc1  render-pc1    speed=2.0 via=wsl
+render-pc2  render-pc2    speed=2.0 via=wsl
+render-pc3  render-pc3    speed=1.6 via=wsl
+render-pc4  render-pc4    speed=1.6 via=wsl
+render-pc5  render-pc5    speed=1.6 via=wsl
+omarchy     builtin       speed=1.0
+```
+
+- `NAME` becomes a `--device` value: lower-case letters, digits, `-` and `_`, starting with a letter. `auto`, `local`, `omarchy` and `mac` are reserved. A built-in device may appear with the destination `builtin`, which only sets its speed.
+- `DESTINATION` is an SSH destination or an `~/.ssh/config` alias. SSH uses the same settings as `BR_OMARCHY_HOST`: batch mode, strict host keys, no agent or X11 forwarding. Add each host key to `known_hosts` yourself first. Every listed worker can run code from the commits you send, so list only machines and accounts you trust.
+- `speed` (default 1) is relative throughput. Among free slots of the same kind (GPU or CPU), the fastest wins.
+- `via=wsl` reaches Linux inside WSL2 through the Windows OpenSSH server, whether its default shell is cmd.exe or PowerShell. The job runs as `wsl.exe -e /usr/bin/python3` in the default distribution, or in `DISTRO` with `via=wsl:DISTRO`. Its code arrives on standard input, so it stays clear of the Windows command-line length limit.
+
+The file must be a regular file you own and that group and others cannot write. A malformed line fails the run with exit status 2 and names the line. `BR_WORKERS=` (empty) ignores the file.
+
+### Split one render
+
+```sh
+./br run --split 8 scenes/room.br build/frame.pfm 1920 1080 4096 4 37
+./br run --split 8 --backend cuda scenes/room.br build/frame.pfm 1920 1080 4096 4 37  # CUDA workers only
+```
+
+`--split N` (1–1024, at most spp) renders N full-frame parts with disjoint sample budgets and seeds and merges them:
+
+- Part k (0 ≤ k < N) renders spp_k = ⌊spp / N⌋ samples, plus one when k < spp mod N. Its seed is (seed + k · 2654435761) mod 2³¹. Part 0 keeps the requested seed, and no two parts share one.
+- The frame is Σ spp_k · part_k / spp per channel, summed in double precision in part order and rounded once to float32. Every sample counts once with weight 1/spp. `--split 1` writes the same bytes as an unsplit render.
+- The plan depends only on spp, seed and N, not on which workers ran which parts. A repeat with the same backend and devices therefore writes the same bytes.
+
+Each part is one ordinary `br run` job, with its build, cache, compute queue, timeout and cancellation. The parts go to every free reachable slot, one per machine and each on its best backend. When any free GPU slot exists, CPU slots are skipped. When every slot is busy, all parts go to the best busy slot. A pinned `--device` or `--backend` holds for every part. `--grouped-lights` passes to every part.
+
+Workers pull parts from a shared queue, so faster machines take more. Failures and stragglers are handled as follows:
+
+- A failed or dropped part goes back to the queue for another worker.
+- A worker that fails twice in a row is dropped.
+- Once the queue is empty, an idle worker starts a second copy of any part that has run more than 1.5 times the median part time (and at least 1 s). The first copy to finish is used and the other is stopped.
+- The run fails if one part fails on three workers, if every worker is dropped, or at `--timeout`.
+
+Parts land in a private directory next to the output. The merged frame is linked into place only on success, and never over an existing file. Ctrl-C or SIGTERM stops every part on every machine, removes the parts and exits with status 130. `--verbose` lists the parts, the machine each ran on, the dropped workers and the cache result.
+
+**Splitting trades a little convergence for wall time.** Each part scrambles its own Sobol sequence, so N parts behave like N independent renders. The merged frame is unbiased, but at the same total spp it is noisier than one render. On the CPU, the room at 160×120, depth 4 and 256 spp (two seeds against an 8192-spp reference) gave these RMSE ratios against an unsplit render. Image means matched the reference to 0.01%.
+
+| N | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| RMSE ratio | 1.00 | 1.08 | 1.20 | 1.35 | 1.48 |
+
+Use roughly one or two parts per worker, and spend the time saved on more samples.
+
+### Windows workers (WSL2 CUDA over SSH)
+
+These steps set up one Windows PC with an NVIDIA GPU. They match render-pc1 through render-pc4, which run Windows 11 with the built-in OpenSSH server and Ubuntu 24.04 in WSL2.
+
+1. Windows: install the current NVIDIA driver. Do not install a Linux driver in WSL. Enable the OpenSSH server and authorize the controller's public key. Administrators use `C:\ProgramData\ssh\administrators_authorized_keys`.
+2. Windows, as an administrator: `wsl --install -d Ubuntu-24.04`, then reboot if asked. `nvidia-smi` must work inside WSL; it lives in `/usr/lib/wsl/lib`, which the job adds to `PATH`.
+3. WSL, as root: install the build tools and the WSL-Ubuntu CUDA toolkit. RTX 50-series GPUs need CUDA 12.8 or later.
+   ```sh
+   apt-get install -y build-essential make curl ca-certificates python3
+   curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/wsl-ubuntu/x86_64/cuda-keyring_1.1-1_all.deb
+   dpkg -i cuda-keyring_1.1-1_all.deb && apt-get update && apt-get install -y cuda-toolkit-12-9
+   ```
+4. WSL, as the default user: install rustup and the pinned toolchain. The worker finds `~/.cargo/bin` and `/usr/local/cuda/bin` without a login shell.
+   ```sh
+   curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+   ~/.cargo/bin/rustup toolchain install nightly-2026-12-15 --profile minimal --component rustfmt,clippy
+   ```
+5. Controller: pin the host key, for example by connecting once and checking its fingerprint. Then add the PC to the workers file with `via=wsl`. `./br run --verbose --device render-pc1 --backend cuda --check` builds, runs the CUDA preflight and checks it.
+
+Steps 3 and 4 also work remotely, with no WSL login: `ssh render-pcN 'wsl.exe -u root -e bash -s' < root.sh`, then `ssh render-pcN 'wsl.exe -e bash -s' < user.sh`.
+
+Alternatively, give WSL its own SSH server, through Tailscale inside WSL or WSL's mirrored networking. Then list it without `via`, like any Linux host. Jobs keep scratch under `~/.cache/br/jobs` and executables under `~/.cache/br/executables` inside WSL, and they use that distribution's own compute queue.
 
 ## Terminal benchmark
 
