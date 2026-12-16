@@ -57,7 +57,7 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
 
 // light: a light-visibility query, which passes through noshadow triangles (e2.w = -1, scene.rs Special).
 // shadow: any hit ends the query. Regular path rays pass light=false.
-int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
+int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv,float tmin,int skip) {
     int best=-1;
     for(int i=0;i<count;i++,tris+=4) {
         float3 e=tris[1].xyz,f=tris[2].xyz,p=cross(d,f);
@@ -70,7 +70,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
         float v=dot(d,q)/det;
         if(v<0 || u+v>1) continue;
         float dist=dot(f,q)/det;
-        if(dist>1e-5f && dist<limit) {
+        if(i!=skip && dist>tmin && dist<limit) {
             if(light && as_type<int>(tris[2].w)<0) continue;
             if(shadow) return i;
             best=i;
@@ -158,7 +158,7 @@ bool slab(float4 lo,float4 hi,float3 o,float3 inv,float limit,thread float &tn) 
     return tn<=fmin(fmin(mx.x,mx.y),mx.z) && tn<=limit*1.00001f;
 }
 
-bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,bool light,thread float2 &uv) {
+bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limit,thread int &best,bool shadow,bool light,thread float2 &uv,float tmin,int skip) {
     int r=~ref;
     for(int k=r>>4,end=k+(r&15);k<end;k++) {
         device const float4 *tri=tris+3*k;
@@ -173,7 +173,7 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
         if(v<0 || u+v>1) continue;
         float dist=dot(f,q)/det;
         int i=as_type<int>(tri[0].w);
-        if(dist>1e-5f && (dist<limit || (dist==limit && i<best))) {
+        if(i!=skip && dist>tmin && (dist<limit || (dist==limit && i<best))) {
             if(light && as_type<int>(tri[2].w)<0) continue;
             if(shadow) { best=i; return true; }
             best=i;
@@ -186,7 +186,7 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
 
 float invDir(float x) { return 1/(abs(x)<1e-30f ? copysign(1e-30f,x) : x); }
 
-int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv) {
+int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 d,thread float &limit,bool shadow,bool light,thread float2 &uv,float tmin,int skip) {
     int best=-1,stack[64],sp=0,node=0;
     float3 inv=float3(invDir(d.x),invDir(d.y),invDir(d.z));
     for(;;) {
@@ -200,14 +200,14 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
         // together. When both are leaves, visit the left one first as usual.
         bool l0=h0 && r0<0,l1=h1 && r1<0;
         if(l0 || l1) {
-            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,light,uv)) break;
-            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,light,uv)) break;
+            if(leaf(tris,l0 ? r0 : r1,o,d,limit,best,shadow,light,uv,tmin,skip)) break;
+            if(l0 && l1 && leaf(tris,r1,o,d,limit,best,shadow,light,uv,tmin,skip)) break;
             h0=h0 && !l0;
             h1=h1 && !l1;
         }
 #else
-        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,light,uv)) break; h0=false; }
-        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,light,uv)) break; h1=false; }
+        if(h0 && r0<0) { if(leaf(tris,r0,o,d,limit,best,shadow,light,uv,tmin,skip)) break; h0=false; }
+        if(h1 && r1<0) { if(leaf(tris,r1,o,d,limit,best,shadow,light,uv,tmin,skip)) break; h1=false; }
 #endif
         if(h0 && h1) {
             if(t1<t0) { int x=r0; r0=r1; r1=x; }
@@ -222,11 +222,13 @@ int hitBvh(device const float4 *nodes,device const float4 *tris,float3 o,float3 
 }
 // HIT: regular closest hit (shadow=false) or any-hit light visibility (shadow=true). LIGHT_HIT: closest
 // hit of a light-visibility query (mesh light samples). Both visibility queries skip noshadow triangles.
-#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,shadow,uv)
-#define LIGHT_HIT(o,d,limit) hitBvh(nodes,bvhTris,o,d,limit,false,true,uv)
+#define HIT(o,d,limit,shadow) hitBvh(nodes,bvhTris,o,d,limit,shadow,shadow,uv,1e-5f,-1)
+#define LIGHT_HIT(o,d,limit) hitBvh(nodes,bvhTris,o,d,limit,false,true,uv,1e-5f,-1)
+#define PANEL_HIT(w,limit) hitBvh(nodes,bvhTris,surface,w,limit,true,true,uv,panelMin,i)
 #else
-#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,shadow,uv)
-#define LIGHT_HIT(o,d,limit) hit(tris,j.ntri,o,d,limit,false,true,uv)
+#define HIT(o,d,limit,shadow) hit(tris,j.ntri,o,d,limit,shadow,shadow,uv,1e-5f,-1)
+#define LIGHT_HIT(o,d,limit) hit(tris,j.ntri,o,d,limit,false,true,uv,1e-5f,-1)
+#define PANEL_HIT(w,limit) hit(tris,j.ntri,surface,w,limit,true,true,uv,panelMin,i)
 #endif
 
 // Local rays of the Screen base color: only triangles of one object, skipping one triangle.
@@ -439,14 +441,16 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
 #define BR_RECT_ELIGIBLE (principled && (light[0].w==1 || light[0].w==2) && \
     principledRectMis(a2,dot(n,wo),light[0].xyz-surface,light[2].xyz,light[3].xyz,light[4].xyz,light[0].w))
 #define BR_RECT_TERM(term) { \
+    float guard=4.f*0x1p-23f, coord=max(abs(surface.x),max(abs(surface.y),abs(surface.z))); \
+    float panelMin=guard*max(coord,dist); \
     float3 c=light[0].xyz-surface,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz; \
     float area=length(cross(ax,ay))*(light[0].w==2 ? .785398163f : 1.f),r=length(l); \
     if(r>1e-5f) { \
         float3 wl=l/r; \
         float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl); \
         if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl); \
-        float3 edge=l+(surface-o); float limit=length(edge); \
-        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && limit>0 && HIT(o,normalize(edge),limit,true)<0) { \
+        float limit=r-guard*(coord+r); \
+        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && limit>panelMin && PANEL_HIT(wl,limit)<0) { \
             float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl)); \
             lightTermInto(term,sum,weight,media,nm,surface,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
                           light[1].xyz,cosine/(r*r)*w); \
@@ -460,8 +464,8 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
     if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) { \
         float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area; \
         if(mapped) g*=bumpShadowing(ns,n,wb); \
-        float3 edge=wb*t+(surface-o); float limit=length(edge); \
-        if(g>0 && limit>0 && HIT(o,normalize(edge),limit,true)<0) \
+        float limit=t-guard*(coord+t); \
+        if(g>0 && limit>panelMin && PANEL_HIT(wb,limit)<0) \
             lightTermInto(term,sum,weight,media,nm,surface,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
     } \
 }
@@ -878,7 +882,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             device const float4 *tri=tris+4*i;
             float3 n=normalize(cross(tri[1].xyz,tri[2].xyz));
             if(dot(d,n)>0) n=-n;
-            float3 surface=o+dist*d; // Offset only visibility for eligible panel samples.
+            float3 surface=o+dist*d; // Physical origin for eligible panel samples.
             o+=dist*d+n*1e-4f;
             float3 ng=n;
             int index=as_type<int>(tri[3].w);

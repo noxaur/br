@@ -684,7 +684,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w), mp, uv)
                      : mk(tri[4 * h + 3]);
     bool screen = mapping && (int(mp[1].w) & 4);
-    const P3 surface = o + d * t;  // Physical point for panel sampling. Keep p for visibility.
+    const P3 surface = o + d * t;  // Physical point for panel sampling. Other paths keep p.
     P3 p = o + d * t + n * 1e-4f;
     P3 ng = n;
     int index = __float_as_int(tri[4 * h + 3].w);
@@ -769,10 +769,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     bool principled = metallic >= 0;
     P3 wo = d * -1.0f;
     unsigned dim = 129u + b;
-    auto panelVisible = [&](P3 delta) {
-      P3 edge = delta + (surface - p);
-      float r = sqrtf(dot(edge, edge)), ts;
-      return r > 0 && trace(scene, p, edge * (1.0f / r), r * (1.0f - 1e-4f), true, ts, uv, true) < 0;
+    // Test an open segment on the actual sampled line. The source triangle
+    // cannot intersect that line again. Leave a small rounding interval at
+    // both ends, based on float precision in world and ray coordinates.
+    auto panelVisible = [&](P3 wi, float r) {
+      constexpr float guard = 4.0f * 0x1p-23f;
+      float coord = fmaxf(fabsf(surface.x), fmaxf(fabsf(surface.y), fabsf(surface.z)));
+      float start = guard * fmaxf(coord, t);
+      float end = r - guard * (coord + r), ts;
+      if (!(end > start)) return false;
+      return trace(scene, surface, wi, end, true, ts, uv, true, start, h) < 0;
     };
     if constexpr (!Grouped) {
       for (int l = 0; l < job.nlight; ++l) {
@@ -804,7 +810,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
             if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
             if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
-                panelVisible(tl)) {
+                panelVisible(wl, dist)) {
               P3 tr = nm ? transmittance(media, nm, surface, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
               if (nm) power = attenuate(power, tr);
               float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
@@ -824,7 +830,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             // Radiance light[1]/area over the VNDF density, weighted against the area density.
             float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
             if (mapped) g *= bumpShadowingOnce(ns, n, wb);
-            if (g > 0.0f && panelVisible(wb * t)) {
+            if (g > 0.0f && panelVisible(wb, t)) {
               P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
               if (nm) power = attenuate(power, tr);
               P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
@@ -870,7 +876,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
         if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
         if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
-            panelVisible(tl)) {
+            panelVisible(wl, dist)) {
           P3 tr = nm ? transmittance(media, nm, surface, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
           if (nm) power = attenuate(power, tr);
           float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
@@ -890,7 +896,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // Radiance light[1]/area over the VNDF density, weighted against the area density.
         float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
         if (mapped) g *= bumpShadowingOnce(ns, n, wb);
-        if (g > 0.0f && panelVisible(wb * t)) {
+        if (g > 0.0f && panelVisible(wb, t)) {
           P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
           if (nm) power = attenuate(power, tr);
           P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;

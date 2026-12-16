@@ -9,7 +9,7 @@ struct Linear { const V* tri; int ntri; };
 // Nearest hit (any=false) or any hit before tmax (any=true). Returns triangle index or -1.
 // shadow: a light visibility query, which passes through noshadow triangles (e2.w = -1).
 __device__ inline int trace(Linear scene, P3 o, P3 d, float tmax, bool any, float& tout, float2& uv,
-                            bool shadow = false) {
+                            bool shadow = false, float tmin = 1e-4f, int skip = -1) {
   const V* tri = scene.tri;
   int best = -1;
   for (int i = 0; i < scene.ntri; ++i) {
@@ -17,7 +17,7 @@ __device__ inline int trace(Linear scene, P3 o, P3 d, float tmax, bool any, floa
     P3 a = mk(tri[4 * i]), e1 = mk(tri[4 * i + 1]), e2 = mk(e2v);
     float2 hit;
     float t = isect(a, e1, e2, o, d, hit);
-    if (t > 1e-4f && t < tmax && !(shadow && passesShadow(e2v.w))) { tmax = t; best = i; if (any) break; uv = hit; }
+    if (i != skip && t > tmin && t < tmax && !(shadow && passesShadow(e2v.w))) { tmax = t; best = i; if (any) break; uv = hit; }
   }
   tout = tmax;
   return best;
