@@ -87,6 +87,7 @@ class FakeApi:
         self.error = None
         self.during = None
         self.frame = b"PF\n2 1\n-1\n" + bytes(24)
+        self.status = None  # the cache result local_run returns; None like an older transport
 
     def archive_commit(self, sha):
         return b"archive-of-" + sha.encode()
@@ -116,6 +117,7 @@ class FakeApi:
             raise RuntimeError(self.error)
         if len(args) == 7:
             Path(args[1]).write_bytes(self.frame)
+        return self.status
 
 
 class BridgeTests(unittest.TestCase):
@@ -160,12 +162,45 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(args[0].startswith(str(self.sock.parent)))
         self.assertLess(timeout, 30)
         self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith(".part")], [])
-        self.assertEqual(list((self.sock.parent / "scratch").iterdir()), [])
+        # The handler removes its scratch after the last frame byte is sent, so allow it a moment.
+        scratch = self.sock.parent / "scratch"
+        end = time.monotonic() + 10
+        while list(scratch.iterdir()) and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(list(scratch.iterdir()), [])
 
     def test_check_and_fixture_send_no_files(self):
         job_reverse.run(self.host, SHA, "metal", [], 30)
         job_reverse.run(self.host, SHA, "metal", ["--fixture", "cornell_box"], 30)
         self.assertEqual([c[3] for c in self.api.calls], [[], ["--fixture", "cornell_box"]])
+
+    def test_cache_result_comes_back_validated(self):
+        for status in ("hit", "miss", "bypass"):
+            self.api.status = status
+            out = self.dir / f"{status}.pfm"
+            self.assertEqual(job_reverse.run(self.host, SHA, "metal", self.render_args(out), 30), status)
+            self.assertEqual(out.read_bytes(), self.api.frame)
+            self.assertEqual(job_reverse.run(self.host, SHA, "metal", [], 30), status)
+        # A Mac transport that predates the report, or one returning anything else, gives None.
+        for odd in (None, "HIT", "hit\nsecret", ["hit"], 1):
+            self.api.status = odd
+            self.assertIsNone(job_reverse.run(self.host, SHA, "metal", ["--fixture", "inputs"], 30))
+
+    def test_reply_without_or_with_a_bad_cache_field_is_tolerated(self):
+        # An older Mac sends no "cache"; a confused one sends junk. Either way the job succeeds.
+        real = job_reverse._Handler._reply
+
+        def reply(handler, value, deadline=None):
+            if value.get("ok") and "output" in value:
+                value = dict(value, cache=self.planted) if self.planted is not None else {
+                    k: v for k, v in value.items() if k != "cache"}
+            return real(handler, value, deadline)
+
+        self.api.status = "hit"
+        with mock.patch.object(job_reverse._Handler, "_reply", reply):
+            for self.planted in (None, "PATH=/secret", {"x": 1}, "miss"):
+                want = "miss" if self.planted == "miss" else None
+                self.assertEqual(job_reverse.run(self.host, SHA, "metal", [], 30), want)
 
     def test_bad_fixture_names_are_refused_before_sending(self):
         for name in ("../x", "a b", "", "-x", "a/b"):

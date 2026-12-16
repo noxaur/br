@@ -430,6 +430,40 @@ class CacheTests(Checkout):
         (self.root / "build").unlink()
         self.assertEqual(self.job().returncode, 0)
 
+    def test_reports_the_cache_result_only_to_the_transports_file(self):
+        report = self.tmp / "report"
+
+        def result(**env):
+            report.unlink(missing_ok=True)
+            self.fresh()
+            done = self.job(BR_JOB_CACHE_REPORT=str(report), **env)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            return report.read_text() if report.exists() else None
+
+        self.assertEqual(result(), "miss\n")
+        self.assertEqual(result(), "hit\n")
+        self.assertEqual(result(FAKE_NO_KEY="1"), "bypass\n")
+        self.assertEqual(result(BR_JOB_CACHE="0"), "bypass\n")
+        self.assertEqual(result(digest=None), "bypass\n")
+        self.assertIsNone(result(scratch=None), "only verified scratch jobs report")
+        # Never through a symlink, over an existing file or to a relative path; the job still passes.
+        target = self.tmp / "target"
+        target.write_text("keep")
+        report.symlink_to(target)
+        self.fresh()
+        self.assertEqual(self.job(BR_JOB_CACHE_REPORT=str(report)).returncode, 0)
+        self.assertEqual(target.read_text(), "keep")
+        report.unlink()
+        self.fresh()
+        self.assertEqual(self.job(BR_JOB_CACHE_REPORT="report").returncode, 0)
+        self.assertFalse((self.root / "report").exists())
+        # The checks never see the report path.
+        self.script("inputs.py", "import os\nassert 'BR_JOB_CACHE_REPORT' not in os.environ\n")
+        self.fresh()
+        self.assertEqual(self.worker("run", "cpu", "30", cwd=self.root, BR_JOB_SCRATCH="1",
+                                     BR_JOB_SOURCE_DIGEST=self.DIGEST,
+                                     BR_JOB_CACHE_REPORT=str(self.tmp / "r2")).returncode, 0)
+
     def test_failed_build_is_not_cached(self):
         self.makefile("echo $@ >> $$BUILD_LOG && echo 'error[E0308]' && false")
         result = self.job()

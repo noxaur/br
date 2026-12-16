@@ -29,13 +29,14 @@ sys.path.insert(0, str(ROOT))
 from tools import compute_queue
 scratch = os.environ.pop("BR_JOB_SCRATCH", None)
 digest = os.environ.pop("BR_JOB_SOURCE_DIGEST", None)
+report = os.environ.pop("BR_JOB_CACHE_REPORT", None)
 if scratch == "1":
     ROOT = pathlib.Path.cwd().resolve()
 pinned = ROOT / "tools" / "job_worker.py"
 with open(os.environ["FAKE_WORKER_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
                           "path": os.environ["PATH"], "version": VERSION, "root": str(ROOT),
-                          "queue": compute_queue.__file__, "scratch": scratch, "digest": digest,
+                          "queue": compute_queue.__file__, "scratch": scratch, "digest": digest, "report": report,
                           "shipped": sorted(p.name for p in pathlib.Path(__file__).parent.iterdir()),
                           "pinned": pinned.read_text() if pinned.exists() else None}) + "\\n")
 behave = os.environ.get("FAKE_WORKER", "ok")
@@ -65,6 +66,12 @@ args = sys.argv[4:]
 if len(args) == 7 and behave != "nooutput":
     data = pathlib.Path(args[0]).read_bytes() + b"|" + " ".join(args[2:]).encode()
     pathlib.Path(args[1]).write_bytes(data)
+cache = os.environ.get("FAKE_CACHE")
+if report and cache == "symlink":
+    os.symlink(os.environ["FAKE_WORKER_LOG"], report)
+elif report and cache is not None:
+    with open(report, "w") as f:
+        f.write(cache)
 '''
 
 FAKE_SSH = '''#!/usr/bin/env python3
@@ -155,6 +162,7 @@ class Transport(unittest.TestCase):
             self.addCleanup(patch.stop)
         os.environ.pop("FAKE_WORKER", None)
         os.environ.pop("FAKE_SSH_FAIL", None)
+        os.environ.pop("FAKE_CACHE", None)
 
     def tearDown(self):
         self.assertEqual(git(self.repo, "status", "--porcelain"), self.status)
@@ -335,6 +343,43 @@ class Transport(unittest.TestCase):
         self.assertEqual({w["scratch"] for w in runs}, {"1"})
         self.assertNotEqual(want, runs[-1]["digest"])
 
+    def test_run_returns_only_the_validated_cache_result(self):
+        cases = [("hit\n", "hit"), ("miss\n", "miss"), ("bypass\n", "bypass"), ("hit", None),
+                 ("HIT\n", None), ("hit\nPATH=/secret\n", None), ("x" * 100, None), ("", None),
+                 ("symlink", None)]
+        for host, backend in ((None, "cpu"), ("mac", "metal")):
+            for index, (written, want) in enumerate(cases):
+                with self.subTest(host=host, written=written):
+                    os.environ["FAKE_CACHE"] = written
+                    args = self.render_args("%s-%d.png" % (backend, index))
+                    self.assertEqual(jt.run(host, self.sha, backend, args, 30), want)
+                    self.assertEqual(jt.run(host, self.sha, backend, ["--fixture", "inputs"], 30), want)
+        os.environ["FAKE_CACHE"] = "miss\n"
+        self.assertEqual(jt.local_run(jt.archive_commit(self.sha), self.sha, "cpu", [], 30), "miss")
+        # A worker that predates the report writes nothing: no result, and the job still succeeds.
+        del os.environ["FAKE_CACHE"]
+        self.assertIsNone(jt.run(None, self.sha, "cpu", [], 30))
+        self.assertIsNone(jt.run("mac", self.sha, "metal", [], 30))
+        # A failed job reports its failure, never a cache result.
+        os.environ.update(FAKE_CACHE="hit\n", FAKE_WORKER="fail")
+        with self.assertRaisesRegex(RuntimeError, "status 7"):
+            jt.run(None, self.sha, "cpu", [], 30)
+        self.assertEqual(self.scratch(), [])
+
+    def test_cache_report_path_is_private_and_never_the_callers(self):
+        planted = self.case / "planted"
+        os.environ.update(BR_JOB_CACHE_REPORT=str(planted), FAKE_CACHE="hit\n")
+        jt.local_probe(20)
+        self.assertEqual(jt.run(None, self.sha, "cpu", [], 30), "hit")
+        self.assertEqual(jt.run("mac", self.sha, "metal", [], 30), "hit")
+        probe, *runs = self.workers()
+        self.assertIsNone(probe["report"])
+        for worker in runs:
+            report = Path(worker["report"])
+            self.assertEqual(report.parent, Path(worker["root"]).parent)  # the job's private directory
+            self.assertEqual(report.name, "cache")
+        self.assertFalse(planted.exists())
+
     def test_extraction_without_the_tarfile_data_filter(self):
         # macOS /usr/bin/python3 is 3.9 without tarfile.data_filter.
         command = [sys.executable, "-c", "import tarfile\ndel tarfile.data_filter\n"
@@ -419,10 +464,13 @@ class Transport(unittest.TestCase):
         fake = types.SimpleNamespace(
             probe=lambda host, timeout: calls.append(("probe", host, timeout)) or
             {"backends": ["metal"], "queue": {"cpu": 0, "gpu": 2}, "load": {"cpu": 0.0, "gpu": 1.0}},
-            run=lambda *a: calls.append(("run",) + a))
+            run=lambda *a: calls.append(("run",) + a) or "hit")
         with mock.patch.object(jt, "_reverse", return_value=fake):
             self.assertEqual(jt.probe("unix:/run/br.sock", 9)["queue"]["gpu"], 2)
-            jt.run("unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9)
+            self.assertEqual(jt.run("unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9), "hit")
+            for odd in (None, "secret", ["hit"]):
+                fake.run = lambda *a, odd=odd: odd
+                self.assertIsNone(jt.run("unix:/run/br.sock", self.sha, "metal", [], 9))
         self.assertEqual(calls, [("probe", "unix:/run/br.sock", 9),
                                  ("run", "unix:/run/br.sock", self.sha, "metal", ["--fixture", "f"], 9)])
         self.assertFalse(self.ssh_log.exists())

@@ -24,6 +24,7 @@ class FakeTransport:
     def __init__(self, machines, fail=None, delay=0.0):
         self.machines, self.fail, self.delay = machines, fail, delay
         self.runs = []
+        self.status = None  # the cache result run() returns
 
     def probe(self, host, timeout):
         info = self.machines.get(host)
@@ -37,6 +38,7 @@ class FakeTransport:
             time.sleep(self.delay)
         if self.fail:
             raise RuntimeError(self.fail)
+        return self.status
 
 
 def info(backends, cpu=(0, 0.0), gpu=(0, 0.0)):
@@ -115,6 +117,20 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((host, sha, backend), (None, self.sha, "cuda"))
         self.assertEqual(args[2:], ["64", "48", "4", "5", "0"])
         self.assertTrue(Path(args[0]).is_absolute() and Path(args[1]).is_absolute())
+
+    def test_verbose_reports_the_cache_result_and_default_stays_quiet(self):
+        sock = self.mac_socket()
+        for host, device, backend in ((None, "local", "cpu"), (sock, "mac", "metal")):
+            for status, shown in (("hit", "hit"), ("miss", "miss"), ("bypass", "bypass"),
+                                  (None, "unknown"), ("PATH=/x", "unknown")):
+                with self.subTest(device=device, status=status):
+                    fake = FakeTransport({None: info(["cpu"]), sock: info(["metal"])})
+                    fake.status = status
+                    argv = ["--device", device, "--backend", backend, "--check"]
+                    code, err, _ = self.go(["--verbose", *argv], fake)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err.splitlines()[-1], f"cache {shown} on {device} {backend}")
+                    self.assertEqual(self.go(argv, fake)[:2], (0, ""))
 
     def test_auto_avoids_busy_slot(self):
         sock = self.mac_socket()
