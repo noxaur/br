@@ -573,7 +573,7 @@ class BridgeTests(unittest.TestCase):
                 got.append(json.loads(f.readline()))
                 if reply is not None:
                     conn.sendall(json.dumps(reply).encode() + b"\n")
-                conn.settimeout(1)
+                conn.settimeout(10)  # outlasts the client, which gives up or hangs up first
                 try:
                     got.append(conn.recv(1 << 16))
                 except OSError:
