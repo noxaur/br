@@ -512,6 +512,60 @@ static __device__ __noinline__ P3 glassLightHits(const V* lit, int nlight, const
   return sum;
 }
 
+// Solid-angle sampling of rectangle lights at Lambert vertices (render.rs rect_solid_angle): float32 only,
+// no lambdas or fast intrinsics, so it ports to Metal line for line. Geometry is relative to the vertex.
+__device__ __forceinline__ float rectLen(P3 a) { return sqrtf(dot(a, a)); }
+// Interior angle between the planes with unit normals a and b, atan2 form (stable near 0 and pi).
+__device__ __forceinline__ float rectAngle(P3 a, P3 b) { return atan2f(rectLen(cross(a, b)), -dot(a, b)); }
+// Solid angle of the triangle a b c seen from the origin (Van Oosterom and Strackee 1983): no cancellation
+// for small triangles, unlike a sum of spherical angles minus 2 pi.
+__device__ __forceinline__ float rectTriangle(P3 a, P3 b, P3 c) {
+  float la = rectLen(a), lb = rectLen(b), lc = rectLen(c);
+  float den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+  return 2.0f * atan2f(fabsf(dot(a, cross(b, c))), den);
+}
+// Uniform solid-angle sample (Urena, Fajardo and King 2013) for the Sobol pair (u, v) area sampling would use.
+// tl gets the offset from p to the sampled point and ratio = omega / |U x V|. False, from p and the light alone
+// (never from u, v), keeps the area path: edges not at a right angle (|cos| > 1e-5, float32 export rounding is
+// about 1e-7), zero or non-finite edges, p within 1e-5 of the light's size of its plane, or omega below 1e-2 sr
+// (the float32 sample map's absolute error, about 5e-6, then stays under 5e-4 of the light's extent).
+static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u, float v, P3& tl, float& ratio) {
+  P3 eu = mk(light[2]), ev = mk(light[3]);
+  float exl = rectLen(eu), vl = rectLen(ev);
+  if (!(exl > 0.0f && vl > 0.0f) || !isfinite(exl * vl)) return false;
+  P3 x = eu * (1.0f / exl);
+  float along = dot(x, ev);
+  if (!(fabsf(along) <= 1e-5f * vl)) return false;
+  P3 vp = ev - x * along;
+  float eyl = rectLen(vp);
+  P3 y = vp * (1.0f / eyl), z = cross(x, y);
+  P3 d = (mk(light[0]) - p) - eu * 0.5f - ev * 0.5f;
+  float z0 = dot(d, z);
+  if (z0 > 0.0f) { z = z * -1.0f; z0 = -z0; }
+  if (!(z0 < -1e-5f * (exl + eyl))) return false;
+  float x0 = dot(d, x), y0 = dot(d, y), x1 = x0 + exl, y1 = y0 + eyl;
+  P3 v00 = mk(x0, y0, z0), v10 = mk(x1, y0, z0), v11 = mk(x1, y1, z0), v01 = mk(x0, y1, z0);
+  float omega = rectTriangle(v00, v10, v11) + rectTriangle(v00, v11, v01);
+  if (!(omega > 1e-2f) || !isfinite(omega)) return false;
+  P3 n0 = norm(cross(v00, v10)), n2 = norm(cross(v11, v01)), n3 = norm(cross(v01, v00));
+  float k = 6.28318530718f - rectAngle(n2, n3) - rectAngle(n3, n0);
+  float b0 = n0.z, b1 = n2.z, au = u * omega + k, sa = sinf(au), ca = cosf(au);
+  // cos of the sampled azimuth: the paper's sign(f)/sqrt(f^2 + b0^2), f = (cos b0 - b1)/sin, without the division.
+  float num = ca * b0 - b1, den = sqrtf(num * num + b0 * b0 * sa * sa);
+  float cu = den > 0.0f ? fminf(1.0f, fmaxf(-1.0f, copysignf(1.0f, num) * sa / den)) : 0.0f;
+  float sc = sqrtf(fmaxf(0.0f, (1.0f - cu) * (1.0f + cu)));
+  float xu = sc > 0.0f ? -(cu * z0) / sc : cu > 0.0f ? x1 : x0;
+  xu = isnan(xu) ? x0 : fminf(x1, fmaxf(x0, xu));
+  float dd = sqrtf(xu * xu + z0 * z0);
+  float h0 = y0 / sqrtf(dd * dd + y0 * y0), h1 = y1 / sqrtf(dd * dd + y1 * y1), hv = h0 + v * (h1 - h0);
+  float q = (1.0f - hv) * (1.0f + hv);
+  float yv = q > 1e-12f ? hv * dd / sqrtf(q) : hv < 0.0f ? y0 : y1;
+  yv = isnan(yv) ? y0 : fminf(y1, fmaxf(y0, yv));
+  tl = x * xu + y * yv + z * z0;
+  ratio = omega / (exl * eyl);
+  return true;
+}
+
 // Light tree selection probabilities p0, p1 of at most two point lights at p with normal n
 // (hit_clamp tree, scene.rs PointClamp): mean RGB power * max(0, n.l) / d^2 before any shadow
 // test, so blocked lights keep their mass. One light is always picked; zero or non-finite total
@@ -820,22 +874,30 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         const V* light = lit + 5 * l;
         P3 tl = mk(light[0]) - p;
         bool spot = light[0].w == 3, area = light[0].w && !spot;
+        // Non-Principled (Lambert) vertices sample rectangles by solid angle: ratio = omega / area, else 0.
+        float ratio = 0.0f;
         if (area) {
           float u, v;
           sobol2(key, mask, s, dim, u, v);
           dim += 128u;
-          float x = u - .5f, y = v - .5f;
-          if (light[0].w == 2) {
-            float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
-            x = radius * __cosf(angle);
-            y = radius * __sinf(angle);
+          if (principled || light[0].w != 1 || !rectSolidAngle(light, p, u, v, tl, ratio)) {
+            ratio = 0.0f;
+            float x = u - .5f, y = v - .5f;
+            if (light[0].w == 2) {
+              float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
+              x = radius * __cosf(angle);
+              y = radius * __sinf(angle);
+            }
+            tl = tl + mk(light[2]) * x + mk(light[3]) * y;
           }
-          tl = tl + mk(light[2]) * x + mk(light[3]) * y;
         }
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
         float c = dot(n, wl), ts;
-        if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+        if (ratio > 0.0f) {
+          // The estimate is f L cos_n omega: only the emitter's facing test, no 1/d2 or emitter cosine.
+          if (!(dot(mk(light[4]), wl) > 0.0f)) continue;
+        } else if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
         if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
@@ -854,6 +916,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
         if (lightCap > 0.0f) L = L + capHit(T * alb * power * (c * invPi / d2), lightCap);
         else if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (c / d2);
+        else if (ratio > 0.0f) L = L + T * alb * power * (c * ratio * invPi);
         else L = L + T * alb * power * (c * invPi / d2);
       }
     } else {

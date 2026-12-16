@@ -93,6 +93,9 @@ CHECKS = [
     Check("clamp-selection", [PY, "tests/clamp_selection.py", "build/br"], [],
           "compare sampled point-light clamping and its record grammar with the frozen Cycles cases; "
           "--all adds the three-light tree diagnostics and --case GLOB selects a subset"),
+    Check("diffuse-panel", [PY, "tests/diffuse_panel.py", "build/br"], [],
+          "compare diffuse floors under a rectangle light with the frozen Cycles references; replay with "
+          "python3 tests/diffuse_panel.py build/br --seed 1520157727 --report OUT.json"),
     Check("clamp-export", [PY, "tests/glass_paths/clamp.py", "build/br"], ["blender"],
           "compare default and opt-in sample clamping with Cycles"),
     Check("cpu-boundaries", [PY, "tests/cpu_boundaries.py", "build/br"], [],

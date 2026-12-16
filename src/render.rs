@@ -53,6 +53,75 @@ fn area_point(l: &Light, w: V, u: f64, v: f64) -> V {
     w + l.u * x + l.v * y
 }
 
+/// Largest |cos| between a rectangle's unit edges that still counts as a rectangle: exported
+/// edges are float32, so intended right angles arrive with |cos| near 1e-7.
+const RECT_ORTHO: f64 = 1e-5;
+/// Uniform solid-angle sample of a rectangle light seen from o (Urena, Fajardo and King 2013),
+/// for the Sobol pair (u, v) that area sampling would use. Returns the offset from o to the
+/// sampled point and omega / A (the solid angle over the light's area |U x V|), or None,
+/// decided from o and the light alone, never from (u, v): edges further from a right angle
+/// than RECT_ORTHO, zero or non-finite edges, o within 1e-5 of the light's size of its plane,
+/// or a solid angle of at most 1e-2 sr (the same gates as cuda_trace.cuh rectSolidAngle).
+/// V is made orthogonal to U first; that keeps |U x V| and moves points by under 1e-5 of |V|.
+fn rect_solid_angle(l: &Light, o: V, u: f64, v: f64) -> Option<(V, f64)> {
+    let (exl, vl) = (l.u.length(), l.v.length());
+    if !(exl > 0. && vl > 0. && (exl * vl).is_finite()) {
+        return None;
+    }
+    let x = l.u * exl.recip();
+    let along = x.dot(l.v);
+    if along.abs() > RECT_ORTHO * vl {
+        return None;
+    }
+    let vp = l.v - x * along;
+    let eyl = vp.length();
+    let y = vp * eyl.recip();
+    let mut z = x.cross(y);
+    let d = l.position - l.u * 0.5 - l.v * 0.5 - o;
+    let mut z0 = d.dot(z);
+    if z0 > 0. {
+        z = -z;
+        z0 = -z0;
+    }
+    if z0.is_nan() || z0 >= -1e-5 * (exl + eyl) {
+        return None;
+    }
+    let (x0, y0) = (d.dot(x), d.dot(y));
+    let (x1, y1) = (x0 + exl, y0 + eyl);
+    let (v00, v01, v10, v11) = (V(x0, y0, z0), V(x0, y1, z0), V(x1, y0, z0), V(x1, y1, z0));
+    let n0 = v00.cross(v10).unit();
+    let n1 = v10.cross(v11).unit();
+    let n2 = v11.cross(v01).unit();
+    let n3 = v01.cross(v00).unit();
+    let angle = |a: V, b: V| (-a.dot(b)).clamp(-1., 1.).acos();
+    let (g0, g1, g2, g3) = (angle(n0, n1), angle(n1, n2), angle(n2, n3), angle(n3, n0));
+    let k = TAU - g2 - g3;
+    let omega = g0 + g1 - k;
+    if !(omega > 1e-2 && omega.is_finite()) {
+        return None;
+    }
+    let (b0, b1) = (n0.2, n2.2);
+    let au = u * omega + k;
+    let fu = (au.cos() * b0 - b1) / au.sin();
+    let cu = ((fu * fu + b0 * b0).sqrt().recip().copysign(fu)).clamp(-1., 1.);
+    let xu = -(cu * z0) / (1. - cu * cu).max(0.).sqrt();
+    let xu = if xu.is_nan() { x0 } else { xu.clamp(x0, x1) };
+    let dd = (xu * xu + z0 * z0).sqrt();
+    let h0 = y0 / (dd * dd + y0 * y0).sqrt();
+    let h1 = y1 / (dd * dd + y1 * y1).sqrt();
+    let hv = h0 + v * (h1 - h0);
+    // |hv| near 1 is the near (hv < 0) or far edge.
+    let yv = if hv * hv < 1. - 1e-12 {
+        hv * dd / (1. - hv * hv).sqrt()
+    } else if hv < 0. {
+        y0
+    } else {
+        y1
+    };
+    let yv = if yv.is_nan() { y0 } else { yv.clamp(y0, y1) };
+    Some((x * xu + y * yv + z * z0, omega / (exl * eyl)))
+}
+
 /// Preserve chromaticity when limiting one throughput-weighted hit, before summation.
 fn cap_hit(rgb: V, limit: f64) -> V {
     if limit <= 0. {
@@ -660,10 +729,23 @@ impl World<'_> {
             for (li, l) in s.lights.iter().enumerate() {
                 let mut w = l.position - o;
                 let mut intensity = l.power;
+                // Lambert surfaces sample rectangles by solid angle: same Sobol pair, density
+                // 1/omega; solid holds omega / A for the estimate f L cos_n omega.
+                let mut solid = None;
                 if l.shape != Shape::Point && l.shape != Shape::Spot {
                     let (u, v) = st.light(si, dim);
                     dim += 128;
-                    w = area_point(l, w, u, v);
+                    let sa = if bsdf.is_none() && l.shape == Shape::Rectangle {
+                        rect_solid_angle(l, o, u, v)
+                    } else {
+                        None
+                    };
+                    if let Some((ws, ratio)) = sa {
+                        w = ws;
+                        solid = Some(ratio);
+                    } else {
+                        w = area_point(l, w, u, v);
+                    }
                     intensity = intensity * PI.recip();
                 }
                 let r2 = w.dot(w);
@@ -687,11 +769,17 @@ impl World<'_> {
                 {
                     continue;
                 }
+                let mut shadow = 1.;
                 if mapped {
-                    cosine *= texture::shadow(ns, n, dir);
+                    shadow = texture::shadow(ns, n, dir);
+                    cosine *= shadow;
                 }
                 // Legacy keeps its exact expression; principled uses f(v, l).
                 let mut direct = match &bsdf {
+                    None if solid.is_some() => {
+                        let ratio = solid.unwrap_or(0.);
+                        throughput * intensity * (n.dot(dir) * shadow * ratio * FRAC_1_PI)
+                    }
                     None => throughput * intensity * (cosine / (r2 * PI)),
                     Some(b) => throughput * b.eval(n, view, dir).0 * intensity * (cosine / r2),
                 };

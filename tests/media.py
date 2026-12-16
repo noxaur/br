@@ -698,15 +698,16 @@ def case_controls(exe):
     lights = [Light("point", (0, -1, 3), (5, 5, 5)), Light("area", (-1, 0, 2.5), (20, 20, 20), (1, 0, 0), (0, 1, 0))]
     variants = {"none": [], "far": [Medium((-1, 2, -3), (1, 4, -2), (1, 1, 1), (1, 1, 1), 0.3, 0.5)],
                 "zero": [Medium((-10, -10, -10), (10, 10, 10), (0, 0, 0), (0, 0, 0), 0.0, 0.0)]}
-    for depth in (1, 3):
-        ref = None
-        for name, media in variants.items():
-            scene = write("controls_" + name, cam, (0.1, 0.1, 0.1), mats, geo, lights, media)
-            img = render(exe, scene, cam, 16, depth, 37)[1]
-            if ref is None:
-                ref = img
-            elif img != ref:
-                FAILS.append("%s controls: medium %s changes the depth %d frame" % (exe, name, depth))
+    for seed in (37, 39):
+        for depth in (1, 3):
+            ref = None
+            for name, media in variants.items():
+                scene = write("controls_" + name, cam, (0.1, 0.1, 0.1), mats, geo, lights, media)
+                img = render(exe, scene, cam, 16, depth, seed)[1]
+                if ref is None:
+                    ref = img
+                elif img != ref:
+                    FAILS.append("%s controls: medium %s changes the depth %d seed %d frame" % (exe, name, depth, seed))
 
 
 HOT = 3e38  # finite in float32, so every loader accepts it; its light terms overflow float32 near it
