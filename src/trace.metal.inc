@@ -581,6 +581,16 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
     return exactQuotient(m[2].xyz,sum,transmittance(media,nm,o,d,t),pdf);
 }
 
+// Opt-in hit clamp (scene.rs hit_clamp): scale a hit contribution, after its throughput, down to a mean of cap.
+// cap <= 0 (unconfigured) returns rgb untouched.
+float3 capHit(float3 rgb,float cap) {
+    if(!(cap>0)) return rgb;
+    // As in CUDA, rescale extreme values before adding. The limit is at most 1e12.
+    if(max3(rgb.x,rgb.y,rgb.z)>1e35f) rgb*=0x1p-64f;
+    float mean=(rgb.x+rgb.y+rgb.z)/3;
+    return mean>cap ? rgb*(cap/mean) : rgb;
+}
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -616,6 +626,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     // Image emitters (data[5].z=1) are only found by hits, so they keep it too.
     int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w) && data[5].z==0);
     float3 sum=0;
+    // Hit clamp (gpu.rs): data[5].w the offset of {direct, indirect}, 0 when unconfigured.
+#ifdef BR_HIT_CLAMP
+    int limits=as_type<int>(data[5].w);
+#else
+    const int limits=0;
+#endif
     // Light-sampled emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
     // each, cdf on the 2^-24 grid of strata, so each step is the exact selection probability.
     device const float4 *em=as_type<int>(data[2].w) ? data+as_type<int>(data[2].w) : nullptr;
@@ -641,11 +657,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         // Glass event that produced d: 0 none, 1 reflection (glossy), 2 transmission. The next segment
         // sees point and area lights directly, unless the light is hidden from that event.
         int glassed=0;
+        int portals=0;  // translations do not count as scatters
         // A segment after glass is traced up to the full depth even where the black skip ends the loop at
         // last: it can reach a light.
         for(int bounce=0;bounce<=last || (glassed && bounce<=j.depth);bounce++) {
             int afterGlass=glassed;
             glassed=0;
+            // Non-portal scatters 0 and 1 clamp as direct, 2 and more as indirect.
+            float cap=limits ? (bounce-portals>1 ? data[limits].y : data[limits].x) : 0.f;
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
@@ -675,7 +694,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_MEDIA
                         if(nm) le=attenuate(le,transmittance(media,nm,o,d,t));
 #endif
-                        sum+=weight*le;
+                        sum+=capHit(weight*le,cap);
                         continue;
                     }
                     // Rectangle and ellipse: light[1] is power/pi, so radiance is light[1]/area.
@@ -696,7 +715,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t));
 #endif
-                    sum+=weight*le;
+                    sum+=capHit(weight*le,cap);
                 }
             }
 #ifdef BR_MEDIA
@@ -721,7 +740,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
             }
 #endif
-            if(i<0) { sum+=weight*data[4].xyz; break; }
+            if(i<0) { sum+=capHit(weight*data[4].xyz,cap); break; }
             // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
             if(as_type<int>(data[1].w)) {
                 float3 le=emittedAt(data,corners,i,uv);
@@ -734,7 +753,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         le*=misPower(bsdfPdf,density*dist*dist/facing);
                     }
                 }
-                sum+=weight*le;
+                sum+=capHit(weight*le,cap);
             }
             // Specials (scene.rs Special): color.w a negative one-based triplet into corners, {params, kind}.
             int special=as_type<int>(tris[4*i+3].w);
@@ -800,7 +819,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(sp.w==2) {
                     // Image emission, hit only: squared filtered linear texel times the diffuse-depth strength.
                     float3 c=sampleImage(data+as_type<int>(data[4].w),corners+3*(as_type<int>(tris[4*i].w)-1),uv);
-                    sum+=weight*(c*c)*max(sp.z,sp.y+sp.x*float(diffuseDepth));
+                    sum+=capHit(weight*(c*c)*max(sp.z,sp.y+sp.x*float(diffuseDepth)),cap);
                     break;
                 }
                 // Portal: same direction from the hit point translated by sp.xyz, throughput times the tint.
@@ -812,6 +831,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 weight*=tris[4*i+3].xyz;
                 if(!(max3(weight.x,weight.y,weight.z)>0)) break;
                 portaled=true;
+                portals++;
                 continue;
             }
             if(bounce==j.depth) break;

@@ -5,8 +5,9 @@
 
 #include "cuda_linear.cuh"
 
+template<bool ClampHits>
 __global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
-  shade(Linear{data + 6, job.ntri}, job, data, acc, s, mask);
+  shade<Linear, false, ClampHits>(Linear{data + 6, job.ntri}, job, data, acc, s, mask);
 }
 
 // Shared by both entry points; grouped picks the visibility estimator (cuda_trace.cuh shade),
@@ -21,6 +22,11 @@ static int render(Job job, Buffers buffers, bool grouped) {
   ck(cudaMemset(da, 0, np * 3 * sizeof(float)), "memset");
   unsigned mask = 1;  // CPU V3: smallest 2^k - 1 >= spp - 1, at least 1
   while (mask < (unsigned)job.spp - 1) mask = mask << 1 | 1;
+  // Compile out hit clamping on unconfigured paths. Read the packed
+  // offset as bits, since small offsets are subnormal floats.
+  unsigned hitOffset;
+  std::memcpy(&hitOffset, &data[5].w, sizeof hitOffset);
+  bool clampHits = hitOffset != 0;
   bool dense = nodeCount != 0;
   if (dense) {
     static_assert(sizeof(V) == sizeof(float4));
@@ -31,14 +37,14 @@ static int render(Job job, Buffers buffers, bool grouped) {
     ck(cudaMemcpy(nodes, hostNodes, nb, cudaMemcpyHostToDevice), "copy bvh");
     ck(cudaMemcpy(tris, hostTris, tb, cudaMemcpyHostToDevice), "copy bvh triangles");
     TreeView tree = {nodes, tris};
-    if (grouped) launch_bvh_grouped(job, dd, tree, da, mask);
-    else launch_bvh(job, dd, tree, da, mask);
+    if (grouped) launch_bvh_grouped(job, dd, tree, da, mask, clampHits);
+    else launch_bvh(job, dd, tree, da, mask, clampHits);
     ck(cudaFree(nodes), "free bvh");
     ck(cudaFree(tris), "free bvh triangles");
   } else if (grouped) {
-    launch_grouped(job, dd, da, mask);
+    launch_grouped(job, dd, da, mask, clampHits);
   } else {
-    launchSamples(job, mask, "launch", sample, dd, da);
+    launchSamples(job, mask, "launch", clampHits ? sample<true> : sample<false>, dd, da);
   }
   if (getenv("BR_CUDA_STATS")) fprintf(stderr, "accel=%s\n", dense ? "bvh" : "linear");
   float* h = (float*)malloc(np * 3 * sizeof(float));

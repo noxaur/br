@@ -318,6 +318,11 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             data.push([c as f32, bits(count(i)?), p as f32, 0.]);
         }
     }
+    // data[5].w points at the hit limits. Keep the original layout when both are off.
+    if let Some([direct, indirect]) = scene.hit_clamp.filter(|v| *v != [0., 0.]) {
+        data[5][3] = bits(count(data.len())?);
+        data.push([direct as f32, indirect as f32, 0., 0.]);
+    }
     count(data.len())?;
     Ok(data)
 }

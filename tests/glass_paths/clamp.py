@@ -1,4 +1,4 @@
-"""Optional Cycles control for unsupported sample clamping. Run python3 tests/glass_paths/clamp.py build/br."""
+"""Optional Cycles control for default and opt-in hit clamping. Run python3 tests/glass_paths/clamp.py build/br."""
 from pathlib import Path
 import sys
 import tempfile
@@ -56,17 +56,18 @@ def check(exe):
             for cap in (0, 12):
                 stem = Path(tmp) / f"{case}-{cap}"
                 target = stem.with_suffix(".br")
-                log = blender(str(stem.with_suffix(".blend")), "--python", str(EXPORTER), "--", str(target))
-                assert ("sample clamping is unsupported" in log) == bool(cap), (case, cap, log[-500:])
-                pixels = render.file(target, scene.W, scene.H, 32, scene.DEPTH, 7)
-                roi = [pixels[(scene.H - 1 - y) * scene.W + x] for y in range(y0, y1) for x in range(x0, x1)]
-                got = [sum(c) / len(roi) for c in zip(*roi)]
                 ref = list(map(float, stem.with_suffix(".txt").read_text().split()))
-                print(case, cap, "Cycles", [round(v, 3) for v in ref], "br", [round(v, 3) for v in got])
-                if not cap or case == "inside":
-                    assert max(abs(a - b) for a, b in zip(got, ref)) < 0.01
-                else:
-                    assert abs(sum(ref) / 3 - cap * (2 if case == "pair" else 1)) < 0.01
+                off = list(map(float, (Path(tmp) / f"{case}-0.txt").read_text().split()))
+                for flags, want in (([], off), (["--hit-clamp"], ref)):
+                    log = blender(str(stem.with_suffix(".blend")), "--python", str(EXPORTER), "--", str(target), *flags)
+                    assert ("sample clamping is unsupported" in log) == (bool(cap) and not flags)
+                    assert ("Sampled lights and volume scattering remain unclamped" in log) == bool(cap and flags)
+                    pixels = render.file(target, scene.W, scene.H, 32, scene.DEPTH, 7)
+                    roi = [pixels[(scene.H - 1 - y) * scene.W + x] for y in range(y0, y1) for x in range(x0, x1)]
+                    got = [sum(c) / len(roi) for c in zip(*roi)]
+                    assert max(abs(a - b) for a, b in zip(got, want)) < .01, (case, cap, flags, got, want)
+                if cap and case != "inside":
+                    assert abs(sum(ref) / 3 - cap * (2 if case == "pair" else 1)) < .01
 
 
 if __name__ == "__main__":
