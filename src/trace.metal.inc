@@ -480,6 +480,92 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 wo=-d;
             if(!principled) weight*=albedo;
             uint dim=129u+uint(bounce);
+#if defined(BR_GROUPED)
+            // Grouped lights (cuda_trace.cuh shade<Grouped=true>): fixed groups of four in scene order, the
+            // last possibly partial. Each member is drawn and masked as in the exhaustive loop below, Sobol
+            // dims included, and its unoccluded contribution f evaluated. Among members with finite, nonzero
+            // f one is shadow-traced, picked with p=q/sum(q), q=(1-e)w+e*mean(w), w=max|f|/max_m w_m,
+            // e=1/32, and sum+=V*f/p. A member with inf or NaN f gets its own shadow ray. The pick hashes
+            // seed, pixel, global sample, bounce and group, so no Sobol dimension moves.
+            uint bkey=strataHash(strataHash(strataHash(uint(j.seed)^0x9e3779b9u)^id)^strataHash(uint(s)^0x85ebca6bu));
+            bkey=strataHash(bkey^strataHash(0x632be5abu+uint(bounce)));
+            for(int g=0;4*g<j.nlight;g++) {
+                float3 gf[4],gl[4];
+                float gr[4],gw[4],wmax=0;
+                bool pos[4];  // a finite, nonzero contribution: a candidate for the pick
+                int npos=0;
+#pragma unroll
+                for(int m=0;m<4;m++) {
+                    pos[m]=false;
+                    int k=4*g+m;
+                    if(k>=j.nlight) continue;
+                    device const float4 *light=lights+5*k;
+                    float3 l=light[0].xyz-o;
+                    bool spot=light[0].w==3, area=light[0].w && !spot;
+                    if(area) {
+                        float u,v;
+                        strata(key,mask,uint(s),dim,u,v);
+                        dim+=128u;
+                        float2 offset=float2(u,v)-.5f;
+                        if(light[0].w==2) {
+                            float radius=.5f*sqrt(u), angle=2*M_PI_F*v;
+                            offset=radius*float2(cos(angle),sin(angle));
+                        }
+                        l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
+                    }
+                    float r=length(l);
+                    if(r<=1e-5f) continue;
+                    l/=r;
+                    float cosine=dot(n,l);
+                    if(area) cosine*=max(0.f,dot(light[4].xyz,l));
+                    if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
+                    if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                    if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0))) continue;
+                    float3 f=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r))
+                                        : weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    gf[m]=f; gl[m]=l; gr[m]=r;
+                    // Bit test: fast math may fold isfinite() to true.
+                    uint3 fb=as_type<uint3>(f)&0x7f800000u;
+                    if(any(fb==0x7f800000u)) {
+                        // No finite pdf represents an inf or NaN term: shadow-test it on its own and keep it
+                        // out of the pick.
+                        float limit=r;
+                        if(HIT(o,l,limit,true)<0) sum+=f;
+                        continue;
+                    }
+                    gw[m]=max3(abs(f.x),abs(f.y),abs(f.z));
+                    if(gw[m]>0) { pos[m]=true; npos++; wmax=max(wmax,gw[m]); }
+                }
+                if(!npos) continue;  // every member is masked, zero or already traced
+                // Normalized by the largest member, w lies in [0,1] with sum in [1,4]. A contributor whose
+                // w/wmax underflows to 0 keeps q>=share through pos, so every candidate has p>=e/4.
+                float wsum=0;
+#pragma unroll
+                for(int m=0;m<4;m++)
+                    if(pos[m]) { gw[m]/=wmax; wsum+=gw[m]; }
+                const float e=1.f/32.f;
+                float share=e*wsum/float(npos), tot=0;
+#pragma unroll
+                for(int m=0;m<4;m++)
+                    if(pos[m]) { gw[m]=(1.f-e)*gw[m]+share; tot+=gw[m]; }
+                float pick=float(strataHash(bkey^strataHash(0xc2b2ae35u^uint(g)))>>8)*0x1p-24f*tot;
+                // Pick and pdf use the same float q. A pick that rounds past the end of the running sum
+                // falls back to the last candidate. Scalars rather than an index keep the arrays in registers.
+                float3 fk=0,lk=0;
+                float rk=0,qk=1,run=0;
+                bool picked=false;
+#pragma unroll
+                for(int m=0;m<4;m++) {
+                    if(picked || !pos[m]) continue;
+                    run+=gw[m];
+                    fk=gf[m]; lk=gl[m]; rk=gr[m]; qk=gw[m];
+                    picked=pick<run;
+                }
+                float limit=rk;
+                if(HIT(o,lk,limit,true)>=0) continue;
+                sum+=fk*(tot/qk);
+            }
+#else
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
                 float3 l=light[0].xyz-o;
@@ -509,6 +595,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                 }
             }
+#endif
             if(em) {
                 // One emitter sample: pick a triangle by power with u (remapped), a uniform point with (u, v).
                 float u,v;

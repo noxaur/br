@@ -25,7 +25,7 @@ pub struct Options {
     pub depth: usize,
     pub seed: u64,
     pub threads: usize,
-    /// `--grouped-lights`, accepted only first and only by the CUDA renderer.
+    /// `--grouped-lights`, accepted only first and only by the CUDA and Metal renderers.
     pub grouped_lights: bool,
 }
 
@@ -38,12 +38,10 @@ impl Options {
         if grouped_lights {
             args.remove(1);
         }
-        let cuda = !cpu && cfg!(feature = "cuda");
-        if grouped_lights && !cuda {
+        if grouped_lights && cpu {
             eprintln!(
-                "{GROUPED_LIGHTS} needs the CUDA renderer (build/br-cuda {GROUPED_LIGHTS} ...); \
-                 the {} renderer does not support it",
-                if cpu { "CPU" } else { "Metal" }
+                "{GROUPED_LIGHTS} needs the CUDA or Metal renderer (build/br-cuda or \
+                 build/br-metal {GROUPED_LIGHTS} ...); the CPU renderer does not support it"
             );
             process::exit(2);
         }
@@ -53,7 +51,7 @@ impl Options {
             eprintln!(
                 "usage: {} {}scene.br output.pfm width height spp depth seed{}",
                 args[0].display(),
-                if cuda { "[--grouped-lights] " } else { "" },
+                if cpu { "" } else { "[--grouped-lights] " },
                 if cpu { " [threads]" } else { "" }
             );
             process::exit(2);

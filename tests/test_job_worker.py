@@ -12,6 +12,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 LINUX = sys.platform.startswith("linux")
 HOLD = """
 import pathlib, sys, time
@@ -175,10 +176,14 @@ class WorkerTests(Checkout):
                  (("run", "cpu", "5", "--fixture", "inputs", "x"), "--fixture takes one name"),
                  (("run", "cuda", "5", "--grouped-lights"), "--grouped-lights applies to a render"),
                  (("run", "cuda", "5", "--grouped-lights", "--fixture", "inputs"), "applies to a render"),
-                 (("run", "cpu", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "only on the cuda backend"),
-                 (("run", "metal", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "only on the cuda backend"),
+                 (("run", "metal", "5", "--grouped-lights"), "--grouped-lights applies to a render"),
+                 (("run", "cpu", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"),
+                  "only on the cuda and metal backends"),
                  # This checkout has no src/gpu.rs, like a commit from before the flag.
-                 (("run", "cuda", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "predates --grouped-lights")]
+                 (("run", "cuda", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"),
+                  "CUDA renderer predates --grouped-lights"),
+                 (("run", "metal", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"),
+                  "Metal renderer predates --grouped-lights")]
         if LINUX:
             cases += [(("run", "metal", "5"), "use --device mac"),
                       (("run", "cpu", "5", "missing.br", "f.pfm", "1", "1", "1", "1", "1"), "scene not found"),
@@ -214,8 +219,7 @@ class RunTests(Checkout):
         for name, body in (("nvidia-smi", "echo 'GPU 0: Fake'"), ("nvcc", "exit 0")):
             (fake / name).write_text("#!/bin/sh\n%s\n" % body)
             (fake / name).chmod(0o755)
-        (self.root / "src").mkdir()
-        (self.root / "src/gpu.rs").write_text("fn br_render_grouped(job: Job, buffers: Buffers) -> i32;\n")
+        self.grouped_sources("cuda")
         (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
         (self.tmp / "out").mkdir()
         path = "%s%s%s" % (fake, os.pathsep, self.env["PATH"])
@@ -228,6 +232,47 @@ class RunTests(Checkout):
         self.assertEqual((self.tmp / "build.log").read_text().split(), ["build/br-cuda"])
         self.assertTrue((self.tmp / "out/frame.pfm").read_bytes().startswith(b"PF"))
         self.assertEqual((self.tmp / "scene.br").read_text(), "camera 0 0 1 0 0 0 0 1 0 45\n")
+
+    def grouped_sources(self, *backends):
+        """A commit whose host calls br_render_grouped and whose given backends define it."""
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src/gpu.rs").write_text("fn br_render_grouped(job: Job, buffers: Buffers) -> i32;\n")
+        names = {"cuda": "cuda.cu", "metal": "metal.mm"}
+        for backend in names:
+            body = "extern \"C\" int br_render_grouped(Job, Buffers)\n" if backend in backends else "br_render\n"
+            (self.root / "src" / names[backend]).write_text(body)
+
+    def test_grouped_lights_metal_refuses_a_cuda_only_commit(self):
+        # Like #26: src/gpu.rs and src/cuda.cu have br_render_grouped, src/metal.mm does not.
+        self.grouped_sources("cuda")
+        (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
+        (self.tmp / "out").mkdir()
+        result = self.worker("run", "metal", "30", "--grouped-lights", "scene.br", "out/frame.pfm",
+                             "4", "3", "2", "1", "7")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertIn("Metal renderer predates --grouped-lights", result.stderr)
+        self.assertFalse((self.root / "build").exists())
+        self.assertFalse((self.tmp / "out/frame.pfm").exists())
+
+    def test_grouped_lights_passes_the_backend_check_on_a_metal_commit(self):
+        sys.path.insert(0, str(self.root))
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("isolated_worker", self.root / "tools/job_worker.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(self.root))
+        self.grouped_sources("metal")
+        module.check_grouped("metal", self.root)
+        with self.assertRaisesRegex(module.Failure, "CUDA renderer predates"):
+            module.check_grouped("cuda", self.root)
+        self.grouped_sources("cuda", "metal")
+        module.check_grouped("cuda", self.root)
+        module.check_grouped("metal", self.root)
+        (self.root / "src/gpu.rs").write_text("fn br_render(job: Job, buffers: Buffers) -> i32;\n")
+        with self.assertRaisesRegex(module.Failure, "Metal renderer predates"):
+            module.check_grouped("metal", self.root)
 
     def test_missing_output_directory_fails_before_building(self):
         result = self.render()
@@ -249,6 +294,71 @@ class RunTests(Checkout):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL build build/br", result.stderr)
         self.assertIn("E0308", result.stderr)
+
+    def test_build_diagnostic_survives_long_cargo_output(self):
+        from tools.dispatch import summary
+        self.makefile("cat compiler.log >&2; exit 101")
+        (self.root / "compiler.log").write_text(
+            "\x1b[31merror[E0308]\x1b[0m: mismatched types\n  --> src/lib.rs:42:9\n"
+            + "   | source excerpt with hidden-value\n" * 400
+            + "error: could not compile `rayon-core` (lib) due to 1 previous error\n"
+            "Caused by:\n  process didn't exit successfully: `TOKEN=hidden-value rustc --crate-name rayon` "
+            "(exit status: 1)\n")
+        result = self.worker("run", "cpu", "30")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertNotIn("hidden-value", result.stderr)
+        self.assertNotIn("could not compile", result.stderr)
+        message = summary(RuntimeError("local job:\n" + result.stderr))
+        self.assertIn("exit status 2", message)
+        self.assertIn("error[E0308]: mismatched types at src/lib.rs:42:9", message)
+        self.assertIn("exit status: 1", message)
+        self.assertIn("recipe exit status 101", message)
+        self.assertIn("make build/br", message)
+        self.assertNotIn("\n", message)
+
+    def test_nested_storage_errors_override_cargo_summary(self):
+        for error in ("Disk quota exceeded (os error 122)", "No space left on device (os error 28)"):
+            with self.subTest(error=error):
+                self.makefile("cat compiler.log >&2; exit 101")
+                (self.root / "compiler.log").write_text(
+                    "error: failed to write to temporary file\nCaused by:\n  " + error +
+                    " at /private/hidden-value\n" + "warning: waiting for other jobs\n" * 60 +
+                    "error: could not compile `rayon-core` (lib) due to 1 previous error\n")
+                result = self.worker("run", "cpu", "30")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(error.split(" (")[0], result.stderr)
+                self.assertIn("recipe exit status 101", result.stderr)
+                self.assertIn("TMPDIR", result.stderr)
+                self.assertNotIn("hidden-value", result.stderr)
+
+    def test_cuda_build_diagnostic_without_a_gpu(self):
+        from tools.job_worker import build_diagnostic
+        for error, hint in (('nvcc rejects NVCCFLAGS="hidden-value"', "unset NVCCFLAGS"),
+                            ("nvcc rejected host compiler hidden-value", "set CXX")):
+            message = build_diagnostic("cargo::error=CUDA build failed: " + error +
+                                       "\nerror: failed to run custom build command for `br`")
+            self.assertIn(hint, message)
+            self.assertNotIn("hidden-value", message)
+        error = "src/cuda.cu(17): error: identifier is undefined"
+        self.assertEqual(build_diagnostic(error + "\nerror: could not compile `br`"), error)
+
+    def test_build_diagnostic_signal_and_secret_filtering(self):
+        from tools.job_worker import build_diagnostic
+        message = build_diagnostic("error: could not compile `rayon` (lib)\nCaused by:\n"
+                                   "  process didn't exit successfully: `rustc --cfg hidden-value` "
+                                   "(signal: 9, SIGKILL: kill)\n")
+        cause = "Permission denied (os error 13)"
+        self.assertEqual(build_diagnostic("error: could not compile `rayon`\nCaused by:\n  " + cause), cause)
+        self.assertIn("rayon", message)
+        self.assertIn("SIGKILL", message)
+        self.assertNotIn("hidden-value", message)
+        for line in ("error: TOKEN=hidden-value", "error: https://user:hidden-value@example.org",
+                     "error: Authorization: Bearer hidden-value", "hidden-value"):
+            self.assertNotIn("hidden-value", build_diagnostic(line))
+        self.makefile('echo "error: $$TEST_SECRET"; exit 1')
+        result = self.worker("run", "cpu", "30", TEST_SECRET="hidden-value")
+        self.assertIn("sensitive build diagnostic omitted", result.stderr)
+        self.assertNotIn("hidden-value", result.stderr)
 
     def test_timeout_counts_queue_wait(self):
         self.hold("cpu")
@@ -507,7 +617,6 @@ class NvccTests(unittest.TestCase):
     """CUDA capability resolves NVCC like tools/cuda_preflight.py, cc-rs and build.rs (#14)."""
 
     def setUp(self):
-        sys.path.insert(0, str(ROOT))
         from tools import job_worker
         self.find = job_worker.find_nvcc
         self.triple = "x86_64-unknown-linux-gnu"
@@ -564,7 +673,6 @@ class ScriptArgumentTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_dense_fixture_arguments(self):
-        sys.path.insert(0, str(ROOT))
         from tools.job_worker import DENSE
         for backend, exe in (("cpu", "build/br"), ("metal", "build/br-metal"), ("cuda", "build/br-cuda")):
             script, extra = DENSE[backend]

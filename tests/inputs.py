@@ -25,9 +25,9 @@ def check(exe):
             assert rgb==read(frame,33,33)
         for arg in ['-1','1x','2147483648']:
             assert subprocess.run(command[:-1]+[arg],capture_output=True).returncode>0
-        # --grouped-lights is CUDA-only, and only as the first argument.
+        # --grouped-lights is for the CUDA and Metal renderers, and only as the first argument.
         grouped = '--grouped-lights'
-        if Path(exe).name != 'br-cuda':
+        if Path(exe).name not in ('br-cuda', 'br-metal'):
             assert subprocess.run([exe,grouped,*command[1:]],capture_output=True).returncode == 2
         assert subprocess.run([exe,scene,grouped,*command[2:]],capture_output=True).returncode == 2
         if Path(exe).name in ('br-cuda', 'br-metal'):

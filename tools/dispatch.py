@@ -27,9 +27,10 @@ and the script must be a regular file there, not a symlink. dense instead runs
 tests/metal_dense.py (Metal, and CPU) or tests/cuda_dense.py (CUDA). Success prints
 nothing; failures print one actionable line and exit nonzero
 (2 usage, 1 failure, 124 deadline). The output frame must not exist yet.
---grouped-lights renders with the CUDA grouped light path. It needs an explicit
---backend cuda and a render (not --check or --fixture), and fails on a commit
-whose renderer predates it rather than rendering without it.
+--grouped-lights renders with the grouped light path of the CUDA or Metal
+renderer. It needs an explicit --backend cuda or --backend metal and a render
+(not --check or --fixture), and fails on a commit whose renderer for that
+backend predates it rather than rendering without it.
 --verbose also reports routing and whether the job's build was a cache hit,
 miss or bypass on the device that ran it ("cache unknown" for a peer that
 predates that report).
@@ -242,6 +243,9 @@ def choose(results, device_opt, backend_opt):
         (device, host), info = next(iter(results.items()))
         where = device if host is None else f"{device} ({host})"
         if isinstance(info, Exception):
+            if re.search(r"disk quota exceeded|no space left on device|\b(?:EDQUOT|ENOSPC)\b|TMPDIR cannot hold",
+                         str(info), re.I):
+                raise DispatchError(f"{device} scratch setup failed: {brief(info)}")
             raise DispatchError(f"device {where} is unreachable: {brief(info)}; "
                                 f"check it is on and reachable, or use --device auto")
         offered = device_backends(device, host, info.get("backends", []))
@@ -416,7 +420,7 @@ def parse(argv):
     parser.add_argument("--check", action="store_true", help="run the self-check instead")
     parser.add_argument("--fixture", metavar="NAME", help="run a named noninteractive fixture job")
     parser.add_argument(GROUPED, dest="grouped_lights", action="store_true",
-                        help="render with CUDA's grouped light path (needs --backend cuda)")
+                        help="render with the grouped light path (needs --backend cuda or metal)")
     parser.add_argument("job", nargs="*",
                         metavar="scene.br frame.pfm width height spp depth seed")
     opt = parser.parse_args(argv)
@@ -428,9 +432,9 @@ def parse(argv):
         parser.error(f"--fixture {opt.fixture!r} is not a fixture name; give the NAME of "
                      f"tests/NAME.py (letters, digits and _, not starting with a digit, "
                      f"at most 64)")
-    if opt.grouped_lights and opt.backend != "cuda":
-        parser.error(f"{GROUPED} runs only on the CUDA renderer; add --backend cuda "
-                     f"(not {opt.backend})")
+    if opt.grouped_lights and opt.backend not in GPU:
+        parser.error(f"{GROUPED} runs only on the CUDA and Metal renderers; add --backend cuda "
+                     f"or --backend metal (not {opt.backend})")
     if opt.grouped_lights and not opt.job:
         parser.error(f"{GROUPED} applies to a render, not --check or --fixture")
     if not (math.isfinite(opt.timeout) and opt.timeout > 0):

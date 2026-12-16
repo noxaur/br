@@ -64,7 +64,7 @@ The launcher holds a file lock that the renderer inherits. If the launcher crash
 The job takes one of three forms:
 
 - Render arguments, as for `./br`. Scenes inside the repository come from the selected commit. For a generated scene, use a file outside the checkout with the local or Mac-initiated worker. Direct SSH needs a committed scene. The frame comes back to the given path.
-- `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` (which also runs `tests/cuda_grouped.py`) on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
+- `--check` runs the backend's regression checks from that commit: `tests/inputs.py` for all backends, then `tests/cpu_boundaries.py` and `tests/metal_dense.py --cpu` on CPU, `tests/cuda_dense.py` (which also runs `tests/cuda_grouped.py`) on CUDA (after the CUDA preflight), or `tests/slices.py` and `tests/metal_dense.py` (which also runs `tests/metal_grouped.py`) on Metal. Scripts the commit does not have are skipped. None of them need Blender, NumPy or Cycles references.
 - `--fixture NAME` runs `python3 tests/NAME.py` from that commit with the built renderer and no input or output file. `principled_spot` runs `tests/principled_spot.py`; `emission` is valid for any commit that contains `tests/emission.py`. `dense` is the exception and runs the backend's traversal check above. `NAME` is ASCII letters, digits and underscores, starts with a letter or underscore and has at most 64 characters. The script must be a regular file in a real `tests` directory; symlinks are refused. A bad name, or a script missing from the commit, fails before the build with an error naming the path and commit.
 
 The Mac runs only `metal`, and `metal` runs only on the Mac. Omarchy runs `cpu`, and `cuda` when an NVIDIA GPU is present and nvcc resolves the way Cargo finds it (`NVCC_<target>`, `HOST_NVCC`, `NVCC`, then `PATH`, `/opt/cuda/bin` or `/usr/local/cuda/bin`). A set but empty override counts as missing. Set `BR_OMARCHY_HOST=user@host` to reach Omarchy over SSH from elsewhere.
@@ -81,6 +81,8 @@ The Mac builds `build/br-metal` with Cargo. Install rustup (`brew install rustup
 
 Each machine runs jobs through `tools/job_worker.py`. Every render, `--check` and `--fixture` job uses the calling checkout's worker, `tools/compute_queue.py`, `tools/contention.py`, `tools/job_cache.py` and `tools/job_fingerprint.py`, placed beside the scratch tree and never over the commit's files. The commit supplies only its source, Makefile, tests and assets, so older commits such as Metal revision `00fbeda`, and commits whose worker predates a fixture script, run unchanged. The Mac needs one restart of `job_reverse.py` from a snapshot with this support; after that, new fixture scripts need only a commit, not a restart.
 
+On Linux, jobs prefer private scratch under `~/.cache/br/jobs` so builds and compiler temporary files can use disk space even when `/tmp` has a small quota. If that location is unavailable, jobs use the system temporary directory. Set `TMPDIR` on the worker to choose a different writable directory. Build failures report the compiler diagnostic and available exit statuses. If the worker reports a full disk or exceeded quota, check both free space and the account’s quota on the worker.
+
 Verified jobs reuse built executables. The scratch side hashes the exact archive bytes it receives (SHA-256) and checks that the archive is the requested commit. The worker then keys the executable by that digest, the backend and the toolchain, and keeps it in a private per-user cache on the machine that runs the job (`~/.cache/br/executables`, mode 700; `BR_JOB_CACHE_DIR` moves it). The cache keeps at most 16 executables and 2 GiB, dropping the least recently used first. Cached files are read-only and checked against their SHA-256 on every use, and a hit copies one into the fresh scratch tree as the job's own private executable, so a job never runs or modifies the cached file itself. A hit skips the build, but the CUDA preflight, checks, fixtures and renders still run. Only executables are cached, never outputs or assets, and the source digest is never taken from the caller's environment. Jobs run directly with `job_worker.py` outside the transport always build. To opt out, set `BR_JOB_CACHE=0` where the worker runs: in the shell that runs `./br run` for local jobs, in the environment of the Mac's `job_reverse.py connect` process for Mac jobs, or in the environment SSH commands get on the remote account for direct SSH jobs.
 
 `./br run --verbose` ends with `br run: cache hit on omarchy cuda` (or `miss` or `bypass`) for local, direct SSH and Mac jobs alike, so a second run of the same commit and backend shows the reuse. `bypass` means the build ran without the cache: the cache was turned off, unusable or busy, or the toolchain could not be pinned. A Mac worker started before this report says `cache unknown` until it restarts. The worker's own output never travels back on success; only this one validated word does.
@@ -93,7 +95,7 @@ python3 tools/job_worker.py run cuda 900 --fixture dense
 python3 tools/job_worker.py run cpu 900 --fixture principled_spot
 ```
 
-Builds take the machine's CPU slot and renders and checks take the backend's slot in the shared compute queue, so `./br queue` on that machine lists them and `./br queue cancel ID` stops them. The worker exits 0 silently on success, 1 with the failing command, the end of its output and a fix, 2 for usage or an unsupported backend, 124 on timeout and 130 when cancelled. When you run `job_worker.py` yourself, `BR_JOB_VERBOSE=1` lists each step and skipped script on stderr. `./br run` never passes the worker's output on, so use `./br run --verbose` for the cache result.
+Builds take the machine's CPU slot and renders and checks take the backend's slot in the shared compute queue, so `./br queue` on that machine lists them and `./br queue cancel ID` stops them. The worker exits 0 silently on success, 1 with the failing step, a build diagnostic or output tail, and a fix, 2 for usage or an unsupported backend, 124 on timeout and 130 when cancelled. When you run `job_worker.py` yourself, `BR_JOB_VERBOSE=1` lists each step and skipped script on stderr. `./br run` never passes the worker's output on, so use `./br run --verbose` for the cache result.
 
 ## Terminal benchmark
 
@@ -115,22 +117,30 @@ All three backends use scrambled Sobol sampling and render **exactly the request
 - **Metal** scans small scenes directly and uses a software BVH from 128 triangles. Force either path with `BR_ACCEL=linear` or `BR_ACCEL=bvh`. Small frames can split each pixel across up to 64 threads and sum partial results in a second dispatch. `BR_SLICES=1` disables splitting. Both modes use the same sample indices, with small rounding differences from the order of addition. Large jobs can hit Metal command timeouts.
 - **CUDA** launches one kernel per sample. Below 96 triangles it scans directly. Larger scenes use a host-built BVH in a separate CUDA module so lazy loading skips its JIT cost on small scenes. Use `BR_CUDA_ACCEL=linear|bvh` to force traversal and `BR_CUDA_STATS=1` to print the selected path. The default build uses `nvcc -O3 -std=c++17`. Override `NVCCFLAGS` to supply target-specific compiler flags.
 
-## Grouped CUDA lights
+## Grouped GPU lights
 
-For CUDA scenes with many point, spot, rectangular or elliptical lights, try `--grouped-lights` before the scene path. Exhaustive sampling remains the default, regardless of the number of lights.
+For CUDA and Metal scenes with many point, spot, rectangular or elliptical lights, try `--grouped-lights` before the scene path. Exhaustive sampling remains the default, regardless of the number of lights.
 
 ```sh
 ./br cuda --grouped-lights scenes/room.br build/grouped.pfm 640 480 128 4 37
+./br metal --grouped-lights scenes/room.br build/metal-grouped.pfm 640 480 128 4 37
 ./br run --backend cuda --grouped-lights scenes/room.br build/job.pfm 640 480 128 4 37
+./br run --backend metal --grouped-lights scenes/room.br build/metal-job.pfm 640 480 128 4 37
 ```
 
-The flag also works directly with `build/br-cuda`. For `br run`, select `--backend cuda` explicitly and use a commit that supports the flag. CPU, Metal, automatic backend selection, `--check` and `--fixture` reject it.
+The flag also works directly with `build/br-cuda` and `build/br-metal`. For `br run`, select `--backend cuda` or `--backend metal` explicitly and use a commit that supports the flag on that backend. The CPU renderer, automatic backend selection, `--check` and `--fixture` reject it. Remote Metal jobs also need a Mac worker that knows the flag. A `tools/job_reverse.py connect` started from an older snapshot refuses it, so restart it on the Mac from an updated snapshot.
 
-CUDA groups up to four analytic lights in scene order. For each group it estimates the unoccluded contribution of every light and traces one shadow ray if any can contribute. The selection probability mixes the largest absolute RGB channel of each contribution with a 1/32 uniform share among contributors. A visible sample is weighted by the reciprocal of its probability. The selection uses a separate hash, preserving the Sobol sequence and emissive triangle sampling.
+Both GPU backends group up to four analytic lights in scene order. For each group the renderer estimates the unoccluded contribution of every light and traces one shadow ray if any can contribute. The selection probability mixes the largest absolute RGB channel of each contribution with a 1/32 uniform share among contributors. A visible sample is weighted by the reciprocal of its probability. The selection uses a separate hash, preserving the Sobol sequence and emissive triangle sampling.
 
 **Spend the saved time on more samples.** At a fixed sample count, grouping can increase noise. In an eight-seed RTX 5060 test on a synthetic gallery with 26 lights, grouping raised mean absolute error by 11% at 16 samples per pixel. With the scene already on the GPU, 31 grouped samples took about as long as 16 exhaustive samples and reduced that error by 10%. The gain depends on the scene and GPU.
 
 Check glossy highlights separately. Rare bright pixels can get worse even when average error falls. In a second scene, two such pixels also appeared with exhaustive sampling at the same sample indices. Grouping raised their red values by about 2.4%.
+
+On an Apple M4, the same gallery at 128×96 and depth 4 took a median of 51.24 ms of GPU time at 16 exhaustive samples and 22.42 ms at 16 grouped samples across four seeds. At 36 grouped samples, GPU time was 51.47 ms and mean absolute error fell 15% compared with 16 exhaustive samples. At 16 samples each, grouping raised error by 10.7%.
+
+GPU time excludes job dispatch. A cached distributed `./br run` took about 0.78 s for either matched-time configuration in the test harness, which rendered one warm-up and three timed passes per job. Small remote jobs can spend most of their time outside the renderer.
+
+`tests/metal_grouped.py` checks Metal the way `tests/cuda_grouped.py` checks CUDA, using the same generated scenes and limits. It also requires frames to match across `BR_ACCEL=linear` and `bvh` and requires `BR_SLICES=1` to match the split frame up to rounding.
 
 ## Scene interchange
 

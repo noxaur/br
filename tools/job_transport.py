@@ -16,7 +16,7 @@ keys and no forwarding, so it never prompts, never learns a host key and never h
 anything but the job.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
-input output width height spp depth seed, which a cuda job may prefix with '--grouped-lights'
+input output width height spp depth seed, which a cuda or metal job may prefix with '--grouped-lights'
 (the worker refuses it on other backends and on commits whose renderer predates it). The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
@@ -46,6 +46,15 @@ The scratch side is the BOOTSTRAP program below, fed over stdin by python3 -c lo
 It holds a lock for the job's life, runs the worker in its own process group with a deadline, and
 on timeout, signal or EOF on stdin (the controller exited or the connection dropped) it stops the
 group and deletes the scratch directory. A later job sweeps scratch left by a SIGKILLed one.
+
+Scratch lives in $TMPDIR/br-jobs-UID when the scratch side's TMPDIR is set, and the worker and its
+compilers keep that TMPDIR; a TMPDIR that cannot hold scratch fails the job instead of falling back.
+Without TMPDIR, Linux uses ~/.cache/br/jobs, since /tmp may be a small tmpfs or have a tight quota,
+and gives the worker and its compilers TMPDIR=<job>/tmp, private to the job and removed with it. A
+missing home, or one where another user could redirect any directory or link on the way, falls back
+to br-jobs-UID in the system temporary directory; a full disk or exceeded quota fails with the
+location and a fix instead. Only job-* entries in that dedicated directory are ever swept. The
+compute queue does not follow TMPDIR (see tools/compute_queue.py), so jobs still share one queue.
 """
 import base64
 import json
@@ -85,10 +94,13 @@ CHUNK = 1 << 16
 CACHE_STATUSES = ("hit", "miss", "bypass")
 
 BOOTSTRAP = r'''
-import fcntl, hashlib, json, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
+import errno, fcntl, hashlib, json, os, pwd, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
 
 GRACE = 3.0
 EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin")
+FULL = {errno.ENOSPC: "no space is left on the device"}
+if hasattr(errno, "EDQUOT"):
+    FULL[errno.EDQUOT] = "the disk quota is exceeded"
 
 
 class Failure(Exception):
@@ -97,6 +109,19 @@ class Failure(Exception):
 
 class Timeout(Failure):
     timeout = True
+
+
+class Unsafe(Exception):
+    """A scratch location another user could redirect, or one that is not there."""
+
+
+def full(error, where, doing):
+    """An actionable Failure for ENOSPC or EDQUOT, else None."""
+    if not isinstance(error, OSError) or error.errno not in FULL:
+        return None
+    return Failure("%s while %s in %s (%s); free space there, or set TMPDIR to a private "
+                   "directory on a filesystem with room" % (
+                       FULL[error.errno], doing, where, errno.errorcode[error.errno]))
 
 
 def exact(stream, n):
@@ -146,8 +171,91 @@ def private(path):
         pass
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise Failure(path + " must be a private directory owned by you (mode 700)")
+        raise Failure("br job scratch must be a private directory owned by you (mode 700)")
     return path
+
+
+def prefixes(path):
+    parts = [p for p in path.split("/") if p]
+    return ["/"] + ["/" + "/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+
+def trusted(path):
+    """Raise Unsafe unless only root and this user can change where path leads.
+
+    Every directory on the way, as written and as resolved, belongs to root or this user and
+    is not writable by others unless sticky; a symlink on the way belongs to root or this user.
+    """
+    if not os.path.isabs(path) or ".." in path.split("/"):
+        raise Unsafe(path + " is not an absolute, normalized path")
+    for p in prefixes(path) + prefixes(os.path.realpath(path)):
+        info = os.lstat(p)
+        if info.st_uid not in (0, os.getuid()):
+            raise Unsafe(p + " belongs to another user")
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise Unsafe(p + " is not a directory")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise Unsafe(p + " is writable by other users")
+
+
+def home_base():
+    """~/.cache/br/jobs, a private directory used only for job scratch."""
+    home = os.environ.get("HOME")
+    if not home:
+        try:
+            home = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            raise Unsafe("this user has no home directory")
+    trusted(home)
+    path = home
+    for name in (".cache", "br", "jobs"):
+        path = os.path.join(path, name)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        trusted(path)
+    info = os.lstat(path)  # the swept namespace itself is never a link
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Unsafe(path + " must be a private directory owned by you (mode 700)")
+    return path
+
+
+def scratch_base():
+    """Return (the private directory that holds job scratch, whether TMPDIR chose it).
+
+    An explicit TMPDIR is used or the job fails; it never falls back. Otherwise Linux uses
+    ~/.cache/br/jobs, since /tmp can be a small tmpfs or have a tight quota, and the system
+    temporary directory only when the home directory is missing or unsafe. A full disk or
+    exceeded quota is reported, never retried elsewhere.
+    """
+    name = "br-jobs-%d" % os.getuid()
+    explicit = os.environ.get("TMPDIR")
+    if explicit:
+        try:
+            if not os.path.isabs(explicit):
+                raise Unsafe("it is not an absolute path")
+            if not os.path.isdir(explicit):
+                raise Unsafe("it is not an existing directory")
+            return private(os.path.join(explicit, name)), True
+        except (Unsafe, OSError, Failure) as e:
+            raise full(e, "$TMPDIR", "creating job scratch") or Failure(
+                "TMPDIR cannot hold br job scratch: %s; fix or unset TMPDIR" %
+                (e.strerror if isinstance(e, OSError) else e))
+    if sys.platform.startswith("linux"):
+        try:
+            return home_base(), False
+        except (Unsafe, OSError) as e:
+            disk = full(e, "~/.cache/br/jobs", "creating job scratch")
+            if disk:
+                raise disk
+    base = os.path.join(tempfile.gettempdir(), name)
+    try:
+        return private(base), False
+    except OSError as e:
+        raise full(e, "system temporary storage", "creating job scratch") or e
 
 
 def remove(path):
@@ -273,7 +381,8 @@ def main():
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, interrupted)
-    job = lock = worker = None
+    job = lock = worker = base = None
+    doing = "starting"
     gone = threading.Event()
     reply = None
     try:
@@ -282,7 +391,8 @@ def main():
             raise Failure("the controller disconnected before the job started")
         deadline = time.monotonic() + float(header["timeout"])
         files = [(name, exact(stdin, size)) for name, size in header["files"]]
-        base = private(os.path.join(tempfile.gettempdir(), "br-jobs-%d" % os.getuid()))
+        base, explicit = scratch_base()
+        doing = "creating job scratch"
         with open(os.path.join(base, "mutex"), "a") as mutex:
             fcntl.flock(mutex, fcntl.LOCK_EX)
             sweep(base)
@@ -292,11 +402,17 @@ def main():
         root, out = os.path.join(job, "root"), os.path.join(job, "out")
         os.mkdir(root, 0o700)
         os.mkdir(out, 0o700)
-        digest = receive(stdin, root, header["sha"]) if header.get("sha") else None
         command, env = [sys.executable, header["worker"]], dict(os.environ, PATH=mac_path(os.environ))
+        if not explicit and sys.platform.startswith("linux"):
+            # Compilers and the worker write temporaries inside the job, never to a shared /tmp.
+            env["TMPDIR"] = os.path.join(job, "tmp")
+            os.mkdir(env["TMPDIR"], 0o700)
+        doing = "extracting the commit"
+        digest = receive(stdin, root, header["sha"]) if header.get("sha") else None
         for name in ("BR_JOB_SCRATCH", "BR_JOB_SOURCE_DIGEST", "BR_JOB_CACHE_REPORT"):
             env.pop(name, None)  # only a verified job sets these
         report = None
+        doing = "writing the worker files"
         if header["mode"] == "run" and digest:
             # The supplied worker runs beside the commit, never over its files.
             supplied = os.path.join(job, "worker")
@@ -308,6 +424,7 @@ def main():
             env["BR_JOB_CACHE_REPORT"] = report
         else:  # a probe: no commit, so the worker files are the whole root
             place(files, root, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        doing = "running the worker"
 
         def watch():
             # EOF means the controller exited or the connection dropped.
@@ -384,7 +501,11 @@ def main():
     except Failure as e:
         reply = ({"ok": False, "error": str(e), "timeout": e.timeout}, None)
     except Exception as e:
-        reply = ({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}, None)
+        disk = full(e, "$TMPDIR" if os.environ.get("TMPDIR") else "job scratch", doing)
+        if disk:
+            reply = ({"ok": False, "error": str(disk), "timeout": False}, None)
+        else:
+            reply = ({"ok": False, "error": "%s: %s" % (type(e).__name__, e)}, None)
     finally:
         try:
             if reply and not gone.is_set():
@@ -511,8 +632,8 @@ def _job(sha, backend, args, backends, local, in_commit):
         return {"args": []}, None
     flags = []
     if args[:1] == ["--grouped-lights"]:
-        if backend != "cuda":
-            _fail(f"--grouped-lights needs the cuda backend, not {backend!r}")
+        if backend not in ("cuda", "metal"):
+            _fail(f"--grouped-lights needs the cuda or metal backend, not {backend!r}")
         if len(args) != 8:
             _fail("--grouped-lights takes input output width height spp depth seed")
         flags, args = args[:1], args[1:]
