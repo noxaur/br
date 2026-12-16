@@ -53,15 +53,33 @@ Exporting the Liberty Prime asset wrote emission for eight materials, which matc
 
 `python3 tests/mesh_lights.py --blender -v` with Blender 5.3 built the fixtures from their records and rendered 4096 spp Cycles CPU frames. Cycles agreed with the closed form within a lit-floor bias of 1.3e-5 on `small` and 3.9e-6 on `shadow`. Its 106 umbra pixels were exactly black. The relative L2 error between Cycles and the closed form was 5.8e-4 on `small` and 7.7e-5 on `shadow`. That is the floor set by evaluating each pixel at 4×4 points.
 
-| Case | d878460 CPU lit rel L2 | vs BSDF-only prediction | Lit energy | Cycles block L2 |
-| --- | ---: | ---: | ---: | ---: |
-| small | 0.718 | 0.90 | +3.7% | 0.0135 |
-| shadow | 0.221 | 0.54 | −0.40% | 0.0015 |
-| corner, depths 1/2/4 | — | — | — | 0.0030 / 0.0037 / 0.0036 |
+The table compares 2c400bf, which samples constant emissive triangles as lights, with d878460, which finds emitters only with BSDF rays. Rel L2 is the lit floor's relative L2 error against the closed form. Ratio divides it by the error expected from independent BSDF samples. Energy is the lit floor's total against the closed form, worst channel. Cycles is the 8×8 block relative L2 error. All values are at 1024 spp and seed 37 on Linux, on a shared 16-thread CPU and an RTX 5060.
 
-d878460 finds emitters only with BSDF rays. It is unbiased, but on `small` it fails the noise limit, and its lit energy misses the 1% limit by noise alone. Its `corner` frames match Cycles at every depth. The existing CUDA build of the same renderer gave 0.83 and +1.1% on `small`. The ratio is below 1 because br's sampler is stratified and the prediction assumes independent samples. Over seeds 1000–1007 at 1024 spp, depth 4, `--compare` measured an RMS relative L2 of 0.675 on `small` and 0.218 on `shadow`. Each frame took a median of 112–118 ms wall time on a shared 16-thread Linux CPU. A self-comparison of the same binary moved MSE × time by up to ±15% at 256 spp, so smaller differences are within timing noise.
+| Case | Build | Rel L2 | Ratio | Energy | Cycles |
+| --- | --- | ---: | ---: | ---: | ---: |
+| small | d878460 CPU | 0.718 | 0.90 | +3.7% | 0.0135 |
+| small | 2c400bf CPU / CUDA | 0.00088 / 0.00091 | 0.0011 | +0.002% / +0.006% | 0.0004 / 0.0007 |
+| shadow | d878460 CPU | 0.221 | 0.54 | −0.40% | 0.0015 |
+| shadow | 2c400bf CPU / CUDA | 0.00017 / 0.00015 | 0.0004 | −0.001% / +0.003% | 0.0002 / 0.0001 |
+| corner, depths 1/2/4 | d878460 CPU | — | — | — | 0.0030 / 0.0037 / 0.0036 |
+| corner, depths 1/2/4 | 2c400bf CPU | — | — | — | 0.00004 / 0.00006 / 0.00011 |
 
-Limitations: the fixtures use diffuse receivers and constant-emission quads only. They do not cover textured (`blue`) emitters, glossy receivers or emitters in many triangles. The glossy area benchmark is separate. Times are for whole processes at 64×64, where startup is about 3 ms. The noise limit is relative to BSDF sampling at equal spp, so it does not depend on the machine.
+2c400bf passed every check on CPU and CUDA. d878460 is unbiased, but on `small` its noise fails the 0.5 limit, and noise alone also takes its lit energy past the 1% limit. Ratios are below 1 because br's sampler is stratified. Emitter pixels matched exactly, umbra pixels were exactly 0, and depths 1 and 4 gave identical frames in both builds. Both builds' `corner` energy was within 0.1% of Cycles. 2c400bf on `small` is close to the 5.8e-4 floor of the closed form, so its error and the gains below are upper and lower bounds.
+
+`python3 tests/mesh_lights.py --compare [--spp N] BASE CANDIDATE` measured matched wall time at depth 4 over seeds 1000–1007. It ran with the CPU and CUDA builds of each commit, both built outside the repository from `git archive`. The candidate spp is the count that takes the baseline's wall time at N spp. Times are median whole-process wall times. MSE × time is relative to the baseline, and lower is better.
+
+| Backend, budget | Case | d878460 spp, ms, rel L2 | 2c400bf spp, ms, rel L2 | MSE × time |
+| --- | --- | ---: | ---: | ---: |
+| CPU, 1024 spp | small | 1024, 122, 0.681 | 634, 124, 0.0021 | 1.0e-5 |
+| CPU, 1024 spp | shadow | 1024, 123, 0.218 | 614, 127, 0.00027 | 1.6e-6 |
+| CPU, 64 spp | small | 64, 12.9, 2.95 | 50, 16.1, 0.021 | 6.3e-5 |
+| CPU, 64 spp | shadow | 64, 11.4, 1.42 | 49, 14.6, 0.0022 | 3.0e-6 |
+| CUDA, equal 1024 spp | small | 1024, 155, 0.683 | 1024, 162, 0.00089 | 1.8e-6 |
+| CUDA, equal 1024 spp | shadow | 1024, 164, 0.221 | 1024, 164, 0.00017 | 5.7e-7 |
+
+On CPU, each sample costs about 1.65 times as much: at 1024 spp a frame took 201–211 ms against 122 ms. At matched time, error is still 140 to 800 times lower. CUDA wall time is mostly 150–220 ms of process startup, which varied more than rendering took. So matched spp is not meaningful there, and the CUDA rows compare equal spp at near-equal wall time. With the same binary on both sides, CPU MSE × time varied by up to ±15% at 256 spp, so only large differences are meaningful.
+
+Limitations: only diffuse receivers and constant-emission quads of two triangles are covered. Emitters with `blue` Map Range emission are not sampled as lights in 2c400bf and were not measured. Glossy receivers belong to the separate glossy area benchmark, and scenes with many emitting triangles were not tested. Metal was not run. On a Mac, run `make build/br-metal && python3 tests/mesh_lights.py build/br-metal`. Times come from 64×64 frames on a loaded machine (load average 6–12). The noise limit compares with BSDF sampling at equal spp, so it does not depend on the machine.
 
 ## Current release
 
