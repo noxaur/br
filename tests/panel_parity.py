@@ -217,6 +217,17 @@ def preliminary(args):
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
     print(f"panel_parity: preliminary only ({k} seeds, master {master}); regenerate references to score parity")
+    # br run --fixture returns only the last line (at most 400 characters), so end with a compact summary:
+    # CODE@SPP E frame mean, P panel RMS/p99, F falloff RMS (all relative), CODE = kind letter, roughness, view.
+    short = []
+    for key, entry in report["cases"].items():
+        name, spp = key.split("@")
+        part = name.split("_")
+        code = part[0][0] + part[1][1:] + part[-1][0]
+        p, f = entry.get("panel", {}), entry.get("falloff", {})
+        short.append(f"{code}@{spp} E{entry['frame']['mean']:.3g} P{p.get('rms', 0):.2g}/{p.get('tail', 0):.2g} "
+                     f"F{f.get('rms', 0):.2g}")
+    print(f"prelim {len(scenes)} scenes {k} seeds m{master}: " + ", ".join(short))
     return 1
 
 
