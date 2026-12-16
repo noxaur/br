@@ -1,20 +1,22 @@
 // Principled BSDF, metallic-roughness subset, shared by cuda_trace.cuh and
 // trace.metal.inc. Single-scatter isotropic GGX with exact separable Smith G1
-// and Schlick Fresnel on F0 = mix(.04, base, metallic), plus a Lambert lobe
-// (1-metallic)*base*(1-Fd)/pi whose Fd = .04+.96*(1-VdotH)^5 does not depend
-// on metallic. alpha = max(.01, roughness^2) and a2 = alpha^2. n is the shading
+// and Fresnel F = metallic*Schlick(base) + (1-metallic)*Fd, where Fd is the
+// exact dielectric reflectance of the default IOR 1.5 (.04 at normal incidence),
+// plus a Lambert lobe (1-metallic)*base*(1-Fd(VdotH))/pi under that dielectric.
+// alpha = max(.01, roughness^2) and a2 = alpha^2. n is the shading
 // normal, wo points back toward the viewer and wi toward the light or bounce.
 // Directions are sampled from the mixture p(spec) = .5+.5*metallic: specular
 // draws a GGX NDF half vector, diffuse a cosine-weighted direction.
 // Multiscatter materials swap the specular lobe for height-correlated Smith,
 // D*Vis*F with Vis = 1/(2*(nl*sqrt(a2+(1-a2)*nv^2) + nv*sqrt(a2+(1-a2)*nl^2))),
 // and scale each Fresnel term by C(F) = 1 + (1-E)/E * F*Eavg/(1-F*(1-Eavg)):
-// m*Schlick(base)*C(base+(1-base)/21) + (1-m)*Fd*C(.04+.96/21). E(roughness, nv),
-// Eavg(roughness) and E1(roughness, nv), the albedo weighted by (1-VdotH)^5, come
-// from the 17x17 LUT (br::ggx_energy) that gpu.rs packs just before the
-// per-triangle frames. As in Cycles' layering, the diffuse lobe's 1-Fd(VdotH)
-// becomes the per-hit remainder clamp(1-(.04*E+.96*E1)*C(.04+.96/21), 0, 1) of
-// the compensated dielectric albedo. Sampling is unchanged.
+// m*Schlick(base)*C(base+(1-base)/21) + (1-m)*Fd*C(Fd_avg), with Fd_avg the
+// cosine-weighted average of Fd. E(roughness, nv), Eavg(roughness) and
+// ED(roughness, nv), the albedo weighted by Fd(VdotH), come from the 17x17 LUT
+// (br::ggx_energy) that gpu.rs packs just before the per-triangle frames. As in
+// Cycles' layering, the diffuse lobe's 1-Fd(VdotH) becomes the per-hit remainder
+// clamp(1-ED*C(Fd_avg), 0, 1) of the compensated dielectric albedo. Sampling is
+// unchanged.
 BR_SHADER(
 struct Principled { BR_VEC f; float pdf; };
 // Per-hit compensation factors: C for the conductor Fresnel per channel and
@@ -24,8 +26,16 @@ struct PrincipledMs { BR_VEC conductor; float dielectric; float diffuse; bool on
 BR_FN float principledC(float e, float eavg, float f) {
     return 1 + (1-e)/e*f*eavg/(1 - f*(1-eavg));
 }
+// Exact unpolarized Fresnel reflectance at cosine c in [0, 1] of a dielectric
+// with IOR 1.5 seen from outside: 1/2*((g-c)/(g+c))^2*(1+((c(g+c)-1)/(c(g-c)+1))^2)
+// with g = sqrt(1.5^2-1+c^2). It is .04 at c = 1 and 1 at c = 0.
+BR_FN float principledFresnel(float c) {
+    float g = sqrt(1.25f + c*c);
+    float a = (g-c)/(g+c), b = (c*(g+c)-1)/(c*(g-c)+1);
+    return .5f*a*a*(1 + b*b);
+}
 // Bilinear LUT read: row 16*roughness, column 16*sqrt(nv), both clamped, entry
-// 17*row+col holding E in x, Eavg in y and E1 in z.
+// 17*row+col holding E in x, Eavg in y and ED in z.
 BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, float nv) {
     float y = 16*(rough > 0 ? rough < 1 ? rough : 1.f : 0.f);
     float x = 16*sqrt(nv > 0 ? nv < 1 ? nv : 1.f : 0.f);
@@ -36,15 +46,14 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
     int i = 17*r0 + c0;
     float e = (lut[i].x*(1-tx) + lut[i+1].x*tx)*(1-ty) + (lut[i+17].x*(1-tx) + lut[i+18].x*tx)*ty;
     float eavg = (lut[i].y*(1-tx) + lut[i+1].y*tx)*(1-ty) + (lut[i+17].y*(1-tx) + lut[i+18].y*tx)*ty;
-    float e1 = (lut[i].z*(1-tx) + lut[i+1].z*tx)*(1-ty) + (lut[i+17].z*(1-tx) + lut[i+18].z*tx)*ty;
-    float ed = .04f*e + .96f*e1;
+    float ed = (lut[i].z*(1-tx) + lut[i+1].z*tx)*(1-ty) + (lut[i+17].z*(1-tx) + lut[i+18].z*tx)*ty;
     e = e > 1e-6f ? e : 1e-6f;
     PrincipledMs m;
     m.conductor = BR_VEC{principledC(e, eavg, base.x + (1-base.x)*(1.f/21)),
                      principledC(e, eavg, base.y + (1-base.y)*(1.f/21)),
                      principledC(e, eavg, base.z + (1-base.z)*(1.f/21))};
-    // Schlick F0 = .04 averages to .04 + .96/21.
-    m.dielectric = principledC(e, eavg, .04f + .96f/21);
+    // br::ggx_energy::DIELECTRIC_FAVG, the cosine-weighted average of Fd.
+    m.dielectric = principledC(e, eavg, .0917779593f);
     float rest = 1 - ed*m.dielectric;
     m.diffuse = rest > 0 ? rest < 1 ? rest : 1.f : 0.f;
     m.on = true;
@@ -72,9 +81,9 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     BR_VEC h = hv*(1/sqrt(l2));
     float voh = dot(wo,h), ch = dot(n,h);
     float s = 1-(voh > 0 ? voh < 1 ? voh : 1.f : 0.f), s5 = s*s*s*s*s;
-    float fd = .04f + .96f*s5;
-    BR_VEC f0 = BR_VEC{.04f, .04f, .04f}*(1-metallic) + base*metallic;
-    BR_VEC F = f0 + (BR_VEC{1.f, 1.f, 1.f} - f0)*s5;
+    float fd = principledFresnel(1-s);
+    BR_VEC Fm = base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
+    BR_VEC F = Fm*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd);
     r.f = base*((1-metallic)*(ms.on ? ms.diffuse : 1-fd)*.318309886f);
     float ps = .5f + .5f*metallic;
     r.pdf = (1-ps)*ci*.318309886f;
@@ -83,7 +92,7 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
         if (!ms.on) {
             r.f = r.f + F*(.25f*D*principledG(a2, co)*principledG(a2, ci));
         } else if (co > 0) {
-            BR_VEC Fc = (base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5)*ms.conductor*metallic
+            BR_VEC Fc = Fm*ms.conductor*metallic
                       + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
             float k = ci*sqrt(a2 + (1-a2)*co*co) + co*sqrt(a2 + (1-a2)*ci*ci);
             r.f = r.f + Fc*(.5f*D/k);

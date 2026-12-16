@@ -33,12 +33,16 @@ Format (whitespace separated, one record per line, '#' comments):
        axis-aligned box: scattering and absorption coefficients per Blender unit, Draine phase with anisotropy g
        and alpha, alpha 0 = Henyey-Greenstein; overlapping media add)
 Surfaces are two-sided Lambertian unless their material is principled. A Principled BSDF Surface exports as
-principled only when its constant Metallic is above zero or Metallic and Roughness read the green and red
-channels of one Non-Color Image Texture (Separate XYZ Y and X or Separate Color Green and Red); every other
-Principled BSDF keeps the legacy diffuse export. Unsupported Metallic/Roughness links warn and use the
-socket values. An Emission Surface exports base 0 0 0 and Color x Strength. A Principled Surface adds
-Emission Color x Emission Strength, or a Map Range of the blue channel of its Metallic/Roughness texture as
-the strength. Other emission links warn and drop the emission. Units: Blender units, linear RGB.
+principled when its constant Metallic is above zero, when Metallic and Roughness read the green and red
+channels of one Non-Color Image Texture (Separate XYZ Y and X or Separate Color Green and Red), or when its
+Metallic is zero and its dielectric specular layer is on (Specular IOR Level above zero, IOR not 1) and
+supported (no Transmission, Coat, Sheen, Subsurface, Thin Film, Anisotropic or Alpha below 1). The renderer
+models that layer as IOR 1.5, Specular IOR Level .5 and a white Specular Tint; when the layer is on and
+supported, other values or links warn. Other zero-Metallic Principled BSDFs keep the legacy diffuse export,
+which is exact for a layer that is off. Unsupported Metallic/Roughness links warn and use the socket values. An
+Emission Surface exports base 0 0 0 and Color x Strength. A Principled Surface adds Emission Color x Emission
+Strength, or a Map Range of the blue channel of its Metallic/Roughness texture as the strength. Other emission
+links warn and drop the emission. Units: Blender units, linear RGB.
 Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted. When the object is a closed
 axis-aligned box and its Volume is a constant Volume Scatter (Henyey-Greenstein or Draine), Volume Absorption or
 an Add Shader of those, it exports as a medium record; any other volume-only faces warn and render transparent.
@@ -598,12 +602,44 @@ def packed_channel(socket):
     return source, channel
 
 
+# Principled inputs outside the exported model: the zero-Metallic dielectric layer opts in only when each is at
+# its off value (a constant 0, Alpha a constant 1). Sockets missing from older Blender versions are off.
+UNMODELLED_LAYERS = (("Transmission Weight", 0.0), ("Coat Weight", 0.0), ("Sheen Weight", 0.0),
+                     ("Subsurface Weight", 0.0), ("Thin Film Thickness", 0.0), ("Anisotropic", 0.0),
+                     ("Alpha", 1.0))
+
+
+def dielectric_layer(shader):
+    """Return (state, notes) of a Principled BSDF's dielectric specular layer, state one of "on", "off"
+    (Specular IOR Level or IOR constants that zero its reflectance) or "unsupported" (an unmodelled layer in
+    UNMODELLED_LAYERS is linked or not off). Notes name IOR, Specular IOR Level and Specular Tint values or
+    links that differ from the modelled IOR 1.5, level .5 and white tint."""
+    inputs = shader.inputs
+    level, ior, tint = inputs["Specular IOR Level"], inputs["IOR"], inputs["Specular Tint"]
+    if (not level.is_linked and level.default_value <= 0) or (not ior.is_linked and ior.default_value == 1):
+        return "off", []
+    for name, off in UNMODELLED_LAYERS:
+        socket = inputs.get(name)
+        if socket is not None and (socket.is_linked or socket.default_value != off):
+            return "unsupported", []
+    notes = []
+    for socket, want in ((ior, 1.5), (level, 0.5)):
+        if socket.is_linked or not math.isclose(socket.default_value, want, abs_tol=1e-6):
+            notes.append("%s %s" % (socket.name, "link" if socket.is_linked else "%.6g" % socket.default_value))
+    if tint.is_linked or any(not math.isclose(c, 1.0, abs_tol=1e-6) for c in tint.default_value[:3]):
+        notes.append("Specular Tint %s" % ("link" if tint.is_linked else "color"))
+    if notes:
+        notes = ["%s not modelled, using IOR 1.5, Specular IOR Level .5 and white Specular Tint" % ", ".join(notes)]
+    return "on", notes
+
+
 def principled_params(shader, surface, images):
     """Return ((metallic, roughness) or None, (texture, mode, layer) or None, notes) of a Principled BSDF.
 
-    Policy: a Principled surface opts into the principled record only when its Metallic and Roughness are both
+    Policy: a Principled surface opts into the principled record when its Metallic and Roughness are both
     linked to the green and red channels (Separate XYZ Y and X, or Separate Color Green and Red) of the same
-    Non-Color Image Texture Color, or when its constant Metallic is above zero. Every other Principled material
+    Non-Color Image Texture Color, when its constant Metallic is above zero, or when its Metallic is zero and
+    its dielectric specular layer is on and supported (see dielectric_layer). Every other Principled material
     keeps the legacy diffuse-like export of its base color. Unsupported Metallic or Roughness links are warned
     about and read as their default values. Cycles clamps both to [0, 1]; so does the export."""
     notes, values, channels = [], [], []
@@ -634,15 +670,18 @@ def principled_params(shader, surface, images):
             notes.append("Metallic and Roughness must read green and red of one texture, using default values")
     elif any(channels):
         notes.append("Metallic and Roughness must both be linked to one packed texture, using default values")
-    if not mr and not values[0] > 0:
-        return None, None, notes
     try:
         direct = surface is not None and active_link(surface).from_node == shader
     except ValueError:
         direct = False
+    layer, layer_notes = dielectric_layer(shader)
+    if not mr and not values[0] > 0 and (layer != "on" or not direct):
+        return None, None, notes
     if not direct:
         notes.append("Principled BSDF is not the Surface shader, ignoring Metallic and Roughness")
         return None, None, notes
+    if mr or values[0] < 1:
+        notes += layer_notes
     return values, mr, notes
 
 

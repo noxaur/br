@@ -1,0 +1,31 @@
+{
+ "note": "Authored inputs for tests/shading_parity. Each case is one plane, one rectangle light and a camera. Regenerate with python3 tests/shading_parity/regenerate.py. A light theta of null mirrors the view angle across the normal.",
+ "width": 32,
+ "height": 24,
+ "depth": 4,
+ "frame": 1,
+ "camera": "cam",
+ "defaults": {"fov_y": 20, "cam_dist": 4.0, "plane_half": 30.0, "distribution": "MULTI_GGX", "light": {"theta": null, "dist": 2.0, "w": 0.5, "h": 0.3, "power": 20.0}},
+ "rois": {"center": [0.25, 0.75, 0.375, 0.625], "near": [0.25, 0.75, 0.0, 0.25], "far": [0.25, 0.75, 0.75, 1.0]},
+ "continuity": [["black_m0_v45", "black_m001_v45"], ["steel_m0_v45", "steel_m001_v45"], ["tint_m0_v70", "tint_m001_v70"]],
+ "cases": [
+  {"name": "diffuse_v45", "theta_v": 45, "material": {"kind": "diffuse", "base": [0.8, 0.8, 0.8]}},
+  {"name": "diffuse_tint_v70", "theta_v": 70, "material": {"kind": "diffuse", "base": [0.7, 0.4, 0.2]}},
+  {"name": "metal_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0.56, 0.57, 0.58], "metallic": 1.0, "roughness": 0.285, "distribution": "GGX"}},
+  {"name": "metal_tint_v70", "theta_v": 70, "material": {"kind": "principled", "base": [0.9, 0.6, 0.3], "metallic": 1.0, "roughness": 0.285, "distribution": "GGX"}},
+  {"name": "black_m0_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0, 0, 0], "metallic": 0.0, "roughness": 0.285}},
+  {"name": "black_m001_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0, 0, 0], "metallic": 0.001, "roughness": 0.285}},
+  {"name": "black_m001_v15", "theta_v": 15, "material": {"kind": "principled", "base": [0, 0, 0], "metallic": 0.001, "roughness": 0.285}},
+  {"name": "black_m001_v70", "theta_v": 70, "material": {"kind": "principled", "base": [0, 0, 0], "metallic": 0.001, "roughness": 0.285}},
+  {"name": "steel_m0_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0.56, 0.57, 0.58], "metallic": 0.0, "roughness": 0.285}},
+  {"name": "steel_m001_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0.56, 0.57, 0.58], "metallic": 0.001, "roughness": 0.285}},
+  {"name": "tint_m0_v70", "theta_v": 70, "material": {"kind": "principled", "base": [0.9, 0.5, 0.2], "metallic": 0.0, "roughness": 0.285}},
+  {"name": "tint_m001_v70", "theta_v": 70, "material": {"kind": "principled", "base": [0.9, 0.5, 0.2], "metallic": 0.001, "roughness": 0.285}},
+  {"name": "white_m001_r015_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0.8, 0.8, 0.8], "metallic": 0.001, "roughness": 0.15}},
+  {"name": "white_m001_r060_v30", "theta_v": 30, "material": {"kind": "principled", "base": [0.8, 0.8, 0.8], "metallic": 0.001, "roughness": 0.6}},
+  {"name": "steel_v45", "theta_v": 45, "material": {"kind": "principled", "base": [0.56, 0.57, 0.58], "metallic": 0.78, "roughness": 0.285}},
+  {"name": "steel_v70", "theta_v": 70, "material": {"kind": "principled", "base": [0.56, 0.57, 0.58], "metallic": 0.78, "roughness": 0.285}},
+  {"name": "steel_r050_tint_v30", "theta_v": 30, "material": {"kind": "principled", "base": [0.8, 0.6, 0.4], "metallic": 0.78, "roughness": 0.5}},
+  {"name": "steel_far6_v45", "theta_v": 45, "light": {"dist": 6.0, "power": 180.0}, "material": {"kind": "principled", "base": [0.56, 0.57, 0.58], "metallic": 0.78, "roughness": 0.285}}
+ ]
+}
