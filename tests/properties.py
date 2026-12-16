@@ -32,7 +32,8 @@ def failure(check, case, render):
     except AssertionError as exc:
         # Keep the same failing assertion when shrinking. An invalid scene or
         # a different failed control must never replace a radiometric failure.
-        return traceback.extract_tb(exc.__traceback__)[-1], " ".join(str(exc).split())
+        sites = [(frame.filename, frame.lineno) for frame in traceback.extract_tb(exc.__traceback__)]
+        return sites, " ".join(str(exc).split())
     return None
 
 
@@ -102,7 +103,11 @@ def main():
             label = f"{name}:{seed}:{index}"
             if args.verbose:
                 print(label, case, file=sys.stderr)
-            failed = failure(check, case, render)
+            try:
+                failed = failure(check, case, render)
+            except Exception:
+                print(f"error running {name}; replay with --replay {label}", file=sys.stderr)
+                raise
             if failed:
                 if not args.replay:
                     case, message = shrink(check, case, render, failed)
