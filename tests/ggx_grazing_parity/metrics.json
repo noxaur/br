@@ -1,6 +1,6 @@
 {
  "reference": {
-  "scene_sha256": "ecc66650ac04284b1da901c0cc0944d9ba730a85340f86335026bfb6346b3b3f",
+  "scene_sha256": "696b351f84fa6bf8cb2ce34e6947d1869af929c5bd5361e380ff0c1fa489a3c4",
   "frame": 1,
   "camera": "FloorCam",
   "width": 64,
@@ -8,7 +8,7 @@
   "depth": 2,
   "color_space": "scene-linear"
  },
- "exporter_sha256": "0ff213be037e5994c2cfc83f2ce5664690b0d0d71be2ae6912f84ed5c7d77345",
+ "exporter_sha256": "f94b65fb5ba204920bb27cfc67ac71b43b2c1eddfacfc28084cefc68be268a5e",
  "seeds": [1103, 2207, 3301, 4409],
  "spp": 512,
  "rois": {
@@ -94,6 +94,16 @@
     "near": [0.0982336, 0.0982336, 0.0982336, 1.8e-06],
     "mid": [0.2102071, 0.2102071, 0.2102071, 8.2e-06],
     "far": [0.6316964, 0.6316964, 0.6316964, 3.16e-05]
+   }
+  },
+  "metal_ggx_v20_r500": {
+   "role": "control",
+   "pair": null,
+   "candidate_sha256": "44c15dd5047ebef81126252afe7782c054f4eb144c8e6de59dd31585a7a351a8",
+   "rois": {
+    "near": [0.0648058, 0.0648058, 0.0648058, 1.8e-06],
+    "mid": [0.0952686, 0.0952686, 0.0952686, 5.4e-06],
+    "far": [0.1813041, 0.1813041, 0.1813041, 5.6e-06]
    }
   },
   "ggx_v20_r105_black": {

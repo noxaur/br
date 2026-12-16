@@ -37,6 +37,9 @@ CASES = {
                          light="mirror", rois=("peak",), pair=None),
     "lambert_v20": dict(role="control", dist=None, base=WHITE, metallic=0.0, rough=0.5, view=0.2,
                         light="off", rois=("near", "mid", "far"), pair=None),
+    # Rough grazing pure metal: no diffuse or dielectric layer, so only the GGX microfacet lobe is compared.
+    "metal_ggx_v20_r500": dict(role="control", dist="GGX", base=WHITE, metallic=1.0, rough=0.5, view=0.2,
+                               light="off", rois=("near", "mid", "far"), pair=None),
 }
 for _name in [c["pair"] for c in CASES.values() if c["pair"]]:
     _src = next(c for c in CASES.values() if c["pair"] == _name)
