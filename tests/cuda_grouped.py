@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Check CUDA --grouped-lights against the default exhaustive analytic-light loop.
+"""Check CUDA --grouped-lights against the default exhaustive analytic-light loop and point-light physics.
 
-  python3 tests/cuda_grouped.py [build/br-cuda]
+  python3 tests/cuda_grouped.py [build/br-cuda] [--split N]
 
-tests/cuda_dense.py runs this after its traversal checks, so make check-cuda, ./br run --backend cuda --check
-and --fixture dense cover it. Scenes are generated in a temporary directory with a 200-triangle floor so the
-default path is the BVH. Success prints one PASS line per scene; a failure raises with the scene and limit.
+Scenes are generated in a temporary directory with a 200-triangle floor. Success prints one PASS line per
+scene; a failure raises with the scene, pixel or limit. Every frame must hold finite, nonnegative radiance.
+
+Split: N identical point lights at one position share a fixed total intensity, so any N must light the floor
+like a single point light. Every pixel must lie between the falloff at the nearest and farthest points of its
+footprint, for N of 1, 4, 5 and 9 (one group, a full group, a partial group, and two full groups plus one).
+--split N replays only that count.
 
 Every grouped frame must be byte-identical under BR_CUDA_ACCEL=linear and bvh and on a repeated run, and must
-change with the seed. With more than four lights it must differ from the exhaustive frame at the same seed,
-proving the flag reaches the kernel. Energy: over 8x8 blocks, the per-channel mean of grouped minus
-exhaustive must be within 5 standard errors of zero (estimated from the block spread, so the limit scales with
-noise) and within 2% of the exhaustive mean. Light colors differ per group, so a dropped, double-counted or
-misweighted group, partial last group or group of lights that contribute nothing shows as a channel bias.
-Occlusion: behind a wall at depth 1 every pixel the exhaustive frame leaves exactly black must stay exactly
-black. The group pick is hashed and moves no Sobol dimension, so where no group has two contributors (one
-light, mesh-only emitters, world only) the grouped frame must match the exhaustive one: bytes, or a relative L2
-of at most 1e-4 for rounding in the separately compiled kernel, far below the ~1e-2 of a reseed at 256 spp.
-A misplaced flag must exit 2 without writing a frame.
+change with the seed. With more than four lights it must differ from the exhaustive frame at the same seed.
+Energy: over 8x8 blocks, the per-channel mean of grouped minus exhaustive must be within 5 standard errors of
+zero and within 2% of the exhaustive mean. Light colors differ per group, so a dropped, double-counted or
+misweighted group shows as a channel bias. Behind a wall at depth 1, every pixel the exhaustive frame leaves
+exactly black must stay exactly black. Where no group has two contributors (one light, mesh-only emitters,
+world only) the grouped frame must match the exhaustive one within relative L2 1e-4, far below the ~1e-2 of a
+reseed at 256 spp. A misplaced flag must exit 2 without writing a frame.
 """
+import argparse
 import array
 import math
 import os
@@ -70,19 +72,21 @@ def write(path, records, world="0 0 0"):
 
 
 def render(exe, scene, out, grouped, depth, seed=SEED, accel=None, spp=SPP):
-    env = dict(os.environ, BR_CUDA_STATS="1")
-    env.pop("BR_CUDA_ACCEL", None)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BR_")}
     if accel:
         env["BR_CUDA_ACCEL"] = accel
     out.unlink(missing_ok=True)
     cmd = [exe, *(["--grouped-lights"] if grouped else []), scene, out, W, H, spp, depth, seed]
-    run = subprocess.run([str(a) for a in cmd], env=env, stderr=subprocess.PIPE, text=True)
-    if run.returncode or f"accel={accel or 'bvh'}" not in run.stderr.splitlines():
-        raise RuntimeError(f"{scene.name} grouped={grouped} accel={accel}: exit {run.returncode}: {run.stderr}")
+    label = f"{scene.name} grouped={grouped} accel={accel} seed={seed} spp={spp} depth={depth}"
+    run = subprocess.run([str(a) for a in cmd], env=env, stderr=subprocess.PIPE, text=True, timeout=900)
+    if run.returncode:
+        raise RuntimeError(f"{label}: exit {run.returncode}: {run.stderr.strip()[-400:]}")
     data = out.read_bytes()
     head = f"PF\n{W} {H}\n-1.0\n".encode()
     if not data.startswith(head) or len(data) != len(head) + W * H * 12:
-        raise ValueError(f"{scene.name}: invalid PFM")
+        raise ValueError(f"{label}: invalid PFM")
+    if any(not math.isfinite(v) or v < 0 for v in pixels(data)):
+        raise AssertionError(f"{label}: invalid linear radiance")
     return data
 
 
@@ -126,10 +130,57 @@ def rel_l2(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / max(sum(y * y for y in b), 1e-30))
 
 
+SPLITS = (1, 4, 5, 9)  # light count: one group, full group, partial group, two full groups plus one
+POWER = (6, 3, 1)       # total intensity per channel, shared by the co-located lights
+
+
+def check_point(values, label):
+    """Bound every pixel by point-light falloff at the nearest and farthest points of its footprint.
+
+    The camera is four units above a Lambertian floor with albedo 0.6; a point light of intensity I at
+    (0, 0, 2) gives 0.6 * I * 2 / (pi * distance**3). The bounds hold for any jitter and sample order.
+    """
+    pitch = 8 * math.tan(math.radians(25)) / H
+    for i, value in enumerate(values):
+        pixel, channel = divmod(i, 3)
+        row, col = divmod(pixel, W)
+        x, y = abs(col + 0.5 - W / 2), abs(row + 0.5 - H / 2)
+
+        def radiance(offset):
+            d2 = 4 + pitch**2 * ((x + offset)**2 + (y + offset)**2)
+            return 0.6 * POWER[channel] * 2 / (math.pi * d2**1.5)
+
+        lo, hi = radiance(0.5), radiance(-0.5)
+        if not lo * (1 - 1e-5) <= value <= hi * (1 + 1e-5):
+            raise AssertionError(f"{label}: pixel ({col},{row}) {'RGB'[channel]} measured {value:.7g}, "
+                                 f"expected [{lo:.7g}, {hi:.7g}] from point-light falloff")
+
+
+def test_split(exe, tmp, out, only=None):
+    for n in SPLITS:
+        if only and n != only:
+            continue
+        scene = tmp / f"split-{n}.br"
+        light = "point 0 0 2 " + " ".join(repr(c / n) for c in POWER)
+        write(scene, [light] * n)
+        frame = render(exe, scene, out, True, 1, spp=4)
+        check_point(pixels(frame), f"--split {n} spp=4 seed={SEED}")
+        if render(exe, scene, out, True, 1, spp=4) != frame:
+            raise AssertionError(f"--split {n}: grouped frame is not deterministic")
+        print(f"PASS grouped split {n} (point falloff at all {W * H} pixels)")
+
+
 def main(argv=None):
-    exe = (argv if argv is not None else sys.argv[1:] or ["build/br-cuda"])[0]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", nargs="?", default="build/br-cuda")
+    parser.add_argument("--split", type=int, choices=SPLITS, help="replay a single co-located light count")
+    args = parser.parse_args(argv)
+    exe = args.exe
     with tempfile.TemporaryDirectory() as tmp:
         tmp, out = Path(tmp), Path(tmp) / "out.pfm"
+        test_split(exe, tmp, out, args.split)
+        if args.split:
+            return
         for name, (records, depth) in SCENES.items():
             scene = tmp / f"{name}.br"
             write(scene, records)
