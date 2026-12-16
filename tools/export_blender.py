@@ -1,10 +1,11 @@
 """Blender headless exporter -> .br scene (evaluated meshes, diffuse, point, spot and area lights).
 
-Usage: blender -b file.blend -P tools/export_blender.py -- out.br
+Usage: blender -b file.blend -P tools/export_blender.py -- out.br [--hit-clamp]
 
 Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
+  hit_clamp direct indirect (optional, ray hits and world only)
   mat name r g b [principled metallic roughness [multiscatter]] [emission Er Eg Eb [blue from_min from_max to_min
       to_max clamp]]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled BSDF
       distribution is Multiscatter GGX, absent for GGX; emission is two-sided radiance Color x Strength, or with
@@ -1483,14 +1484,7 @@ def collect(dg):
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
-    # Unsupported open meshes can leave unused glass materials. Check the actual faces.
-    glass = {n for n, record in mats.items() if " glass " in record}
-    if glass and any(line.split(None, 2)[1] in glass for line in tris if line.startswith("tri ")):
-        cycles = dg.scene.cycles
-        if cycles.sample_clamp_direct or cycles.sample_clamp_indirect:
-            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
-                 "all contributions remain unclamped, including bright lights seen through glass"
-                 % (cycles.sample_clamp_direct, cycles.sample_clamp_indirect))
+    if glass_lights and has_glass(mats, tris):
         for i, record in glass_lights.items():
             lights[i] = record
     return mats, tris, lights, list(images.values())
@@ -1710,11 +1704,26 @@ def collect_for_render(scene):
     return _CollectEngine.result
 
 
-def main(out):
+def has_glass(mats, tris):
+    # Unsupported open meshes can leave unused glass materials. Check the actual faces.
+    glass = {n for n, record in mats.items() if " glass " in record}
+    return bool(glass) and any(line.split(None, 2)[1] in glass for line in tris if line.startswith("tri "))
+
+
+def main(out, hit_clamp=False):
     scene = bpy.context.scene
     cam_line = camera_line(scene)
     mats, tris, lights, images = collect_for_render(scene)
     lines = ["# exported by export_blender.py", cam_line, "world " + f(*world_rgb(scene))]
+    limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
+    if any(limits):
+        if hit_clamp:
+            lines.append("hit_clamp " + f(*limits))
+            warn("Partial Cycles clamp (direct %g, indirect %g) applies only to ray hits and world escape. "
+                 "Sampled lights and volume scattering remain unclamped. MIS and roulette can differ." % limits)
+        elif has_glass(mats, tris):
+            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
+                 "all contributions remain unclamped, including bright lights seen through glass" % limits)
     lines += ["mat %s %s" % (n, c) for n, c in mats.items()]
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
@@ -1735,6 +1744,6 @@ def main(out):
 
 if __name__ == "__main__":
     a = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    if len(a) != 1:
-        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br")
-    main(a[0])
+    if not a or a[0] == "--hit-clamp" or a[1:] not in ([], ["--hit-clamp"]):
+        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br [--hit-clamp]")
+    main(a[0], hit_clamp=len(a) == 2)

@@ -51,6 +51,20 @@ fn area_point(l: &Light, w: V, u: f64, v: f64) -> V {
     };
     w + l.u * x + l.v * y
 }
+
+/// Preserve chromaticity when limiting one throughput-weighted hit, before summation.
+fn cap_hit(rgb: V, limit: f64) -> V {
+    if limit <= 0. {
+        return rgb;
+    }
+    let mean = (rgb.0 + rgb.1 + rgb.2) / 3.;
+    if mean > limit {
+        rgb * (limit / mean)
+    } else {
+        rgb
+    }
+}
+
 fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     let axis = if n.0.abs() > 0.5 {
         V(0., 1., 0.)
@@ -209,15 +223,29 @@ impl World<'_> {
     /// (0, tend), each attenuated by media up to the light: rectangles and ellipses on
     /// their front side, and points with a radius as a disk facing o. Lights disabled
     /// for the event (`reflected` or transmitted) are skipped. Lights neither block
-    /// nor end the path.
-    fn lights_seen<const MEDIA: bool>(&self, o: V, d: V, tend: f64, reflected: bool) -> V {
+    /// nor end the path. With an active limit each light must be weighted before
+    /// clamping. Otherwise the caller weights the sum as usual.
+    fn lights_seen<const MEDIA: bool>(
+        &self,
+        o: V,
+        d: V,
+        tend: f64,
+        reflected: bool,
+        throughput: V,
+        limit: f64,
+    ) -> V {
         let s = self.scene;
         let mut sum = V::ZERO;
         let attenuate = |le: V, t: f64| {
-            if MEDIA {
+            let value = if MEDIA {
                 le * medium::transmittance(&s.media, o, d, t)
             } else {
                 le
+            };
+            if limit > 0. {
+                cap_hit(throughput * value, limit)
+            } else {
+                value
             }
         };
         for l in &s.lights {
@@ -410,14 +438,20 @@ impl World<'_> {
         let mut bsdf_pdf = None;
         // Diffuse lobes sampled so far; portals and specular lobes leave it unchanged.
         let mut diffuse_depth = 0u32;
+        // Portal translations use traversal depth without adding a scattering event.
+        let mut portals = 0;
         // For a segment leaving a glass event, whether it reflected (else transmitted).
         // Only such segments see lights; reset for every segment.
         let mut after_glass: Option<bool> = None;
         for bounce in 0..=depth {
+            let limit = s
+                .hit_clamp
+                .map_or(0., |v| v[usize::from(bounce - portals > 1)]);
             let hit = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true);
             if let Some(reflected) = after_glass.take() {
                 let tend = hit.map_or(f64::INFINITY, |h| h.t);
-                light = light + throughput * self.lights_seen::<MEDIA>(o, d, tend, reflected);
+                let sum = self.lights_seen::<MEDIA>(o, d, tend, reflected, throughput, limit);
+                light = light + if limit > 0. { sum } else { throughput * sum };
             }
             if MEDIA {
                 // The segment to the hit, or to infinity on escape: single scattering
@@ -429,7 +463,7 @@ impl World<'_> {
                 throughput = throughput * medium::transmittance(&s.media, o, d, tend);
             }
             let Some(h) = hit else {
-                return light + throughput * s.world;
+                return light + cap_hit(throughput * s.world, limit);
             };
             let tri = &s.triangles[h.index];
             // Camera rays and BSDF rays find every emitter. Emitters in the light
@@ -444,7 +478,7 @@ impl World<'_> {
                     let facing = tri.normal.dot(d).abs();
                     le = le * mis(pdf, density * h.t * h.t / facing);
                 }
-                light = light + throughput * le;
+                light = light + cap_hit(throughput * le, limit);
             }
             match s.special[tri.material].map(|sp| sp.kind) {
                 None => {}
@@ -454,7 +488,7 @@ impl World<'_> {
                         .map_or(V::ZERO, |i| texture::sample(&s.pixels, &s.mappings[i], h));
                     let strength =
                         (floor as f64).max(bias as f64 + scale as f64 * diffuse_depth as f64);
-                    return light + throughput * (rgb * rgb) * strength;
+                    return light + cap_hit(throughput * (rgb * rgb) * strength, limit);
                 }
                 Some(Special::Glass { ior, principled }) => {
                     if bounce == depth {
@@ -494,6 +528,7 @@ impl World<'_> {
                         break;
                     }
                     dp += h.t * spread;
+                    portals += 1;
                     o = o + d * h.t + offset;
                     throughput = throughput * s.materials[tri.material];
                     bsdf_pdf = None;

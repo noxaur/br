@@ -175,6 +175,7 @@ impl Light {
 }
 #[derive(Default)]
 pub struct Scene {
+    pub hit_clamp: Option<[f64; 2]>,
     pub eye: V,
     pub target: V,
     pub up: V,
@@ -712,6 +713,13 @@ impl Parser {
                 s.up = f.vec();
                 s.fov = f.number();
                 self.camera = true;
+            }
+            "hit_clamp" if s.hit_clamp.is_none() => {
+                let limits: [f64; 2] = f.numbers();
+                if f.bad || limits.iter().any(|v| !(0.0..=1e12).contains(v)) {
+                    return Err(error("invalid hit clamp"));
+                }
+                s.hit_clamp = Some(limits);
             }
             "world" => {
                 s.world = f.vec();

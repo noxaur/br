@@ -50,11 +50,14 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
         if (count>5) memcpy(&nmedia,&data[5].y,sizeof nmedia);
         bool media=nmedia!=0;
         MTLCompileOptions *options=nil;
-        if (bvh || grouped || media) {
+        int32_t hitLimits=0;
+        if (count>5) memcpy(&hitLimits,&data[5].w,sizeof hitLimits);
+        if (bvh || grouped || media || hitLimits) {
             NSMutableDictionary *macros=[NSMutableDictionary dictionary];
             if (bvh) macros[@"BR_BVH"]=@1;
             if (many) macros[@"BR_MANY"]=@1;
             if (grouped) macros[@"BR_GROUPED"]=@1;
+            if (hitLimits) macros[@"BR_HIT_CLAMP"]=@1;
             if (media) macros[@"BR_MEDIA"]=@1;
             options=[MTLCompileOptions new];
             options.preprocessorMacros=macros;

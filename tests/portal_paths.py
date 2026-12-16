@@ -34,6 +34,13 @@ def main(exe):
                 for pixel in frame(GATE + SKY + fog):
                     for got, want in zip(pixel, (.25, .5, .125)):
                         assert abs(got - want * factor) < 1e-5, (accel, pixel, factor)
+            # Limit after tint and both physical segments. The portal stays in the direct class.
+            base = GATE + SKY + FOG
+            assert frame(base + "hit_clamp 0 0\n") == frame(base)
+            assert frame(base + "hit_clamp .05 .001\n") == frame(base)
+            for pixel in frame(base + "hit_clamp .01 .001\n"):
+                for got, want in zip(pixel, (3 / 350, 6 / 350, 1.5 / 350)):
+                    assert abs(got - want) < 1e-5, (accel, pixel)
             clear = frame(FLOOR)
             assert min(min(p) for p in clear) > 0
             assert frame(FLOOR + BLOCK.format(" noshadow")) == clear
