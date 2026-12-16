@@ -585,6 +585,8 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
 // cap <= 0 (unconfigured) returns rgb untouched.
 float3 capHit(float3 rgb,float cap) {
     if(!(cap>0)) return rgb;
+    // As in CUDA, rescale extreme values before adding. The limit is at most 1e12.
+    if(max3(rgb.x,rgb.y,rgb.z)>1e35f) rgb*=0x1p-64f;
     float mean=(rgb.x+rgb.y+rgb.z)/3;
     return mean>cap ? rgb*(cap/mean) : rgb;
 }

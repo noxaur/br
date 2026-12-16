@@ -36,6 +36,10 @@ def check_inputs(render):
     with_line = lambda line: f"{head}\nworld 0 0 0\n{line}\n{tail}"  # noqa: E731
     assert render(with_line("hit_clamp 0 0"), 8, 8, 2, DEPTH, SEED) == render(base, 8, 8, 2, DEPTH, SEED), \
         "hit_clamp 0 0 changed the image"
+    # All channels are finite float32 values, but adding them directly would overflow.
+    bright = "camera 0 0 1 0 0 0 0 1 0 45\nworld 3e38 2e38 1e38\nhit_clamp 1 0\n"
+    pixel, = render(bright, 1, 1, 1, 1, SEED)
+    assert max(abs(a - b) for a, b in zip(pixel, (1.5, 1., .5))) < 1e-5, pixel
     for line in ("hit_clamp", "hit_clamp 1", "hit_clamp -1 0", "hit_clamp 0 nan", "hit_clamp inf 1",
                  "hit_clamp 1 2e12", "hit_clamp 1 2 3", "hit_clamp 1 1\nhit_clamp 1 1"):
         render.reject(with_line(line), 8, 8, 1, DEPTH, SEED)

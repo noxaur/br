@@ -57,6 +57,13 @@ fn cap_hit(rgb: V, limit: f64) -> V {
     if limit <= 0. {
         return rgb;
     }
+    // Above three times the largest allowed limit, the clamp always binds.
+    // Normalize extreme values before summing to avoid overflow.
+    let peak = rgb.largest();
+    if peak > 3e12 {
+        let unit = rgb.map(|v| v / peak);
+        return unit * (3. * limit / (unit.0 + unit.1 + unit.2));
+    }
     let mean = (rgb.0 + rgb.1 + rgb.2) / 3.;
     if mean > limit {
         rgb * (limit / mean)

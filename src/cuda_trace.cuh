@@ -454,6 +454,9 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
 
 static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
   if (!(cap > 0.f)) return rgb;
+  // The largest limit is 1e12. A power-of-two rescale still leaves the
+  // clamp active and keeps the channel sum and its reciprocal in range.
+  if (fmaxf(rgb.x, fmaxf(rgb.y, rgb.z)) > 1e35f) rgb = rgb * 0x1p-64f;
   float mean = (rgb.x + rgb.y + rgb.z) / 3.f;
   return mean > cap ? rgb * (cap / mean) : rgb;
 }
