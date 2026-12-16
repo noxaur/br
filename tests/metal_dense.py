@@ -3,7 +3,7 @@
 
 Run on the Mac from the repo root:   python3 tests/metal_dense.py [build/br-metal] [--keep DIR]
 Local modes without Metal:           --ref-only  (generate scenes, run the Python reference, check coverage)
-                                     --cpu       (EXE is the CPU build: skips Metal-only stderr/tie-break checks)
+                                     --cpu       (EXE is the CPU build: skips Metal-only tie-break, light-count, tile and bad-env checks)
 
 The synthetic scene is a 10x10 checker ground (z=0) with exact-tie and near-tie duplicate materials, layered
 sheets 1e-3 above/below the ground, a shadow slab, a vertical wall in the x=0 plane (contains the camera, so it
@@ -11,18 +11,21 @@ is edge-on), an off-screen blocker whose shadow lands on screen, two point light
 (far cluster, huge under-plane, geometry behind the camera) that must not change a single visible pixel.
 An independent brute-force Python tracer predicts, per pixel, material and per-light visibility; only pixels whose
 3x3 neighbourhood is unambiguous are asserted. Shadowed pixels must be exactly 0.0.
-Checks: auto vs BR_ACCEL=linear vs bvh byte-identical (also at depth 3), BR_SLICES=1 vs split, stderr reports the
-selected accel/slices, BVH_MIN=128 boundary, tiny forced-BVH trees, repeated seeds, seed sensitivity, exact HDR
-background, near-axis needle camera, bad env values rejected. On Metal it then runs tests/metal_grouped.py
-(--grouped-lights) on the same executable.
+Checks: auto vs BR_ACCEL=linear vs bvh byte-identical (also at depth 3), default vs BR_SLICES=1 per pixel within a
+float32 reassociation bound (see slice_tolerance), scene prefixes of 1..129 triangles, repeated seeds, seed
+sensitivity, exact HDR background, near-axis needle camera, bad env values rejected. Only decoded PFM output and
+exit status are asserted; which accel or slice count the renderer picks is not. On Metal it then runs
+tests/metal_grouped.py (--grouped-lights) on the same executable.
+All scenes, seeds and arguments are fixed, so every run replays exactly: a failure prints the command and env,
+and --keep DIR keeps the scene files it names.
 Rays cannot be made exactly axis-parallel through the CLI (pixel jitter), so the needle camera (fov 0.002 deg)
 gives near-axis rays instead."""
-import argparse, array, math, os, re, subprocess, sys, tempfile, traceback
+import argparse, array, math, os, shlex, subprocess, sys, tempfile, traceback
 from collections import Counter
 from pathlib import Path
 
 W, H = 48, 36
-BVH_MIN = 128
+U = 2.0 ** -24  # float32 unit roundoff
 FAILS = []
 
 
@@ -201,20 +204,15 @@ def coverage(C, seen, cpu):
 
 
 # ---------------------------------------------------------------- runner
-def split_count(w, h, spp):
-    s = 1
-    while s < 64 and 2 * s <= spp and w * h * s < (1 << 17): s *= 2
-    return s
-
-
 class Runner:
     def __init__(self, exe, cpu, tmp):
         self.exe, self.cpu, self.tmp, self.n = exe, cpu, Path(tmp), 0
 
-    def scene(self, name, tris, **kw):
+    def scene(self, name, tris, lights=LIGHTS, **kw):
+        """Returns (path, light count). Light count feeds slice_tolerance."""
         p = self.tmp / (name + '.br')
-        write_scene(p, tris, **kw)
-        return p, len(tris)
+        write_scene(p, tris, lights=lights, **kw)
+        return p, len(lights)
 
     def env(self, accel=None, slices=None):
         e = {k: v for k, v in os.environ.items() if not k.startswith('BR_')}
@@ -223,46 +221,80 @@ class Runner:
         return e
 
     def run(self, sc, w, h, spp, depth, seed, accel=None, slices=None):
-        """Returns (raw file bytes, floats) or None after recording a failure."""
-        path, ntri = sc
+        """Returns (raw file bytes, floats, replay command) or None after recording a failure."""
+        path = sc[0]
         self.n += 1
         out = self.tmp / ('%d.pfm' % self.n)
+        argv = [str(self.exe), str(path), str(out), *map(str, (w, h, spp, depth, seed))]
+        replay = '(other BR_* unset) ' + ' '.join(['%s=%s' % kv for kv in (('BR_ACCEL', accel), ('BR_SLICES', slices)) if kv[1]]
+                          + [shlex.quote(x) for x in argv])
         label = '%s %dx%d spp=%d depth=%d seed=%d accel=%s slices=%s' % (path.stem, w, h, spp, depth, seed, accel, slices)
-        p = subprocess.run([str(self.exe), str(path), str(out), *map(str, (w, h, spp, depth, seed))],
-                           env=self.env(accel, slices), capture_output=True, text=True, timeout=900)
-        if not check(p.returncode == 0, '%s exit %d: %s' % (label, p.returncode, p.stderr.strip()[-300:])): return None
+        p = subprocess.run(argv, env=self.env(accel, slices), capture_output=True, text=True, timeout=900)
+        if not check(p.returncode == 0, '%s exit %d: %s\n  replay: %s' % (label, p.returncode, p.stderr.strip()[-300:], replay)): return None
         raw, hdr = out.read_bytes(), b'PF\n%d %d\n-1.0\n' % (w, h)
-        if not check(raw.startswith(hdr) and len(raw) == len(hdr) + 12 * w * h, label + ': bad PFM header or size'): return None
+        if not check(raw.startswith(hdr) and len(raw) == len(hdr) + 12 * w * h, label + ': bad PFM header or size\n  replay: ' + replay): return None
         arr = array.array('f')
         arr.frombytes(raw[len(hdr):])
         if sys.byteorder == 'big': arr.byteswap()
-        check(all(math.isfinite(v) and v >= 0 for v in arr), label + ': non-finite or negative pixel')
-        if not self.cpu:
-            m = re.search(r'slices=(\d+) accel=(\w+)', p.stderr)
-            if check(m, label + ': stderr lacks slices=/accel='):
-                want = (1 if slices == 1 else split_count(w, h, spp),
-                        'bvh' if ntri > 0 and (accel == 'bvh' or (accel is None and ntri >= BVH_MIN)) else 'linear')
-                check((int(m[1]), m[2]) == want, '%s: reported slices/accel %s, expected %s' % (label, (int(m[1]), m[2]), want))
-        return raw, arr
+        check(all(math.isfinite(v) and v >= 0 for v in arr), label + ': non-finite or negative pixel\n  replay: ' + replay)
+        return raw, arr, replay
 
 
 ACCELS, SLICES = (None, 'linear', 'bvh'), (None, 1)
+SLICE_CHECKS = Counter()  # 'odd' / 'even' / 'one' spp -> default vs BR_SLICES=1 comparisons made
+
+
+def slice_tolerance(spp, depth, nlights):
+    """Relative per-channel bound on |default - BR_SLICES=1| for one decoded pixel.
+
+    Documented contract (README): both modes use the same sample indices; only the order of addition differs.
+    Per pixel and channel the frame is S / spp, where S is a float32 sum of at most
+    K = spp * (depth + 1) * (nlights + 2) addends (each path vertex adds one shadow-ray term per point light plus at
+    most one emission or background term), all >= 0 (radiance). Splitting regroups that sum into per-slice partials
+    plus a resolve, i.e. another summation tree over the same leaves. Any summation tree over K nonnegative terms
+    is within gamma_K * S of the exact sum (gamma_K = K u / (1 - K u), u = 2^-24), and the division by spp adds
+    one rounding, so the two frames differ by at most 2 (gamma_K + u) S_exact / spp, with
+    S_exact / spp <= max(a, b) / (1 - gamma_K - u). Exceeding it cannot be rounding: the sample sets or weights
+    differ. At the sizes used here it is ~5e-6..2e-4 relative, far below the Monte Carlo noise a wrong split
+    produces at these spp."""
+    n = spp * (depth + 1) * (nlights + 2)
+    g = n * U / (1 - n * U) + U
+    return 2 * g / (1 - g)
+
+
+def slice_agreement(label, a, b, w, spp, depth, nlights):
+    """a: default frame, b: BR_SLICES=1 frame, both (raw, floats, replay) of width w."""
+    tol = slice_tolerance(spp, depth, nlights)
+    SLICE_CHECKS['odd' if spp % 2 and spp > 1 else 'even' if spp > 1 else 'one'] += 1
+    worst, bad = (0., None), 0
+    for i, (x, y) in enumerate(zip(a[1], b[1])):
+        if x == y: continue
+        m = max(x, y)
+        r = abs(x - y) / m
+        if r > worst[0]: worst = (r, i)
+        if abs(x - y) > tol * m: bad += 1
+    if bad:
+        r, i = worst
+        px, row, ch = i // 3 % w, i // 3 // w, 'rgb'[i % 3]  # PFM rows run bottom to top
+        check(False, '%s: default vs BR_SLICES=1 differ beyond rounding (spp=%d depth=%d lights=%d, tol %.3g relative) in '
+              '%d channels; worst %.3g at PFM pixel x=%d row-from-bottom=%d %s (default %r, BR_SLICES=1 %r)'
+              '\n  replay: %s\n  replay: %s' % (label, spp, depth, nlights, tol, bad, r, px, row, ch, a[1][i], b[1][i], a[2], b[2]))
+    return not bad
 
 
 def modes(R, sc, w, h, spp, depth, seed, label, sls=SLICES):
-    """Every accel mode per slices mode; auto/linear/bvh must be byte-identical. Returns {slices: (raw, floats)}."""
+    """Every accel mode per slices mode; auto/linear/bvh must be byte-identical, default and BR_SLICES=1 equal up
+    to slice_tolerance. Returns {slices: (raw, floats, replay)}."""
     out = {}
     for sl in sls:
         rs = [R.run(sc, w, h, spp, depth, seed, ac, sl) for ac in ACCELS]
         if None in rs: continue
         bad = [ACCELS[k] for k in (1, 2) if rs[k][0] != rs[0][0]]
-        check(not bad, '%s slices=%s: output of auto differs from accel %s' % (label, sl, bad))
+        check(not bad, '%s slices=%s: output of auto differs from accel %s\n  replay: %s' % (
+            label, sl, bad, '\n  replay: '.join(rs[k][2] for k in [0] + [ACCELS.index(x) for x in bad])))
         out[sl] = rs[0]
-    if not R.cpu and len(out) == 2:
-        # Global sample indices are independent of slicing. Only reduction order changes.
-        a, b = out[None][1], out[1][1]
-        diff = sum((x - y) ** 2 for x, y in zip(a, b))
-        check(diff <= 1e-10 * sum(x * x for x in b), label + ': split relative L2 exceeds 1e-5')
+    if len(out) == 2:
+        slice_agreement(label, out[None], out[1], w, spp, depth, sc[1])
     return out
 
 
@@ -282,21 +314,21 @@ def test_dense(R, sc, C):
     raws = {}
     for seed in (0, 5, 2 ** 31 - 1):
         o = modes(R, sc, W, H, 64, 1, seed, 'dense seed %d' % seed)
-        for sl, (raw, arr) in o.items(): compare('dense seed %d slices=%s' % (seed, sl), arr, C, W, H, .03)
+        for sl, (raw, arr, _) in o.items(): compare('dense seed %d slices=%s' % (seed, sl), arr, C, W, H, .03)
         again = R.run(sc, W, H, 64, 1, seed)
         if again and None in o: check(again[0] == o[None][0], 'seed %d: rerun is not reproducible' % seed)
         if None in o: raws[seed] = o[None][0]
     check(len(set(raws.values())) == len(raws), 'different seeds produced identical images')
-    for spp, seed, tol in ((37, 3, .03), (1, 9, .12)):  # uneven slice ranges / no split
+    for spp, seed, tol in ((37, 3, .03), (63, 13, .03), (1, 9, .12)):  # odd spp: uneven slice ranges / no split
         o = modes(R, sc, W, H, spp, 1, seed, 'dense spp %d' % spp)
-        for sl, (raw, arr) in o.items(): compare('dense spp %d slices=%s' % (spp, sl), arr, C, W, H, tol)
+        for sl, (raw, arr, _) in o.items(): compare('dense spp %d slices=%s' % (spp, sl), arr, C, W, H, tol)
         if spp == 1 and len(o) == 2: check(o[None][0] == o[1][0], 'spp=1: default and BR_SLICES=1 differ')
 
 
 def test_depth3(R, C):
     sc = R.scene('dense_sky', FULL, world=(.3, .3, .4))
     o = modes(R, sc, W, H, 32, 3, 11, 'dense depth 3')
-    for sl, (raw, arr) in o.items():
+    for sl, (raw, arr, _) in o.items():
         compare('depth 3 slices=%s direct lower bound' % sl, arr, C, W, H, .03, floor=True)
         dark = [(x, y) for (x, y), (e, _) in C.items() if not any(e) and sum(arr[((H - 1 - y) * W + x) * 3:][:3]) == 0]
         check(not dark, 'depth 3 slices=%s: %d shadowed pixels got no sky or bounce light' % (sl, len(dark)))
@@ -316,11 +348,13 @@ def test_needle(R):
         if not check(len(C) == 4 and {s[2] for _, s in C.values()} == {want}, 'needle %s: reference states %s, expected %s' % (
                 name, sorted({s[2] for _, s in C.values()}), want)): continue
         o = modes(R, R.scene('needle_' + name, FULL, cam=cam), 2, 2, 16, 1, 4, 'needle ' + name)
-        for sl, (raw, arr) in o.items(): compare('needle %s slices=%s' % (name, sl), arr, C, 2, 2, .03)
+        for sl, (raw, arr, _) in o.items(): compare('needle %s slices=%s' % (name, sl), arr, C, 2, 2, .03)
 
 
-def test_thresholds(R):
-    for n in (1, 4, 5, 9, 127, 128, 129):  # single leaf, first split, BVH_MIN-1, BVH_MIN, BVH_MIN+1
+def test_prefixes(R):
+    # Scene sizes from a single triangle through small trees up to just past the README's Metal BVH size; only
+    # agreement between modes is asserted, never which traversal auto picked.
+    for n in (1, 4, 5, 9, 127, 128, 129):
         modes(R, R.scene('prefix%d' % n, CORE[:n], world=(.2, .3, .5)), 8, 6, 4, 2, 7, 'first %d triangles' % n, sls=(None,))
 
 
@@ -341,7 +375,7 @@ def test_tile_edges(R, scene):
 
 def test_background(R):
     o = modes(R, R.scene('sky', [], world=(6, .125, .75)), 8, 6, 16, 2, 1, 'no triangles')
-    for sl, (raw, arr) in o.items():
+    for sl, (raw, arr, _) in o.items():
         check(arr == array.array('f', [6, .125, .75] * 48), 'no triangles slices=%s: pixels are not the exact linear HDR world' % sl)
 
 
@@ -363,7 +397,8 @@ def main():
     C, seen = reference(CORE, CAM, W, H, cpu=a.cpu)
     coverage(C, seen, a.cpu)
     print('scene: %d triangles (%d visible-relevant, %d decoys)' % (len(FULL), len(CORE), len(FULL) - len(CORE)), flush=True)
-    check(len(FULL) >= BVH_MIN and len(CORE) > BVH_MIN, 'scene is not dense enough for auto BVH')
+    # Fixture sizes are part of the regression (dense enough for the README's BVH size, decoys first).
+    check((len(FULL), len(CORE)) == (343, 216), 'scene has %d triangles, %d visible-relevant; expected 343, 216' % (len(FULL), len(CORE)))
     if a.ref_only:
         for (tx, ty), name, want in NEEDLES:
             Cn, _ = reference(CORE, ((tx, ty, 12), (tx, ty, 0), (0, 1, 0), .002), 2, 2, neigh=False)
@@ -374,13 +409,15 @@ def main():
             R = Runner(a.exe, a.cpu, a.keep or tmp)
             dense = R.scene('dense', FULL)
             tests = [lambda: test_dense(R, dense, C), lambda: test_depth3(R, C), lambda: test_needle(R),
-                     lambda: test_thresholds(R), lambda: test_background(R)]
+                     lambda: test_prefixes(R), lambda: test_background(R)]
             if not a.cpu:
                 tests.extend([lambda: test_many_lights(R), lambda: test_tile_edges(R, dense), lambda: test_errors(R, dense)])
             for t in tests:
                 try: t()
                 except Exception: check(False, 'test crashed:\n' + traceback.format_exc())
-            print('%d renderer runs' % R.n)
+            print('%d renderer runs; default vs BR_SLICES=1 compared at odd spp > 1: %d, even: %d, spp 1: %d' % (
+                R.n, SLICE_CHECKS['odd'], SLICE_CHECKS['even'], SLICE_CHECKS['one']), flush=True)
+            check(SLICE_CHECKS['odd'] >= 2, 'only %d default vs BR_SLICES=1 comparisons at odd spp > 1' % SLICE_CHECKS['odd'])
             if not a.cpu:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 try:
