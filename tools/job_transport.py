@@ -28,8 +28,8 @@ are given): it renders samples START .. START+spp-1 of a TOTAL-sample sequence, 
 TOTAL <= 1000000 and START + spp <= TOTAL. Both flags go to the renderer literally; a commit whose
 renderer predates --sample-range rejects the extra arguments and the job fails. A cuda render may
 also carry '--fp64-accum' (double-precision device accumulation) after '--grouped-lights' and before
-'--sample-range'; it is refused on other backends and on unix: hosts, and the worker refuses it on a
-commit whose renderer predates it. The input comes from the commit (a repo-relative path,
+'--sample-range'; it is refused on other backends and on unix: hosts, and goes to the renderer
+literally, so a commit whose renderer predates it rejects the extra argument and the job fails. The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
 atomically and only on success, and a file that appears there mid-job is kept, not clobbered.

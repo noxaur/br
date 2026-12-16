@@ -258,7 +258,7 @@ The renderer syntax is `build/br-cuda [--grouped-lights] [--fp64-accum] [--sampl
 
 The flag helps most at high spp and with bright samples, where float32 sums lose low bits or overflow although the mean fits. It cannot fix a sample that is already +inf or beyond float32 before accumulation, for example from an extremely bright light very close to a surface. Such a sample still makes its pixel +inf. It also cannot help a mean that exceeds float32. That mean becomes +inf when the result is rounded.
 
-For `br run`, select `--backend cuda` explicitly. `auto`, `cpu` and `metal`, `--check` and `--fixture` reject the flag with exit status 2. A split sends it with every part and retry. A commit whose renderer predates the flag fails before it renders, with no frame and no fallback to float32 accumulation. `tests/cuda_fp64.py` checks the renderer (`make check-cuda` runs it), and `python3 tests/cuda_fp64_cli.py WORKER SHA` checks `br run` against one trusted CUDA worker.
+For `br run`, select `--backend cuda` explicitly. `auto`, `cpu` and `metal`, `--check` and `--fixture` reject the flag with exit status 2. A split sends it with every part and retry. The flag goes to the renderer literally, so a commit whose renderer predates it rejects the extra argument and the job fails, with no frame and no fallback to float32 accumulation. `tests/cuda_fp64.py` checks the renderer (`make check-cuda` runs it), and `python3 tests/cuda_fp64_cli.py WORKER SHA` checks `br run` against one trusted CUDA worker.
 
 ## Scene interchange
 

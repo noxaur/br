@@ -52,8 +52,8 @@ renderer. It needs an explicit --backend cuda or --backend metal and a render
 backend predates it rather than rendering without it.
 --fp64-accum keeps each pixel's sample sum in double on the CUDA device and
 writes the same float32 frame. It needs an explicit --backend cuda and a render,
-goes to every part and retry of a split, and fails on a commit whose renderer
-predates it rather than rendering without it.
+goes to every part and retry of a split, and goes to the renderer literally:
+a renderer that predates it rejects the extra argument and the job fails.
 --verbose also reports routing and whether the job's build was a cache hit,
 miss or bypass on the device that ran it ("cache unknown" for a peer that
 predates that report).

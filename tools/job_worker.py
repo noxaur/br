@@ -32,8 +32,9 @@ right before the scene (after --grouped-lights when both are given), needs START
 1000000 and START + spp <= TOTAL, and goes to the renderer literally, with no check of the commit's
 source: a renderer that predates it rejects the extra arguments and the render fails.
 --fp64-accum keeps the per-pixel sample sums in double on the CUDA device. It comes after
---grouped-lights and before --sample-range, and is refused, before anything is built, on other
-backends and on a commit whose source never mentions --fp64-accum.
+--grouped-lights and before --sample-range, is refused before anything is built on other backends,
+and goes to the renderer literally, with no check of the commit's source: a renderer that predates it
+rejects the extra argument and the render fails.
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
@@ -323,23 +324,6 @@ def check_sample_range(values, spp):
         raise Failure("%s %s %s with spp %s runs past sample %s; START + spp must be at most TOTAL"
                       % (SAMPLE_RANGE, start, total, spp, total), 2)
     return [SAMPLE_RANGE, start, total]
-
-
-def check_fp64(backend, root=None):
-    """Fail with status 2 unless backend is cuda and this commit's source knows --fp64-accum."""
-    root = ROOT if root is None else root
-    if backend != "cuda":
-        raise Failure("%s runs only on the cuda backend, not %s; use --backend cuda" % (FP64, backend), 2)
-
-    def has(path):
-        try:
-            return FP64.encode() in path.read_bytes()
-        except OSError:
-            return False
-
-    if not any(has(p) for p in sorted((root / "src").glob("*")) if p.suffix in (".rs", ".cu")):
-        raise Failure("this commit's CUDA renderer predates %s, so it cannot honor it; pick a newer "
-                      "--commit or render without %s" % (FP64, FP64), 2)
 
 
 # The source that must define br_render_grouped for each backend that renders --grouped-lights.
@@ -641,7 +625,8 @@ def run(args):
         if not rest or rest[:1] == ["--fixture"]:
             raise Failure("%s applies to a render: %s scene.br frame.pfm width height spp depth seed"
                           % (FP64, FP64), 2)
-        check_fp64(backend)
+        if backend != "cuda":
+            raise Failure("%s runs only on the cuda backend, not %s; use --backend cuda" % (FP64, backend), 2)
     sample_range = []
     if rest[:1] == [SAMPLE_RANGE]:
         sample_range, rest = rest[:3], rest[3:]

@@ -33,7 +33,7 @@ test:
 check:
 	@python3 tools/check.py --full $(CHECK_FLAGS)
 
-# The CUDA preflight first, then make check plus build/br-cuda with inputs, verify and cuda_dense on it.
+# The CUDA preflight first, then make check plus build/br-cuda with inputs, verify, cuda_dense and cuda_fp64 on it.
 # One recipe, so make -j cannot start the CUDA build or references before the preflight passes.
 check-cuda:
 	@python3 tools/check.py --cuda $(CHECK_FLAGS)
