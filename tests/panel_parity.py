@@ -23,7 +23,8 @@ lobe, shadow edges). Properties, each checked per ROI:
 The noise bounds scale as 1/sqrt(spp) when --spp differs from the frozen count. Roles: failing = the large panel
 reflection family; holdout = same family, never used to choose limits; control = Lambertian floor under the same
 panel and a small lamp on rough steel. Silent on pass; otherwise one line per failing property, then the replay
-seed, exit status 1. --report writes every metric and its bound as JSON for later comparisons.
+seed, exit status 1. --report writes every metric and its bound as JSON for later comparisons. Without
+metrics.json it never passes: it prints br's seed-to-seed noise for each exported CASE.br and exits 1.
 tests/panel_parity/regenerate.py rebuilds the frozen files with Blender.
 """
 import argparse
@@ -46,6 +47,7 @@ REL, ABS, Z = 0.02, 1e-4, 5.0
 TILE_REL, Z_TILE = 0.05, 8.0
 RMS_FACTOR, TAIL_FACTOR = 3.0, 4.0
 TIMEOUT = 1800  # seconds per frame, queue wait included
+PRELIM_SPP = (64, 256)  # sample counts of the reference-free seed-disagreement mode
 
 
 def mean_se(values):
@@ -180,6 +182,44 @@ def check_case(case, frozen, metrics, frames, spp):
     return failures, report
 
 
+def preliminary(args):
+    """Without frozen references: seed disagreement of every exported CASE.br, always exit 1.
+
+    For each case and PRELIM_SPP count, the mean over seeds stands in for the reference. Prints each ROI's
+    channel-mean energy and the per-seed RMS and 99th-percentile deviation from that mean over the ROI mean
+    (RMS corrected by sqrt(K / (K - 1)) for the mean's own share). Not a parity verdict: there is no Cycles bound.
+    """
+    scenes = sorted(p for p in HERE.glob("*.br") if not args.case or p.stem in args.case)
+    master = args.seed if args.seed is not None else random.SystemRandom().randrange(2 ** 31)
+    rng = random.Random(master)
+    seeds = [rng.randrange(2 ** 31 - 1) for _ in range(args.seeds)]
+    k, report = len(seeds), dict(master_seed=master, seeds=seeds, cases={})
+    print(f"panel_parity: no frozen Cycles references; preliminary seed disagreement of {len(scenes)} scenes")
+    with QueuedRender(args.renderer) as render:
+        for path in scenes:
+            for spp in ([args.spp] if args.spp else PRELIM_SPP):
+                frames = [render.file(path, WIDTH, HEIGHT, spp, DEPTH, s) for s in seeds]
+                greys = [grey(f) for f in frames]
+                mean = [sum(g[i] for g in greys) / k for i in range(WIDTH * HEIGHT)]
+                masks, top = rois(mean)
+                parts, entry = [], {}
+                for name in ("frame", "panel", "falloff"):
+                    idx = masks[name]
+                    if not idx:
+                        continue
+                    rms, tail = noise(greys, mean, idx)
+                    rms *= math.sqrt(k / (k - 1))
+                    level = sum(mean[i] for i in idx) / len(idx)
+                    entry[name] = dict(pixels=len(idx), mean=level, rms=rms, tail=tail)
+                    parts.append(f"{name} {level:.4f} rms {rms:.3f} p99 {tail:.3f}")
+                report["cases"][f"{path.stem}@{spp}"] = entry
+                print(f"{path.stem} {spp} spp: " + "; ".join(parts))
+    if args.report:
+        Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
+    print(f"panel_parity: preliminary only ({k} seeds, master {master}); regenerate references to score parity")
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("renderer")
@@ -191,7 +231,8 @@ def main():
     args = ap.parse_args()
 
     metrics_path = HERE / "metrics.json"
-    assert metrics_path.is_file(), "no frozen metrics; run tests/panel_parity/regenerate.py"
+    if not metrics_path.is_file():
+        return preliminary(args)
     metrics = json.loads(metrics_path.read_text())
     require_match(metrics["reference"], provenance(HERE / "scene.py", frame=FRAME, camera=CAMERA, width=WIDTH,
                                                    height=HEIGHT, depth=DEPTH, inputs=()))
