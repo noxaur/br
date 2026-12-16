@@ -4,20 +4,36 @@ use crate::{
     sampling::Sampler,
     texture,
 };
-use br::{Emission, Options, Result, Scene, Screen, Shape, Triangle, Vec3 as V};
+use br::{
+    Emission, Options, Result, Scene, Screen, Shape, Triangle, Vec3 as V,
+    emitters::{self, Emitters, mis},
+};
 use rayon::prelude::*;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_1_PI, PI, TAU};
 
 struct World<'a> {
     scene: &'a Scene,
     bvh: &'a Bvh,
     emissive: bool,
+    emitters: Emitters,
 }
 struct Surface {
     hit: Hit,
     p: V,
     ng: V,
     ns: V,
+}
+/// A shaded path vertex: lifted origin, geometric, unmapped and final shading
+/// normals, and whether directions below ng are cut off and bump shadowing applies.
+struct Vertex {
+    index: usize,
+    o: V,
+    ng: V,
+    ns: V,
+    n: V,
+    view: V,
+    smooth: bool,
+    mapped: bool,
 }
 fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     let axis = if n.0.abs() > 0.5 {
@@ -39,6 +55,59 @@ impl World<'_> {
             let blue = texture::sample(&self.scene.pixels, &self.scene.mappings[i], h).2;
             e.color * map.eval(blue)
         })
+    }
+    /// One light sample of the constant emissive triangles, without the path
+    /// throughput, weighted by the power heuristic against BSDF sampling.
+    /// `bsdf` is None for the legacy Lambertian, whose albedo is already in
+    /// the throughput.
+    fn next_event(
+        &self,
+        at: &Vertex,
+        bsdf: Option<&Bsdf>,
+        st: &Sampler,
+        si: u32,
+        bounce: usize,
+    ) -> V {
+        let s = self.scene;
+        let (u, v) = st.light(si, (1 << 33) + bounce as u64);
+        let (k, u) = self.emitters.pick(u);
+        let i = self.emitters.triangles[k];
+        if i == at.index {
+            return V::ZERO;
+        }
+        let t = &s.triangles[i];
+        let w = emitters::point(t, u, v) - at.o;
+        let r2 = w.dot(w);
+        let r = r2.sqrt();
+        if r2 <= 0. || !r2.is_finite() {
+            return V::ZERO;
+        }
+        let dir = w * r.recip();
+        // Two-sided emitter: either face counts.
+        let facing = t.normal.dot(dir).abs();
+        let cosine = at.n.dot(dir);
+        if facing <= 0. || cosine <= 0. || at.smooth && at.ng.dot(dir) <= 0. {
+            return V::ZERO;
+        }
+        if self
+            .bvh
+            .trace(&s.triangles, at.o, dir, r * (1. - 1e-7), true, |j| j != i)
+            .is_some()
+        {
+            return V::ZERO;
+        }
+        let (f, bsdf_pdf) = match bsdf {
+            None => (V::splat(FRAC_1_PI), cosine * FRAC_1_PI),
+            Some(b) => b.eval(at.n, at.view, dir),
+        };
+        let shadow = if at.mapped {
+            texture::shadow(at.ns, at.n, dir)
+        } else {
+            1.
+        };
+        let e = s.emission[t.material].as_ref().map_or(V::ZERO, |e| e.color);
+        let light_pdf = self.emitters.density[k] * r2 / facing;
+        e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf)
     }
     fn smooth(&self, h: Hit, ng: V) -> V {
         let Some(i) = self.scene.triangles[h.index].smooth else {
@@ -133,14 +202,25 @@ impl World<'_> {
         let mut light = V::ZERO;
         let mut throughput = V::splat(1.);
         let mut dp = 0.;
+        // Solid-angle density of the BSDF sample that produced d; None for the camera ray.
+        let mut bsdf_pdf = None;
         for bounce in 0..=depth {
             let Some(h) = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true) else {
                 return light + throughput * s.world;
             };
             let tri = &s.triangles[h.index];
-            // Emitters are found only by camera and BSDF rays, like the world.
+            // Camera rays and BSDF rays find every emitter. Constant emitters are
+            // also light-sampled, so BSDF hits on them take the power heuristic weight.
             if let Some(e) = &s.emission[tri.material] {
-                light = light + throughput * self.emitted(e, tri, h);
+                let mut le = self.emitted(e, tri, h);
+                let density = self.emitters.density_of(h.index);
+                if let Some(pdf) = bsdf_pdf
+                    && density > 0.
+                {
+                    let facing = tri.normal.dot(d).abs();
+                    le = le * mis(pdf, density * h.t * h.t / facing);
+                }
+                light = light + throughput * le;
             }
             if bounce == depth {
                 break;
@@ -243,6 +323,19 @@ impl World<'_> {
                         Some(b) => throughput * b.eval(n, view, dir).0 * intensity * (cosine / r2),
                     };
             }
+            if !self.emitters.is_empty() {
+                let at = Vertex {
+                    index: h.index,
+                    o,
+                    ng,
+                    ns,
+                    n,
+                    view,
+                    smooth,
+                    mapped,
+                };
+                light = light + throughput * self.next_event(&at, bsdf.as_ref(), st, si, bounce);
+            }
             if throughput.largest() <= 0.
                 || !cfg!(feature = "trace-black")
                     && bounce + 1 == depth
@@ -253,13 +346,15 @@ impl World<'_> {
             }
             let (phi, r2) = st.get(si, bounce + 1);
             if let Some(b) = &bsdf {
-                let Some((l, w)) = b.sample(n, view, phi, r2, hemisphere) else {
+                let Some((l, w, pdf)) = b.sample(n, view, phi, r2, hemisphere) else {
                     break;
                 };
                 d = l;
                 throughput = throughput * w;
+                bsdf_pdf = Some(pdf);
             } else {
                 d = hemisphere(n, phi * TAU, r2);
+                bsdf_pdf = Some(n.dot(d) * FRAC_1_PI);
             }
             if smooth && ng.dot(d) <= 0. {
                 break;
@@ -280,6 +375,8 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
         scene: s,
         bvh,
         emissive: s.emission.iter().any(Option::is_some),
+        // The CPU sampler's uniforms are multiples of 2^-53.
+        emitters: Emitters::new(s, 53),
     };
     let fw = (s.target - s.eye).unit();
     let right = fw.cross(s.up).unit();

@@ -47,6 +47,44 @@ Bias shows the worst channel. Against the Cycles block means, br's relative L2 w
 
 Exporting the Liberty Prime asset wrote emission for eight materials, which matches a node dump of its graphs. Six are Emission shaders, Marrow is a Principled BSDF with constant emission, and Weathered steel uses the blue-channel form on all 24,638 of its triangles. Two materials warn and export without emission. Totality's color is the square of its texture, and its strength depends on Light Path Diffuse Depth. Motes take Blackbody color from Point Info on a point cloud, and point clouds are not exported. Emitters are found only by BSDF-sampled rays, so small bright emitters are noisy. The exporter still writes a Principled BSDF with metallic 0 as Lambertian and drops its dielectric specular layer. The `reflect` scene sets Specular IOR Level to 0 to match. Marrow's emission is exact, but its reflection is an approximation. It keeps the default level of 0.5 and a Subsurface Weight of 0.94, and br does not render subsurface scattering.
 
+## Mesh light sampling
+
+`python3 tests/mesh_lights.py build/br [build/br-metal build/br-cuda]` checks emissive meshes used as lights. It needs only Python 3, so `./br run --fixture mesh_lights` runs it on any backend. It renders three 64×64 fixtures in `tests/mesh_lights` at 1024 spp and seed 37. `small` has a 0.1×0.1 quad of radiance (400, 320, 200) whose winding faces away from the floor, beside a dim panel. `shadow` has an emitter over a black blocker. `corner` has an emitter beside a leaning diffuse wall. For `small` and `shadow`, a closed form gives each floor pixel from Lambert's formula, with the emitter clipped exactly against the blocker's shadow. Both cases render at depths 1 and 4, which must agree. `corner` renders at depths 1, 2 and 4 against Cycles at Max Bounces 0, 1 and 3. Light counted twice or lost on the emitter's back face fails the energy checks. On `small`, the lit floor's relative L2 error must be at most half of what BSDF sampling alone would give.
+
+`python3 tests/mesh_lights.py --blender -v` with Blender 5.3 built the fixtures from their records and rendered 4096 spp Cycles CPU frames. Cycles agreed with the closed form within a lit-floor bias of 1.3e-5 on `small` and 3.9e-6 on `shadow`. Its 106 umbra pixels were exactly black. The relative L2 error between Cycles and the closed form was 5.8e-4 on `small` and 7.7e-5 on `shadow`. That is the floor set by evaluating each pixel at 4×4 points.
+
+The table compares 2c400bf, which samples constant emissive triangles as lights, with d878460, which finds emitters only with BSDF rays. Rel L2 is the lit floor's relative L2 error against the closed form. Ratio divides it by the error expected from independent BSDF samples. Energy is the lit floor's total against the closed form, worst channel. Cycles is the 8×8 block relative L2 error. All values are at 1024 spp and seed 37 on Linux, on a shared 16-thread CPU and an RTX 5060.
+
+| Case | Build | Rel L2 | Ratio | Energy | Cycles |
+| --- | --- | ---: | ---: | ---: | ---: |
+| small | d878460 CPU | 0.718 | 0.90 | +3.7% | 0.0135 |
+| small | 2c400bf CPU / CUDA | 0.00088 / 0.00091 | 0.0011 | +0.002% / +0.006% | 0.0004 / 0.0007 |
+| shadow | d878460 CPU | 0.221 | 0.54 | −0.40% | 0.0015 |
+| shadow | 2c400bf CPU / CUDA | 0.00017 / 0.00015 | 0.0004 | −0.001% / +0.003% | 0.0002 / 0.0001 |
+| corner, depths 1/2/4 | d878460 CPU | — | — | — | 0.0030 / 0.0037 / 0.0036 |
+| corner, depths 1/2/4 | 2c400bf CPU | — | — | — | 0.00004 / 0.00006 / 0.00011 |
+
+2c400bf passed every check on CPU and CUDA. d878460 is unbiased, but on `small` its noise fails the 0.5 limit, and noise alone also takes its lit energy past the 1% limit. Ratios are below 1 because br's sampler is stratified. Emitter pixels matched exactly, umbra pixels were exactly 0, and depths 1 and 4 gave identical frames in both builds. Both builds' `corner` energy was within 0.1% of Cycles. 2c400bf on `small` is close to the 5.8e-4 floor of the closed form, so its error and the gains below are upper and lower bounds.
+
+`python3 tests/mesh_lights.py --compare [--spp N] BASE CANDIDATE` measured matched wall time at depth 4 over seeds 1000–1007. It ran with the CPU and CUDA builds of each commit, both built outside the repository from `git archive`. The candidate spp is the count that takes the baseline's wall time at N spp. Times are median whole-process wall times. MSE × time is relative to the baseline, and lower is better.
+
+| Backend, budget | Case | d878460 spp, ms, rel L2 | 2c400bf spp, ms, rel L2 | MSE × time |
+| --- | --- | ---: | ---: | ---: |
+| CPU, 1024 spp | small | 1024, 122, 0.681 | 634, 124, 0.0021 | 1.0e-5 |
+| CPU, 1024 spp | shadow | 1024, 123, 0.218 | 614, 127, 0.00027 | 1.6e-6 |
+| CPU, 64 spp | small | 64, 12.9, 2.95 | 50, 16.1, 0.021 | 6.3e-5 |
+| CPU, 64 spp | shadow | 64, 11.4, 1.42 | 49, 14.6, 0.0022 | 3.0e-6 |
+| CUDA, equal 1024 spp | small | 1024, 155, 0.683 | 1024, 162, 0.00089 | 1.8e-6 |
+| CUDA, equal 1024 spp | shadow | 1024, 164, 0.221 | 1024, 164, 0.00017 | 5.7e-7 |
+
+On CPU, each sample costs about 1.65 times as much: at 1024 spp a frame took 201–211 ms against 122 ms. At matched time, error is still 140 to 800 times lower. CUDA wall time is mostly 150–220 ms of process startup, which varied more than rendering took. So matched spp is not meaningful there, and the CUDA rows compare equal spp at near-equal wall time. With the same binary on both sides, CPU MSE × time varied by up to ±15% at 256 spp, so only large differences are meaningful.
+
+Review found that 2c400bf's CUDA and Metal shadow rays stopped 10⁻⁴ of the distance short of the sampled point. A black cover 5×10⁻⁵ under an emitter at height 2 therefore let CUDA light through, with a mean of 1.214 where the CPU was black. 8736f2c takes the closest hit up to just past the point instead, which must be the sampled triangle or lie at or beyond the point. It also rounds the selection probabilities to each sampler's grid, so they are exact. `tests/mesh_light_endpoint.py` now runs from the mesh light fixture. It requires a floor that is exactly black under a cover 2×10⁻⁵ of the ray length in front of the emitter. It also requires an unblocked emitter of two triangles to match the closed form within 1%. 2c400bf CUDA fails it with a maximum of 0.103, and 8736f2c passes on CPU and CUDA. On a 0.5×0.5 emitter split into 2048 triangles, flat and tilted by 69°, CPU and CUDA stayed within 10⁻⁴ of the closed form, so shared edges do not shadow the emitter. All `mesh_lights` checks still pass on CPU and CUDA.
+
+A final CPU `--compare --spp 64` of 8736f2c against d878460 ran over seeds 1000–1007 at a load average of 3–5. `small` used 44 spp in 12.3 ms against 11.4 ms, with a relative L2 error of 0.021 against 2.95, and MSE × time of 5.3e-5. `shadow` used 44 spp in 11.2 ms against 9.8 ms, with 0.0022 against 1.42, and MSE × time of 2.6e-6. With the new endpoint rule, CUDA `small` at 256×256 and 1024 spp took 198–204 ms, against 198–207 ms for 2c400bf.
+
+Limitations: only diffuse receivers and constant-emission quads of two triangles are covered. Emitters with `blue` Map Range emission are not sampled as lights in 2c400bf and were not measured. Glossy receivers belong to the separate glossy area benchmark, and scenes with many emitting triangles were not tested. Metal was not run. On a Mac, run `make build/br-metal && python3 tests/mesh_lights.py build/br-metal`. Times come from 64×64 frames on a loaded machine (load average 6–12). The noise limit compares with BSDF sampling at equal spp, so it does not depend on the machine.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.

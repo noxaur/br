@@ -289,6 +289,22 @@ int hitLocal(device const float4 *tris,int count,device const int *objects,int o
 #define LOCAL(o,d,limit,any,skip,uv) hitLocal(tris,j.ntri,objects,object,skip,o,d,limit,any,uv)
 #endif
 
+// Power heuristic weight of the strategy with density a against b (emitters.rs mis).
+float misPower(float a,float b) {
+    if(!(a>0)) return 0;
+    float r=b/a;
+    return 1/(1+r*r);
+}
+// Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
+float emitterDensity(device const float4 *em,int h) {
+    int lo=0,hi=as_type<int>(em[0].x)-1;
+    while(lo<hi) {
+        int mid=(lo+hi)>>1;
+        if(as_type<int>(em[1+mid].y)<h) lo=mid+1; else hi=mid;
+    }
+    return as_type<int>(em[1+lo].y)==h ? em[1+lo].z : 0.f;
+}
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -314,6 +330,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
     int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
     float3 sum=0;
+    // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+    // each, cdf on the 2^-24 grid of strata, so each step is the exact selection probability.
+    device const float4 *em=as_type<int>(data[2].w) ? data+as_type<int>(data[2].w) : nullptr;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
     // so the sample set is the unsplit one for any slice count.
     uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.spp));
@@ -330,12 +349,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float rayDD=.5f*(length(normalize(c+data[2].xyz*(2.f/j.width))-d)+length(normalize(c+data[3].xyz*(2.f/j.height))-d));
         float rayDP=0;
         float3 weight=1;
+        float bsdfPdf=0;  // solid-angle pdf of the BSDF sample that produced d (bounce > 0)
         for(int bounce=0;bounce<=last;bounce++) {
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
             if(i<0) { sum+=weight*data[4].xyz; break; }
-            // Emission (data[1].w: one float4 per triangle), found like the world by camera and BSDF rays.
+            // Emission (data[1].w: one float4 per triangle), found by camera and BSDF rays; constant emitters are also light-sampled.
             // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
             if(int eo=as_type<int>(data[1].w)) {
                 float4 e=data[eo+i];
@@ -347,6 +367,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float strength=m.z+(blue-m.x)/(m.y-m.x)*(m.w-m.z);
                     if(k>0) strength=clamp(strength,min(m.z,m.w),max(m.z,m.w));
                     le*=strength;
+                } else if(bounce>0 && em) {
+                    // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
+                    // Triangles missing from the table (zero probability) keep full weight.
+                    float density=emitterDensity(em,i);
+                    if(density>0) {
+                        float facing=abs(dot(normalize(cross(tris[4*i+1].xyz,tris[4*i+2].xyz)),d));
+                        le*=misPower(bsdfPdf,density*dist*dist/facing);
+                    }
                 }
                 sum+=weight*le;
             }
@@ -473,6 +501,51 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                 }
             }
+            if(em) {
+                // One emitter sample: pick a triangle by power with u (remapped), a uniform point with (u, v).
+                float u,v;
+                strata(key,mask,uint(s),0x20000000u+uint(bounce),u,v);
+                int lo=0,hi=as_type<int>(em[0].x)-1;
+                while(lo<hi) {
+                    int mid=(lo+hi)>>1;
+                    if(em[1+mid].x>u) hi=mid; else lo=mid+1;
+                }
+                float c0=lo ? em[lo].x : 0.f, span=em[1+lo].x-c0;
+                u=span>0 ? min((u-c0)/span,0.99999994f) : 0.f;
+                int li=as_type<int>(em[1+lo].y);
+                if(li!=i) {
+                    device const float4 *lt=tris+4*li;
+                    float su=sqrt(u);
+                    float3 l=lt[0].xyz+lt[1].xyz*(su*(1-v))+lt[2].xyz*(su*v)-o;
+                    float r2=dot(l,l),r=sqrt(r2);
+                    l/=r;
+                    float facing=abs(dot(normalize(cross(lt[1].xyz,lt[2].xyz)),l)),cosine=dot(n,l);
+                    float shadow=mapped && cosine>0 ? bumpShadowing(ns,n,l) : 1.f;
+                    // Visible when the closest hit up to just past the sample is the sampled triangle itself,
+                    // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
+                    // distance in front of the emitter is the closest hit, so it shadows without a margin.
+                    // HIT writes uv: this one shadows the hit's, which is no longer read.
+                    float limit=r*1.001f;
+                    float2 uv;
+                    int k=-1;
+                    if(r2>0 && facing>0 && cosine>0 && shadow>0 && (!(index || mapped) || dot(ng,l)>0) &&
+                       ((k=HIT(o,l,limit,false))<0 || k==li || limit>=r)) {
+                        float4 e=data[as_type<int>(data[1].w)+li];
+                        float lp=em[1+lo].z*r2/facing;
+                        float3 f;
+                        float bp;
+                        if(principled) {
+                            Principled pe=principledEval(albedo,metallic,a2,n,wo,l,ms);
+                            f=pe.f;
+                            bp=pe.pdf;
+                        } else {
+                            f=M_1_PI_F;
+                            bp=cosine*M_1_PI_F;
+                        }
+                        sum+=weight*f*e.xyz*(cosine*shadow*misPower(lp,bp)/lp);
+                    }
+                }
+            }
             float3 tangent=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
             float az,u;
             strata(key,mask,uint(s),uint(1+bounce),az,u);
@@ -484,10 +557,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if((index || mapped) && dot(ng,d)<=0) break;
                 weight*=e.f*(dot(n,d)/e.pdf);
                 if(!(max(weight.x,max(weight.y,weight.z))>0)) break;
+                bsdfPdf=e.pdf;
             } else {
                 float a=2*M_PI_F*az;
                 d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
                 if((index || mapped) && dot(ng,d)<=0) break;
+                bsdfPdf=dot(n,d)*M_1_PI_F;
             }
             if(mapped) {
                 weight*=bumpShadowing(ns,n,d);

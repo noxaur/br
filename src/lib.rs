@@ -1,4 +1,5 @@
 //! Scene interchange and file I/O shared by the CPU and device launchers.
+pub mod emitters;
 pub mod ggx_energy;
 mod math;
 mod scene;

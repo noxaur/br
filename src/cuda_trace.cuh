@@ -163,6 +163,22 @@ __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hi
   return a;
 }
 
+// Power heuristic weight of the strategy with density a against b (emitters.rs mis).
+__device__ __forceinline__ float misPower(float a, float b) {
+  if (!(a > 0.0f)) return 0.0f;
+  float r = b / a;
+  return 1.0f / (1.0f + r * r);
+}
+// Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
+__device__ __forceinline__ float emitterDensity(const V* em, int h) {
+  int lo = 0, hi = __float_as_int(em[0].x) - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (__float_as_int(em[1 + mid].y) < h) lo = mid + 1; else hi = mid;
+  }
+  return __float_as_int(em[1 + lo].y) == h ? em[1 + lo].z : 0.0f;
+}
+
 template<class Scene>
 __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float* acc, int s, unsigned mask) {
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -182,12 +198,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   P3 c = fw + rt * sx + up * sy, ex = norm(c + rt * (2.0f / job.width)) - d, ey = norm(c + up * (2.0f / job.height)) - d;
   float rayDP = 0, rayDD = .5f * (sqrtf(dot(ex, ex)) + sqrtf(dot(ey, ey)));
   const float invPi = 0.31830988618f;
+  // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+  // each, cdf on the 2^-24 grid of sobol2, so each step is the exact selection probability.
+  const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
+  float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
   for (int b = 0;; ++b) {
     float t;
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
-    // Emission (data[1].w: one float4 per triangle), found like the world by camera and BSDF rays.
+    // Emission (data[1].w: one float4 per triangle), found by camera and BSDF rays; constant emitters are also light-sampled.
     // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
     if (int eo = __float_as_int(data[1].w)) {
       V e = data[eo + h];
@@ -199,6 +219,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
         if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
         le = le * strength;
+      } else if (b > 0 && em) {
+        // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
+        // Triangles missing from the table (zero probability) keep full weight.
+        float density = emitterDensity(em, h);
+        if (density > 0.0f) {
+          float facing = fabsf(dot(norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2]))), d));
+          le = le * misPower(bsdfPdf, density * t * t / facing);
+        }
       }
       L = L + T * le;
     }
@@ -324,6 +352,49 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2);
       else L = L + T * alb * mk(light[1]) * (c * invPi / d2);
     }
+    if (em) {
+      // One emitter sample: pick a triangle by power with u (remapped), a uniform point with (u, v).
+      float u, v;
+      sobol2(key, mask, (unsigned)s, 0x20000000u + (unsigned)b, u, v);
+      int lo = 0, hi = __float_as_int(em[0].x) - 1;
+      while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (em[1 + mid].x > u) hi = mid; else lo = mid + 1;
+      }
+      float c0 = lo ? em[lo].x : 0.0f, span = em[1 + lo].x - c0;
+      u = span > 0.0f ? fminf((u - c0) / span, 0.99999994f) : 0.0f;
+      int li = __float_as_int(em[1 + lo].y);
+      if (li != h) {
+        P3 le1 = mk(tri[4 * li + 1]), le2 = mk(tri[4 * li + 2]);
+        float su = sqrtf(u);
+        P3 tl = mk(tri[4 * li]) + le1 * (su * (1 - v)) + le2 * (su * v) - p;
+        float d2 = dot(tl, tl), dist = sqrtf(d2);
+        P3 wl = tl * (1.0f / dist);
+        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = dot(n, wl);
+        float shadow = mapped && c > 0.0f ? bumpShadowingOnce(ns, n, wl) : 1.0f, ts;
+        float2 suv;
+        // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
+        // lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
+        // distance in front of the emitter is the closest hit, so it shadows without a margin.
+        int k;
+        if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
+            ((k = trace(scene, p, wl, dist * 1.001f, false, ts, suv)) < 0 || k == li || ts >= dist)) {
+          V e = data[__float_as_int(data[1].w) + li];
+          float lp = em[1 + lo].z * d2 / facing;
+          P3 f;
+          float bp;
+          if (principled) {
+            Principled pe = principledEval(alb, metallic, a2, n, wo, wl, ms);
+            f = pe.f;
+            bp = pe.pdf;
+          } else {
+            f = alb * invPi;
+            bp = c * invPi;
+          }
+          L = L + T * f * mk(e) * (c * shadow * misPower(lp, bp) / lp);
+        }
+      }
+    }
     if (!principled) {
       T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
       if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
@@ -338,11 +409,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (!(e.pdf > 0.0f)) break;
       if ((index || mapped) && dot(ng, d) <= 0) break;
       T = T * e.f * (dot(n, d) / e.pdf);
+      bsdfPdf = e.pdf;
       if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
     } else {
       float r = sqrtf(r2), ph = 6.28318530718f * r1;
       d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
       if ((index || mapped) && dot(ng, d) <= 0) break;
+      bsdfPdf = dot(n, d) * invPi;
     }
     if (mapped) {
       T = T * bumpShadowingOnce(ns, n, d);
