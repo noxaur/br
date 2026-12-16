@@ -30,7 +30,8 @@ static uint32_t sliceCount(const Job &job) {
     return slices;
 }
 
-extern "C" int br_render(Job job, Buffers buffers) noexcept try {
+// grouped: BR_GROUPED, one shadow ray per group of four analytic lights (trace.metal.inc).
+static int render(Job job, Buffers buffers, bool grouped) noexcept try {
     auto [data, count, pixels, hostNodes, nodeCount, hostTris] = buffers;
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -44,9 +45,13 @@ extern "C" int br_render(Job job, Buffers buffers) noexcept try {
         // more triangles before the shader has to test them individually.
         bool many=bvh && job.nlight>=9;
         MTLCompileOptions *options=nil;
-        if (bvh) {
+        if (bvh || grouped) {
+            NSMutableDictionary *macros=[NSMutableDictionary dictionary];
+            if (bvh) macros[@"BR_BVH"]=@1;
+            if (many) macros[@"BR_MANY"]=@1;
+            if (grouped) macros[@"BR_GROUPED"]=@1;
             options=[MTLCompileOptions new];
-            options.preprocessorMacros=many ? @{@"BR_BVH":@1, @"BR_MANY":@1} : @{@"BR_BVH":@1};
+            options.preprocessorMacros=macros;
         }
         auto lib=[device newLibraryWithSource:source options:options error:&error];
         if (!lib) throw std::runtime_error(error.localizedDescription.UTF8String);
@@ -118,3 +123,10 @@ extern "C" int br_render(Job job, Buffers buffers) noexcept try {
     std::cerr << e.what() << "\n";
     return 1;
 }
+
+// Exhaustive direct light: one shadow ray per light that passes its masks.
+extern "C" int br_render(Job job, Buffers buffers) noexcept { return render(job, buffers, false); }
+
+// Explicit opt-in: one shadow ray per group of four analytic lights, chosen by unoccluded
+// contribution. Same ABI, inputs and output layout as br_render.
+extern "C" int br_render_grouped(Job job, Buffers buffers) noexcept { return render(job, buffers, true); }
