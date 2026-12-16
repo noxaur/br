@@ -359,6 +359,8 @@ float3 exactProduct(float3 a,float3 b,float c,float3 d) {
     return float3(exactProduct(a.x,b.x,c,d.x),exactProduct(a.y,b.y,c,d.y),exactProduct(a.z,b.z,c,d.z));
 }
 bool sealed(float3 tr) { return all(as_type<uint3>(tr)==0u); }
+// T exactly 1 in every channel: the segment meets no box (on bits, so fast math keeps the test).
+bool untouched(float3 tr) { return all(as_type<uint3>(tr)==0x3f800000u); }
 bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t1) {
     if(d==0) return lo<=o && o<=hi;
     float a=(lo-o)/d, b=(hi-o)/d;
@@ -580,8 +582,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     }
 #endif
     device const float4 *tris=data+6, *lights=tris+4*j.ntri;
+#ifdef BR_MEDIA
     device const float4 *media=data+as_type<int>(data[5].x);
-    int nm=as_type<int>(data[5].y);  // 0: no media, every medium branch is skipped
+    int nm=as_type<int>(data[5].y);
+#else
+    // No media (metal.mm): the medium statements below are left out, so fast math schedules the kernel
+    // exactly as before media existed and frames stay byte-identical; a constant nm alone does not.
+    device const float4 *media=data;
+    const int nm=0;
+#endif
     device const float4 *corners=lights+5*j.nlight;
     // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
     int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
@@ -610,20 +619,28 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
+#ifdef BR_MEDIA
             if(nm) {
                 // The segment to the hit, or past every box on escape: single scattering while surface NEE
-                // would still run, with the throughput before the segment, then its extinction.
+                // would still run, with the throughput before the segment, then its extinction. A segment
+                // no box touches (T exactly 1, no in-scattering) leaves sum and weight untouched, so an
+                // unreached medium renders the frame of no medium.
                 float tend=i<0 ? 3.4e38f : dist;
                 if(bounce<j.depth) {
 #ifdef BR_BVH
-                    sum+=weight*inScatter(j,tris,lights,nodes,bvhTris,media,nm,o,d,tend,key,mask,s,bounce,id);
+                    float3 scattered=inScatter(j,tris,lights,nodes,bvhTris,media,nm,o,d,tend,key,mask,s,bounce,id);
 #else
-                    sum+=weight*inScatter(j,tris,lights,media,nm,o,d,tend,key,mask,s,bounce,id);
+                    float3 scattered=inScatter(j,tris,lights,media,nm,o,d,tend,key,mask,s,bounce,id);
 #endif
+                    if(any(as_type<uint3>(scattered)!=0u)) sum+=weight*scattered;
                 }
-                weight*=transmittance(media,nm,o,d,tend);
-                if(!(max3(weight.x,weight.y,weight.z)>0)) break;  // opaque: nothing further can add light
+                float3 tr=transmittance(media,nm,o,d,tend);
+                if(!untouched(tr)) {
+                    weight*=tr;
+                    if(!(max3(weight.x,weight.y,weight.z)>0)) break;  // opaque: nothing further can add light
+                }
             }
+#endif
             if(i<0) { sum+=weight*data[4].xyz; break; }
             // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
             if(as_type<int>(data[1].w)) {
@@ -820,8 +837,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
                 float limit=rk;
                 if(HIT(o,lk,limit,true)>=0) continue;
+#ifdef BR_MEDIA
                 // The pick used unattenuated terms; only the traced light is attenuated.
-                if(nm) fk=attenuate(fk,transmittance(media,nm,o,lk,rk));
+                float3 tk=transmittance(media,nm,o,lk,rk);
+                if(!untouched(tk)) fk=attenuate(fk,tk);
+#endif
                 sum+=fk*(tot/qk);
             }
 #else
@@ -850,12 +870,22 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
-                    // Media attenuate the light over its full distance. They scale an input, not the sum,
-                    // so scenes without media keep their expressions.
-                    float3 power=light[1].xyz;
-                    if(nm) power=attenuate(power,transmittance(media,nm,o,l,r));
-                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*power*(cosine/(r*r));
-                    else sum+=weight*power*(cosine/(M_PI_F*r*r));
+#ifdef BR_MEDIA
+                    // Media attenuate the light over its full distance. With T exactly 1 the expressions are
+                    // those without media; otherwise T scales the factors exactly (no inf*0, no overflow
+                    // of a term only before attenuation).
+                    float3 tr=transmittance(media,nm,o,l,r);
+                    if(untouched(tr)) {
+                        if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                        else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    } else if(!sealed(tr)) {
+                        float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
+                        sum+=exactProduct(a,light[1].xyz,principled ? cosine/(r*r) : cosine/(M_PI_F*r*r),tr);
+                    }
+#else
+                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                    else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+#endif
                 }
             }
 #endif
@@ -902,7 +932,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             f=M_1_PI_F;
                             bp=cosine*M_1_PI_F;
                         }
-                        if(nm) e=attenuate(e,transmittance(media,nm,o,l,r));
+#ifdef BR_MEDIA
+                        float3 tr=transmittance(media,nm,o,l,r);
+                        if(!untouched(tr)) e=attenuate(e,tr);
+#endif
                         sum+=weight*f*e*(cosine*shadow*misPower(lp,bp)/lp);
                     }
                 }
