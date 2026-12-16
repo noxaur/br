@@ -36,12 +36,17 @@ Cases (depth 1 unless stated, black world unless stated, 4 seeds 37-40):
             novolume lights alone leave the frame exactly black.
   depth     a floor under a grey world with a lit scattering box beside the view. Depth 1 sees the world through the
             box on the bounce segment without its in-scattering; depth 2 adds it. 5 SE + 0.2%.
-  controls  no medium, a medium no ray reaches and an all-zero medium give byte-identical frames at depths 1 and 3.
-  fallback  a 1e39 point light (infinite in float32, so grouped devices give it its own shadow ray) sealed in an
-            opaque box (T = 0) changes nothing at depth 2, on the floor or through a lit slab's in-scattering.
+  controls  no medium, a medium no ray reaches (under the floor, where only rays leaving the scene would go) and an
+            all-zero medium give byte-identical frames at depths 1 and 3.
+  overflow  a 3e38 point light, which the float32 loaders accept, whose unattenuated light terms overflow float32
+            near it. sealed: in an opaque box (T = 0) it changes nothing at depth 2, byte for byte, on the floor or
+            through a lit slab's in-scattering, and alone it leaves the frame exactly black. open: unsealed, the
+            pixels near it are +inf (truly unrepresentable) and none is NaN. surface and scatter: inside an
+            absorbing box only the unattenuated terms overflow; the floor and the in-scattering through a slab
+            beside the box must match their closed forms (finite) within 5 SE + 1%.
   accel     BR_ACCEL / BR_CUDA_ACCEL linear and bvh give identical frames on scatter_point and shadow_area.
   grouped   where --grouped-lights is accepted (CUDA, Metal from 4d309b1; CUDA must accept it): shadow_many,
-            scatter_many and fallback again with the flag, covering the picked and the own-ray paths.
+            scatter_many and overflow again with the flag, covering the picked and the own-ray paths.
 """
 from pathlib import Path
 import array
@@ -679,7 +684,9 @@ def case_depth(exe):
 
 
 def case_controls(exe):
-    """No medium, a medium no ray reaches and an all-zero medium render byte-identical frames."""
+    """No medium, a medium no ray reaches and an all-zero medium render byte-identical frames. The unreached box is
+    under the floor: a ray only gets below z = 0 past the floor's edge, moving away from the box, and an escaping
+    ray clips every box it points at, so a box anywhere above or beside the scene would be reached."""
     cam = Camera((0, -6, 2), (0, 0, 0.5), (0, 0, 1), 40, 24, 16)
     geo = []
     quad(geo, "floor", (-5, -5, 0), (10, 0, 0), (0, 10, 0))
@@ -687,7 +694,7 @@ def case_controls(exe):
     mats = [FLOOR, "mat glow 0 0 0 emission 4 3 2"]
     quad(geo, "glow", (1.5, -1, 1), (0, 0, 0.5), (0, 0.5, 0))
     lights = [Light("point", (0, -1, 3), (5, 5, 5)), Light("area", (-1, 0, 2.5), (20, 20, 20), (1, 0, 0), (0, 1, 0))]
-    variants = {"none": [], "far": [Medium((500, 500, 500), (510, 510, 510), (1, 1, 1), (1, 1, 1), 0.3, 0.5)],
+    variants = {"none": [], "far": [Medium((-1, 2, -3), (1, 4, -2), (1, 1, 1), (1, 1, 1), 0.3, 0.5)],
                 "zero": [Medium((-10, -10, -10), (10, 10, 10), (0, 0, 0), (0, 0, 0), 0.0, 0.0)]}
     for depth in (1, 3):
         ref = None
@@ -700,35 +707,82 @@ def case_controls(exe):
                 FAILS.append("%s controls: medium %s changes the depth %d frame" % (exe, name, depth))
 
 
-def case_fallback(exe, grouped=False):
-    """A 1e39 point light (infinite in float32, so grouped devices shadow-trace it on its own path) sealed in an
-    opaque box (sigma_a 1e6, T = 0) must add nothing, neither to the floor nor through the lit slab's in-scatter:
-    the frame equals the one without it, byte for byte, and is finite."""
+HOT = 3e38  # finite in float32, so every loader accepts it; its light terms overflow float32 near it
+
+
+def finite_frame(exe, tag, img):
+    bad = sum(1 for row in img for v in row if not all(math.isfinite(c) for c in v))
+    if bad:
+        FAILS.append("%s %s: %d non-finite pixels" % (exe, tag, bad))
+    return not bad
+
+
+def case_overflow(exe, grouped=False):
+    """Light terms beyond float32 (see the module docstring). Only the attenuated light reaches the frame, so every
+    frame but "open" is finite, and "open" must be +inf, never NaN, where its true value is unrepresentable."""
+    sfx = " grouped" if grouped else ""
+    # sealed and open: a floor at depth 2 under four ordinary lights and a lit scattering slab
     cam = Camera((0, 0, 6), (0, 0, 0), (0, 1, 0), 30, 16, 16)
     geo = []
     quad(geo, "floor", (-6, -6, 0), (12, 0, 0), (0, 12, 0))
-    lights = [Light("point", (0.8, 0.4, 3.0), (4, 3, 2)), Light("area", (-0.5, -0.5, 3.2), (20, 20, 20), (1, 0, 0),
-                                                                 (0, 1, 0)),
+    lights = [Light("point", (0.8, 0.4, 3.0), (4, 3, 2)),
+              Light("area", (-0.5, -0.5, 3.2), (20, 20, 20), (1, 0, 0), (0, 1, 0)),
               Light("spot", (0.0, 1.0, 3.5), (8, 8, 8), (1, 0, 0), (0, 1, 0), (0, 0, -1), angle=60, blend=0.3),
               Light("ellipse", (1.0, -1.0, 3.0), (10, 8, 6), (0.8, 0, 0), (0, 0.6, 0))]
-    hot = Light("point", (3.5, 0, 2.5), (1e39, 1e39, 1e39))
-    media = [Medium((-1, -1, 0.5), (1, 1, 1.5), (0.2, 0.2, 0.2), (0.05, 0.05, 0.05), 0.31, 0.61),
-             Medium((3, -0.5, 2), (4, 0.5, 3), (0, 0, 0), (1e6, 1e6, 1e6), 0, 0)]
-    tag = "fallback" + (" grouped" if grouped else "")
-    out = []
-    for name, ls in (("fallback_ref", lights), ("fallback", lights + [hot])):
-        scene = write(name, cam, (0, 0, 0), [FLOOR], geo, ls, media)
-        try:
-            out.append(render(exe, scene, cam, 16, 2, 37, grouped)[1])
-        except RuntimeError as e:
-            if "invalid" in str(e) or "malformed" in str(e):
-                NOTES.append("%s %s: loader rejects a 1e39 light, fallback path not exercised" % (exe, tag))
-                return
-            raise
-    if out[0] != out[1]:
-        px = read_pfm(BUILD / ("fallback.%s.2.37%s.pfm" % (Path(exe).name, ".g" if grouped else "")), cam.w, cam.h)
-        bad = sum(1 for row in px for v in row if not all(math.isfinite(c) for c in v))
-        FAILS.append("%s %s: an unreachable infinite light changes the frame (%d non-finite pixels)" % (exe, tag, bad))
+    hot = Light("point", (0.3, 0.2, 0.1), (HOT, HOT, HOT))  # first in its group, 0.1 above the floor
+    slab = Medium((-1, -1, 0), (1, 1, 1), (0.2, 0.2, 0.2), (0.05, 0.05, 0.05), 0.31, 0.61)
+    seal = Medium((0.25, 0.15, 0.05), (0.35, 0.25, 0.15), (0, 0, 0), (1e6, 1e6, 1e6), 0, 0)
+    out = {}
+    for name, ls, media in (("overflow_ref", lights, [slab, seal]), ("overflow_sealed", lights + [hot], [slab, seal]),
+                            ("overflow_black", [hot], [slab, seal]), ("overflow_open", lights + [hot], [slab])):
+        out[name] = render(exe, write(name, cam, (0, 0, 0), [FLOOR], geo, ls, media), cam, 16, 2, 37, grouped)
+    if finite_frame(exe, "overflow sealed" + sfx, out["overflow_sealed"][0]) and \
+            out["overflow_sealed"][1] != out["overflow_ref"][1]:
+        FAILS.append("%s overflow sealed%s: a sealed 3e38 light changes the frame" % (exe, sfx))
+    if any(v != (0.0, 0.0, 0.0) for row in out["overflow_black"][0] for v in row):
+        FAILS.append("%s overflow black%s: a sealed 3e38 light alone is not exactly black" % (exe, sfx))
+    img = out["overflow_open"][0]
+    nan = sum(1 for row in img for v in row if any(math.isnan(c) for c in v))
+    inf = sum(1 for row in img for v in row if any(c == math.inf for c in v))
+    if nan or not inf:
+        FAILS.append("%s overflow open%s: %d NaN and %d +inf pixels, expected +inf near the light and no NaN"
+                     % (exe, sfx, nan, inf))
+    # surface: the floor beside a 3e38 light inside an absorbing box, seen from above so no camera ray meets the
+    # box, plus an ordinary light in the same group. Unattenuated terms reach 9.8e38; attenuated ones, 7e36.
+    cam = Camera((0.45, 0, 3), (0.45, 0, 0), (0, 1, 0), 11.4, 16, 16)
+    hot = Light("point", (0, 0, 0.2), (HOT, HOT, HOT))
+    plain = Light("point", (0.8, 0.4, 2.0), (4, 3, 2))
+    box = [Medium((-0.1, -0.1, 0.1), (0.1, 0.1, 0.3), (0, 0, 0), (40, 40, 40), 0, 0)]
+    fr = frames(exe, write("overflow_surface", cam, (0, 0, 0), [FLOOR], geo, [hot, plain], box), cam, 64,
+                grouped=grouped)
+    if all(finite_frame(exe, "overflow surface" + sfx, f) for f in fr):
+        def floor(d):
+            t = cam.eye[2] / -d[2]
+            x = add(cam.eye, mul(d, t))
+            tc = tau(box, cam.eye, d, t)
+            v = surface(x, (0, 0, 1), (.8, .8, .8), [hot, plain], box)
+            return [v[k] * math.exp(-tc[k]) for k in range(3)]
+        for by in range(0, cam.h, 4):
+            for bx in range(0, cam.w, 4):
+                e = film_mean(cam, bx, bx + 4, by, by + 4, floor, 6)
+                m, se = region(fr, range(by, by + 4), range(bx, bx + 4))
+                check(exe, "overflow surface" + sfx, "block %d,%d" % (bx, by), m, e, se, rel=1e-2)
+    # scatter: a slab above a 3e38 light in an absorbing box; scatter points stay 0.1 from the light, where the
+    # unattenuated term is 2.4e39 and the attenuated one below 5e30.
+    cam = Camera((0, -4, 0.35), (0, 0, 0.35), (0, 0, 1), 6, 12, 12)
+    hot = Light("point", (0, 0, 0), (HOT, HOT, HOT))
+    plain = Light("point", (0.5, 0.5, 2.6), (20, 18, 15))
+    media = [Medium((-0.1, -0.1, -0.1), (0.1, 0.1, 0.1), (0, 0, 0), (200, 200, 200), 0, 0),
+             Medium((-0.6, -0.6, 0.1), (0.6, 0.6, 0.6), (1, 1, 1), (0, 0, 0), 0, 0)]
+    fr = frames(exe, write("overflow_scatter", cam, (0, 0, 0), [], [], [hot, plain], media), cam, 256,
+                grouped=grouped)
+    if all(finite_frame(exe, "overflow scatter" + sfx, f) for f in fr):
+        f = lambda d: inscatter(media, cam.eye, d, [hot, plain], segs=32, order=4)
+        for by in range(0, cam.h, 4):
+            for bx in range(0, cam.w, 4):
+                e = film_mean(cam, bx, bx + 4, by, by + 4, f, 3)
+                m, se = region(fr, range(by, by + 4), range(bx, bx + 4))
+                check(exe, "overflow scatter" + sfx, "block %d,%d" % (bx, by), m, e, se, rel=1e-2)
 
 
 def case_accel(exe):
@@ -796,12 +850,12 @@ def main():
             case_scatter(exe, kind)
         case_depth(exe)
         case_controls(exe)
-        case_fallback(exe)
+        case_overflow(exe)
         case_accel(exe)
         if grouped_supported(exe):
             case_shadow(exe, "many", grouped=True)
             case_scatter(exe, "many", grouped=True)
-            case_fallback(exe, grouped=True)
+            case_overflow(exe, grouped=True)
         else:
             NOTES.append("%s: --grouped-lights not accepted, grouped media paths not exercised" % exe)
     if VERBOSE:
