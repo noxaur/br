@@ -120,4 +120,66 @@ BR_FN BR_VEC principledSample(float metallic, float a2, BR_VEC n, BR_VEC tu, BR_
     float r = sqrt(v);
     return BR_NORM(tu*(r*c) + tv*(r*sn) + n*sqrt(1-v > 0 ? 1-v : 0.f));
 }
+// Direct light of rectangle lights on Principled hits (render.rs rect_mis): one area sample and one
+// spec-only GGX VNDF sample (Heitz 2018) of the bounce pair, power-heuristic weighted. VNDF density of wi:
+// G1(wo) D(h) / (4 nv) = D / (2 (nv + sqrt(a2 + (1-a2) nv^2))), 0 where VNDF never samples.
+BR_FN float principledVndfPdf(float a2, BR_VEC n, BR_VEC wo, BR_VEC wi) {
+    float co = dot(n,wo);
+    BR_VEC hv = wo + wi;
+    float l2 = dot(hv,hv);
+    if (!(co > 0) || !(l2 > 1e-20f)) return 0.f;
+    BR_VEC h = hv*(1/sqrt(l2));
+    float ch = dot(n,h), voh = dot(wo,h);
+    if (!(ch > 0) || !(voh > 0)) return 0.f;
+    return .5f*principledD(a2, ch)/(co + sqrt(a2 + (1-a2)*co*co));
+}
+// VNDF sample for uniforms (u, v) in the frame tu, tv, n: u the azimuth, v the squared radius on the
+// projected disk. wi may lie below n; 0 when wo is below n or h faces away from wo.
+BR_FN BR_VEC principledSampleVndf(float a2, BR_VEC n, BR_VEC tu, BR_VEC tv, BR_VEC wo, float u, float v) {
+    float a = sqrt(a2), vx = a*dot(wo,tu), vy = a*dot(wo,tv), vz = dot(wo,n);
+    if (!(vz > 0)) return BR_VEC{0.f, 0.f, 0.f};
+    float il = 1/sqrt(vx*vx + vy*vy + vz*vz);
+    vx *= il; vy *= il; vz *= il;
+    float l2 = vx*vx + vy*vy, t1x = 1, t1y = 0;
+    if (l2 > 0) {
+        float k = 1/sqrt(l2);
+        t1x = -vy*k;
+        t1y = vx*k;
+    }
+    float r = sqrt(v), phi = 6.28318530718f*u, p1 = r*cos(phi), s = .5f*(1 + vz);
+    float q = 1 - p1*p1, p2 = (1-s)*sqrt(q > 0 ? q : 0.f) + s*(r*sin(phi));
+    float w = 1 - p1*p1 - p2*p2;
+    w = sqrt(w > 0 ? w : 0.f);
+    float hx = p1*t1x - p2*vz*t1y + w*vx, hy = p1*t1y + p2*vz*t1x + w*vy;
+    float hz = p2*(vx*t1y - vy*t1x) + w*vz;
+    BR_VEC h = BR_NORM(tu*(a*hx) + tv*(a*hy) + n*(hz > 0 ? hz : 0.f));
+    float voh = dot(wo,h);
+    if (!(voh > 0)) return BR_VEC{0.f, 0.f, 0.f};
+    return BR_NORM(h*(2*voh) - wo);
+}
+// Whether the VNDF strategy joins the area sample of a rectangle (centre c relative to the hit, full-width
+// axes ax, ay, unit back) at view cosine co, decided per hit and light, never per sample. With d a lower
+// bound of the distance to any light point, every area sample has density r^2/(A cos) >= d^2/A. Where that
+// is at least the VNDF peak 1/(2 pi a2 (co + sqrt(a2 + (1-a2) co^2))) at h = n, the light density dominates
+// over the whole light, light sampling alone stays bounded and MIS would give VNDF at most half the weight.
+BR_FN bool principledRectMis(float a2, float co, BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back) {
+    BR_VEC nrm = cross(ax,ay);
+    float area = sqrt(dot(nrm,nrm));
+    if (!(co > 0) || !(area > 0)) return false;
+    float d = sqrt(dot(c,c)) - .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay))), dp = dot(back,c);
+    dp = dp < 0 ? 0 - dp : dp;
+    d = d > dp ? d : dp;
+    return !(d > 0 && area <= d*d*(6.28318530718f*a2*(co + sqrt(a2 + (1-a2)*co*co))));
+}
+// Distance along unit wi from the hit to the front of that rectangle, 0 for a miss.
+BR_FN float principledRectHit(BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, BR_VEC wi) {
+    float dn = dot(wi,back);
+    if (!(dn > 0)) return 0.f;
+    float t = dot(c,back)/dn;
+    BR_VEC nrm = cross(ax,ay), q = wi*t - c;
+    float nn = dot(nrm,nrm);
+    if (!(t > 0) || !(t < 3.0e38f) || !(nn > 0)) return 0.f;
+    float x = dot(cross(q,ay),nrm)/nn, y = dot(cross(ax,q),nrm)/nn;
+    return x >= -.5f && x <= .5f && y >= -.5f && y <= .5f ? t : 0.f;
+}
 )

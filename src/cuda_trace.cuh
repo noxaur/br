@@ -785,6 +785,44 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           }
           tl = tl + mk(light[2]) * x + mk(light[3]) * y;
         }
+        // Rectangles on Principled hits (render.rs rect_mis): the area sample and one VNDF sample of the
+        // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
+        // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
+        if (principled && light[0].w == 1 &&
+            principledRectMis(a2, dot(n, wo), mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]))) {
+          P3 c = mk(light[0]) - p, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
+          P3 nrm = cross(ax, ay);
+          float area = sqrtf(dot(nrm, nrm)), d2 = dot(tl, tl), dist = sqrtf(d2), ts;
+          if (d2 > 0.0f) {
+            P3 wl = tl * (1.0f / dist);
+            float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
+            if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
+            if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
+                trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
+              P3 power = mk(light[1]);
+              if (nm) power = attenuate(power, transmittance(media, nm, p, wl, dist));
+              float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
+              term = term + principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (cs / d2 * w);
+            }
+          }
+          float bu, bv;
+          sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, bu, bv);
+          P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
+          P3 tu = norm(cross(aux, n)), wb = principledSampleVndf(a2, n, tu, cross(n, tu), wo, bu, bv);
+          float nb = dot(n, wb), pb = principledVndfPdf(a2, n, wo, wb), t = principledRectHit(c, ax, ay, back, wb);
+          if (nb > 0.0f && pb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
+            // Radiance light[1]/area over the VNDF density, weighted against the area density.
+            float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
+            if (mapped) g *= bumpShadowingOnce(ns, n, wb);
+            if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
+              P3 power = mk(light[1]);
+              if (nm) power = attenuate(power, transmittance(media, nm, p, wb, t));
+              term = term + principledEval(alb, metallic, a2, n, wo, wb, ms).f * power * g;
+            }
+          }
+          L = L + T * term;
+          continue;
+        }
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
         float c = dot(n, wl), ts;
