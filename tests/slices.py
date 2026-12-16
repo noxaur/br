@@ -111,7 +111,7 @@ class Case:
         return [self.exe,str(self.scene),str(self.out),*map(str,(self.w,self.h,self.spp,self.depth,self.seed))]
 
     def replay(self):
-        return 'env -u BR_SLICES -u BR_GROUP -u BR_ACCEL ' + ' '.join([*(f'{k}={shlex.quote(v)}' for k,v in self.env.items()),*map(shlex.quote,self.command())])
+        return 'env -u BR_SLICES -u BR_GROUP -u BR_ACCEL -u BR_BLACK ' + ' '.join([*(f'{k}={shlex.quote(v)}' for k,v in self.env.items()),*map(shlex.quote,self.command())])
 
     def run(self):
         self.out.unlink(missing_ok=True)
@@ -134,11 +134,10 @@ def compare(case, rgb, other, ref, exact):
                   f'first pixel {i//3} channel {i%3}: {rgb[i]} vs {ref[i]}; replay that with: {other.replay()}')
 
 
-# Every old edge resolution and sample count: sample-count edges (1, 2, 3, 5, 63, 64, 1000 spp),
-# uneven splits, grid-size limits around 2^17 and 2^18 pixel-samples, and the analytic center
-# frame. Each must stay within the per-pixel analytic bounds (a lost, doubled or misweighted
-# sample, or a partial sum written to the wrong pixel, leaves them) and match BR_SLICES=1, which
-# uses the same sample indices, up to the rounding of summation order.
+# Exercise small and large frames with both even and uneven sample budgets.
+# Footprint bounds catch misplaced pixels but are broad for a 1x1 frame.
+# Comparing with the one-slice control catches unequal sample weighting
+# even when both averages are inside the physical range.
 CASES = [(1,1,1),(1,1,2),(1,1,3),(1,1,5),(1,1,63),(1,1,64),(1,1,1000),(33,33,7),(33,33,100),
          (96,72,512),(363,361,2),(400,400,2),(640,480,2),(33,33,3),(33,33,5),(33,33,64)]
 span = 0

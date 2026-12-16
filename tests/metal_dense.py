@@ -224,7 +224,7 @@ class Runner:
         out = self.tmp / ('%d.pfm' % self.n)
         out.unlink(missing_ok=True)
         argv = [str(self.exe), str(path), str(out), *map(str, (w, h, spp, depth, seed))]
-        replay = 'env -u BR_ACCEL -u BR_SLICES ' + ' '.join(['%s=%s' % kv for kv in (('BR_ACCEL', accel), ('BR_SLICES', slices)) if kv[1]]
+        replay = 'env -u BR_SLICES -u BR_GROUP -u BR_ACCEL -u BR_BLACK ' + ' '.join(['%s=%s' % kv for kv in (('BR_ACCEL', accel), ('BR_SLICES', slices)) if kv[1]]
                           + [shlex.quote(x) for x in argv])
         label = '%s %dx%d spp=%d depth=%d seed=%d accel=%s slices=%s' % (path.stem, w, h, spp, depth, seed, accel, slices)
         p = subprocess.run(argv, env=self.env(accel, slices), capture_output=True, text=True, timeout=900)
@@ -250,7 +250,8 @@ def slice_agreement(label, a, b, w, spp, depth):
     """
     tol = 1e-5
     diff = sum((x - y) ** 2 for x, y in zip(a[1], b[1]))
-    check(diff <= tol**2 * sum(y * y for y in b[1]), label + ': relative L2 exceeds 1e-5')
+    check(diff <= tol**2 * sum(y * y for y in b[1]), label + ': relative L2 exceeds 1e-5'
+          + '\n  replay: ' + a[2] + '\n  replay: ' + b[2])
     worst, bad = (0., None), 0
     for i, (x, y) in enumerate(zip(a[1], b[1])):
         if x == y: continue
