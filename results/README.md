@@ -85,6 +85,34 @@ A final CPU `--compare --spp 64` of 8736f2c against d878460 ran over seeds 1000�
 
 Limitations: only diffuse receivers and constant-emission quads of two triangles are covered. Emitters with `blue` Map Range emission are not sampled as lights in 2c400bf and were not measured. Glossy receivers belong to the separate glossy area benchmark, and scenes with many emitting triangles were not tested. Metal was not run. On a Mac, run `make build/br-metal && python3 tests/mesh_lights.py build/br-metal`. Times come from 64×64 frames on a loaded machine (load average 6–12). The noise limit compares with BSDF sampling at equal spp, so it does not depend on the machine.
 
+## Masked mesh light sampling
+
+Triangles with `blue` Map Range emission now share the light table with constant emitters. Each is weighted by its area, its emission color sum and a quadrature mean of its filtered strength, after a texel bound drops dark triangles. These measurements used a CPU build of adc9cd3 against 585f7c1 built with the same flags. A build of 9a31fc1 gave byte-identical frames on every fixture and Liberty frame below, because no scan or lookup budget is reached. `python3 tests/masked_mesh_lights.py build/br` passes at 9a31fc1, with noise 0.066, 0.027 and 0.0011 of BSDF-only sampling on `occluded`, `mixed` and `sparse`.
+
+On Liberty Prime, Weathered steel puts the blue form on 24,638 triangles. Only 42 emit, all on the visor strip, and they cover 0.010% of the material's area. Applying the table build to the exported mesh and texture gives 50 triangles with a positive bound and 42 slots with a positive weight. No emitting triangle is dropped. The weights agree with a 65,536-point integral per triangle within 0.8%, and their sum agrees within 0.01%. The bounds scan 8.0 million texels of the 33.5 million budget, and the quadrature takes 90,213 lookups. The mask holds 1.4e-4 of the table's weight, so about one light sample in 7,100 picks it. On the 2^-24 device grid, 34 of the 42 slots keep a nonzero step, and the other 8 are left to BSDF rays. Within the mask, the second moment is 1.20 times that of ideal importance sampling. Weighting each triangle by its bound instead would give 1.55. A bound that ignores the texture would send 67% of light samples to the 0.010% of area that emits.
+
+Matched wall time against 585f7c1 used an independent local harness with analytic or quadrature references. It ran 8 seeds at depth 1 with 4 threads, the baseline at 256 spp, at a load average of 4–6. `sparse` copies the asset's structure: 4 of 16,384 texels active, small fully lit triangles and threshold-edge texels. In `mixed`, a red constant lamp sits beside the mask.
+
+| Case | 585f7c1 rel L2 | adc9cd3 spp, rel L2 | MSE × wall time | Energy bias, 585f7c1 / adc9cd3 |
+| --- | ---: | ---: | ---: | ---: |
+| sparse | 12.2 | 146, 0.0227 | 3.5e-6 | +10% / +0.02% |
+| mixed | 0.106 | 255, 0.0236 | 0.050 | +0.48% / +0.06%, blue |
+| occluded | 0.963 | 153, 0.154 | 0.027 | +0.96% / −0.02% |
+
+The baseline's bias is noise: BSDF rays rarely find the sparse emitter. A setup cost of 1.4 ms per process shows on `sparse`.
+
+End-to-end CPU wall time on Liberty covers parse, BVH, table and render in one process. It used 16 threads with runs alternating between builds, 4 runs each, at a load average of 5–20. Two visor frames streamed the export with a different camera line, and one used the exported camera. Parsing the 1 GB export takes 2.7–3.2 s and dominates. Every difference is within the run-to-run spread.
+
+| Frame | 585f7c1 median, range | adc9cd3 median, range |
+| --- | ---: | ---: |
+| visor, 96×96, 64 spp, depth 1 | 4.41 s, 3.85–6.00 | 4.31 s, 3.95–5.00 |
+| visor, 96×96, 16 spp, depth 4 | 4.48 s, 4.38–5.68 | 4.97 s, 4.32–5.93 |
+| exported camera, 128×96, 16 spp, depth 4 | 5.65 s, 5.49–6.64 | 5.60 s, 4.76–8.15 |
+
+The shared table changes which constant emitter each sample picks, so mask-on minus mask-off frames are not paired in the new build. In 585f7c1 they are paired, because the mask is never light sampled. To isolate the mask, a second scene removes every other emitter, light and the world color, and keeps all geometry and materials. On it, the mask's light on non-visor pixels of the visor frame was 0.361 ± 0.011 over 4 seeds at 64 spp, against 0.365 ± 0.065 for 585f7c1. Summed per-pixel variance fell to 0.022 times. In the full scene, that light is 2.3e-5 of those pixels' radiance. More than 1% comes from the mask on only 22 pixels of the collar facing the visor. So the frame's summed per-pixel variance is unchanged: 112.5 against 112.7. The visor itself is seen directly and does not change.
+
+Limitations: CPU only. No CUDA build exists here because nvcc is not installed, and Metal was not measured. Liberty frames are 96×96 crops with few seeds. The mask's indirect light is too faint in that scene to show a visible gain. A separate light sample for masked emitters reduced that light's variance 38 times at 14% more frame time in a prototype, but it is not implemented. Commands: `python3 tests/masked_mesh_lights.py build/br`, and for Liberty `br SCENE OUT 96 96 64 1 SEED 16` on an export whose `camera` line frames the visor.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.
