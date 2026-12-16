@@ -11,5 +11,5 @@ __global__ void __maxnreg__(168) sample_bvh_grouped(Job job, const V* data, Tree
 }
 
 void launch_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, unsigned mask) {
-  launchSamples(job, mask, "launch bvh grouped", sample_bvh_grouped, data, tree, acc);
+  launchSamples<true>(job, mask, "launch bvh grouped", sample_bvh_grouped, data, tree, acc);
 }
