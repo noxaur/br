@@ -169,6 +169,22 @@ __device__ __forceinline__ float misPower(float a, float b) {
   float r = b / a;
   return 1.0f / (1.0f + r * r);
 }
+// Emitted radiance of triangle h at barycentrics uv (data[1].w: one float4 per triangle, emitters.rs):
+// the radiance, or with a nonzero w (a one-based Map Range, negative when unclamped) Emission Color times
+// the Map Range of the mr texel's blue channel. Out of line so BSDF hits and light samples share one body.
+static __device__ __noinline__ P3 emittedAt(const V* data, const V* corners, int h, float2 uv) {
+  V e = data[__float_as_int(data[1].w) + h];
+  P3 le = mk(e);
+  if (int k = __float_as_int(e.w)) {
+    V m = corners[3 * (abs(k) - 1)];
+    int pm = __float_as_int(data[__float_as_int(data[0].w) + h].z);
+    float blue = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (pm - 1), uv).z;
+    float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
+    if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
+    le = le * strength;
+  }
+  return le;
+}
 // Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
 __device__ __forceinline__ float emitterDensity(const V* em, int h) {
   int lo = 0, hi = __float_as_int(em[0].x) - 1;
@@ -198,7 +214,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   P3 c = fw + rt * sx + up * sy, ex = norm(c + rt * (2.0f / job.width)) - d, ey = norm(c + up * (2.0f / job.height)) - d;
   float rayDP = 0, rayDD = .5f * (sqrtf(dot(ex, ex)) + sqrtf(dot(ey, ey)));
   const float invPi = 0.31830988618f;
-  // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+  // Light-sampled emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
   // each, cdf on the 2^-24 grid of sobol2, so each step is the exact selection probability.
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
@@ -207,19 +223,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
-    // Emission (data[1].w: one float4 per triangle), found by camera and BSDF rays; constant emitters are also light-sampled.
-    // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
-    if (int eo = __float_as_int(data[1].w)) {
-      V e = data[eo + h];
-      P3 le = mk(e);
-      if (int k = __float_as_int(e.w)) {
-        V m = corners[3 * (abs(k) - 1)];
-        int pm = __float_as_int(data[__float_as_int(data[0].w) + h].z);
-        float blue = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (pm - 1), uv).z;
-        float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
-        if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
-        le = le * strength;
-      } else if (b > 0 && em) {
+    // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
+    if (__float_as_int(data[1].w)) {
+      P3 le = emittedAt(data, corners, h, uv);
+      if (b > 0 && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
         // Triangles missing from the table (zero probability) keep full weight.
         float density = emitterDensity(em, h);
@@ -364,10 +371,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float c0 = lo ? em[lo].x : 0.0f, span = em[1 + lo].x - c0;
       u = span > 0.0f ? fminf((u - c0) / span, 0.99999994f) : 0.0f;
       int li = __float_as_int(em[1 + lo].y);
-      if (li != h) {
+      float su = sqrtf(u);
+      float2 lb = make_float2(su * (1 - v), su * v);
+      // A Map Range emitter is evaluated where it is sampled; a dark point needs no shadow ray.
+      P3 e = li != h ? emittedAt(data, corners, li, lb) : mk(0, 0, 0);
+      if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
         P3 le1 = mk(tri[4 * li + 1]), le2 = mk(tri[4 * li + 2]);
-        float su = sqrtf(u);
-        P3 tl = mk(tri[4 * li]) + le1 * (su * (1 - v)) + le2 * (su * v) - p;
+        P3 tl = mk(tri[4 * li]) + le1 * lb.x + le2 * lb.y - p;
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
         float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = dot(n, wl);
@@ -379,7 +389,6 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         int k;
         if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
             ((k = trace(scene, p, wl, dist * 1.001f, false, ts, suv)) < 0 || k == li || ts >= dist)) {
-          V e = data[__float_as_int(data[1].w) + li];
           float lp = em[1 + lo].z * d2 / facing;
           P3 f;
           float bp;
@@ -391,7 +400,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             f = alb * invPi;
             bp = c * invPi;
           }
-          L = L + T * f * mk(e) * (c * shadow * misPower(lp, bp) / lp);
+          L = L + T * f * e * (c * shadow * misPower(lp, bp) / lp);
         }
       }
     }
