@@ -51,8 +51,11 @@ impl Options {
             process::exit(2);
         }
         // The range switch and its two values follow --grouped-lights and precede the scene.
-        let range = (args.get(1).is_some_and(|a| a == SAMPLE_RANGE) && args.len() >= 4)
-            .then(|| args.drain(1..4).skip(1).collect::<Vec<_>>());
+        let range =
+            (args.get(1).is_some_and(|a| a == SAMPLE_RANGE) && args.len() >= 4).then(|| {
+                let mut r = args.drain(1..4).skip(1);
+                (r.next().unwrap(), r.next().unwrap())
+            });
         if !(args.len() == 8 || cpu && args.len() == 9)
             || args[1..]
                 .iter()
@@ -76,26 +79,12 @@ impl Options {
                 .ok_or_else(|| format!("bad argument: {s}"))
         };
         let number = |i: usize, min, max| parse(&args[i], min, max);
-        let spp = number(5, 1, 1_000_000)?;
-        let (sample_start, sample_total) = match &range {
-            None => (0, spp),
-            Some(r) => {
-                let (start, total) = (parse(&r[0], 0, 999_999)?, parse(&r[1], 1, 1_000_000)?);
-                if start + spp > total {
-                    return Err(format!(
-                        "bad {SAMPLE_RANGE}: samples {start}..{} run past total {total}",
-                        start + spp
-                    ));
-                }
-                (start, total)
-            }
-        };
-        Ok(Self {
+        let mut options = Self {
             scene: args[1].clone().into(),
             output: args[2].clone().into(),
             width: number(3, 1, 16384)?,
             height: number(4, 1, 16384)?,
-            spp: spp as u32,
+            spp: number(5, 1, 1_000_000)? as u32,
             depth: number(6, 1, 128)?,
             seed: number(7, 0, i32::MAX as usize)? as u64,
             threads: if args.len() == 9 {
@@ -104,9 +93,22 @@ impl Options {
                 std::thread::available_parallelism().map_or(1, usize::from)
             },
             grouped_lights,
-            sample_start: sample_start as u32,
-            sample_total: sample_total as u32,
-        })
+            sample_start: 0,
+            sample_total: 0,
+        };
+        let spp = options.spp as usize;
+        let (start, total) = match &range {
+            None => (0, spp),
+            Some((start, total)) => (parse(start, 0, 999_999)?, parse(total, 1, 1_000_000)?),
+        };
+        if start + spp > total {
+            return Err(format!(
+                "bad {SAMPLE_RANGE}: samples {start}..{} run past total {total}",
+                start + spp
+            ));
+        }
+        (options.sample_start, options.sample_total) = (start as u32, total as u32);
+        Ok(options)
     }
 
     // Both renderers provide pixels in PFM order, starting on the bottom row.

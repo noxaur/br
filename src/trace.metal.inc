@@ -621,10 +621,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     device const float4 *em=as_type<int>(data[2].w) ? data+as_type<int>(data[2].w) : nullptr;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
     // so the sample set is the unsplit one for any slice count. Global index = sample_start + local.
-    // 64-bit slice products: slices <= 64 and spp <= 1e6 fit uint, but never rely on it.
+    // slices <= 64 and spp <= 1e6, so the slice products fit uint (no ulong division on some targets).
     uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.sample_total));
-    int begin=j.sample_start+int(ulong(slice)*ulong(j.spp)/split.slices);
-    int end=j.sample_start+int(ulong(slice+1)*ulong(j.spp)/split.slices);
+    int begin=j.sample_start+int(slice*uint(j.spp)/split.slices);
+    int end=j.sample_start+int((slice+1)*uint(j.spp)/split.slices);
     for(int s=begin;s<end;s++) {
         float jx,jy;
         strata(key,mask,uint(s),0,jx,jy);
