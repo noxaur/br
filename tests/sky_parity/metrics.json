@@ -8,7 +8,7 @@
   "depth": 4,
   "color_space": "scene-linear"
  },
- "exporter_sha256": "f719de08ebe34323877b6e2f186e09d4f03ef9fc5857ab5d32c9c0b4fce87e0d",
+ "exporter_sha256": "0ff213be037e5994c2cfc83f2ce5664690b0d0d71be2ae6912f84ed5c7d77345",
  "seeds": [101, 202],
  "spp": 1024,
  "rois": {

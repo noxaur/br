@@ -1105,6 +1105,7 @@ def collect(dg):
     material_ids, images, mappings, normals, bumps, packed = {}, {}, {}, {}, {}, {}
     # Ray Portal and image emission materials by Blender material, and their legacy fallback record names.
     specials, fallbacks = {}, {}
+    invalid_uv = set()
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -1265,7 +1266,8 @@ def collect(dg):
                 omitted[ob.material_slots[slot].material.name] += 1
                 continue
             if n in special_layers:
-                tris.append(special_tri(me, t, n, special_layers[n], special_fallback, co, corners, normal_matrix))
+                tris.append(special_tri(me, t, n, special_layers[n], special_fallback, co, corners,
+                                         normal_matrix, invalid_uv))
                 continue
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
             if t.use_smooth and normal_matrix is not None:
@@ -1367,7 +1369,7 @@ def legacy_record(mt, n, images, mats, fallbacks):
     return name
 
 
-def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix):
+def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix, invalid_uv):
     """Return the tri record of a portal or image emission face: positions, optional smooth normals and, for image
     emission, the regular uv block. Image emission faces without usable UVs use the legacy record instead."""
     suffix = ""
@@ -1383,10 +1385,10 @@ def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix):
             data = me.uv_layers[uv_layer].data
             uv = [c for i in t.loops for c in data[i].uv]
             if not all(math.isfinite(c) and abs(c) <= COORD_MAX for c in uv):
-                if (me.name, n) not in _INVALID_UV:
+                if (me.name, n) not in invalid_uv:
                     warn("mesh %s: invalid UVs for image emission material %s, exporting affected faces without "
                          "emission" % (me.name, n))
-                    _INVALID_UV.add((me.name, n))
+                    invalid_uv.add((me.name, n))
                 uv = None
         if uv is None:
             n = fallback[n]()
@@ -1394,8 +1396,6 @@ def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix):
             suffix += " uv %s %s " % (texture, mode) + f(*uv)
     return "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]])) + suffix
 
-
-_INVALID_UV = set()
 
 
 def medium_records(ob, me, names, co, records):
