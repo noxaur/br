@@ -2,6 +2,7 @@
 pub mod emitters;
 pub mod ggx_energy;
 mod math;
+pub mod medium;
 mod scene;
 pub use math::Vec3;
 pub use scene::*;

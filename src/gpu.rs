@@ -87,6 +87,8 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
         scale(right, h * job.width as f32 / job.height as f32),
         scale(cross(right, fw), h),
         frame(scene.world),
+        // Media directory {offset, count} (filled below); zero without media.
+        [0.; 4],
     ];
     let mut corners = Vec::new();
     let index = |c: &[Frame]| count(c.len() / 3 + 1);
@@ -105,7 +107,7 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     // Light-sampled constant emitters: a header {count} then {cdf, triangle, area density} per
     // emitter in ascending triangle order. The device uniforms are multiples of 2^-24.
     let emitters = br::emitters::Emitters::new(&scene, 24);
-    data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len());
+    data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len() + 4 * scene.media.len());
     for t in scene.triangles {
         let (mut a, mut e1, mut e2) = (frame(t.a), frame(t.e1), frame(t.e2));
         let mut color = frame(scene.materials[t.material]);
@@ -206,6 +208,8 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
                 power = scale(power, std::f32::consts::FRAC_1_PI);
             }
         }
+        // back.w = 1: novolume, no in-scattering from this light.
+        back[3] = if l.volume { 0. } else { 1. };
         data.extend([center, power, u, v, back]);
     }
     data.extend(corners);
@@ -229,6 +233,24 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     if emissive {
         data[1][3] = bits(count(data.len())?);
         data.extend(emitted);
+    }
+    if !scene.media.is_empty() {
+        // data[5] = {offset, count}, then per medium {min, g} {max, alpha}
+        // {sigma_s, mean sigma_s} {sigma_t, mean sigma_t} (medium.rs, contract v1).
+        data[5] = [
+            bits(count(data.len())?),
+            bits(count(scene.media.len())?),
+            0.,
+            0.,
+        ];
+        let mean = |v: Vec3| ((v.0 + v.1 + v.2) / 3.) as f32;
+        for m in &scene.media {
+            let t = m.extinction();
+            let (mut lo, mut hi, mut s, mut e) =
+                (frame(m.min), frame(m.max), frame(m.scatter), frame(t));
+            (lo[3], hi[3], s[3], e[3]) = (m.g as f32, m.alpha as f32, mean(m.scatter), mean(t));
+            data.extend([lo, hi, s, e]);
+        }
     }
     if !emitters.is_empty() {
         data[2][3] = bits(count(data.len())?);
@@ -284,7 +306,7 @@ fn run() -> Result<()> {
         } else {
             4
         };
-        let tree = Tree::new(data[5..5 + 4 * n].as_chunks::<4>().0, cap);
+        let tree = Tree::new(data[6..6 + 4 * n].as_chunks::<4>().0, cap);
         if cfg!(feature = "metal") {
             eprint!(
                 "bvh_nodes={} bvh_depth={} bvh_build_ms={:.3} ",

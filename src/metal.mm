@@ -44,12 +44,18 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
         // With many lights, shadow queries dominate. Smaller leaves reject
         // more triangles before the shader has to test them individually.
         bool many=bvh && job.nlight>=9;
+        // Media count in data[5].y (gpu.rs). Without media the kernel is compiled without their code, as
+        // fast math would otherwise schedule the shared paths differently by an ulp.
+        int32_t nmedia=0;
+        if (count>5) memcpy(&nmedia,&data[5].y,sizeof nmedia);
+        bool media=nmedia!=0;
         MTLCompileOptions *options=nil;
-        if (bvh || grouped) {
+        if (bvh || grouped || media) {
             NSMutableDictionary *macros=[NSMutableDictionary dictionary];
             if (bvh) macros[@"BR_BVH"]=@1;
             if (many) macros[@"BR_MANY"]=@1;
             if (grouped) macros[@"BR_GROUPED"]=@1;
+            if (media) macros[@"BR_MEDIA"]=@1;
             options=[MTLCompileOptions new];
             options.preprocessorMacros=macros;
         }

@@ -5,8 +5,9 @@ use crate::{
     texture,
 };
 use br::{
-    Emission, Options, Result, Scene, Screen, Shape, Triangle, Vec3 as V,
+    Emission, Light, Options, Result, Scene, Screen, Shape, Triangle, Vec3 as V,
     emitters::{self, Emitters, mis},
+    medium,
 };
 use rayon::prelude::*;
 use std::f64::consts::{FRAC_1_PI, PI, TAU};
@@ -35,6 +36,18 @@ struct Vertex {
     smooth: bool,
     mapped: bool,
 }
+/// A point on an area or ellipse light for the pair (u, v), as w + offset in light units
+/// (the sum keeps the order of the original expression, so frames stay byte-identical).
+fn area_point(l: &Light, w: V, u: f64, v: f64) -> V {
+    let (x, y) = if l.shape == Shape::Ellipse {
+        let r = 0.5 * u.sqrt();
+        let phi = TAU * v;
+        (r * phi.cos(), r * phi.sin())
+    } else {
+        (u - 0.5, v - 0.5)
+    };
+    w + l.u * x + l.v * y
+}
 fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     let axis = if n.0.abs() > 0.5 {
         V(0., 1., 0.)
@@ -60,7 +73,7 @@ impl World<'_> {
     /// throughput, weighted by the power heuristic against BSDF sampling.
     /// `bsdf` is None for the legacy Lambertian, whose albedo is already in
     /// the throughput.
-    fn next_event(
+    fn next_event<const MEDIA: bool>(
         &self,
         at: &Vertex,
         bsdf: Option<&Bsdf>,
@@ -120,7 +133,66 @@ impl World<'_> {
             1.
         };
         let light_pdf = self.emitters.density[k] * r2 / facing;
-        e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf)
+        let le = e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf);
+        if !MEDIA {
+            le
+        } else {
+            le * medium::transmittance(&s.media, at.o, dir, r)
+        }
+    }
+    /// Direct single scattering of the analytic lights along o + t d, t in [0, tend], without
+    /// the path throughput: one distance sample, then every light without `novolume`, each
+    /// shadow-tested and attenuated over its full distance (contract v1). Kept out of line so
+    /// scenes without media keep the hot loop they had.
+    #[inline(never)]
+    fn in_scatter(&self, o: V, d: V, tend: f64, st: &Sampler, si: u32, bounce: usize) -> V {
+        let s = self.scene;
+        let (u, v) = st.light(si, 0x1000_0000 + bounce as u64);
+        let Some(sc) = medium::sample(&s.media, o, d, tend, u, v) else {
+            return V::ZERO;
+        };
+        let m = &s.media[sc.medium];
+        let x = o + d * sc.t;
+        let mut sum = V::ZERO;
+        let mut dim = 129 + bounce as u64;
+        for l in &s.lights {
+            let mut w = l.position - x;
+            let mut intensity = l.power;
+            if l.shape != Shape::Point && l.shape != Shape::Spot {
+                // Area dimensions advance for every area light, so they do not depend on flags.
+                let (u, v) = st.light(si, 0x0800_0000 + dim);
+                dim += 128;
+                w = area_point(l, w, u, v);
+                intensity = intensity * PI.recip();
+            }
+            if !l.volume {
+                continue;
+            }
+            let r2 = w.dot(w);
+            let r = r2.sqrt();
+            let geometry = match l.shape {
+                Shape::Point => 1.,
+                Shape::Spot => l.spot(-w),
+                _ => (l.back.dot(w) / r).max(0.),
+            };
+            if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
+                continue;
+            }
+            let dir = w * r.recip();
+            if self
+                .bvh
+                .trace(&s.triangles, x, dir, r * (1. - 1e-7), true, |_| true)
+                .is_some()
+            {
+                continue;
+            }
+            let attenuation = medium::transmittance(&s.media, x, dir, r);
+            sum = sum + intensity * attenuation * (geometry * m.phase(d.dot(dir)) / r2);
+        }
+        if sum == V::ZERO {
+            return V::ZERO;
+        }
+        medium::transmittance(&s.media, o, d, sc.t) * m.scatter * sum * sc.pdf.recip()
     }
     fn smooth(&self, h: Hit, ng: V) -> V {
         let Some(i) = self.scene.triangles[h.index].smooth else {
@@ -202,7 +274,8 @@ impl World<'_> {
         }))
     }
 
-    fn radiance(
+    /// MEDIA is whether the scene has media; without them the loop compiles to its media-free form.
+    fn radiance<const MEDIA: bool>(
         &self,
         mut o: V,
         mut d: V,
@@ -218,7 +291,17 @@ impl World<'_> {
         // Solid-angle density of the BSDF sample that produced d; None for the camera ray.
         let mut bsdf_pdf = None;
         for bounce in 0..=depth {
-            let Some(h) = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true) else {
+            let hit = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true);
+            if MEDIA {
+                // The segment to the hit, or to infinity on escape: single scattering
+                // along it while surface NEE would still be allowed, then extinction.
+                let tend = hit.map_or(f64::INFINITY, |h| h.t);
+                if bounce < depth {
+                    light = light + throughput * self.in_scatter(o, d, tend, st, si, bounce);
+                }
+                throughput = throughput * medium::transmittance(&s.media, o, d, tend);
+            }
+            let Some(h) = hit else {
                 return light + throughput * s.world;
             };
             let tri = &s.triangles[h.index];
@@ -298,14 +381,7 @@ impl World<'_> {
                 if l.shape != Shape::Point && l.shape != Shape::Spot {
                     let (u, v) = st.light(si, dim);
                     dim += 128;
-                    let (x, y) = if l.shape == Shape::Ellipse {
-                        let r = 0.5 * u.sqrt();
-                        let phi = TAU * v;
-                        (r * phi.cos(), r * phi.sin())
-                    } else {
-                        (u - 0.5, v - 0.5)
-                    };
-                    w = w + l.u * x + l.v * y;
+                    w = area_point(l, w, u, v);
                     intensity = intensity * PI.recip();
                 }
                 let r2 = w.dot(w);
@@ -331,11 +407,14 @@ impl World<'_> {
                     cosine *= texture::shadow(ns, n, dir);
                 }
                 // Legacy keeps its exact expression; principled uses f(v, l).
-                light = light
-                    + match &bsdf {
-                        None => throughput * intensity * (cosine / (r2 * PI)),
-                        Some(b) => throughput * b.eval(n, view, dir).0 * intensity * (cosine / r2),
-                    };
+                let mut direct = match &bsdf {
+                    None => throughput * intensity * (cosine / (r2 * PI)),
+                    Some(b) => throughput * b.eval(n, view, dir).0 * intensity * (cosine / r2),
+                };
+                if MEDIA {
+                    direct = direct * medium::transmittance(&s.media, o, dir, r);
+                }
+                light = light + direct;
             }
             if !self.emitters.is_empty() {
                 let at = Vertex {
@@ -348,7 +427,8 @@ impl World<'_> {
                     smooth,
                     mapped,
                 };
-                light = light + throughput * self.next_event(&at, bsdf.as_ref(), st, si, bounce);
+                light = light
+                    + throughput * self.next_event::<MEDIA>(&at, bsdf.as_ref(), st, si, bounce);
             }
             if throughput.largest() <= 0.
                 || !cfg!(feature = "trace-black")
@@ -422,7 +502,12 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                     } else {
                         0.5 * (step(right * (2. * tw / w)) + step(up * (2. * th / h)))
                     };
-                    color = color + world.radiance(s.eye, n, opts.depth, &st, si, spread);
+                    color = color
+                        + if s.media.is_empty() {
+                            world.radiance::<false>(s.eye, n, opts.depth, &st, si, spread)
+                        } else {
+                            world.radiance::<true>(s.eye, n, opts.depth, &st, si, spread)
+                        };
                 }
                 *pixel = color.array().map(|x| (x / opts.spp as f64) as f32);
             }
@@ -453,12 +538,187 @@ mod tests {
                 depth: 1,
                 seed,
                 threads: 1,
+                grouped_lights: false,
             };
             for p in render(&s, &bvh, &opts).unwrap() {
                 sum = sum + V::from(p) * (1. / (4. * 1024.));
             }
         }
         (s, sum)
+    }
+
+    fn load(name: &str, scene: &str) -> (Scene, Bvh) {
+        let path = std::env::temp_dir().join(format!("br-render-{}-{name}.br", std::process::id()));
+        std::fs::write(&path, scene).unwrap();
+        let mut s = Scene::load(&path, false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bvh = Bvh::new(&mut s.triangles);
+        (s, bvh)
+    }
+    /// One render of `scene` at the given size, samples, depth and seed.
+    fn frame(
+        name: &str,
+        scene: &str,
+        size: usize,
+        spp: u32,
+        depth: usize,
+        seed: u64,
+    ) -> Vec<[f32; 3]> {
+        let (s, bvh) = load(name, scene);
+        let opts = Options {
+            scene: PathBuf::new(),
+            output: PathBuf::new(),
+            width: size,
+            height: size,
+            spp,
+            depth,
+            seed,
+            threads: 1,
+            grouped_lights: false,
+        };
+        render(&s, &bvh, &opts).unwrap()
+    }
+    fn average(pixels: &[[f32; 3]]) -> V {
+        pixels.iter().fold(V::ZERO, |a, &p| a + V::from(p)) * (1. / pixels.len() as f64)
+    }
+
+    const ROOM: &str = "camera 0 -6 2 0 0 1 0 0 1 50\n\
+        world 0.05 0.06 0.07\n\
+        mat floor 0.8 0.7 0.6\n\
+        mat steel 0.7 0.7 0.7 principled 1 0.3\n\
+        mat lamp 0 0 0 emission 6 5 4\n\
+        tri floor -9 -9 0 9 -9 0 9 9 0\n\
+        tri floor -9 -9 0 9 9 0 -9 9 0\n\
+        tri steel -1 0 0 1 0 0 0 0 2\n\
+        tri lamp -0.5 1 3 0.5 1 3 0 2 3\n\
+        point 2 -1 3 4 4 4\n\
+        spot -2 -1 3 1 0 0 0 1 0 0 0 -1 60 0.2 9 9 9\n\
+        area 0 3 2.5 1 0 0 0 1 0 5 5 5\n\
+        ellipse 0 -3 2.5 1 0 0 0 0.5 0 3 3 3\n";
+
+    // Media that no ray reaches, and novolume flags, leave frames byte-identical.
+    #[test]
+    fn media_off_every_ray_change_nothing() {
+        let far = "medium 100 100 100 101 101 101 1 1 1 1 1 1 0.3 0.6\n";
+        let flagged = ROOM
+            .replace("4 4 4\n", "4 4 4 novolume\n")
+            .replace("5 5 5\n", "5 5 5 novolume\n");
+        let base = frame("room", ROOM, 24, 8, 3, 9);
+        assert!(average(&base).largest() > 0.);
+        assert_eq!(
+            frame("room-far", &(ROOM.to_owned() + far), 24, 8, 3, 9),
+            base
+        );
+        assert_eq!(frame("room-flagged", &flagged, 24, 8, 3, 9), base);
+    }
+
+    // A non-scattering slab between the camera, the floor and the light: every camera, shadow and
+    // emitter segment is attenuated over its full length, so central pixels drop by
+    // exp(-sigma_a (camera chord + light chord)), whatever samples the paths take. The light is
+    // 0.3 off the axis, so its chord through the slab is sqrt(1 + 0.15^2).
+    #[test]
+    fn absorbing_slab_attenuates_camera_shadow_and_emitter_segments() {
+        let slab = "medium -50 -50 0.5 50 50 1.5 0 0 0 0.5 0.5 0.5 0 0\n";
+        for (name, light) in [
+            ("point", "point 0.3 0 2 3 3 3\n"),
+            (
+                "emitter",
+                "mat lamp 0 0 0 emission 9 9 9\ntri lamp 0.29 -0.01 2 0.31 -0.01 2 0.3 0.01 2\n",
+            ),
+        ] {
+            let scene = format!(
+                "camera 0 0 5 0 0 0 0 1 0 0.5\nmat floor 0.8 0.8 0.8\n\
+                 tri floor -9 -9 0 9 -9 0 9 9 0\ntri floor -9 -9 0 9 9 0 -9 9 0\n{light}"
+            );
+            let clear = frame(name, &scene, 4, 64, 1, 3);
+            let hazy = frame(name, &(scene.clone() + slab), 4, 64, 1, 3);
+            let (a, b) = (average(&clear), average(&hazy));
+            assert!(a.largest() > 0.);
+            for (x, y) in a.array().into_iter().zip(b.array()) {
+                let want = (-0.5 * (1. + (1f64 + 0.15 * 0.15).sqrt())).exp();
+                assert!((y / x - want).abs() < 2e-3 * want, "{name} {a:?} {b:?}");
+            }
+        }
+    }
+
+    // A plane above the ray hides the lights from every scatter point; the ray never meets it.
+    #[test]
+    fn in_scatter_shadow_rays_see_meshes() {
+        let scene = "camera 0 -5 0 0 0 0 0 0 1 10\n\
+            medium -3 -6 -3 3 6 3 0.2 0.2 0.2 0 0 0 0.3 0\n\
+            mat roof 0.5 0.5 0.5\n\
+            tri roof -9 -9 1 9 -9 1 9 9 1\ntri roof -9 -9 1 9 9 1 -9 9 1\n\
+            point 0 0 2 9 9 9\nspot 0 2 2 1 0 0 0 1 0 0 0 -1 90 0 9 9 9\narea 0 0 2.5 1 0 0 0 1 0 9 9 9\n";
+        assert_eq!(average(&frame("roof", scene, 8, 16, 2, 5)), V::ZERO);
+    }
+
+    /// Direct single scattering seen along the central ray of a narrow camera inside a medium, by
+    /// quadrature over the ray (and the area light), against the rendered mean of a few pixels.
+    #[test]
+    fn in_scattering_matches_quadrature() {
+        let media = "medium -3 -6 -3 3 6 3 0.06 0.1 0.14 0.03 0.01 0 0.31 0.61\n\
+            medium -1 -2 -1 1 1 1 0.2 0.1 0 0 0 0.1 -0.4 0\n";
+        let camera = "camera 0 -5 0 0 0 0 0 0 1 0.05\n";
+        let lights = [
+            "point 1 0 0.5 4 3 2\n",
+            "spot 0 2 1.5 1 0 0 0 1 0 0 0 -1 60 0.3 30 30 30\n",
+            "area 0 -1 2 1.5 0 0 0 1 0 20 20 20\n",
+            "ellipse 0.5 3 -1 0 1 0 0 0 1 20 10 5\n",
+        ];
+        for light in lights {
+            let scene = format!("{camera}{media}{light}");
+            let (s, _) = load("quad", &scene);
+            let l = &s.lights[0];
+            let (o, d) = (V(0., -5., 0.), V(0., 1., 0.));
+            // Radiance-weighted single scattering from a point p on the light with intensity i.
+            let at = |x: V, p: V, i: V, geometry: &dyn Fn(V, f64) -> f64| {
+                let w = p - x;
+                let r = w.length();
+                let dir = w * r.recip();
+                let mut sum = V::ZERO;
+                for m in s.media.iter().filter(|m| inside(m, x)) {
+                    sum = sum + m.scatter * m.phase(d.dot(dir));
+                }
+                sum * i * (geometry(w, r) / (r * r)) * medium::transmittance(&s.media, x, dir, r)
+            };
+            let n = 4000;
+            let mut exact = V::ZERO;
+            for j in 0..n {
+                let t = (j as f64 + 0.5) * 11. / n as f64;
+                let x = o + d * t;
+                let mut lx = V::ZERO;
+                match l.shape {
+                    Shape::Point => lx = at(x, l.position, l.power, &|_, _| 1.),
+                    Shape::Spot => lx = at(x, l.position, l.power, &|w, _| l.spot(-w)),
+                    _ => {
+                        let k = 48;
+                        for a in 0..k {
+                            for b in 0..k {
+                                let (u, v) =
+                                    ((a as f64 + 0.5) / k as f64, (b as f64 + 0.5) / k as f64);
+                                let p = area_point(l, l.position, u, v);
+                                let facing = |w: V, r: f64| (l.back.dot(w) / r).max(0.);
+                                lx = lx
+                                    + at(x, p, l.power * PI.recip(), &facing)
+                                        * (1. / (k * k) as f64);
+                            }
+                        }
+                    }
+                }
+                exact = exact + medium::transmittance(&s.media, o, d, t) * lx * (11. / n as f64);
+            }
+            let got = average(&frame("quad", &scene, 4, 4096, 1, 11));
+            for (g, e) in got.array().into_iter().zip(exact.array()) {
+                assert!((g - e).abs() <= 0.01 * e, "{light} {got:?} {exact:?}");
+            }
+            let off = scene
+                .replace("\n", " novolume\n")
+                .replacen(" novolume", "", 3);
+            assert_eq!(average(&frame("quad-off", &off, 4, 64, 1, 11)), V::ZERO);
+        }
+    }
+    fn inside(m: &br::Medium, x: V) -> bool {
+        (0..3).all(|k| (m.min.array()[k]..=m.max.array()[k]).contains(&x.array()[k]))
     }
 
     // A `blue` emitter left out of the light table, here because a far
