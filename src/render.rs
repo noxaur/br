@@ -398,13 +398,11 @@ impl World<'_> {
                     let t = texture::sample(&s.pixels, &s.mappings[i], h);
                     (t.1.clamp(0., 1.), t.0.clamp(0., 1.))
                 });
-                let b = Bsdf::new(albedo, m, r);
-                if c.multiscatter {
-                    let (e, eavg, ed) = br::ggx_energy::lookup(r, n.dot(-d).clamp(0., 1.));
-                    b.multiscatter(e, eavg, ed)
-                } else {
-                    b
-                }
+                // Single scattering keeps the diffuse under the lobe's albedo ED;
+                // E = 1 turns the compensation off.
+                let (e, eavg, ed) = br::ggx_energy::lookup(r, n.dot(-d).clamp(0., 1.));
+                let e = if c.multiscatter { e } else { 1. };
+                Bsdf::new(albedo, m, r).multiscatter(e, eavg, ed)
             });
             let view = -d;
             let mapped = tri.normal_map.is_some() || tri.bump.is_some();

@@ -641,7 +641,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     // the legacy diffuse path. Read before the light loop, whose shadow rays clobber uv.
     float metallic = -1, a2 = 0;
     PrincipledMs ms;
-    ms.conductor = mk(0, 0, 0); ms.dielectric = 0; ms.diffuse = 0; ms.on = false;
+    ms.conductor = mk(0, 0, 0); ms.dielectric = 0; ms.diffuse = 0;
     if (int po = __float_as_int(data[0].w)) {
       V pr = data[po + h];
       metallic = pr.x;
@@ -656,8 +656,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         rough = fminf(fmaxf(rough, 0.0f), 1.0f);
         float alpha = fmaxf(.01f, rough * rough);
         a2 = alpha * alpha;
-        // pr.w = 1: multiscatter, with the energy LUT just before the frames.
-        if (pr.w != 0) ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f));
+        // The energy LUT sits just before the frames. pr.w = 1: multiscatter compensation.
+        ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f), pr.w != 0);
       }
     }
     bool principled = metallic >= 0;

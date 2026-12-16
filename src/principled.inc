@@ -4,25 +4,27 @@
 // (zero for nv <= 0), the term the energy LUT integrates, and
 // Fresnel F = metallic*Schlick(base) + (1-metallic)*Fd, where Fd is the
 // exact dielectric reflectance of the default IOR 1.5 (.04 at normal incidence),
-// plus a Lambert lobe (1-metallic)*base*(1-Fd(VdotH))/pi under that dielectric.
+// plus a Lambert lobe (1-metallic)*base*(1-ED)/pi under that dielectric, where
+// ED(roughness, nv) is the dielectric lobe's directional albedo at the view.
 // alpha = max(.01, roughness^2) and a2 = alpha^2. n is the shading
 // normal, wo points back toward the viewer and wi toward the light or bounce.
 // Directions are sampled from the mixture p(spec) = .5+.5*metallic: specular
 // draws a GGX NDF half vector, diffuse a cosine-weighted direction.
-// Multiscatter materials scale each Fresnel term by C(F) = 1 + (1-E)/E * F*Eavg/(1-F*(1-Eavg)):
+// Multiscatter materials scale each Fresnel term by
+// C(F) = 1 + (1-E)/E * F*Eavg/(1-F*(1-Eavg)):
 // m*Schlick(base)*C(base+(1-base)/21) + (1-m)*Fd*C(Fd_avg), with Fd_avg the
-// cosine-weighted average of Fd. E(roughness, nv), Eavg(roughness) and
+// cosine-weighted average of Fd, and the diffuse remainder becomes
+// clamp(1-ED*C(Fd_avg), 0, 1), the rest of the compensated dielectric albedo.
+// Single scattering uses C = 1. E(roughness, nv), Eavg(roughness) and
 // ED(roughness, nv), the albedo weighted by Fd(VdotH), come from the 17x17 LUT
-// (br::ggx_energy) that gpu.rs packs just before the per-triangle frames. As in
-// Cycles' layering, the diffuse lobe's 1-Fd(VdotH) becomes the per-hit remainder
-// clamp(1-ED*C(Fd_avg), 0, 1) of the compensated dielectric albedo. Sampling is
-// unchanged.
+// (br::ggx_energy) that gpu.rs packs just before the per-triangle frames.
+// Sampling is unchanged.
 BR_SHADER(
 struct Principled { BR_VEC f; float pdf; };
 // Per-hit compensation factors: C for the conductor Fresnel per channel and
-// for the dielectric Fresnel, and the diffuse remainder under the dielectric.
-// on is false for single scattering.
-struct PrincipledMs { BR_VEC conductor; float dielectric; float diffuse; bool on; };
+// for the dielectric Fresnel (1 for single scattering), and the diffuse
+// remainder under the dielectric.
+struct PrincipledMs { BR_VEC conductor; float dielectric; float diffuse; };
 BR_FN float principledC(float e, float eavg, float f) {
     return 1 + (1-e)/e*f*eavg/(1 - f*(1-eavg));
 }
@@ -35,8 +37,9 @@ BR_FN float principledFresnel(float c) {
     return .5f*a*a*(1 + b*b);
 }
 // Bilinear LUT read: row 16*roughness, column 16*sqrt(nv), both clamped, entry
-// 17*row+col holding E in x, Eavg in y and ED in z.
-BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, float nv) {
+// 17*row+col holding E in x, Eavg in y and ED in z. Without compensation
+// (single scattering) E counts as 1, so every C is 1.
+BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, float nv, bool compensate) {
     float y = 16*(rough > 0 ? rough < 1 ? rough : 1.f : 0.f);
     float x = 16*sqrt(nv > 0 ? nv < 1 ? nv : 1.f : 0.f);
     int r0 = int(y), c0 = int(x);
@@ -47,7 +50,7 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
     float e = (lut[i].x*(1-tx) + lut[i+1].x*tx)*(1-ty) + (lut[i+17].x*(1-tx) + lut[i+18].x*tx)*ty;
     float eavg = (lut[i].y*(1-tx) + lut[i+1].y*tx)*(1-ty) + (lut[i+17].y*(1-tx) + lut[i+18].y*tx)*ty;
     float ed = (lut[i].z*(1-tx) + lut[i+1].z*tx)*(1-ty) + (lut[i+17].z*(1-tx) + lut[i+18].z*tx)*ty;
-    e = e > 1e-6f ? e : 1e-6f;
+    e = !compensate ? 1.f : e > 1e-6f ? e : 1e-6f;
     PrincipledMs m;
     m.conductor = BR_VEC{principledC(e, eavg, base.x + (1-base.x)*(1.f/21)),
                      principledC(e, eavg, base.y + (1-base.y)*(1.f/21)),
@@ -56,7 +59,6 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
     m.dielectric = principledC(e, eavg, .0917779593f);
     float rest = 1 - ed*m.dielectric;
     m.diffuse = rest > 0 ? rest < 1 ? rest : 1.f : 0.f;
-    m.on = true;
     return m;
 }
 BR_FN float principledD(float a2, float c) {
@@ -79,15 +81,13 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     float s = 1-(voh > 0 ? voh < 1 ? voh : 1.f : 0.f), s5 = s*s*s*s*s;
     float fd = principledFresnel(1-s);
     BR_VEC Fm = base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
-    BR_VEC F = Fm*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd);
-    r.f = base*((1-metallic)*(ms.on ? ms.diffuse : 1-fd)*.318309886f);
+    r.f = base*((1-metallic)*ms.diffuse*.318309886f);
     float ps = .5f + .5f*metallic;
     r.pdf = (1-ps)*ci*.318309886f;
     if (ch > 0 && voh > 0) {
         float D = principledD(a2, ch);
         if (co > 0) {
-            BR_VEC Fc = !ms.on ? F : Fm*ms.conductor*metallic
-                      + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
+            BR_VEC Fc = Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
             float k = ci*sqrt(a2 + (1-a2)*co*co) + co*sqrt(a2 + (1-a2)*ci*ci);
             r.f = r.f + Fc*(.5f*D/k);
         }
