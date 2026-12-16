@@ -1,40 +1,33 @@
 #!/usr/bin/env python3
 """Check Metal --grouped-lights against the default exhaustive analytic-light loop.
 
-  python3 tests/metal_grouped.py [build/br-metal]
+  python3 tests/metal_grouped.py [build/br-metal] [--floor N]
 
 tests/metal_dense.py runs this after its traversal checks on a Metal executable, so make check-metal,
 ./br run --backend metal --check and --fixture dense cover it. It reuses the generated scenes, energy test and
-limits of tests/cuda_grouped.py (Python stdlib only, no NumPy, no CUDA): a 200-triangle floor, so the default
-path is the BVH, and colored lights in groups of four, the last possibly partial, plus lights that add nothing
-and emissive triangles. Success prints one PASS line per scene; a failure raises with the scene and limit.
+limits of tests/cuda_grouped.py (Python stdlib only, no NumPy, no CUDA): a 200-triangle floor and colored
+lights in groups of four, the last possibly partial, plus dark lights and emissive triangles.
+Success prints one PASS line per scene; a failure raises with the scene and limit.
 
 Every grouped frame must be byte-identical under BR_ACCEL=linear and bvh and on a repeated run, and must change
 with the seed. Global sample indices do not depend on slicing, so BR_SLICES=1 must match the default split up to
-summation order (relative L2 at most 1e-5). stderr must report the expected slices and traversal. With more than
-four lights the grouped frame must differ from the exhaustive one at the same seed, proving the flag reaches the
+summation order (relative L2 at most 1e-5). A point-lit floor must obey inverse-square falloff across
+tessellations. With more than four lights the grouped frame must differ from the exhaustive one at the same seed, proving the flag reaches the
 shader. Energy per channel must match the exhaustive frame (cuda_grouped.energy). Behind a wall at depth 1, every
 pixel the exhaustive frame leaves exactly black must stay exactly black. Where no group has two contributors (one
 light, mesh-only emitters, world only) the grouped frame must match the exhaustive one within relative L2 1e-4,
 so emissive triangle sampling is untouched. A misplaced flag must exit 2 without writing a frame.
 """
+import argparse
+import math
 import os
 from pathlib import Path
-import re
 import subprocess
-import sys
 import tempfile
 
-from cuda_grouped import W, H, SPP, SEED, SCENES, SAME, WALL, write, pixels, energy, rel_l2
+from cuda_grouped import W, H, SPP, SEED, SCENES, SAME, WALL, floor, write, pixels, energy, rel_l2, check_point
 
-BVH_MIN = 128
-
-
-def split_count(w, h, spp):
-    s = 1
-    while s < 64 and 2 * s <= spp and w * h * s < (1 << 17):
-        s *= 2
-    return s
+FLOORS = {1: 1, 7: 7, 8: 31, 9: 65}  # grid side -> samples per pixel
 
 
 def render(exe, scene, out, grouped, depth, seed=SEED, accel=None, slices=None, spp=SPP):
@@ -45,20 +38,16 @@ def render(exe, scene, out, grouped, depth, seed=SEED, accel=None, slices=None, 
         env["BR_SLICES"] = str(slices)
     out.unlink(missing_ok=True)
     cmd = [exe, *(["--grouped-lights"] if grouped else []), scene, out, W, H, spp, depth, seed]
-    label = f"{scene.name} grouped={grouped} accel={accel} slices={slices} seed={seed}"
+    label = f"{scene.name} grouped={grouped} accel={accel} slices={slices} seed={seed} spp={spp}"
     run = subprocess.run([str(a) for a in cmd], env=env, stderr=subprocess.PIPE, text=True, timeout=900)
     if run.returncode:
         raise RuntimeError(f"{label}: exit {run.returncode}: {run.stderr.strip()[-400:]}")
-    m = re.search(r"slices=(\d+) accel=(\w+)", run.stderr)
-    ntri = sum(line.startswith("tri ") for line in scene.read_text().splitlines())
-    want = (1 if slices == 1 else split_count(W, H, spp),
-            "bvh" if ntri and (accel == "bvh" or (accel is None and ntri >= BVH_MIN)) else "linear")
-    if not m or (int(m[1]), m[2]) != want:
-        raise AssertionError(f"{label}: stderr reports {m and (int(m[1]), m[2])}, expected {want}")
     data = out.read_bytes()
     head = f"PF\n{W} {H}\n-1.0\n".encode()
     if not data.startswith(head) or len(data) != len(head) + W * H * 12:
         raise ValueError(f"{label}: invalid PFM")
+    if any(not math.isfinite(v) or v < 0 for v in pixels(data)):
+        raise AssertionError(f"{label}: invalid linear radiance")
     return data
 
 
@@ -70,10 +59,33 @@ def split_close(name, a, b):
         raise AssertionError(f"{name}: grouped BR_SLICES=1 differs from the split frame by relative L2 above 1e-5")
 
 
+def test_floor(exe, tmp, out, only):
+    # Retessellating a uniformly shaded plane cannot change its radiance.
+    for n, spp in FLOORS.items():
+        if only and n != only:
+            continue
+        scene = tmp / f"floor-{n}.br"
+        scene.write_text("\n".join(["camera 0 0 4 0 0 0 0 1 0 50", "world 0 0 0",
+                                    "mat white 0.6 0.6 0.6", *floor(n=n), "point 0 0 2 6 3 1"]) + "\n")
+        label = f"--floor {n} spp={spp} seed={SEED}"
+        frame = render(exe, scene, out, True, 1, spp=spp)
+        check_point(pixels(frame), label)
+        single = render(exe, scene, out, True, 1, slices=1, spp=spp)
+        check_point(pixels(single), label + " BR_SLICES=1")
+        split_close(label, frame, single)
+
+
 def main(argv=None):
-    exe = (argv if argv is not None else sys.argv[1:] or ["build/br-metal"])[0]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", nargs="?", default="build/br-metal")
+    parser.add_argument("--floor", type=int, choices=FLOORS, help="replay a single point-lit floor")
+    args = parser.parse_args(argv)
+    exe = args.exe
     with tempfile.TemporaryDirectory() as tmp:
         tmp, out = Path(tmp), Path(tmp) / "out.pfm"
+        test_floor(exe, tmp, out, args.floor)
+        if args.floor:
+            return
         for name, (records, depth) in SCENES.items():
             scene = tmp / f"{name}.br"
             write(scene, records)

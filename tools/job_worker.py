@@ -91,7 +91,7 @@ FIXES = {
     "tests/cpu_boundaries.py": "the CPU renderer's thread count, size limits or seed range changed behavior",
     "tests/metal_dense.py": "BVH and linear traversal or shadowing disagree with the Python reference",
     "tests/cuda_dense.py": "CUDA BVH and linear traversal disagree",
-    "tests/slices.py": "Metal sample slicing changed the frame or its slice count",
+    "tests/slices.py": "check Metal sample weighting, repeatability and BR_SLICES=1 agreement",
     "tests/spotlights.py": "spot light export or shading changed; see the assertion",
     "tests/principled.py": "Principled BSDF export or shading changed; see the assertion",
 }
