@@ -14,9 +14,18 @@ T = x * pixel(power 1) computed in float64 from the raw float32 values:
 REL_ULP = 1e-4 is a float32 rounding allowance set before any run: a handful of reordered products and
 the mean over spp samples, each with relative error 2^-24. It is not fitted to results.
 
-Every case renders at spp 1 and at spp SPP. A failure only at SPP > 1, with spp 1 clean, is a terminal
-accumulation fault (the per-pixel sum of samples), which belongs to the summation owner; spp 1 failures
-are light-term faults.
+Every case renders at spp 1 and at spp SPP, and pass or failure is reported for each sample count on its
+own. A standalone spp 1 render does not use the sample mask of an spp SPP render, so its result says
+nothing about which part of the SPP render failed; the report draws no such conclusion.
+
+An unexpected +inf at spp SPP has two possible mechanisms, and both have been seen with --sample-range
+replays on M4 (exhaustive rectangle r .001: all 1,152 failing channels; grouped rectangle r .1: 29,640
+failing channels):
+  - an individual sample whose value is beyond float32 although the pixel mean is representable
+    (every exhaustive failure, and 27,707 of the grouped ones);
+  - only finite samples, but a per-pixel sum above FLT_MAX while the mean is representable
+    (the remaining 1,933 grouped failures).
+This check sees only the final pixel, so it cannot tell these apart; per-sample replays can.
 
   python3 -I overflow_props.py list
   python3 -I overflow_props.py render OUT.json --renderer "CMD ..." --label NAME [--spp 16] [--seed N]
@@ -152,11 +161,10 @@ def cmd_check(args):
         by_case.setdefault((name, scale), {})[spp] = bad
         print(f"{'FAIL' if bad else 'ok  '} {key}: ok {n['ok']} inf_ok {n['inf_ok']} worst_rel {n['worst_rel']:.2e}"
               + (f" faults {bad}" if bad else ""))
-    print("== classification")
+    print("== per sample count (pass or failure only; no attribution between counts)")
     for (name, scale), d in sorted(by_case.items()):
-        s1, sn = d.get("spp1"), next((v for k, v in d.items() if k != "spp1"), None)
-        kind = "clean" if not s1 and not sn else "light-term fault (spp 1)" if s1 else "terminal accumulation only (spp 1 clean)"
-        print(f"     {name} {scale}: {kind}")
+        parts = [f"{spp} {'FAIL' if d[spp] else 'pass'}" for spp in sorted(d, key=lambda s: int(s[3:]))]
+        print(f"     {name} {scale}: " + ", ".join(parts))
 
 
 def main():

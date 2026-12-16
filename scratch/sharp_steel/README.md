@@ -83,8 +83,16 @@ Selection options: `--only GROUP[,..]`, `--match REGEX`, `cycles_controls.py lis
   - Terminal accumulation (the per-pixel sum and mean of samples) is untouched.
 - **Diagnostics:** profiles keep 9 significant digits instead of 7 decimals. `overflow_props.py` adds a
   raw-pixel fixed-seed proportionality check: never NaN, finite within 1e-4 relative when x * pixel(power
-  1) fits in f32, +inf when it does not. Each case runs at spp 1 and spp 16, so a fault only at spp 16 is
-  classified as terminal accumulation.
+  1) fits in f32, +inf when it does not. Each case runs at spp 1 and spp 16, and pass or failure is reported
+  for each sample count separately. A standalone spp 1 render uses a different sample mask from an spp 16
+  render, so a pass at spp 1 does not attribute an spp 16 failure to any particular stage. An unexpected
+  +inf at spp 16 has two possible mechanisms. Both were seen in M4 `--sample-range` replays:
+  - **A single sample beyond float32 range, with a representable mean.** This covered all 1,152 failing
+    channels on exhaustive rect r .001, and 27,707 of the 29,640 on grouped rect r .1.
+  - **Only finite samples whose per-pixel sum exceeds FLT_MAX, with a representable mean.** This covered
+    the other 1,933 grouped channels.
+
+  The final-pixel check cannot tell these apart; per-sample replays can.
 
 M4 replay (Metal; from a checkout of this commit):
 
@@ -104,5 +112,6 @@ M4 replay (Metal; from a checkout of this commit):
     python3 -I $D/vndf_props.py compare out/g-build_br-metal.json out/g-build_br-metal_--grouped-lights.json
     python3 -I $D/grouped_props.py additive out/g-cpu.json out/g-build_br-metal_--grouped-lights.json
 
-Read the FLAG and FAIL lines, not exit codes; the scripts always exit 0. overflow `check` ends with a
-classification: clean, a light-term fault at spp 1, or terminal accumulation only.
+Read the FLAG and FAIL lines, not exit codes; the scripts always exit 0. overflow `check` ends with one
+line per case and power giving pass or FAIL at each sample count; the thresholds and every failure are
+reported unchanged.
