@@ -809,15 +809,19 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, bu, bv);
           P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
           P3 tu = norm(cross(aux, n)), wb = principledSampleVndf(a2, n, tu, cross(n, tu), wo, bu, bv);
-          float nb = dot(n, wb), pb = principledVndfPdf(a2, n, wo, wb), t = principledRectHit(c, ax, ay, back, wb);
-          if (nb > 0.0f && pb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
-            // Radiance light[1]/area over the VNDF density, weighted against the area density.
-            float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
-            if (mapped) g *= bumpShadowingOnce(ns, n, wb);
-            if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-              P3 power = mk(light[1]);
-              if (nm) power = attenuate(power, transmittance(media, nm, p, wb, t));
-              term = term + principledEval(alb, metallic, a2, n, wo, wb, ms).f * power * g;
+          // Density, f and shadow ray only once wb meets the rectangle: a miss costs the plane test.
+          float nb = dot(n, wb), t = principledRectHit(c, ax, ay, back, wb);
+          if (nb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
+            float pb = principledVndfPdf(a2, n, wo, wb);
+            if (pb > 0.0f) {
+              // Radiance light[1]/area over the VNDF density, weighted against the area density.
+              float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
+              if (mapped) g *= bumpShadowingOnce(ns, n, wb);
+              if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
+                P3 power = mk(light[1]);
+                if (nm) power = attenuate(power, transmittance(media, nm, p, wb, t));
+                term = term + principledEval(alb, metallic, a2, n, wo, wb, ms).f * power * g;
+              }
             }
           }
           L = L + T * term;

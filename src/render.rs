@@ -138,28 +138,28 @@ impl World<'_> {
                     );
             }
         }
-        // BSDF strategy: the bounce pair, without drawing or advancing anything.
+        // BSDF strategy: the bounce pair, without drawing or advancing anything. Its density, f
+        // and shadow ray are evaluated only once the direction meets the rectangle's front inside
+        // its edges, so a miss costs the sample and the plane test alone.
         let (u1, u2) = st.light(si, bounce as u64 + 1);
-        let sample = b.sample_vndf(n, view, u1, u2).and_then(|dir| {
-            let pdf = b.vndf_pdf(n, view, dir);
-            let nl = n.dot(dir);
-            let wt = b.eval(n, view, dir).0 * (nl / pdf);
-            (pdf > 0. && nl > 0. && wt.array().into_iter().all(f64::is_finite))
-                .then_some((dir, wt, pdf))
-        });
-        if let Some((dir, mut wt, pb)) = sample {
+        if let Some(dir) = b.sample_vndf(n, view, u1, u2) {
             let facing = l.back.dot(dir);
-            if facing > 0. && n.dot(dir) > 0. && !(smooth && ng.dot(dir) <= 0.) {
+            let nl = n.dot(dir);
+            if facing > 0. && nl > 0. && !(smooth && ng.dot(dir) <= 0.) {
                 let t = l.back.dot(l.position - o) / facing;
                 let q = o + dir * t - l.position;
                 let (x, y) = (q.cross(l.v).dot(nrm) / nn, l.u.cross(q).dot(nrm) / nn);
-                if t > 0. && t.is_finite() && x.abs() <= 0.5 && y.abs() <= 0.5 && visible(dir, t) {
-                    if mapped {
-                        wt = wt * texture::shadow(ns, n, dir);
+                if t > 0. && t.is_finite() && x.abs() <= 0.5 && y.abs() <= 0.5 {
+                    let pb = b.vndf_pdf(n, view, dir);
+                    let mut wt = b.eval(n, view, dir).0 * (nl / pb);
+                    if pb > 0. && wt.array().into_iter().all(f64::is_finite) && visible(dir, t) {
+                        if mapped {
+                            wt = wt * texture::shadow(ns, n, dir);
+                        }
+                        let pa = t * t / (area * facing);
+                        let radiance = intensity * area.recip();
+                        sum = sum + attenuate(wt * radiance * mis(pb, pa), dir, t);
                     }
-                    let pa = t * t / (area * facing);
-                    let radiance = intensity * area.recip();
-                    sum = sum + attenuate(wt * radiance * mis(pb, pa), dir, t);
                 }
             }
         }

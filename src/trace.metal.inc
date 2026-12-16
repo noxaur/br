@@ -1054,15 +1054,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     strata(key,mask,uint(s),uint(1+bounce),bu,bv);
                     float3 tu=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
                     float3 wb=principledSampleVndf(a2,n,tu,cross(n,tu),wo,bu,bv);
-                    float nb=dot(n,wb),pb=principledVndfPdf(a2,n,wo,wb),t=principledRectHit(c,ax,ay,back,wb);
-                    if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) {
-                        // Radiance light[1]/area over the VNDF density, weighted against the area density.
-                        float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area;
-                        if(mapped) g*=bumpShadowing(ns,n,wb);
-                        float limit=t;
-                        if(g>0 && HIT(o,wb,limit,true)<0)
-                            term+=lightTerm(media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,
-                                            light[1].xyz,g);
+                    // Density, f and shadow ray only once wb meets the rectangle: a miss costs the plane test.
+                    float nb=dot(n,wb),t=principledRectHit(c,ax,ay,back,wb);
+                    if(nb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) {
+                        float pb=principledVndfPdf(a2,n,wo,wb);
+                        if(pb>0) {
+                            // Radiance light[1]/area over the VNDF density, weighted against the area density.
+                            float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area;
+                            if(mapped) g*=bumpShadowing(ns,n,wb);
+                            float limit=t;
+                            if(g>0 && HIT(o,wb,limit,true)<0)
+                                term+=lightTerm(media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,
+                                                light[1].xyz,g);
+                        }
                     }
                     sum+=weight*term;
                     continue;
