@@ -1,9 +1,37 @@
 """Public CLI and linear RGB I/O for generated scenes and standalone parity fixtures."""
+import hashlib
 import math
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
+
+
+def provenance(scene_path, *, frame, camera, width, height, depth, color_space="scene-linear", inputs=()):
+    """Record public inputs alongside a reference at generation time.
+
+    Pass additional assets in a stable order. Paths, sample count and RNG seed
+    are deliberately independent of the scene being compared.
+    """
+    digest = hashlib.sha256()
+    for path in (scene_path, *inputs):
+        content = hashlib.sha256()
+        with Path(path).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                content.update(chunk)
+        digest.update(content.digest())
+    return dict(scene_sha256=digest.hexdigest(), frame=frame, camera=camera,
+                width=width, height=height, depth=depth, color_space=color_space)
+
+
+def require_match(reference, candidate):
+    """Reject missing or mismatched provenance before scoring any pixels."""
+    for key in ("frame", "camera", "width", "height", "depth", "color_space", "scene_sha256"):
+        for label, record in (("reference", reference), ("candidate", candidate)):
+            if not isinstance(record, dict) or record.get(key) in (None, ""):
+                raise AssertionError(f"{label} missing {key} provenance")
+        if reference[key] != candidate[key]:
+            raise AssertionError(f"{key} mismatch: reference {reference[key]!r}, candidate {candidate[key]!r}")
 
 
 def read_pfm(path, width, height):
