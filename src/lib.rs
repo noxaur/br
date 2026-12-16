@@ -27,9 +27,14 @@ pub struct Options {
     pub threads: usize,
     /// `--grouped-lights`, accepted only first and only by the CUDA and Metal renderers.
     pub grouped_lights: bool,
+    /// `--sample-range START TOTAL`: render global samples `sample_start .. sample_start + spp`
+    /// of the `sample_total`-sample sequence, averaged over `spp`. Without it, 0 and `spp`.
+    pub sample_start: u32,
+    pub sample_total: u32,
 }
 
 pub const GROUPED_LIGHTS: &str = "--grouped-lights";
+pub const SAMPLE_RANGE: &str = "--sample-range";
 
 impl Options {
     pub fn parse(cpu: bool) -> Result<Self> {
@@ -45,31 +50,52 @@ impl Options {
             );
             process::exit(2);
         }
+        // The range switch and its two values follow --grouped-lights and precede the scene.
+        let range = (args.get(1).is_some_and(|a| a == SAMPLE_RANGE) && args.len() >= 4)
+            .then(|| args.drain(1..4).skip(1).collect::<Vec<_>>());
         if !(args.len() == 8 || cpu && args.len() == 9)
-            || args[1..].iter().any(|a| a == GROUPED_LIGHTS)
+            || args[1..]
+                .iter()
+                .any(|a| a == GROUPED_LIGHTS || a == SAMPLE_RANGE)
         {
             eprintln!(
-                "usage: {} {}scene.br output.pfm width height spp depth seed{}",
+                "usage: {} {}[{SAMPLE_RANGE} start total] scene.br output.pfm width height spp \
+                 depth seed{}",
                 args[0].display(),
                 if cpu { "" } else { "[--grouped-lights] " },
                 if cpu { " [threads]" } else { "" }
             );
             process::exit(2);
         }
-        let number = |i: usize, min, max| {
-            let s = args[i].to_string_lossy();
+        let parse = |a: &std::ffi::OsString, min, max| {
+            let s = a.to_string_lossy();
             s.trim_start()
                 .parse::<usize>()
                 .ok()
                 .filter(|v| (min..=max).contains(v))
                 .ok_or_else(|| format!("bad argument: {s}"))
         };
+        let number = |i: usize, min, max| parse(&args[i], min, max);
+        let spp = number(5, 1, 1_000_000)?;
+        let (sample_start, sample_total) = match &range {
+            None => (0, spp),
+            Some(r) => {
+                let (start, total) = (parse(&r[0], 0, 999_999)?, parse(&r[1], 1, 1_000_000)?);
+                if start + spp > total {
+                    return Err(format!(
+                        "bad {SAMPLE_RANGE}: samples {start}..{} run past total {total}",
+                        start + spp
+                    ));
+                }
+                (start, total)
+            }
+        };
         Ok(Self {
             scene: args[1].clone().into(),
             output: args[2].clone().into(),
             width: number(3, 1, 16384)?,
             height: number(4, 1, 16384)?,
-            spp: number(5, 1, 1_000_000)? as u32,
+            spp: spp as u32,
             depth: number(6, 1, 128)?,
             seed: number(7, 0, i32::MAX as usize)? as u64,
             threads: if args.len() == 9 {
@@ -78,6 +104,8 @@ impl Options {
                 std::thread::available_parallelism().map_or(1, usize::from)
             },
             grouped_lights,
+            sample_start: sample_start as u32,
+            sample_total: sample_total as u32,
         })
     }
 
