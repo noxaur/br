@@ -125,10 +125,10 @@ fn blue_range(pixels: &[[f32; 3]], im: Image, [x0, x1, y0, y1]: [i64; 4]) -> (f6
     (lo, hi)
 }
 
-/// Smallest and largest blue a `blue` triangle can read, within a budget
-/// of scanned texels.
+/// Smallest and largest blue a `blue` triangle can read, within one budget
+/// of scanned texels for the whole scene.
 struct Bounds {
-    /// Texels left for footprint scans.
+    /// Texels left to scan.
     budget: f64,
     /// Range of each whole image scanned so far, by pixel offset.
     whole: HashMap<usize, (f64, f64)>,
@@ -140,17 +140,33 @@ impl Bounds {
             whole: HashMap::new(),
         }
     }
+    /// The footprint's range when it is smaller than the image and fits the
+    /// budget, else the whole image's, scanned once if it fits, else [0, 1],
+    /// which holds every texel.
     fn range(&mut self, pixels: &[[f32; 3]], m: &Mapping) -> (f64, f64) {
+        let im = m.image;
+        let size = (im.width * im.height) as f64;
         if let Some((r, count)) = footprint(m)
+            && count < size
             && count <= self.budget
         {
             self.budget -= count;
-            return blue_range(pixels, m.image, r);
+            return blue_range(pixels, im, r);
         }
-        *self.whole.entry(m.image.offset).or_insert_with(|| {
-            let (w, h) = (m.image.width as i64, m.image.height as i64);
-            blue_range(pixels, m.image, [0, w - 1, 0, h - 1])
-        })
+        if let Some(&r) = self.whole.get(&im.offset) {
+            return r;
+        }
+        if size > self.budget {
+            return (0., 1.);
+        }
+        self.budget -= size;
+        let r = blue_range(
+            pixels,
+            im,
+            [0, im.width as i64 - 1, 0, im.height as i64 - 1],
+        );
+        self.whole.insert(im.offset, r);
+        r
     }
 }
 
@@ -231,11 +247,15 @@ impl Emitters {
     /// Table for uniforms u = m / 2^bits, m integer: 53 for the CPU sampler
     /// and 24 for the device samplers. bits is at most 53.
     pub fn new(scene: &Scene, bits: i32) -> Self {
+        Self::within(scene, bits, SCAN_TOTAL, LOOKUPS)
+    }
+    /// `new` with budgets of scanned texels and quadrature lookups.
+    fn within(scene: &Scene, bits: i32, scan: f64, lookups: f64) -> Self {
         // (triangle, area, weight); a `blue` weight is completed below.
         let mut candidates = Vec::new();
-        // (candidate, mapping, map, steps) of each `blue` triangle that may emit.
+        // (candidate, mapping, map, steps, bound weight) of each `blue` triangle that may emit.
         let mut masked = Vec::new();
-        let mut bounds = Bounds::new(SCAN_TOTAL);
+        let mut bounds = Bounds::new(scan);
         let (mut constant, mut bounded) = (0., 0.);
         for (i, t) in scene.triangles.iter().enumerate() {
             let Some(Emission { color, blue }) = &scene.emission[t.material] else {
@@ -256,7 +276,7 @@ impl Emitters {
                     let bound = strongest(map, bounds.range(&scene.pixels, m));
                     if bound > 0. {
                         bounded += w * bound;
-                        masked.push((candidates.len(), m, map, steps(m)));
+                        masked.push((candidates.len(), m, map, steps(m), w * bound));
                         candidates.push((i, area, w));
                     }
                 }
@@ -269,14 +289,27 @@ impl Emitters {
             }
             masked.clear();
         }
-        let lookups: f64 = masked.iter().map(|&(.., n)| (n * n) as f64).sum();
-        let shrink = (LOOKUPS / lookups).sqrt().min(1.);
+        // Shrink every triangle's steps to fit the lookup budget. Steps stay at
+        // least 2, so with very many triangles the brightest bounds come first
+        // and the rest, left without quadrature, are left to BSDF rays.
+        let wanted: f64 = masked.iter().map(|&(_, _, _, n, _)| (n * n) as f64).sum();
+        let shrink = (lookups / wanted).sqrt().min(1.);
+        masked.sort_by(|a, b| b.4.total_cmp(&a.4).then(a.0.cmp(&b.0)));
+        let mut left = lookups;
+        for (c, _, _, n, _) in &mut masked {
+            *n = ((*n as f64 * shrink) as u32).max(STEPS.0);
+            let cost = (*n * *n) as f64;
+            if cost > left {
+                candidates[*c].2 = 0.;
+                *n = 0;
+            } else {
+                left -= cost;
+            }
+        }
+        masked.retain(|&(_, _, _, n, _)| n > 0);
         let means: Vec<f64> = masked
             .par_iter()
-            .map(|&(_, m, map, n)| {
-                let n = ((n as f64 * shrink) as u32).max(STEPS.0);
-                mean_strength(&scene.pixels, m, map, n)
-            })
+            .map(|&(_, m, map, n, _)| mean_strength(&scene.pixels, m, map, n))
             .collect();
         for (&(c, ..), mean) in masked.iter().zip(means) {
             candidates[c].2 *= mean;
@@ -617,20 +650,78 @@ mod tests {
     }
 
     // Footprint scans stop at the shared budget; later triangles use the
-    // range of their whole image, scanned once.
+    // range of their whole image, scanned once, and past the budget [0, 1].
     #[test]
     fn footprint_scans_share_a_budget() {
-        let inside = |x: f32, y: f32| [x + 0.05, y + 0.05, x + 0.2, y + 0.05, x + 0.05, y + 0.2];
         let s = masked(
             vec![map([0., 1.], [0., 1.])],
-            &[(0, true, inside(0.5, 0.5)), (0, true, inside(0.5, 0.5))],
+            &[
+                (0, true, [0.55, 0.55, 0.7, 0.55, 0.55, 0.7]), // texel (2, 2) only
+                (0, true, [0., 0., 1., 0., 0., 1.]),           // the whole image
+            ],
         );
-        let mut b = Bounds::new(1.5);
+        // The 4 x 4 image's blue ranges over 0, 0.5 and 1.
+        let mut b = Bounds::new(17.5);
         assert_eq!(b.range(&s.pixels, &s.mappings[0]), (0., 0.));
-        assert_eq!(b.budget, 0.5);
-        assert_eq!(b.range(&s.pixels, &s.mappings[1]), (0., 1.));
         assert_eq!(b.range(&s.pixels, &s.mappings[1]), (0., 1.));
         assert_eq!((b.budget, b.whole.len()), (0.5, 1));
+        // Past the budget nothing is scanned, and [0, 1] bounds every texel.
+        let mut b = Bounds::new(0.5);
+        assert_eq!(b.range(&s.pixels, &s.mappings[0]), (0., 1.));
+        assert_eq!((b.budget, b.whole.len()), (0.5, 0));
+    }
+
+    // Footprints that cover their whole image, however often they repeat
+    // it, read the image's cached range: the image is scanned once.
+    #[test]
+    fn repeated_whole_images_are_scanned_once() {
+        let tris: Vec<_> = (0..1000)
+            .map(|k| (0, true, [0., 0., 2. + k as f32, 0., 0., 2.]))
+            .collect();
+        let s = masked(vec![map([0., 1.], [0., 1.])], &tris);
+        let mut b = Bounds::new(20.);
+        for m in &s.mappings {
+            assert_eq!(b.range(&s.pixels, m), (0., 1.));
+        }
+        assert_eq!((b.budget, b.whole.len()), (4., 1));
+        // Without the budget for one scan, every bound is [0, 1] unscanned.
+        let mut b = Bounds::new(15.);
+        assert_eq!(b.range(&s.pixels, &s.mappings[0]), (0., 1.));
+        assert_eq!((b.budget, b.whole.len()), (15., 0));
+    }
+
+    // Quadrature takes at most the lookup budget. With too many triangles
+    // for even 2 x 2 steps each, the brightest bounds are integrated and
+    // the rest stay out of the table, beside every constant emitter.
+    #[test]
+    fn quadrature_stays_within_its_lookups() {
+        let inside = |x: f32, y: f32| [x + 0.05, y + 0.05, x + 0.2, y + 0.05, x + 0.05, y + 0.2];
+        let s = masked(
+            vec![
+                map([0., 1.], [0., 1.]),
+                map([0., 1.], [0., 2.]),
+                Some(Emission {
+                    color: V(1., 0., 0.),
+                    blue: None,
+                }),
+            ],
+            &[
+                (0, true, inside(0., 0.)),
+                (1, true, inside(0., 0.)),
+                (0, true, inside(0.75, 0.75)),
+                (2, false, [0.; 6]),
+            ],
+        );
+        let all = Emitters::within(&s, 53, SCAN_TOTAL, LOOKUPS);
+        assert_eq!(all.triangles, [0, 1, 2, 3]);
+        // Room for two triangles at 2 x 2: the strength-2 triangle, then
+        // triangle 0 before triangle 2 (equal bounds, lower index first).
+        let two = Emitters::within(&s, 53, SCAN_TOTAL, 8.);
+        assert_eq!(two.triangles, [0, 1, 3]);
+        assert_eq!(two.density_of(2), 0.);
+        let none = Emitters::within(&s, 53, SCAN_TOTAL, 3.);
+        assert_eq!(none.triangles, [3]);
+        assert_eq!(none.cdf, [1.]);
     }
 
     // Masked triangles whose bounds would draw under 1e-6 of the light
