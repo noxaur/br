@@ -3,8 +3,11 @@
 #include <cuda_runtime.h>
 
 struct TreeView { const float4* node; const float4* tri; };
-// grouped selects shade<TreeView, true> (br_render_grouped); false is br_render's kernel.
-void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask, bool grouped);
+// One module each (build.rs), so lazy loading JITs only the kernels a render launches:
+// br_render's in cuda.cu and cuda_bvh.cu, br_render_grouped's in the *_grouped.cu twins.
+void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask);
+void launch_grouped(Job job, const V* data, float* acc, unsigned mask);
+void launch_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, unsigned mask);
 
 struct P3 { float x, y, z; };
 __device__ __forceinline__ P3 mk(float x, float y, float z) { P3 r = {x, y, z}; return r; }
@@ -537,4 +540,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
 
 static void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) { fprintf(stderr, "cuda: %s: %s\n", what, cudaGetErrorString(e)); exit(1); }
+}
+
+// One launch per sample keeps kernels short. kernel takes (job, args..., sample, mask).
+template<class Kernel, class... Args>
+static void launchSamples(Job job, unsigned mask, const char* what, Kernel kernel, Args... args) {
+  dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
+  for (int s = 0; s < job.spp; ++s) {
+    kernel<<<gs, bs>>>(job, args..., s, mask);
+    ck(cudaGetLastError(), what);
+  }
 }

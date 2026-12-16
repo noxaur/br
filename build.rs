@@ -171,8 +171,9 @@ fn main() {
         #[cfg(feature = "cuda")]
         {
             println!("cargo::rerun-if-env-changed=NVCCFLAGS");
-            // Keep separate modules so the linear path avoids loading BVH code.
-            for name in ["cuda", "cuda_bvh"] {
+            // Keep separate modules so lazy loading JITs only what a render launches: the
+            // linear path skips BVH code, br_render skips the grouped kernels.
+            for name in ["cuda", "cuda_bvh", "cuda_grouped", "cuda_bvh_grouped"] {
                 let mut build = cc::Build::new();
                 build.cuda(true).std("c++17").file(format!("src/{name}.cu"));
                 if std::env::var_os("NVCCFLAGS").is_some()

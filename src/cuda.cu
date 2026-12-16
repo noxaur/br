@@ -3,50 +3,14 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 
-#include "cuda_trace.cuh"
+#include "cuda_linear.cuh"
 
-struct Linear { const V* tri; int ntri; };
-
-// Nearest hit (any=false) or any hit before tmax (any=true). Returns triangle index or -1.
-__device__ int trace(Linear scene, P3 o, P3 d, float tmax, bool any, float& tout, float2& uv) {
-  const V* tri = scene.tri;
-  int best = -1;
-  for (int i = 0; i < scene.ntri; ++i) {
-    P3 a = mk(tri[4 * i]), e1 = mk(tri[4 * i + 1]), e2 = mk(tri[4 * i + 2]);
-    float2 hit;
-    float t = isect(a, e1, e2, o, d, hit);
-    if (t > 1e-4f && t < tmax) { tmax = t; best = i; if (any) break; uv = hit; }
-  }
-  tout = tmax;
-  return best;
-}
-
-// Local rays (Screen): nearest or any same-object hit before tmax, skipping one triangle.
-__device__ int traceLocal(Linear scene, const int* objects, int object, int skip, P3 o, P3 d, bool any,
-                          float& tmax, float2& uv) {
-  const V* tri = scene.tri;
-  int best = -1;
-  for (int i = 0; i < scene.ntri; ++i)
-    if (localTest(objects, object, skip, i, mk(tri[4 * i]), mk(tri[4 * i + 1]), mk(tri[4 * i + 2]), o, d, any, tmax, best, uv))
-      break;
-  return best;
-}
-
-template<bool Grouped>
 __global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
-  shade<Linear, Grouped>(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
+  shade(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
 }
 
-template<bool Grouped>
-static void launch_linear(Job job, const V* data, float* acc, unsigned mask) {
-  dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
-  for (int s = 0; s < job.spp; ++s) {  // one launch per sample keeps kernels short
-    sample<Grouped><<<gs, bs>>>(job, data, acc, s, mask);
-    ck(cudaGetLastError(), "launch");
-  }
-}
-
-// Shared by both entry points; grouped picks the visibility estimator (cuda_trace.cuh shade).
+// Shared by both entry points; grouped picks the visibility estimator (cuda_trace.cuh shade),
+// whose kernels live in their own modules so br_render never loads or JITs them.
 static int render(Job job, Buffers buffers, bool grouped) {
   auto [data, nd, pixels, hostNodes, nodeCount, hostTris] = buffers;
   size_t np = (size_t)job.width * job.height;
@@ -66,13 +30,15 @@ static int render(Job job, Buffers buffers, bool grouped) {
     ck(cudaMalloc(&tris, tb), "malloc bvh triangles");
     ck(cudaMemcpy(nodes, hostNodes, nb, cudaMemcpyHostToDevice), "copy bvh");
     ck(cudaMemcpy(tris, hostTris, tb, cudaMemcpyHostToDevice), "copy bvh triangles");
-    launch_bvh(job, dd, {nodes, tris}, da, mask, grouped);
+    TreeView tree = {nodes, tris};
+    if (grouped) launch_bvh_grouped(job, dd, tree, da, mask);
+    else launch_bvh(job, dd, tree, da, mask);
     ck(cudaFree(nodes), "free bvh");
     ck(cudaFree(tris), "free bvh triangles");
   } else if (grouped) {
-    launch_linear<true>(job, dd, da, mask);
+    launch_grouped(job, dd, da, mask);
   } else {
-    launch_linear<false>(job, dd, da, mask);
+    launchSamples(job, mask, "launch", sample, dd, da);
   }
   if (getenv("BR_CUDA_STATS")) fprintf(stderr, "accel=%s\n", dense ? "bvh" : "linear");
   float* h = (float*)malloc(np * 3 * sizeof(float));
