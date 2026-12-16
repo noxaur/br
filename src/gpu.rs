@@ -17,6 +17,9 @@ struct Job {
     /// First global sample index and the full sequence length (--sample-range); spp is the local count.
     sample_start: i32,
     sample_total: i32,
+    /// CUDA only (--fp64-accum): nonzero sums samples in double. Metal's Job keeps its 36 bytes.
+    #[cfg(feature = "cuda")]
+    fp64_accum: i32,
 }
 #[repr(C)]
 struct Buffers {
@@ -374,6 +377,8 @@ fn run() -> Result<()> {
         nlight: count(scene.lights.len())?,
         sample_start: opts.sample_start as i32,
         sample_total: opts.sample_total as i32,
+        #[cfg(feature = "cuda")]
+        fp64_accum: opts.fp64_accum as i32,
     };
     let data = pack(scene, &job)?;
     let n = job.ntri as usize;

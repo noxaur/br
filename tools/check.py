@@ -7,7 +7,8 @@ parallel. No GPU, CUDA toolkit or Metal SDK is needed. Checks whose prerequisite
 are skipped; the skips are listed only with --verbose or when another check fails. --strict fails instead.
 --full (make check): strict, and also regenerates the Cycles references and runs tests/verify.py.
 --cuda (make check-cuda): runs tools/cuda_preflight.py first and stops there if it fails, then does
-everything in --full plus building build/br-cuda and running inputs, verify and cuda_dense on it.
+everything in --full plus building build/br-cuda and running inputs, verify, cuda_dense and cuda_fp64
+on it.
 Stages run in order and stop at the first failure: preflight, prerequisites, builds, references, checks.
 A failing step prints its command, the end of its output and a fix, and the exit status is 1. A failing
 preflight prints only its own FAIL lines, unless it crashed or timed out.
@@ -122,6 +123,8 @@ CUDA_CHECKS = [
           "the CUDA backend no longer matches the analytic or Cycles expectations; see the assertion", 1800),
     Check("cuda-dense", [PY, "tests/cuda_dense.py", "build/br-cuda"], [],
           "CUDA BVH and linear traversal disagree; rerun python3 tests/cuda_dense.py build/br-cuda", 1800),
+    Check("cuda-fp64", [PY, "tests/cuda_fp64.py", "build/br-cuda"], [],
+          "CUDA --fp64-accum frames are wrong; run the printed replay commands", 1800),
 ]
 
 

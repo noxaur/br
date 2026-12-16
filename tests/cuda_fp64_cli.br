@@ -1,0 +1,6 @@
+# tests/cuda_fp64_cli.py: a 3e37 world behind a black triangle mask, so every camera sample is
+# 3e37 or 0 and a pixel's exact mean is m/spp * 3e37.
+camera 0 0 3 0 0 0 0 1 0 40
+world 3e37 3e37 3e37
+mat black 0 0 0
+tri black -0.6 -0.5 0 0.6 -0.5 0 0 0.6 0

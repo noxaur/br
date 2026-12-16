@@ -5,6 +5,7 @@
   python3 tools/job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]
   python3 tools/job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT [--grouped-lights] --sample-range START TOTAL scene.br frame.pfm width height spp depth seed
+  python3 tools/job_worker.py run cuda TIMEOUT [--grouped-lights] --fp64-accum [--sample-range START TOTAL] scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT --fixture NAME
 
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
@@ -30,6 +31,10 @@ define it, so a commit with only the CUDA grouped path cannot run a Metal groupe
 right before the scene (after --grouped-lights when both are given), needs START >= 0, TOTAL at most
 1000000 and START + spp <= TOTAL, and goes to the renderer literally, with no check of the commit's
 source: a renderer that predates it rejects the extra arguments and the render fails.
+--fp64-accum keeps the per-pixel sample sums in double on the CUDA device. It comes after
+--grouped-lights and before --sample-range, is refused before anything is built on other backends,
+and goes to the renderer literally, with no check of the commit's source: a renderer that predates it
+rejects the extra argument and the render fails.
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
@@ -75,11 +80,14 @@ PY = sys.executable
 TAIL = 30
 EXES = {"cpu": "build/br", "cuda": "build/br-cuda", "metal": "build/br-metal"}
 GROUPED = "--grouped-lights"
+FP64 = "--fp64-accum"
 SAMPLE_RANGE = "--sample-range"
 USAGE = ("usage: job_worker.py probe\n"
          "       job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]\n"
          "       job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run BACKEND TIMEOUT [--grouped-lights] --sample-range START TOTAL "
+         "scene.br frame.pfm width height spp depth seed\n"
+         "       job_worker.py run cuda TIMEOUT [--grouped-lights] --fp64-accum [--sample-range START TOTAL] "
          "scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run BACKEND TIMEOUT --fixture NAME")
 
@@ -611,15 +619,23 @@ def run(args):
             raise Failure("%s applies to a render: %s scene.br frame.pfm width height spp depth seed"
                           % (GROUPED, GROUPED), 2)
         check_grouped(backend)
+    fp64 = rest[:1] == [FP64]
+    if fp64:
+        rest = rest[1:]
+        if not rest or rest[:1] == ["--fixture"]:
+            raise Failure("%s applies to a render: %s scene.br frame.pfm width height spp depth seed"
+                          % (FP64, FP64), 2)
+        if backend != "cuda":
+            raise Failure("%s runs only on the cuda backend, not %s; use --backend cuda" % (FP64, backend), 2)
     sample_range = []
     if rest[:1] == [SAMPLE_RANGE]:
         sample_range, rest = rest[:3], rest[3:]
         if len(sample_range) != 3 or not rest or rest[:1] == ["--fixture"]:
             raise Failure("%s applies to a render: %s START TOTAL scene.br frame.pfm width height spp "
                           "depth seed" % (SAMPLE_RANGE, SAMPLE_RANGE), 2)
-    if GROUPED in rest or SAMPLE_RANGE in rest:
-        raise Failure("render flags must come first, once each, in the order %s, %s START TOTAL, "
-                      "before the scene" % (GROUPED, SAMPLE_RANGE), 2)
+    if GROUPED in rest or FP64 in rest or SAMPLE_RANGE in rest:
+        raise Failure("render flags must come first, once each, in the order %s, %s, %s START TOTAL, "
+                      "before the scene" % (GROUPED, FP64, SAMPLE_RANGE), 2)
     if rest[:1] == ["--fixture"]:
         if len(rest) != 2:
             raise Failure("--fixture takes one name, as in tests/NAME.py (for example %s)"
@@ -631,6 +647,8 @@ def run(args):
         render_args = parse_render(rest)
     if sample_range:
         render_args = [*check_sample_range(sample_range[1:], render_args[4]), *render_args]
+    if fp64:
+        render_args = [FP64, *render_args]
     if grouped:
         render_args = [GROUPED, *render_args]
     job = Job(backend, os.environ.get("BR_JOB_VERBOSE", "") not in ("", "0"))

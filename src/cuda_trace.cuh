@@ -1005,7 +1005,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     noMis = false;
     diffuseDepth += diffuse;
   }
-  acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;
+  if (job.fp64_accum) {  // --fp64-accum: acc holds double sums of the float L
+    double* a = reinterpret_cast<double*>(acc);
+    a[3 * pix] += L.x; a[3 * pix + 1] += L.y; a[3 * pix + 2] += L.z;
+  } else {
+    acc[3 * pix] += L.x; acc[3 * pix + 1] += L.y; acc[3 * pix + 2] += L.z;
+  }
 }
 
 static void ck(cudaError_t e, const char* what) {

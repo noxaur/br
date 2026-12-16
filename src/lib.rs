@@ -31,10 +31,14 @@ pub struct Options {
     /// of the `sample_total`-sample sequence, averaged over `spp`. Without it, 0 and `spp`.
     pub sample_start: u32,
     pub sample_total: u32,
+    /// `--fp64-accum`, accepted only by the CUDA renderer, after `--grouped-lights` and before
+    /// `--sample-range`: per-pixel sample sums in double, divided by spp before one float32 rounding.
+    pub fp64_accum: bool,
 }
 
 pub const GROUPED_LIGHTS: &str = "--grouped-lights";
 pub const SAMPLE_RANGE: &str = "--sample-range";
+pub const FP64_ACCUM: &str = "--fp64-accum";
 
 impl Options {
     pub fn parse(cpu: bool) -> Result<Self> {
@@ -50,6 +54,20 @@ impl Options {
             );
             process::exit(2);
         }
+        // --fp64-accum follows --grouped-lights and precedes the range switch.
+        let fp64_accum = args.get(1).is_some_and(|a| a == FP64_ACCUM);
+        if fp64_accum {
+            args.remove(1);
+        }
+        let fp64_supported = !cpu && cfg!(feature = "cuda");
+        if fp64_accum && !fp64_supported {
+            eprintln!(
+                "{FP64_ACCUM} needs the CUDA renderer (build/br-cuda [{GROUPED_LIGHTS}] \
+                 {FP64_ACCUM} ...); the {} renderer does not support it",
+                if cpu { "CPU" } else { "Metal" }
+            );
+            process::exit(2);
+        }
         // The range switch and its two values follow --grouped-lights and precede the scene.
         let range =
             (args.get(1).is_some_and(|a| a == SAMPLE_RANGE) && args.len() >= 4).then(|| {
@@ -59,13 +77,18 @@ impl Options {
         if !(args.len() == 8 || cpu && args.len() == 9)
             || args[1..]
                 .iter()
-                .any(|a| a == GROUPED_LIGHTS || a == SAMPLE_RANGE)
+                .any(|a| a == GROUPED_LIGHTS || a == SAMPLE_RANGE || a == FP64_ACCUM)
         {
             eprintln!(
-                "usage: {} {}[{SAMPLE_RANGE} start total] scene.br output.pfm width height spp \
+                "usage: {} {}{}[{SAMPLE_RANGE} start total] scene.br output.pfm width height spp \
                  depth seed{}",
                 args[0].display(),
                 if cpu { "" } else { "[--grouped-lights] " },
+                if fp64_supported {
+                    "[--fp64-accum] "
+                } else {
+                    ""
+                },
                 if cpu { " [threads]" } else { "" }
             );
             process::exit(2);
@@ -93,6 +116,7 @@ impl Options {
                 std::thread::available_parallelism().map_or(1, usize::from)
             },
             grouped_lights,
+            fp64_accum,
             sample_start: 0,
             sample_total: 0,
         };
