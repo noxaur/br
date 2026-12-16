@@ -684,6 +684,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w), mp, uv)
                      : mk(tri[4 * h + 3]);
     bool screen = mapping && (int(mp[1].w) & 4);
+    const P3 surface = o + d * t;  // Physical point for panel sampling. Keep p for visibility.
     P3 p = o + d * t + n * 1e-4f;
     P3 ng = n;
     int index = __float_as_int(tri[4 * h + 3].w);
@@ -768,10 +769,17 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     bool principled = metallic >= 0;
     P3 wo = d * -1.0f;
     unsigned dim = 129u + b;
+    auto panelVisible = [&](P3 delta) {
+      P3 edge = delta + (surface - p);
+      float r = sqrtf(dot(edge, edge)), ts;
+      return r > 0 && trace(scene, p, edge * (1.0f / r), r * (1.0f - 1e-4f), true, ts, uv, true) < 0;
+    };
     if constexpr (!Grouped) {
       for (int l = 0; l < job.nlight; ++l) {
         const V* light = lit + 5 * l;
-        P3 tl = mk(light[0]) - p;
+        bool panel = principled && (light[0].w == 1 || light[0].w == 2) &&
+            principledRectMis(a2, dot(n, wo), mk(light[0]) - surface, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w);
+        P3 tl = mk(light[0]) - (panel ? surface : p);
         bool spot = light[0].w == 3, area = light[0].w && !spot;
         if (area) {
           float u, v;
@@ -787,19 +795,17 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
         // Rectangles on Principled hits (render.rs rect_mis): the area sample and one VNDF sample of the
         // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
-        // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
-        if (principled && (light[0].w == 1 || light[0].w == 2) &&
-            principledRectMis(a2, dot(n, wo), mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w)) {
-          P3 c = mk(light[0]) - p, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
+        if (panel) {
+          P3 c = mk(light[0]) - surface, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
           P3 nrm = cross(ax, ay);
-          float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2), ts;
+          float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2);
           if (d2 > 0.0f) {
             P3 wl = tl * (1.0f / dist);
             float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
             if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
             if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
-                trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-              P3 tr = nm ? transmittance(media, nm, p, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
+                panelVisible(tl)) {
+              P3 tr = nm ? transmittance(media, nm, surface, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
               if (nm) power = attenuate(power, tr);
               float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
               P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, x = fa * power * (cs / d2 * w);
@@ -818,8 +824,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             // Radiance light[1]/area over the VNDF density, weighted against the area density.
             float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
             if (mapped) g *= bumpShadowingOnce(ns, n, wb);
-            if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-              P3 tr = nm ? transmittance(media, nm, p, wb, t) : mk(1, 1, 1), power = mk(light[1]);
+            if (g > 0.0f && panelVisible(wb * t)) {
+              P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
               if (nm) power = attenuate(power, tr);
               P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
               if (hugeTerm(x)) L = L + exactProduct(T * fb, mk(light[1]), g, tr);
@@ -856,16 +862,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       // path) leaves the group's candidate set and gets the exhaustive area+VNDF term exactly once, from the
       // same area pair (dim, then +128) and the bounce pair; the rest of the group is picked as before.
       auto rectMisTerm = [&](const V* light, P3 tl) {
-      P3 c = mk(light[0]) - p, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
+      P3 c = mk(light[0]) - surface, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
       P3 nrm = cross(ax, ay);
-      float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2), ts;
+      float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2);
       if (d2 > 0.0f) {
         P3 wl = tl * (1.0f / dist);
         float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
         if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
         if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
-            trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-          P3 tr = nm ? transmittance(media, nm, p, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
+            panelVisible(tl)) {
+          P3 tr = nm ? transmittance(media, nm, surface, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
           if (nm) power = attenuate(power, tr);
           float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
           P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, x = fa * power * (cs / d2 * w);
@@ -884,8 +890,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // Radiance light[1]/area over the VNDF density, weighted against the area density.
         float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
         if (mapped) g *= bumpShadowingOnce(ns, n, wb);
-        if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-          P3 tr = nm ? transmittance(media, nm, p, wb, t) : mk(1, 1, 1), power = mk(light[1]);
+        if (g > 0.0f && panelVisible(wb * t)) {
+          P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
           if (nm) power = attenuate(power, tr);
           P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
           if (hugeTerm(x)) L = L + exactProduct(T * fb, mk(light[1]), g, tr);
@@ -914,7 +920,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           const V* light = lit + 5 * l;
           float d2, c, ts;
           if (principled && (light[0].w == 1 || light[0].w == 2) &&
-              principledRectMis(a2, dot(n, wo), mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w)) {
+              principledRectMis(a2, dot(n, wo), mk(light[0]) - surface, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w)) {
             float u, v;
             sobol2(key, mask, s, dim, u, v);  // the pair lightGeometry would draw, advanced alike
             dim += 128u;
@@ -924,7 +930,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               x = radius * __cosf(angle);
               y = radius * __sinf(angle);
             }
-            P3 tl = mk(light[0]) - p;
+            P3 tl = mk(light[0]) - surface;
             tl = tl + mk(light[2]) * x + mk(light[3]) * y;
             P3 rt = rectMisTerm(light, tl);  // may add exact huge parts to L itself: call first
             L = L + T * rt;

@@ -433,22 +433,22 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
     if(!sealed(tr)) sum+=exactProduct(weight*f,b,c,tr);
 }
 // SCRATCH: principled rectangle or ellipse (light[0].w 1 or 2) direct light as in render.rs rect_mis and
-// cuda_trace.cuh: area sample (l, already offset from o) plus one VNDF sample of the bounce pair, power-heuristic
+// cuda_trace.cuh: area sample (l, already relative to surface) plus one VNDF sample of the bounce pair, power-heuristic
 // weighted, accumulated into term. Shared by the exhaustive loop and the grouped loop, where an eligible light
 // leaves the pick. Terms whose factors may reach 2^115 (hugeFactors) go to sum as exact products (lightTermInto).
 #define BR_RECT_ELIGIBLE (principled && (light[0].w==1 || light[0].w==2) && \
-    principledRectMis(a2,dot(n,wo),light[0].xyz-o,light[2].xyz,light[3].xyz,light[4].xyz,light[0].w))
+    principledRectMis(a2,dot(n,wo),light[0].xyz-surface,light[2].xyz,light[3].xyz,light[4].xyz,light[0].w))
 #define BR_RECT_TERM(term) { \
-    float3 c=light[0].xyz-o,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz; \
+    float3 c=light[0].xyz-surface,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz; \
     float area=length(cross(ax,ay))*(light[0].w==2 ? .785398163f : 1.f),r=length(l); \
     if(r>1e-5f) { \
         float3 wl=l/r; \
         float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl); \
         if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl); \
-        float limit=r; \
-        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && HIT(o,wl,limit,true)<0) { \
+        float3 edge=l+(surface-o); float limit=length(edge); \
+        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && limit>0 && HIT(o,normalize(edge),limit,true)<0) { \
             float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl)); \
-            lightTermInto(term,sum,weight,media,nm,o,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
+            lightTermInto(term,sum,weight,media,nm,surface,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
                           light[1].xyz,cosine/(r*r)*w); \
         } \
     } \
@@ -460,9 +460,9 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
     if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) { \
         float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area; \
         if(mapped) g*=bumpShadowing(ns,n,wb); \
-        float limit=t; \
-        if(g>0 && HIT(o,wb,limit,true)<0) \
-            lightTermInto(term,sum,weight,media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
+        float3 edge=wb*t+(surface-o); float limit=length(edge); \
+        if(g>0 && limit>0 && HIT(o,normalize(edge),limit,true)<0) \
+            lightTermInto(term,sum,weight,media,nm,surface,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
     } \
 }
 // expm1 and log1p, which Metal lacks: short series near 0, where exp(x)-1 and log(1+x) lose digits.
@@ -878,6 +878,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             device const float4 *tri=tris+4*i;
             float3 n=normalize(cross(tri[1].xyz,tri[2].xyz));
             if(dot(d,n)>0) n=-n;
+            float3 surface=o+dist*d; // Offset only visibility for eligible panel samples.
             o+=dist*d+n*1e-4f;
             float3 ng=n;
             int index=as_type<int>(tri[3].w);
@@ -986,7 +987,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     int k=4*g+m;
                     if(k>=j.nlight) continue;
                     device const float4 *light=lights+5*k;
-                    float3 l=light[0].xyz-o;
+                    bool panel=BR_RECT_ELIGIBLE; float3 l=light[0].xyz-(panel ? surface : o);
                     bool spot=light[0].w==3, area=light[0].w && !spot;
                     if(area) {
                         float u,v;
@@ -999,7 +1000,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         }
                         l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                     }
-                    if(BR_RECT_ELIGIBLE) {  // SCRATCH: exhaustive term once; never a pick candidate
+                    if(panel) {  // SCRATCH: exhaustive term once; never a pick candidate
                         float3 term=0;
                         BR_RECT_TERM(term)
                         sum+=weight*term;
@@ -1069,7 +1070,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #else
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
-                float3 l=light[0].xyz-o;
+                bool panel=BR_RECT_ELIGIBLE; float3 l=light[0].xyz-(panel ? surface : o);
                 bool spot=light[0].w==3, area=light[0].w && !spot;
                 if(area) {
                     float u,v;
@@ -1082,12 +1083,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                 }
-                // Rectangles on Principled hits (render.rs rect_mis): the area sample and one VNDF sample of the
-                // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
-                // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
                 // Rectangles and ellipses on Principled hits (render.rs rect_mis): BR_RECT_TERM. Both or neither:
                 // principledRectMis decides per hit and light.
-                if(BR_RECT_ELIGIBLE) {
+                if(panel) {
                     float3 term=0;
                     BR_RECT_TERM(term)
                     sum+=weight*term;
