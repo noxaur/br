@@ -218,17 +218,18 @@ class Runner:
         if slices: e['BR_SLICES'] = str(slices)
         return e
 
-    def run(self, sc, w, h, spp, depth, seed, accel=None, slices=None):
+    def run(self, path, w, h, spp, depth, seed, accel=None, slices=None):
         """Returns (raw file bytes, floats, replay command) or None after recording a failure."""
-        path = sc
         self.n += 1
         out = self.tmp / ('%d.pfm' % self.n)
+        out.unlink(missing_ok=True)
         argv = [str(self.exe), str(path), str(out), *map(str, (w, h, spp, depth, seed))]
         replay = 'env -u BR_ACCEL -u BR_SLICES ' + ' '.join(['%s=%s' % kv for kv in (('BR_ACCEL', accel), ('BR_SLICES', slices)) if kv[1]]
                           + [shlex.quote(x) for x in argv])
         label = '%s %dx%d spp=%d depth=%d seed=%d accel=%s slices=%s' % (path.stem, w, h, spp, depth, seed, accel, slices)
         p = subprocess.run(argv, env=self.env(accel, slices), capture_output=True, text=True, timeout=900)
         if not check(p.returncode == 0, '%s exit %d: %s\n  replay: %s' % (label, p.returncode, p.stderr.strip()[-300:], replay)): return None
+        if not check(out.is_file(), label + ': missing PFM\n  replay: ' + replay): return None
         raw, hdr = out.read_bytes(), b'PF\n%d %d\n-1.0\n' % (w, h)
         if not check(raw.startswith(hdr) and len(raw) == len(hdr) + 12 * w * h, label + ': bad PFM header or size\n  replay: ' + replay): return None
         arr = array.array('f')
@@ -366,8 +367,10 @@ def test_errors(R, sc):
     for env in ({'BR_SLICES': '2'}, {'BR_ACCEL': 'bogus'}):
         e = R.env()
         e.update(env)
-        p = subprocess.run([str(R.exe), str(sc), str(R.tmp / 'bad.pfm'), '8', '6', '4', '1', '1'], env=e, capture_output=True, text=True)
-        check(p.returncode != 0, 'invalid %s was accepted' % env)
+        out = R.tmp / 'bad.pfm'
+        out.unlink(missing_ok=True)
+        p = subprocess.run([str(R.exe), str(sc), str(out), '8', '6', '4', '1', '1'], env=e, capture_output=True, text=True)
+        check(p.returncode > 0 and not out.exists(), 'expected rejection without a frame for %s, exit %d' % (env, p.returncode))
 
 
 def main():
