@@ -1,4 +1,4 @@
-"""Cycles sample-clamp parity of `--hit-clamp` exports against frozen Cycles CPU ROI metrics, public CLI only.
+"""Cycles sample-clamp parity of `--sample-clamp` exports against frozen Cycles CPU ROI metrics, public CLI only.
 
   python3 tests/clamp_paths.py path/to/renderer            # SUPPORTED cases: silent on parity
   python3 tests/clamp_paths.py path/to/renderer --repro    # REPRO cases: one line each
@@ -8,7 +8,7 @@ Every mode exits 1 when any case it renders mismatches or fails to render, and 0
 
 The renderer is any public executable (build/br, build/br-cuda, build/br-metal); no Blender is needed.
 tests/clamp_paths/scene.py describes the held-out scenes and tests/clamp_paths/regenerate.py rebuilds the frozen
-exports (tools/export_blender.py -- OUT --hit-clamp) and the Cycles references. Each case renders at two seeds;
+exports (tools/export_blender.py -- OUT --sample-clamp) and the Cycles references. Each case renders at two seeds;
 a channel of an ROI mean matches when it lies within REL x |Cycles| + ABS + 3 x (Cycles seed spread + renderer
 seed spread). REL and ABS are one pair for every case.
 

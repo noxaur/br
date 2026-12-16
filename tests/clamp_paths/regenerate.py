@@ -4,7 +4,7 @@
 
 Builds every case in scene.py, renders two independent Cycles CPU seeds at scene.SPP and records, per ROI, the
 mean of the two per channel and the largest channel difference between them. Each scene is exported with the
-public exporter as `-- OUT.br --hit-clamp`; its warnings are recorded, not judged. The exports are frozen in one
+public exporter as `-- OUT.br --sample-clamp`; its warnings are recorded, not judged. The exports are frozen in one
 deterministic xz tar with each SHA in metrics.json. --export-only keeps the frozen Cycles values (provenance must
 match) and only redoes the exports, for example after an exporter change.
 """
@@ -48,7 +48,7 @@ def build(case, tmp, export_only):
         values = {name: [*(round((a + b) / 2, 6) for a, b in zip(*(r["rois"][name] for r in runs))),
                          round(max(abs(a - b) for a, b in zip(*(r["rois"][name] for r in runs))), 6)]
                   for name in runs[0]["rois"]}
-    log = blender(str(blend), "--python", str(EXPORTER), "--", str(target), "--hit-clamp")
+    log = blender(str(blend), "--python", str(EXPORTER), "--", str(target), "--sample-clamp")
     warnings = [line.split("export_blender: warning: ", 1)[1] for line in log.splitlines()
                 if "export_blender: warning: " in line]
     print(case, "ok", flush=True)

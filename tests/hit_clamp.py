@@ -2,7 +2,7 @@
 
   python3 tests/hit_clamp.py path/to/renderer [CASE ...]
 
-Renders the frozen tests/hit_clamp/CASE.br exports (tools/export_blender.py --hit-clamp; scenes in
+Renders the frozen tests/hit_clamp/CASE.br exports (tools/export_blender.py --sample-clamp; scenes in
 tests/hit_clamp/scene.py). Hit cases see emissive quads, the world and camera-invisible point and rectangle lights
 through zero to four IOR 1 glass crossings, alone and overlapping, at direct/indirect caps 0/0, 2/0, 0/2, 1/3,
 3/1 and 50/50, with the camera outside or inside a glass box. Portal cases see an emitter through one or two

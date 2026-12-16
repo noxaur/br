@@ -3,7 +3,7 @@
   python3 tests/hit_clamp/regenerate.py [--export]
 
 Renders every case of scene.py with CPU Cycles at two seeds and exports it with tools/export_blender.py
---hit-clamp ($EXPORTER overrides). --export only re-exports, keeping matching references.
+--sample-clamp ($EXPORTER overrides). --export only re-exports, keeping matching references.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -23,7 +23,7 @@ from glass_regenerate import EXPORTER, SEEDS, blender, sha  # noqa: E402
 
 def export(blend, case):
     target = ROOT / f"{case}.br"
-    log = blender(str(blend), "--python", str(EXPORTER), "--", str(target), "--hit-clamp")
+    log = blender(str(blend), "--python", str(EXPORTER), "--", str(target), "--sample-clamp")
     warnings = [line.split("export_blender: warning: ", 1)[1] for line in log.splitlines()
                 if "export_blender: warning: " in line]
     return dict(candidate_sha256=sha(target), export_warnings=warnings)
