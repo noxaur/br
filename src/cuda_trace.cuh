@@ -804,12 +804,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     unsigned dim = 129u + b;
     // Test an open segment on the actual sampled line. The source triangle
     // cannot intersect that line again. Leave a small rounding interval at
-    // both ends, based on float precision in world and ray coordinates.
+    // both ends, relative to this segment, independent of world translation.
     auto panelVisible = [&](P3 wi, float r) {
       constexpr float guard = 4.0f * 0x1p-23f;
-      float coord = fmaxf(fabsf(surface.x), fmaxf(fabsf(surface.y), fabsf(surface.z)));
-      float start = guard * fmaxf(coord, t);
-      float end = r - guard * (coord + r), ts;
+      float start = guard * r;
+      float end = r - start, ts;
       if (!(end > start)) return false;
       return trace(scene, surface, wi, end, true, ts, uv, true, start, h) < 0;
     };
