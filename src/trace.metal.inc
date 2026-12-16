@@ -636,12 +636,69 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float rayDP=0;
         float3 weight=1;
         float bsdfPdf=0;  // solid-angle pdf of the BSDF sample that produced d (bounce > 0)
-        bool portaled=false;  // d left a portal: no light sample matches it, so the next hit takes no MIS
+        bool portaled=false;  // d left a portal or glass: no light sample matches it, so the next hit takes no MIS
         int diffuseDepth=0;  // sampled diffuse lobes so far (not portals, not specular lobes)
-        for(int bounce=0;bounce<=last;bounce++) {
+        // Glass event that produced d: 0 none, 1 reflection (glossy), 2 transmission. The next segment
+        // sees point and area lights directly, unless the light is hidden from that event.
+        int glassed=0;
+        // A segment after glass is traced up to the full depth even where the black skip ends the loop at
+        // last: it can reach a light.
+        for(int bounce=0;bounce<=last || (glassed && bounce<=j.depth);bounce++) {
+            int afterGlass=glassed;
+            glassed=0;
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
+            if(afterGlass) {
+                // Lights seen after glass: added where the ray meets them before the closest triangle,
+                // attenuated from the origin. They neither block nor end the path. light[3].w: 1 noglossy,
+                // 2 notransmission.
+                for(int k=0;k<j.nlight;k++) {
+                    device const float4 *light=lights+5*k;
+                    if(int(light[3].w)&afterGlass) continue;
+                    if(light[0].w==0) {
+                        // Finite point (radius light[1].w, intensity light[1].xyz): a disk at the center facing
+                        // the segment origin, radiance intensity/(pi R^2).
+                        float radius=light[1].w;
+                        if(!(radius>0)) continue;
+                        float3 c=light[0].xyz-o;
+                        float r=length(c);
+                        if(!(r>0)) continue;
+                        float3 nrm=c/r;
+                        float facing=dot(d,nrm);
+                        if(!(facing>0)) continue;
+                        float t=r/facing;
+                        if(!(t>0 && (i<0 || t<dist))) continue;
+                        float3 off=d*t-c;
+                        if(!(dot(off,off)<=radius*radius)) continue;
+                        float3 le=light[1].xyz/(M_PI_F*radius*radius);
+#ifdef BR_MEDIA
+                        if(nm) le=attenuate(le,transmittance(media,nm,o,d,t));
+#endif
+                        sum+=weight*le;
+                        continue;
+                    }
+                    // Rectangle and ellipse: light[1] is power/pi, so radiance is light[1]/area.
+                    bool ellipse=light[0].w==2;
+                    if(light[0].w!=1 && !ellipse) continue;
+                    float3 back=light[4].xyz;
+                    float dn=dot(d,back);
+                    if(!(dn>0)) continue;
+                    float t=dot(light[0].xyz-o,back)/dn;
+                    if(!(t>0 && (i<0 || t<dist))) continue;
+                    // Full-width axes, possibly skewed: local coordinates from cross products.
+                    float3 p=o+t*d-light[0].xyz,ax=light[2].xyz,ay=light[3].xyz,nrm=cross(ax,ay);
+                    float nn=dot(nrm,nrm);
+                    if(!(nn>0)) continue;
+                    float x=dot(cross(p,ay),nrm)/nn,y=dot(cross(ax,p),nrm)/nn;
+                    if(ellipse ? x*x+y*y>.25f : (abs(x)>.5f || abs(y)>.5f)) continue;
+                    float3 le=light[1].xyz/(sqrt(nn)*(ellipse ? M_PI_F/4 : 1.f));
+#ifdef BR_MEDIA
+                    if(nm) le=attenuate(le,transmittance(media,nm,o,d,t));
+#endif
+                    sum+=weight*le;
+                }
+            }
 #ifdef BR_MEDIA
             if(nm) {
                 // The segment to the hit, or past every box on escape: single scattering while surface NEE
@@ -683,6 +740,63 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             int special=as_type<int>(tris[4*i+3].w);
             if(special<0) {
                 float4 sp=corners[3*(-special-1)];
+                if(sp.w==3) {
+                    // Smooth glass (scene.rs Special::Glass): sp=(ior, principled, 0, 3). The winding decides
+                    // entering (dot(d,g)<0, eta=1/ior) or exiting (eta=ior). One delta event: a depth step, no NEE,
+                    // no diffuse depth, no scattering; the next emitter hit takes no MIS (portaled).
+                    if(bounce==j.depth) break;
+                    rayDP+=dist*rayDD;
+                    device const float4 *tri=tris+4*i;
+                    float3 g=normalize(cross(tri[1].xyz,tri[2].xyz));
+                    bool enter=dot(d,g)<0;
+                    float3 ng=enter ? g : -g;  // geometric normal on the incident side
+                    float ior=sp.x, eta=enter ? 1/ior : ior;
+                    float3 x=o+dist*d, w=d, tint=tri[3].xyz;
+                    bool mirror=false;
+                    if(ior!=1) {
+                        // e1.w: one-based smooth corner triplet, aligned with the oriented geometric facing.
+                        float3 n=ng;
+                        if(int sm=as_type<int>(tri[1].w)) {
+                            device const float4 *sn=corners+3*(sm-1);
+                            float3 q=sn[0].xyz*(1-uv.x-uv.y)+sn[1].xyz*uv.x+sn[2].xyz*uv.y;
+                            if(dot(q,q)>1e-12f) { q=normalize(q); n=dot(q,ng)<0 ? -q : q; }
+                        }
+                        float az,u;
+                        strata(key,mask,uint(s),uint(1+bounce),az,u);
+                        // Shading normal first; if the incident or outgoing direction lands on the wrong side of
+                        // the geometric facing, the same sample again with the geometric normal.
+                        bool ok=false;
+                        for(int attempt=0;attempt<2 && !ok;attempt++) {
+                            float3 m=attempt ? ng : n;
+                            float ci=-dot(d,m);
+                            if(!(ci>0)) continue;
+                            ci=min(ci,1.f);
+                            float st2=eta*eta*(1-ci*ci);
+                            float fr=1, ct=0;
+                            if(st2<1) {
+                                // Exact unpolarized Fresnel: mean of squared s and p amplitudes.
+                                ct=sqrt(1-st2);
+                                float rs=(eta*ci-ct)/(eta*ci+ct), rp=(ci-eta*ct)/(ci+eta*ct);
+                                fr=.5f*(rs*rs+rp*rp);
+                            }
+                            mirror=st2>=1 || az<fr;  // total internal reflection takes no random decision
+                            w=normalize(mirror ? d+2*ci*m : eta*d+(eta*ci-ct)*m);
+                            ok=mirror ? dot(w,ng)>0 : dot(w,ng)<0;
+                        }
+                        // Neither normal scatters (only by rounding): continue straight, as the CPU does.
+                        if(!ok) { w=d; mirror=false; }
+                        // Principled reflects white; Glass BSDF tints reflection by its color too.
+                        if(mirror && sp.y!=0) tint=1;
+                    }
+                    // Leave from the side the ray continues on, so the next ray does not rehit this triangle.
+                    o=x+(dot(w,g)>0 ? g : -g)*1e-4f;
+                    d=w;
+                    weight*=tint;
+                    if(!(max3(weight.x,weight.y,weight.z)>0)) break;
+                    portaled=true;
+                    glassed=mirror ? 1 : 2;
+                    continue;
+                }
                 if(sp.w==2) {
                     // Image emission, hit only: squared filtered linear texel times the diffuse-depth strength.
                     float3 c=sampleImage(data+as_type<int>(data[4].w),corners+3*(as_type<int>(tris[4*i].w)-1),uv);

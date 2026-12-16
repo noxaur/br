@@ -90,7 +90,7 @@ impl MapRange {
         }
     }
 }
-/// A material that replaces surface shading (`portal` or `image_emission` after the color).
+/// A material that replaces surface shading (`portal`, `image_emission` or `glass` after the color).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Special {
     /// Translates the ray by the offset at the hit, keeping its direction; the
@@ -99,6 +99,11 @@ pub enum Special {
     /// Ends the path with the squared filtered linear texture RGB times
     /// max(floor, bias + scale * diffuse depth). Hit only, never light sampled.
     ImageEmission { scale: f32, bias: f32, floor: f32 },
+    /// A smooth dielectric boundary with relative index of refraction `ior`
+    /// (inside over outside, by winding). The material color tints reflection and
+    /// transmission; with `principled` reflection stays white and transmission
+    /// takes the square root of the base color.
+    Glass { ior: f32, principled: bool },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpecialMaterial {
@@ -130,6 +135,12 @@ pub struct Light {
     pub smooth: f64,
     /// False for a trailing `novolume`: the light lights surfaces but gives no in-scattering in media.
     pub volume: bool,
+    /// Point: radius of the disk that rays leaving glass can hit; 0 is never hit.
+    pub radius: f64,
+    /// False for `noglossy`: rays reflected by glass do not see the light.
+    pub glossy: bool,
+    /// False for `notransmission`: rays transmitted by glass do not see the light.
+    pub transmission: bool,
 }
 /// A homogeneous participating medium filling a closed axis-aligned box (`medium` record).
 /// Coefficients are per unit length; overlapping media add them. The phase function is
@@ -211,12 +222,16 @@ impl<'a> Fields<'a> {
     }
     /// Consumes an optional trailing `novolume` word and returns false for it.
     fn volume(&mut self) -> bool {
+        !self.flag("novolume")
+    }
+    /// Consumes the next word if it is `name`, returning whether it was.
+    fn flag(&mut self, name: &str) -> bool {
         let rest = self.rest;
-        if self.word() == "novolume" {
-            return false;
+        if self.word() == name {
+            return true;
         }
         self.rest = rest;
-        true
+        false
     }
     fn number(&mut self) -> f64 {
         if self.bad {
@@ -489,8 +504,26 @@ impl<'a> Fields<'a> {
             blue: Some(map),
         })
     }
-    /// The fields after `portal` or `image_emission`, with an optional trailing `noshadow`.
+    /// The fields after `portal`, `image_emission` or `glass`, with an optional trailing `noshadow`.
     fn special(&mut self, kind: &str) -> Option<SpecialMaterial> {
+        if kind == "glass" {
+            let ior = self.number();
+            if self.bad || !(0.1..=10.).contains(&ior) {
+                return None;
+            }
+            let rest = self.rest;
+            let principled = self.word() == "principled";
+            if !principled {
+                self.rest = rest;
+            }
+            return Some(SpecialMaterial {
+                kind: Special::Glass {
+                    ior: ior as f32,
+                    principled,
+                },
+                no_shadow: self.no_shadow(),
+            });
+        }
         let x: [f64; 3] = self.numbers();
         if self.bad {
             return None;
@@ -511,12 +544,19 @@ impl<'a> Fields<'a> {
                 floor: floor as f32,
             }
         };
+        Some(SpecialMaterial {
+            kind,
+            no_shadow: self.no_shadow(),
+        })
+    }
+    /// Consumes an optional `noshadow` word.
+    fn no_shadow(&mut self) -> bool {
         let rest = self.rest;
         let no_shadow = self.word() == "noshadow";
         if !no_shadow {
             self.rest = rest;
         }
-        Some(SpecialMaterial { kind, no_shadow })
+        no_shadow
     }
     fn bump(&mut self) -> Option<[Frame; 6]> {
         let x = self.numbers::<23>();
@@ -701,10 +741,12 @@ impl Parser {
                     return Err(format!("invalid material {name}"));
                 }
                 let mut word = f.word();
-                if matches!(word, "portal" | "image_emission") {
+                if matches!(word, "portal" | "image_emission" | "glass") {
                     let special = f
                         .special(word)
-                        .filter(|sp| matches!(sp.kind, Special::Portal(_)) || c == V::ZERO)
+                        .filter(|sp| {
+                            !matches!(sp.kind, Special::ImageEmission { .. }) || c == V::ZERO
+                        })
                         .ok_or_else(|| format!("line {ln}: invalid {word} material {name}"))?;
                     s.materials.push(c);
                     s.principled.push(None);
@@ -757,8 +799,13 @@ impl Parser {
                     let marker = f.word();
                     match marker {
                         "" => break,
-                        // Specials take only smooth normals (ignored) and a plain UV mapping.
-                        _ if special.is_some() && !matches!(marker, "n" | "uv") => {
+                        // Specials take only smooth normals (ignored except on glass) and,
+                        // except glass, a plain UV mapping.
+                        _ if special.is_some_and(|sp| {
+                            !matches!(marker, "n" | "uv")
+                                || marker == "uv" && matches!(sp.kind, Special::Glass { .. })
+                        }) =>
+                        {
                             return Err(error("invalid suffix on special material"));
                         }
                         "bump" => {
@@ -833,6 +880,18 @@ impl Parser {
                 if shape != Shape::Point && (back.dot(back) == 0. || !back.dot(back).is_finite()) {
                     return Err("invalid area light".into());
                 }
+                // Fixed order: [radius R] (point only) [noglossy] [notransmission] [novolume].
+                let radius = if shape == Shape::Point && f.flag("radius") {
+                    let r = f.number();
+                    if f.bad || !(0. ..=1e9).contains(&r) {
+                        return Err(error("invalid point radius"));
+                    }
+                    r
+                } else {
+                    0.
+                };
+                let glossy = !f.flag("noglossy");
+                let transmission = !f.flag("notransmission");
                 s.lights.push(Light {
                     position,
                     power,
@@ -843,6 +902,9 @@ impl Parser {
                     cone: 0.,
                     smooth: 0.,
                     volume: f.volume(),
+                    radius,
+                    glossy,
+                    transmission,
                 });
             }
             "medium" => {
@@ -900,6 +962,9 @@ impl Parser {
                     cone,
                     smooth,
                     volume: f.volume(),
+                    radius: 0.,
+                    glossy: true,
+                    transmission: true,
                 });
             }
             _ => return Err(format!("line {ln}: unknown record {kind}")),

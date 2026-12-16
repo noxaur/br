@@ -1,0 +1,292 @@
+{
+ "reference": {
+  "scene_sha256": "f9beaa72ef79f5c07990a9b8b464e7b8d074f81fe3f00d1f58a7375c44095773",
+  "frame": 1,
+  "camera": "PointCam",
+  "width": 48,
+  "height": 36,
+  "depth": 8,
+  "color_space": "scene-linear"
+ },
+ "seeds": [101, 202],
+ "spp": 1024,
+ "cases": {
+  "point_air": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.099999, 0.25, 0.6],
+     "spread": 0.0
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.099999, 0.25, 0.6],
+     "spread": 0.0
+    }
+   },
+   "frame_max": 0.6,
+   "bound": 10.637403,
+   "candidate_sha256": "327f81eea926b0537e39f138192948f281815a3c5b5de465d089a6888408a5f6",
+   "export_warnings": []
+  },
+  "point_slab": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [9.452118, 5.861222, 2.938035],
+     "spread": 0.003298
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.485878, 0.481525, 0.696469],
+     "spread": 0.000258
+    }
+   },
+   "frame_max": 9.519728,
+   "bound": 10.637403,
+   "candidate_sha256": "eb35939d2a8bba1c841631ba098d7edd89e2a36e85e0d7be249c541247682ac0",
+   "export_warnings": []
+  },
+  "point_small": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [19.18565, 11.70144, 5.371517],
+     "spread": 0.006731
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.484664, 0.4808, 0.696167],
+     "spread": 0.000199
+    }
+   },
+   "frame_max": 19.323635,
+   "bound": 21.604904,
+   "candidate_sha256": "51673a150602f049d2829494fcbee8b2c02f67e53f0e6a1accece0a4e6ed6df5",
+   "export_warnings": []
+  },
+  "point_bright": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [23.479829, 14.278183, 6.445077],
+     "spread": 0.008245
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [1.064676, 0.828817, 0.841173],
+     "spread": 0.000644
+    }
+   },
+   "frame_max": 23.648859,
+   "bound": 26.443508,
+   "candidate_sha256": "bd3a352e3c4492069fce1353abbbbf7c66d8623f3d4b026c0f4b2744e8efbb2b",
+   "export_warnings": []
+  },
+  "point_zero": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.099999, 0.25, 0.6],
+     "spread": 0.0
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.099999, 0.25, 0.599999],
+     "spread": 0.0
+    }
+   },
+   "frame_max": 0.6,
+   "bound": 0.6,
+   "candidate_sha256": "33c13c9352d66ea29ef5fed4ff7bc55519aa86ba1aa5c43249b1d8e34bc99fed",
+   "export_warnings": []
+  },
+  "point_box": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [10.228247, 6.326918, 3.132081],
+     "spread": 0.007695
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.754097, 0.642456, 0.763525],
+     "spread": 0.000143
+    }
+   },
+   "frame_max": 10.311248,
+   "bound": 10.637403,
+   "candidate_sha256": "8135eb49a2749a8a056184c7ec729d79e6532faf2916420af55f3312ee372663",
+   "export_warnings": []
+  },
+  "point_no_transmission": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.099999, 0.25, 0.6],
+     "spread": 0.0
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.099999, 0.25, 0.599999],
+     "spread": 0.0
+    }
+   },
+   "frame_max": 0.6,
+   "bound": 10.637403,
+   "candidate_sha256": "7c316c6143a0b2e8e37a179c93da09d566a10ba24187e5eb988f2ee53deda3a6",
+   "export_warnings": []
+  },
+  "point_no_glossy": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [9.452118, 5.861222, 2.938035],
+     "spread": 0.003298
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.485878, 0.481525, 0.696469],
+     "spread": 0.000258
+    }
+   },
+   "frame_max": 9.519728,
+   "bound": 10.637403,
+   "candidate_sha256": "351ac14b0987b5c3fe2402fdff6a5e71404ca3f6abf16f5c6ccdc1d18d75359a",
+   "export_warnings": []
+  },
+  "point_disabled": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.099999, 0.25, 0.6],
+     "spread": 0.0
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.099999, 0.25, 0.599999],
+     "spread": 0.0
+    }
+   },
+   "frame_max": 0.6,
+   "bound": 10.637403,
+   "candidate_sha256": "172a632a067fde2749f25a8986be0312afd6cc7c9b28432ca28d96a47f53c216",
+   "export_warnings": []
+  },
+  "point_reflect": {
+   "rois": {
+    "glass": {
+     "box": [25, 17, 28, 20],
+     "rgb": [4.493269, 2.885938, 1.698297],
+     "spread": 0.046177
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.311162, 0.375421, 0.648927],
+     "spread": 0.00191
+    }
+   },
+   "frame_max": 5.027596,
+   "bound": 10.637403,
+   "candidate_sha256": "e8af114c582cbd9601bd38068a33d9e59e64dc244529955f9fb7703c1d5bd0be",
+   "export_warnings": []
+  },
+  "point_reflect_no_glossy": {
+   "rois": {
+    "glass": {
+     "box": [25, 17, 28, 20],
+     "rgb": [1.645747, 1.177458, 0.98643],
+     "spread": 0.048373
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.176282, 0.294494, 0.615208],
+     "spread": 0.002116
+    }
+   },
+   "frame_max": 1.871123,
+   "bound": 10.637403,
+   "candidate_sha256": "5a07e121de46a7b4ef43d8d25cde2c17c188682f0d90e745e0ccc0628a131ef0",
+   "export_warnings": []
+  },
+  "point_past": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.88002, 0.718017, 0.795],
+     "spread": 0.003298
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.116848, 0.260109, 0.604211],
+     "spread": 0.00012
+    }
+   },
+   "frame_max": 0.911353,
+   "bound": 10.637403,
+   "candidate_sha256": "0f2d2df96e15d90f0a73718c9cb51c0486eff27e4eb59ee01d7978a41cad6f58",
+   "export_warnings": []
+  },
+  "point_offset": {
+   "rois": {
+    "glass": {
+     "box": [29, 16, 32, 19],
+     "rgb": [24.701826, 15.011264, 6.75058],
+     "spread": 0.006108
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.51584, 0.499507, 0.703962],
+     "spread": 0.00027
+    },
+    "ghost": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.099999, 0.25, 0.6],
+     "spread": 0.0
+    }
+   },
+   "frame_max": 24.918652,
+   "bound": 29.370564,
+   "candidate_sha256": "f6eff3f03c4813e036800b34e073092fd31392cdc6efb0b0f64b705832910d9d",
+   "export_warnings": []
+  },
+  "point_occluded": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [0.007699, 0.019246, 0.046191],
+     "spread": 0.000195
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.051373, 0.128434, 0.308241],
+     "spread": 3.4e-05
+    }
+   },
+   "frame_max": 0.6,
+   "bound": 10.637403,
+   "candidate_sha256": "0186a7cf9a4caffa285bebbd820365f386b743246e7c3c938a4fab6a870cc034",
+   "export_warnings": []
+  },
+  "point_pair": {
+   "rois": {
+    "glass": {
+     "box": [23, 17, 26, 20],
+     "rgb": [9.452118, 9.309837, 9.36766],
+     "spread": 0.003298
+    },
+    "frame": {
+     "box": [0, 0, 48, 36],
+     "rgb": [0.486227, 0.558248, 0.83027],
+     "spread": 7.4e-05
+    }
+   },
+   "frame_max": 9.519728,
+   "bound": 10.637403,
+   "candidate_sha256": "15f47af1cc000190e31d10c63429ea83840404e61726dc8ef57e53271d90ea2e",
+   "export_warnings": []
+  }
+ },
+ "exporter_sha256": "8c442fc5977d31d61d6ca22f21ced9fecfa15be7e902683ee443831d2ed24bf3",
+ "blender": "5.3.0"
+}
