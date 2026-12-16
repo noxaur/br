@@ -1,15 +1,15 @@
 // Principled BSDF, metallic-roughness subset, shared by cuda_trace.cuh and
-// trace.metal.inc. Single-scatter isotropic GGX with exact separable Smith G1
-// and Fresnel F = metallic*Schlick(base) + (1-metallic)*Fd, where Fd is the
+// trace.metal.inc. Single-scatter isotropic GGX with height-correlated Smith,
+// D*Vis*F with Vis = 1/(2*(nl*sqrt(a2+(1-a2)*nv^2) + nv*sqrt(a2+(1-a2)*nl^2)))
+// (zero for nv <= 0), the term the energy LUT integrates, and
+// Fresnel F = metallic*Schlick(base) + (1-metallic)*Fd, where Fd is the
 // exact dielectric reflectance of the default IOR 1.5 (.04 at normal incidence),
 // plus a Lambert lobe (1-metallic)*base*(1-Fd(VdotH))/pi under that dielectric.
 // alpha = max(.01, roughness^2) and a2 = alpha^2. n is the shading
 // normal, wo points back toward the viewer and wi toward the light or bounce.
 // Directions are sampled from the mixture p(spec) = .5+.5*metallic: specular
 // draws a GGX NDF half vector, diffuse a cosine-weighted direction.
-// Multiscatter materials swap the specular lobe for height-correlated Smith,
-// D*Vis*F with Vis = 1/(2*(nl*sqrt(a2+(1-a2)*nv^2) + nv*sqrt(a2+(1-a2)*nl^2))),
-// and scale each Fresnel term by C(F) = 1 + (1-E)/E * F*Eavg/(1-F*(1-Eavg)):
+// Multiscatter materials scale each Fresnel term by C(F) = 1 + (1-E)/E * F*Eavg/(1-F*(1-Eavg)):
 // m*Schlick(base)*C(base+(1-base)/21) + (1-m)*Fd*C(Fd_avg), with Fd_avg the
 // cosine-weighted average of Fd. E(roughness, nv), Eavg(roughness) and
 // ED(roughness, nv), the albedo weighted by Fd(VdotH), come from the 17x17 LUT
@@ -59,10 +59,6 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
     m.on = true;
     return m;
 }
-// Smith G1(c)/c, finite at c = 0, so f never divides by n.wo or n.wi.
-BR_FN float principledG(float a2, float c) {
-    return 2/(c + sqrt(a2 + (1-a2)*c*c));
-}
 BR_FN float principledD(float a2, float c) {
     float k = c*c*(a2-1) + 1;
     return a2/(3.14159265f*k*k);
@@ -89,10 +85,8 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     r.pdf = (1-ps)*ci*.318309886f;
     if (ch > 0 && voh > 0) {
         float D = principledD(a2, ch);
-        if (!ms.on) {
-            r.f = r.f + F*(.25f*D*principledG(a2, co)*principledG(a2, ci));
-        } else if (co > 0) {
-            BR_VEC Fc = Fm*ms.conductor*metallic
+        if (co > 0) {
+            BR_VEC Fc = !ms.on ? F : Fm*ms.conductor*metallic
                       + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
             float k = ci*sqrt(a2 + (1-a2)*co*co) + co*sqrt(a2 + (1-a2)*ci*ci);
             r.f = r.f + Fc*(.5f*D/k);

@@ -2,10 +2,10 @@
 //! m·Schlick(base) + (1 − m)·F_d, where F_d is the exact dielectric reflectance
 //! of the default IOR 1.5 (0.04 at normal incidence). Diffuse sits under that
 //! dielectric, independent of metallic: (1 − m)·base·(1 − F_d(v·h))/π.
-//! Shading cosines use the shading normal n. Smith G1 is folded into a
-//! visibility term, G/(4·|n·v|·|n·l|), whose denominators stay positive.
-//! Multiscatter switches to height-correlated Smith, matching the energy
-//! LUT, and scales each specular lobe's Fresnel by a Kulla–Conty style
+//! Shading cosines use the shading normal n. Masking and shadowing use the
+//! height-correlated Smith G2 = 1/(1 + Λ(v) + Λ(l)), the same term the energy
+//! LUT integrates, folded into the visibility G2/(4·n·v·n·l), which is zero for
+//! n·v ≤ 0. Multiscatter scales each specular lobe's Fresnel by a Kulla–Conty style
 //! compensation C(F_avg) = 1 + (1 − E)/E · F_avg·E_avg/(1 − F_avg(1 − E_avg)).
 //! Like Cycles' layering, its diffuse lobe then sits under the compensated
 //! dielectric albedo: 1 − F_d becomes clamp(1 − E_D·C_d, 0, 1) per hit, with
@@ -39,10 +39,6 @@ fn dielectric(c: f64) -> f64 {
     let g = (1.25 + c * c).sqrt();
     let (a, b) = ((g - c) / (g + c), (c * (g + c) - 1.) / (c * (g - c) + 1.));
     0.5 * a * a * (1. + b * b)
-}
-fn lambda(a2: f64, c: f64) -> f64 {
-    let c = c.max(0.);
-    c + (a2 + (1. - a2) * c * c).sqrt()
 }
 impl Bsdf {
     pub fn new(base: V, metallic: f64, roughness: f64) -> Self {
@@ -97,15 +93,13 @@ impl Bsdf {
         } else {
             (0., 0.)
         };
-        let vis = match self.ms {
-            None => (lambda(self.a2, nv) * lambda(self.a2, nl)).recip(),
-            Some(_) if nv <= 0. => 0.,
-            Some(_) => {
-                let a2 = self.a2;
-                let gv = nl * (a2 + (1. - a2) * nv * nv).sqrt();
-                let gl = nv * (a2 + (1. - a2) * nl * nl).sqrt();
-                0.5 / (gv + gl)
-            }
+        let vis = if nv <= 0. {
+            0.
+        } else {
+            let a2 = self.a2;
+            let gv = nl * (a2 + (1. - a2) * nv * nv).sqrt();
+            let gl = nv * (a2 + (1. - a2) * nl * nl).sqrt();
+            0.5 / (gv + gl)
         };
         let rest = match self.ms {
             None => 1. - fd,
@@ -329,7 +323,8 @@ mod tests {
         assert_eq!(b.eval(N, v, V(0., 0.6, -0.8)).0, V::ZERO);
         let metal = Bsdf::new(V(0.8, 0.8, 0.8), 1., 0.5);
         let (f, _) = metal.eval(N, N, N);
-        let d = metal.ndf(1.) * (lambda(metal.a2, 1.) * lambda(metal.a2, 1.)).recip();
+        // At n = v = l the visibility is 1/(2·(1 + 1)) = 1/4 for any roughness.
+        let d = metal.ndf(1.) * 0.25;
         assert!((f.0 - 0.8 * d).abs() < 1e-12);
     }
 }
