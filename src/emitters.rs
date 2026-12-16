@@ -36,6 +36,10 @@ pub struct Emitters {
 /// Texels one triangle's footprint may scan for its bound; a larger
 /// footprint uses the bound of the whole image.
 const SCAN_TEXELS: f64 = 65536.;
+/// Texels all footprints together may scan. Past it, triangles use the
+/// bound of their whole image, which is scanned at most once per image, so
+/// the bounds cost at most this plus the scene's texels.
+const SCAN_TOTAL: f64 = 33554432.;
 /// Quadrature points per edge of a `blue` triangle: about four per texel
 /// of its longest UV edge, from 2 to 64.
 const STEPS: (u32, u32) = (2, 64);
@@ -121,10 +125,39 @@ fn blue_range(pixels: &[[f32; 3]], im: Image, [x0, x1, y0, y1]: [i64; 4]) -> (f6
     (lo, hi)
 }
 
+/// Smallest and largest blue a `blue` triangle can read, within a budget
+/// of scanned texels.
+struct Bounds {
+    /// Texels left for footprint scans.
+    budget: f64,
+    /// Range of each whole image scanned so far, by pixel offset.
+    whole: HashMap<usize, (f64, f64)>,
+}
+impl Bounds {
+    fn new(budget: f64) -> Self {
+        Self {
+            budget,
+            whole: HashMap::new(),
+        }
+    }
+    fn range(&mut self, pixels: &[[f32; 3]], m: &Mapping) -> (f64, f64) {
+        if let Some((r, count)) = footprint(m)
+            && count <= self.budget
+        {
+            self.budget -= count;
+            return blue_range(pixels, m.image, r);
+        }
+        *self.whole.entry(m.image.offset).or_insert_with(|| {
+            let (w, h) = (m.image.width as i64, m.image.height as i64);
+            blue_range(pixels, m.image, [0, w - 1, 0, h - 1])
+        })
+    }
+}
+
 /// Texels [x0, x1, y0, y1] the renderers can read for a point of the
-/// triangle, unwrapped, with a margin for rounding; None when they exceed
-/// `SCAN_TEXELS`.
-fn footprint(m: &Mapping) -> Option<[i64; 4]> {
+/// triangle, unwrapped, with a margin for rounding, and their count; None
+/// when they exceed `SCAN_TEXELS`.
+fn footprint(m: &Mapping) -> Option<([i64; 4], f64)> {
     let size = [m.image.width, m.image.height];
     let mut range = [0; 4];
     let mut count = 1.;
@@ -159,7 +192,7 @@ fn footprint(m: &Mapping) -> Option<[i64; 4]> {
         range[2 * k] = a as i64;
         range[2 * k + 1] = b as i64;
     }
-    Some(range)
+    Some((range, count))
 }
 
 /// Largest strength a Map Range can give for blue in [lo, hi]: it is monotone.
@@ -202,7 +235,7 @@ impl Emitters {
         let mut candidates = Vec::new();
         // (candidate, mapping, map, steps) of each `blue` triangle that may emit.
         let mut masked = Vec::new();
-        let mut whole: HashMap<usize, (f64, f64)> = HashMap::new();
+        let mut bounds = Bounds::new(SCAN_TOTAL);
         let (mut constant, mut bounded) = (0., 0.);
         for (i, t) in scene.triangles.iter().enumerate() {
             let Some(Emission { color, blue }) = &scene.emission[t.material] else {
@@ -220,14 +253,7 @@ impl Emitters {
                 }
                 (Some(map), Some(k)) => {
                     let m = &scene.mappings[k];
-                    let range = match footprint(m) {
-                        Some(r) => blue_range(&scene.pixels, m.image, r),
-                        None => *whole.entry(m.image.offset).or_insert_with(|| {
-                            let (w, h) = (m.image.width as i64, m.image.height as i64);
-                            blue_range(&scene.pixels, m.image, [0, w - 1, 0, h - 1])
-                        }),
-                    };
-                    let bound = strongest(map, range);
+                    let bound = strongest(map, bounds.range(&scene.pixels, m));
                     if bound > 0. {
                         bounded += w * bound;
                         masked.push((candidates.len(), m, map, steps(m)));
@@ -542,8 +568,8 @@ mod tests {
         assert!((ratio - 0.5 / (1.5 / 16.)).abs() < 0.1 * ratio, "{ratio}");
         // The repeating footprint and the rounding margin below u = 0, which
         // wraps to the last texel, both cover the whole image.
-        assert_eq!(footprint(&s.mappings[1]), Some([0, 3, 0, 3]));
-        assert_eq!(footprint(&s.mappings[0]), Some([0, 3, 0, 3]));
+        assert_eq!(footprint(&s.mappings[1]), Some(([0, 3, 0, 3], 16.)));
+        assert_eq!(footprint(&s.mappings[0]), Some(([0, 3, 0, 3], 16.)));
         // Inside the texture: closest reads the texels the UVs fall in,
         // bilinear also the next ones.
         let m = |closest| Mapping {
@@ -551,8 +577,8 @@ mod tests {
             closest,
             ..s.mappings[0]
         };
-        assert_eq!(footprint(&m(true)), Some([1, 1, 2, 2]));
-        assert_eq!(footprint(&m(false)), Some([0, 2, 1, 3]));
+        assert_eq!(footprint(&m(true)), Some(([1, 1, 2, 2], 1.)));
+        assert_eq!(footprint(&m(false)), Some(([0, 2, 1, 3], 9.)));
     }
 
     // A footprint past the scan limit is bounded by the whole image, and
@@ -588,6 +614,23 @@ mod tests {
         assert_eq!(footprint(&s.mappings[1]), None);
         let e = Emitters::new(&s, 53);
         assert_eq!(e.triangles, [0]);
+    }
+
+    // Footprint scans stop at the shared budget; later triangles use the
+    // range of their whole image, scanned once.
+    #[test]
+    fn footprint_scans_share_a_budget() {
+        let inside = |x: f32, y: f32| [x + 0.05, y + 0.05, x + 0.2, y + 0.05, x + 0.05, y + 0.2];
+        let s = masked(
+            vec![map([0., 1.], [0., 1.])],
+            &[(0, true, inside(0.5, 0.5)), (0, true, inside(0.5, 0.5))],
+        );
+        let mut b = Bounds::new(1.5);
+        assert_eq!(b.range(&s.pixels, &s.mappings[0]), (0., 0.));
+        assert_eq!(b.budget, 0.5);
+        assert_eq!(b.range(&s.pixels, &s.mappings[1]), (0., 1.));
+        assert_eq!(b.range(&s.pixels, &s.mappings[1]), (0., 1.));
+        assert_eq!((b.budget, b.whole.len()), (0.5, 1));
     }
 
     // Masked triangles whose bounds would draw under 1e-6 of the light
