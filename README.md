@@ -117,17 +117,20 @@ All three backends use scrambled Sobol sampling and render **exactly the request
 
 ## Grouped CUDA lights
 
+For CUDA scenes with many point, spot, rectangular or elliptical lights, try `--grouped-lights` before the scene path. Exhaustive sampling remains the default, regardless of the number of lights.
+
 ```sh
-./br cuda --grouped-lights scenes/room.br build/gpu.pfm 640 480 128 4 37
-./br run --backend cuda --grouped-lights scenes/room.br build/gpu.pfm 640 480 128 4 37
-build/br-cuda --grouped-lights scene.br frame.pfm 640 480 128 4 37   # direct, unscheduled
+./br cuda --grouped-lights scenes/room.br build/grouped.pfm 640 480 128 4 37
+./br run --backend cuda --grouped-lights scenes/room.br build/job.pfm 640 480 128 4 37
 ```
 
-By default every backend traces at most one shadow ray per analytic light (point, spot, area and ellipse) at each shaded vertex, and only for lights that can contribute there: a light behind the surface, outside its spot cone or facing away is skipped. `--grouped-lights` is an opt-in CUDA estimator for scenes with many analytic lights. It splits them into groups of up to four in scene order, so the last group can be partial. For each group it evaluates every member's unoccluded contribution and traces one shadow ray to a member picked in proportion to that contribution's largest absolute RGB channel, with a small uniform share. Groups that contribute nothing trace no ray. Emissive triangles keep their own sampling and are unchanged, and the pick uses a hash rather than a Sobol dimension. A scene with at most one contributing light per group, or only mesh emitters, renders as it does by default.
+The flag also works directly with `build/br-cuda`. For `br run`, select `--backend cuda` explicitly and use a commit that supports the flag. CPU, Metal, automatic backend selection, `--check` and `--fixture` reject it.
 
-The flag must come first, before the scene. The launcher, `br run` and the renderers reject it everywhere else: on the CPU and Metal renderers, with `br run` unless `--backend cuda` is given (`auto` is refused, not rerouted), and with `--check` or `--fixture`. `br run` also refuses a commit whose CUDA renderer predates it.
+CUDA groups up to four analytic lights in scene order. For each group it estimates the unoccluded contribution of every light and traces one shadow ray if any can contribute. The selection probability mixes the largest absolute RGB channel of each contribution with a 1/32 uniform share among contributors. A visible sample is weighted by the reciprocal of its probability. The selection uses a separate hash, preserving the Sobol sequence and emissive triangle sampling.
 
-The estimate is unbiased, but fewer shadow rays mean more noise at the same spp. It pays off only when the saved time buys more samples. On one RTX 5060, a short paired scratch comparison over 8 seeds on a Gallery scene (not in this repository) gave 31 spp in the resident render time of 16 exhaustive spp, with 10% lower mean absolute error. At the same 16 spp it had 11% higher error. A glossy crop of a Liberty scene showed two bright spikes on extreme highlights. Replaying them showed the same spikes in the exhaustive render at the same 25 spp (sampler mask 31). Grouped weighting raised them by about 2.4%, so they come from the glossy highlights themselves, not from grouping. Extreme highlights are still where grouped noise is most likely to show. These numbers come from that one GPU and short runs, so measure your own scene and device before relying on it.
+**Spend the saved time on more samples.** At a fixed sample count, grouping can increase noise. In an eight-seed RTX 5060 test on a synthetic gallery with 26 lights, grouping raised mean absolute error by 11% at 16 samples per pixel. With the scene already on the GPU, 31 grouped samples took about as long as 16 exhaustive samples and reduced that error by 10%. The gain depends on the scene and GPU.
+
+Check glossy highlights separately. Rare bright pixels can get worse even when average error falls. In a second scene, two such pixels also appeared with exhaustive sampling at the same sample indices. Grouping raised their red values by about 2.4%.
 
 ## Scene interchange
 
