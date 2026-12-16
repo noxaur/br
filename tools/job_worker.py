@@ -25,7 +25,7 @@ on any backend but cuda and on a commit whose src/gpu.rs does not call br_render
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
-Success prints nothing. A failure prints what failed, the end of its output and a fix.
+Success prints nothing. A failure prints the step, a build diagnostic or output tail, and a fix.
 Set BR_JOB_VERBOSE=1 to list each step and skipped check on stderr; tools/job_transport.py never passes
 that output on, so ./br run --verbose reports the cache result through BR_JOB_CACHE_REPORT instead.
 
@@ -367,6 +367,76 @@ def report_cache(status, path=None, scratch=None):
         f.write(status + "\n")
 
 
+def build_diagnostic(output):
+    """Select one compiler diagnostic before the worker and transport truncate output.
+
+    Cargo's final summary and make's status can be many pages after the real
+    error. Never forward the raw tail, source excerpts or process command lines.
+    """
+    reason = summary = location = process = recipe = storage = None
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines()
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        # Disk errors may appear only in a nested Cargo cause or a linker note.
+        # Keep the error itself, never a path or a command from that line.
+        if not storage:
+            if re.search(r"disk quota exceeded|\bEDQUOT:|\(os error 122\)", line, re.I):
+                storage = "Disk quota exceeded (EDQUOT)"
+            elif re.search(r"no space left on device|\bENOSPC:|\(os error 28\)", line, re.I):
+                storage = "No space left on device (ENOSPC)"
+        if re.match(r"g?make(?:\[\d+\])?: \*\*\*", line):
+            match = re.search(r"Error (\d+)\b", line)
+            if match and not recipe:
+                recipe = "recipe exit status " + match[1]
+            continue
+        if "process didn't exit successfully" in line or "could not execute process" in line:
+            # The command can include the entire environment. Keep only its status.
+            match = re.search(r"\((exit status: \d+|signal: \d+(?:, SIG[A-Z0-9]+)?)[:)]", line)
+            if match and not process:
+                process = match[1]
+            continue
+        if re.match(r"error: (could not compile|aborting due to|failed to run custom build)", line):
+            summary = summary or line
+            continue
+        if reason:
+            continue
+        if line.startswith(("cargo::error=", "cargo:error=")):
+            line = "error: " + line.partition("=")[2]
+        if "CUDA build failed: nvcc rejected host compiler" in line:
+            reason = "CUDA build failed: nvcc rejected the host compiler; set CXX to a supported compiler"
+            continue
+        if "CUDA build failed:" in line and "NVCCFLAGS" in line:
+            # build.rs interpolates flags and nvcc stderr, which can contain credentials.
+            reason = "CUDA build failed with NVCCFLAGS; check or unset NVCCFLAGS and run make cuda-preflight"
+            continue
+        if re.match(r"(?:[^\s]+:\s+)?(?:fatal )?error(?:\[E\d+\])?:|nvcc fatal\s*:|"
+                    r"[^\s]+\(\d+\): error|nvcc error|ld: cannot find|rustc-LLVM ERROR:", line, re.I):
+            reason = line
+            if i + 1 < len(lines):
+                span = re.fullmatch(r"\s*-->\s+(\S+:\d+:\d+)\s*", lines[i + 1])
+                if span:
+                    location = span[1]
+        elif i and lines[i - 1].strip() == "Caused by:" and re.search(
+                r"\(os error \d+\)|permission denied|no space left|not found", line, re.I):
+            reason = line
+
+    if storage:
+        return "; ".join(part for part in (storage, process, recipe) if part)
+    text = reason or summary or "no compiler diagnostic reported"
+    if location:
+        text += " at " + location
+    text = text.replace(str(ROOT) + "/", "")
+    # Drop suspect diagnostics as a unit, including command prefixes.
+    if (re.search(r"(?i)://|\b\w+\s*=|authorization|password|token\s*[:=]|access.token|secret|credential|bearer |"
+                  r"private.key|api.key|--\w+|[\x00-\x1f\x7f]", text)
+            or any(value in text for key, value in os.environ.items()
+                   if value and re.search(r"TOKEN|SECRET|PASSW|CREDENTIAL|KEY|AUTH", key, re.I))):
+        text = "sensitive build diagnostic omitted"
+    if len(text) > 180:
+        text = text[:177] + "..."
+    return "; ".join(part for part in (text, process, recipe) if part)
+
+
 class Job:
     def __init__(self, backend, verbose):
         self.backend = backend
@@ -374,8 +444,8 @@ class Job:
         self.verbose = verbose
         self.phase = "starting"
 
-    def step(self, name, resource, cmd, fix, env=None):
-        """Run cmd through the queue in ROOT. Raise Failure with the output tail if it fails."""
+    def step(self, name, resource, cmd, fix, env=None, *, building=False):
+        """Run cmd through the queue in ROOT. Report a build diagnostic or the output tail on failure."""
         self.phase = "waiting in the %s queue for %s" % (resource, name)
         start = time.monotonic()
 
@@ -390,6 +460,12 @@ class Job:
         if result.returncode:
             code = result.returncode
             why = "signal %d" % -code if code < 0 else "exit status %d" % code
+            if building:
+                diagnostic = build_diagnostic(out)
+                if diagnostic.startswith(("Disk quota exceeded", "No space left on device")):
+                    fix = "check the worker's quota and free space or set TMPDIR to writable storage there"
+                raise Failure("FAIL %s (%s, %.1f s)\n  %s\n  fix: %s" % (
+                    name, why, time.monotonic() - start, diagnostic, fix))
             lines = out.rstrip().splitlines()
             shown = (["  ... %d earlier lines" % (len(lines) - TAIL)] if len(lines) > TAIL else []) + lines[-TAIL:]
             raise Failure("\n".join(["FAIL %s (%s, %.1f s)" % (name, why, time.monotonic() - start),
@@ -414,7 +490,7 @@ class Job:
 
         def compile():
             self.step("build " + exe, "cpu", ["make", "-s", "--no-print-directory", exe],
-                      "fix the compile error above in this commit, then rerun")
+                      "run make %s on the worker at this commit" % exe, building=True)
 
         digest = cache_digest()
         if digest is None:

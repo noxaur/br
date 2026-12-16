@@ -2,6 +2,7 @@
 
     python3 -m unittest -v tests.test_job_transport
 """
+import errno
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from tools import compute_queue  # noqa: E402
 from tools import job_transport as jt  # noqa: E402
 
 WORKER = '''
@@ -33,10 +35,15 @@ report = os.environ.pop("BR_JOB_CACHE_REPORT", None)
 if scratch == "1":
     ROOT = pathlib.Path.cwd().resolve()
 pinned = ROOT / "tools" / "job_worker.py"
+tmpdir = os.environ.get("TMPDIR")
+tmpinfo = os.lstat(tmpdir) if tmpdir and os.path.isdir(tmpdir) else None
+queue_dir = str(compute_queue.directory()) if os.environ.get("FAKE_QUEUE") else None
 with open(os.environ["FAKE_WORKER_LOG"], "a") as log:
     log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
                           "path": os.environ["PATH"], "version": VERSION, "root": str(ROOT),
-                          "queue": compute_queue.__file__, "scratch": scratch, "digest": digest, "report": report,
+                          "queue": compute_queue.__file__, "queue_dir": queue_dir, "tmpdir": tmpdir,
+                          "tmpmode": tmpinfo and tmpinfo.st_mode & 0o7777, "tmpuid": tmpinfo and tmpinfo.st_uid,
+                          "scratch": scratch, "digest": digest, "report": report,
                           "shipped": sorted(p.name for p in pathlib.Path(__file__).parent.iterdir()),
                           "pinned": pinned.read_text() if pinned.exists() else None}) + "\\n")
 behave = os.environ.get("FAKE_WORKER", "ok")
@@ -573,6 +580,224 @@ class Transport(unittest.TestCase):
         base.chmod(0o755)
         with self.assertRaisesRegex(RuntimeError, "private directory"):
             jt.local_probe(20)
+
+
+    # where scratch lives
+
+    def use_default_scratch(self):
+        """Unset TMPDIR; the system temporary directory is a private stand-in, never /tmp."""
+        os.environ.pop("TMPDIR", None)
+        os.environ.pop("TEMP", None)
+        self.system = self.case / "system-tmp"
+        self.system.mkdir(mode=0o700)
+        os.environ["TMP"] = str(self.system)
+        self.home = Path(os.environ["HOME"])
+        self.home.chmod(0o755)
+        self.jobs = self.home / ".cache" / "br" / "jobs"
+
+    def with_bootstrap_prelude(self, prelude):
+        command = [sys.executable, "-c", prelude + "\n" + jt.BOOTSTRAP]
+        return mock.patch.object(jt, "_local_command", return_value=(command, "local job"))
+
+    def entries(self, path):
+        return sorted(p.name for p in path.iterdir()) if path.exists() else []
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the home default is Linux only")
+    def test_default_scratch_is_private_under_home_cache(self):
+        self.use_default_scratch()
+        neighbours = self.home / ".cache" / "br" / "executables"
+        neighbours.mkdir(parents=True, mode=0o700)
+        (self.home / ".cache" / "br").chmod(0o700)
+        (neighbours / "keep").write_text("cache entry")
+        jt.run(None, self.sha, "cpu", self.render_args(), 30)
+        jt.run("omarchy", self.sha, "cuda", [], 30)
+        jt.local_probe(20)
+        self.assertEqual((self.out / "img.png").read_bytes(), b"two|8 6 4 3 1")
+        for worker in self.workers():
+            job = Path(worker["cwd"]).parent
+            self.assertEqual(job.parent, self.jobs)
+            self.assertTrue(job.name.startswith("job-"))
+            # The worker and its compilers get a temporary directory private to the job.
+            self.assertEqual(worker["tmpdir"], str(job / "tmp"))
+            self.assertEqual((worker["tmpmode"], worker["tmpuid"]), (0o700, os.getuid()))
+            self.assertFalse(job.exists())
+        self.assertEqual(self.jobs.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.entries(self.jobs), ["mutex"])
+        self.assertEqual(self.entries(self.system), [])
+        self.assertEqual(self.entries(self.temp), [])  # the TMPDIR setUp made, now unset
+        self.assertEqual((neighbours / "keep").read_text(), "cache entry")
+        self.assertEqual(self.entries(self.home / ".cache" / "br"), ["executables", "jobs"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the home default is Linux only")
+    def test_stale_scratch_is_swept_only_in_the_jobs_directory(self):
+        self.use_default_scratch()
+        (self.jobs / "job-stale" / "root").mkdir(parents=True)
+        (self.jobs / "job-stale" / "lock").touch()
+        for path in (self.home / ".cache", self.jobs.parent, self.jobs):
+            path.chmod(0o700)
+        (self.jobs / "notes").write_text("not scratch")
+        beside = self.home / ".cache" / "br" / "job-beside"
+        (beside / "root").mkdir(parents=True)
+        (self.system / f"br-jobs-{os.getuid()}" / "job-stale").mkdir(parents=True, mode=0o700)
+        (self.system / f"br-jobs-{os.getuid()}").chmod(0o700)
+        jt.local_probe(20)
+        self.assertEqual(self.entries(self.jobs), ["mutex", "notes"])
+        self.assertTrue(beside.is_dir())
+        self.assertEqual(self.entries(self.system / f"br-jobs-{os.getuid()}"), ["job-stale"])
+
+    def test_explicit_tmpdir_is_kept_for_the_worker_and_its_compilers(self):
+        jt.run(None, self.sha, "cpu", self.render_args(), 30)
+        jt.run("mac", self.sha, "metal", [], 30)
+        for worker in self.workers():
+            self.assertEqual(worker["tmpdir"], str(self.temp))
+            self.assertEqual(Path(worker["cwd"]).parent.parent, self.temp / f"br-jobs-{os.getuid()}")
+        self.assertFalse((Path(os.environ["HOME"]) / ".cache" / "br" / "jobs").exists())
+
+    def test_unusable_explicit_tmpdir_fails_without_falling_back(self):
+        self.use_default_scratch()
+        a_file = self.case / "a-file"
+        a_file.write_text("")
+        shared = self.case / "shared"
+        (shared / f"br-jobs-{os.getuid()}").mkdir(parents=True)
+        (shared / f"br-jobs-{os.getuid()}").chmod(0o777)
+        for value, why in ((str(self.case / "missing"), "not an existing directory"),
+                           ("relative/tmp", "not an absolute path"), (str(a_file), "not an existing directory"),
+                           (str(shared), "private directory")):
+            with self.subTest(tmpdir=value):
+                os.environ["TMPDIR"] = value
+                with self.assertRaisesRegex(RuntimeError, "TMPDIR cannot hold br job scratch: .*%s.*"
+                                                          "fix or unset TMPDIR" % why) as caught:
+                    jt.run(None, self.sha, "cpu", self.render_args(), 30)
+                self.assertNotIn(value, str(caught.exception))
+        self.assertEqual(self.workers(), [])
+        self.assertFalse(self.jobs.exists())
+        self.assertEqual(self.entries(self.system), [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the home default is Linux only")
+    def test_unsafe_home_falls_back_to_private_system_temp(self):
+        self.use_default_scratch()
+        cache = self.home / ".cache"
+        elsewhere = self.case / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        shared = self.case / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)  # writable by anyone and not sticky
+
+        def reset():
+            shutil.rmtree(cache, ignore_errors=True)
+            if cache.is_symlink():
+                cache.unlink()
+            self.home.chmod(0o755)
+            os.environ["HOME"] = str(self.home)
+
+        def jobs_link():
+            (cache / "br").mkdir(parents=True, mode=0o700)
+            (cache / "br" / "jobs").symlink_to(elsewhere)
+
+        def br_into_shared():
+            cache.mkdir(mode=0o700)
+            (cache / "br").symlink_to(shared)
+
+        def shared_cache():
+            cache.mkdir()
+            cache.chmod(0o777)
+
+        cases = {
+            "missing home": lambda: os.environ.update(HOME=str(self.case / "no-such-home")),
+            "relative home": lambda: os.environ.update(HOME="home"),
+            "dotdot home": lambda: os.environ.update(HOME=str(self.home / ".." / "home")),
+            "shared home": lambda: self.home.chmod(0o777),
+            "shared cache": shared_cache,
+            "jobs is a link": jobs_link,
+            "br leads into a shared directory": br_into_shared,
+        }
+        base = self.system / f"br-jobs-{os.getuid()}"
+        for name, setup in cases.items():
+            with self.subTest(name):
+                reset()
+                setup()
+                self.worker_log.unlink(missing_ok=True)
+                jt.run(None, self.sha, "cpu", ["--fixture", "inputs"], 30)
+                (worker,) = self.workers()
+                job = Path(worker["cwd"]).parent
+                self.assertEqual(job.parent, base)
+                self.assertEqual(worker["tmpdir"], str(job / "tmp"))
+                self.assertEqual(worker["tmpmode"], 0o700)
+                self.assertEqual(self.entries(elsewhere), [])
+                self.assertEqual(self.entries(shared), [])
+        reset()
+        self.assertEqual(base.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.entries(base), ["mutex"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the home default is Linux only")
+    def test_full_disk_or_quota_is_reported_not_retried_elsewhere(self):
+        self.use_default_scratch()
+        quota = ("import errno, os\n"
+                 "_mkdir = os.mkdir\n"
+                 "def mkdir(path, *a, **k):\n"
+                 "    if str(path).endswith('/jobs'):\n"
+                 "        raise OSError(errno.EDQUOT, os.strerror(errno.EDQUOT), path)\n"
+                 "    return _mkdir(path, *a, **k)\n"
+                 "os.mkdir = mkdir\n")
+        with self.with_bootstrap_prelude(quota):
+            with self.assertRaisesRegex(RuntimeError, r"local job: the disk quota is exceeded while creating job "
+                                                      r"scratch in ~/.cache/br/jobs \(EDQUOT\); free space there, "
+                                                      r"or set TMPDIR to a private directory"):
+                jt.run(None, self.sha, "cpu", self.render_args(), 30)
+        self.assertEqual(self.entries(self.system), [])  # no silent fallback to the system temp
+        full = ("import errno, os, tarfile\n"
+                "def extractall(self, *a, **k):\n"
+                "    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), 'scenes/a.br')\n"
+                "tarfile.TarFile.extractall = extractall\n"
+                "tarfile.TarFile.extract = extractall\n")
+        for tmpdir, where in ((None, str(self.jobs)), (str(self.temp), str(self.temp / f"br-jobs-{os.getuid()}"))):
+            with self.subTest(tmpdir=tmpdir):
+                if tmpdir:
+                    os.environ["TMPDIR"] = tmpdir
+                with self.with_bootstrap_prelude(full):
+                    with self.assertRaises(RuntimeError) as caught:
+                        jt.run(None, self.sha, "cpu", self.render_args(), 30)
+                message = str(caught.exception)
+                self.assertEqual(message, "local job: no space is left on the device while extracting the commit "
+                                          "in %s (ENOSPC); free space there, or set TMPDIR to a private directory "
+                                          "on a filesystem with room" % ("$TMPDIR" if tmpdir else "job scratch"))
+                self.assertNotIn(where, message)
+                self.assertEqual(self.entries(Path(where)), ["mutex"])  # the partial job is removed
+        self.assertEqual(self.workers(), [])
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_the_compute_queue_is_shared_whatever_tmpdir_a_job_gets(self):
+        # Jobs get different TMPDIRs; the default queue directory must not follow them.
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def mkdir(path, *a, **k):
+            seen.append(path)
+            raise Stop
+
+        os.environ.pop("BR_QUEUE_DIR", None)
+        with mock.patch.object(compute_queue.Path, "mkdir", mkdir):
+            for tmpdir in (str(self.temp), str(self.case / "job-a" / "tmp"), str(self.case / "job-b" / "tmp")):
+                os.environ["TMPDIR"] = tmpdir
+                with self.assertRaises(Stop):
+                    compute_queue.directory()
+        os.environ["TMPDIR"] = str(self.temp)
+        self.assertEqual(len(set(seen)), 1)
+        self.assertNotIn(str(self.case), str(seen[0]))
+        # An explicit BR_QUEUE_DIR reaches every worker, with job-local and explicit TMPDIRs alike.
+        queue = self.case / "queue"
+        os.environ.update(BR_QUEUE_DIR=str(queue), FAKE_QUEUE="1")
+        jt.run(None, self.sha, "cpu", [], 30)
+        if sys.platform.startswith("linux"):
+            self.use_default_scratch()
+            jt.run(None, self.sha, "cpu", [], 30)
+            jt.run("omarchy", self.sha, "cuda", [], 30)
+        workers = self.workers()
+        self.assertEqual({w["queue_dir"] for w in workers}, {str(queue)})
+        self.assertEqual(len({w["tmpdir"] for w in workers}), len(workers))
 
 
 if __name__ == "__main__":
