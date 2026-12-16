@@ -37,9 +37,30 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
         if (!device) throw std::runtime_error("Metal unavailable");
         NSError *error=nil;
+        // The same per-triangle frames used by the shader. A texture can override
+        // roughness, so use the sharp-capable pipeline for all mapped materials.
+        int32_t po=0;
+        if (count) memcpy(&po,&data[0].w,sizeof po);
+        bool sharp=false;
+        if (po) {
+            if (po<0 || size_t(po)+size_t(job.ntri)>count) throw std::runtime_error("invalid material offset");
+            for (int i=0; i<job.ntri; ++i) {
+                const V &pr=data[size_t(po)+i];
+                int32_t mr=0;
+                memcpy(&mr,&pr.z,sizeof mr);
+                if (pr.x>=0 && (mr || pr.y<0.1f)) { sharp=true; break; }
+            }
+        }
         NSString *source =
 #include "trace.metal.inc"
         ;
+        if (sharp) {
+            source =
+#define BR_SHARP
+#include "trace.metal.inc"
+#undef BR_SHARP
+            ;
+        }
         bool bvh=nodeCount != 0;
         // With many lights, shadow queries dominate. Smaller leaves reject
         // more triangles before the shader has to test them individually.

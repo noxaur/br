@@ -48,11 +48,15 @@ fn dielectric(c: f64) -> f64 {
 }
 impl Bsdf {
     pub fn new(base: V, metallic: f64, roughness: f64) -> Self {
-        let alpha = (roughness * roughness).max(0.01);
+        // SCRATCH: alpha floored at f32 machine epsilon, the angular resolution of an f32 unit vector,
+        // below which a lobe cannot be told from a mirror; shared by every backend (a2 = eps^2).
+        let a2 = (roughness * roughness)
+            .powi(2)
+            .max((f32::EPSILON as f64).powi(2));
         Self {
             base,
             metallic,
-            a2: alpha * alpha,
+            a2,
             ms: None,
         }
     }
@@ -71,8 +75,18 @@ impl Bsdf {
     fn spec_probability(&self) -> f64 {
         0.5 + 0.5 * self.metallic
     }
-    fn ndf(&self, nh: f64) -> f64 {
-        let t = nh * nh * (self.a2 - 1.) + 1.;
+    /// Only lobes narrowed by removing the old alpha floor need the sharp path.
+    pub fn sharp(&self) -> bool {
+        self.a2 < 0.0001
+    }
+    /// GGX D from n.h and s2 = |n x h|^2: nh^2 (a2 - 1) + 1 = nh^2 a2 + s2 without the
+    /// cancellation of 1 - nh^2 in narrow lobes.
+    fn ndf(&self, nh: f64, s2: f64) -> f64 {
+        let t = if self.sharp() {
+            nh * nh * self.a2 + s2
+        } else {
+            nh * nh * (self.a2 - 1.) + 1.
+        };
         self.a2 / (PI * t * t)
     }
     /// BRDF value f(v, l) and the mixture PDF of sampling l. Zero for
@@ -96,7 +110,8 @@ impl Bsdf {
             }
         };
         let (d, spec_pdf) = if nh > 0. && vh > 0. {
-            let d = self.ndf(nh);
+            let c = n.cross(h);
+            let d = self.ndf(nh, c.dot(c));
             (d, d * nh / (4. * vh))
         } else {
             (0., 0.)
@@ -117,6 +132,65 @@ impl Bsdf {
         let f = self.base * diffuse + fresnel * (d * vis);
         let p = self.spec_probability();
         (f, p * spec_pdf + (1. - p) * nl * FRAC_1_PI)
+    }
+    /// Upper bound of `vndf_pdf` over all l at view cosine nv > 0: D peaks at
+    /// h = n with 1 / (pi a2), so G1 D / (4 nv) <= 1 / (2 pi a2 (nv + lambda)).
+    pub fn vndf_pdf_max(&self, nv: f64) -> f64 {
+        let a2 = self.a2;
+        (2. * PI * a2 * (nv + (a2 + (1. - a2) * nv * nv).sqrt())).recip()
+    }
+    /// Solid-angle density of l under spec-only GGX VNDF sampling of the view
+    /// direction v (Heitz 2018) reflected about h: G1(v) D(h) / (4 n·v). Zero
+    /// where VNDF never samples (n·v ≤ 0, n·h ≤ 0, v·h ≤ 0).
+    pub fn vndf_pdf(&self, n: V, v: V, l: V) -> f64 {
+        let nv = n.dot(v);
+        let h = v + l;
+        let hl = h.dot(h);
+        if nv <= 0. || hl <= 1e-24 || !hl.is_finite() {
+            return 0.;
+        }
+        let h = h * hl.sqrt().recip();
+        let (nh, vh) = (n.dot(h), v.dot(h));
+        if nh <= 0. || vh <= 0. {
+            return 0.;
+        }
+        let a2 = self.a2;
+        let c = n.cross(h);
+        self.ndf(nh, c.dot(c)) * 0.5 / (nv + (a2 + (1. - a2) * nv * nv).sqrt())
+    }
+    /// Spec-only GGX VNDF sample: u1 the azimuth, u2 the squared radius of the
+    /// projected-disk point. Returns l = reflect(v, h), possibly below n.
+    pub fn sample_vndf(&self, n: V, v: V, u1: f64, u2: f64) -> Option<V> {
+        let axis = if n.0.abs() > 0.5 {
+            V(0., 1., 0.)
+        } else {
+            V(1., 0., 0.)
+        };
+        let tx = axis.cross(n).unit();
+        let ty = n.cross(tx);
+        let vz = v.dot(n);
+        if vz <= 0. {
+            return None;
+        }
+        let a = self.a2.sqrt();
+        let vh = V(a * v.dot(tx), a * v.dot(ty), vz).unit();
+        let lensq = vh.0 * vh.0 + vh.1 * vh.1;
+        let t1 = if lensq > 0. {
+            V(-vh.1, vh.0, 0.) * lensq.sqrt().recip()
+        } else {
+            V(1., 0., 0.)
+        };
+        let t2 = vh.cross(t1);
+        let r = u2.sqrt();
+        let phi = TAU * u1;
+        let p1 = r * phi.cos();
+        let s = 0.5 * (1. + vh.2);
+        let p2 = (1. - s) * (1. - p1 * p1).max(0.).sqrt() + s * (r * phi.sin());
+        let nh = t1 * p1 + t2 * p2 + vh * (1. - p1 * p1 - p2 * p2).max(0.).sqrt();
+        let hl = V(a * nh.0, a * nh.1, nh.2.max(0.)).unit();
+        let h = tx * hl.0 + ty * hl.1 + n * hl.2;
+        let vdh = v.dot(h);
+        (vdh > 0. && h.dot(h) > 0.).then(|| h * (2. * vdh) - v)
     }
     /// Samples l from the mixture. The first uniform picks the lobe and is
     /// remapped to the azimuth; the second picks the GGX half-vector polar
@@ -332,7 +406,7 @@ mod tests {
         let metal = Bsdf::new(V(0.8, 0.8, 0.8), 1., 0.5);
         let (f, _) = metal.eval(N, N, N);
         // At n = v = l the visibility is 1/(2·(1 + 1)) = 1/4 for any roughness.
-        let d = metal.ndf(1.) * 0.25;
+        let d = metal.ndf(1., 0.) * 0.25;
         assert!((f.0 - 0.8 * d).abs() < 1e-12);
     }
 }
