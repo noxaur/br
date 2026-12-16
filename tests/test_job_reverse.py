@@ -529,7 +529,27 @@ class BridgeTests(unittest.TestCase):
                  ({"op": "probe", "v": 2, "grouped": True}, "only for grouped renders"),
                  (dict(base, v=True), "version mismatch"),
                  (dict(base, v=2.0, grouped=True), "version mismatch"),
-                 (dict(base, v=3, grouped=True), "version mismatch"),
+                 (dict(base, v=4, grouped=True), "version mismatch"),
+                 (dict(base, v=1, sample_range=[0, 1]), "needs protocol v3"),
+                 (dict(base, v=2, grouped=True, sample_range=[0, 1]), "needs protocol v3"),
+                 (dict(base, v=3, grouped=True), "only for sample-range renders"),
+                 (dict(base, v=3, grouped=False), "only for sample-range renders"),
+                 (dict(base, v=3, sample_range=[0, 1]), "only for sample-range renders"),
+                 (dict(base, v=3, grouped=1, sample_range=[0, 1]), "only for sample-range renders"),
+                 ({"op": "probe", "v": 3, "grouped": False, "sample_range": [0, 1]},
+                  "only for sample-range renders"),
+                 (dict(base, v=3, grouped=False, sample_range=[1, 1]), "bad sample range"),
+                 (dict(base, v=3, grouped=True, sample_range=[-1, 4]), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range=[0, 1_000_001]), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range=[0, 0]), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range=[False, 4]), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range=[0, True]), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range=[0]), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range="0 4"), "bad sample range"),
+                 (dict(base, v=3, grouped=False, sample_range=[0, 4], numbers=None, in_commit=None),
+                  "applies to a render"),
+                 (dict(base, v=3, grouped=False, sample_range=[0, 4], numbers=None, in_commit=None,
+                       fixture="inputs"), "applies to a render"),
                  (dict(base, v=2, grouped=True, numbers=None, in_commit=None), "applies to a render"),
                  (dict(base, v=2, grouped=True, numbers=None, in_commit=None, fixture="inputs"),
                   "applies to a render"),
@@ -557,6 +577,21 @@ class BridgeTests(unittest.TestCase):
             c.sendall(archive)
             self.assertIs(json.loads(replies.readline())["ok"], True)
         self.assertEqual(self.api.calls[0][3][0], GROUPED)
+        # A valid sample-range header, grouped or not, is acknowledged before any payload too,
+        # and the job then answers with its run reply rather than a protocol refusal.
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                c = socket.socket(socket.AF_UNIX)
+                c.settimeout(5)
+                c.connect(str(self.sock))
+                with c, c.makefile("rb") as replies:
+                    header = dict(base, v=3, grouped=grouped, sample_range=[3, 4])
+                    c.sendall(json.dumps(header).encode() + b"\n")
+                    self.assertEqual(json.loads(replies.readline()), {"ok": True, "ready": True})
+                    c.sendall(archive)
+                    reply = json.loads(replies.readline())
+                self.assertIn("ok", reply)
+                self.assertNotRegex(reply.get("error", ""), "bad request|version mismatch|sample range")
 
     def test_grouped_without_acknowledgement_sends_no_payload(self):
         # A peer that accepts the header but never acknowledges it gets nothing more.
