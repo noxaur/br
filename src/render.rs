@@ -153,6 +153,118 @@ fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     (u * (angle.cos() * r) + n.cross(u) * (angle.sin() * r) + n * (1. - r2).max(0.).sqrt()).unit()
 }
 impl World<'_> {
+    /// Direct light of rectangle `l` at a Principled vertex: the uniform area
+    /// sample (w, already drawn) and one spec-only GGX VNDF sample of the bounce
+    /// pair (read, not advanced; the continuation still draws it), each weighted
+    /// by the power heuristic of the two solid-angle densities, as one RGB before
+    /// the throughput. None leaves the light to the area sample alone: a
+    /// degenerate rectangle, a view below n, or a light small enough that its
+    /// sample density bounds the VNDF one everywhere (see the bypass below).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn rect_mis<const MEDIA: bool>(
+        &self,
+        l: &Light,
+        b: &Bsdf,
+        o: V,
+        w: V,
+        intensity: V,
+        (n, ng, ns, view, smooth, mapped): (V, V, V, V, bool, bool),
+        st: &Sampler,
+        si: u32,
+        bounce: usize,
+    ) -> Option<V> {
+        let s = self.scene;
+        let nrm = l.u.cross(l.v);
+        let nn = nrm.dot(nrm);
+        // SCRATCH: ellipses too; uniform area sampling (area_point) and the same bound (inside the rectangle).
+        let ellipse = l.shape == Shape::Ellipse;
+        let area = nn.sqrt() * if ellipse { PI * 0.25 } else { 1. };
+        if !(area > 0. && area.is_finite()) {
+            return None;
+        }
+        // Bypass (both strategies or neither), from the hit and the light only:
+        // with d a lower bound of the distance to any light point, every area
+        // sample has light density r^2 / (A cos_l) >= d^2 / A. When that exceeds
+        // the largest VNDF density, the light density dominates the BSDF one
+        // over the whole light, so the light-only specular estimate is bounded by
+        // L F G2 / G1 <= L and MIS could give the BSDF strategy at most half the
+        // weight anywhere. Then the light is sampled alone (the existing path).
+        let nv = n.dot(view);
+        let c = l.position - o;
+        let d = (c.length() - 0.5 * (l.u.length() + l.v.length())).max(l.back.dot(c).abs());
+        if !(nv > 0. && nv.is_finite()) || d > 0. && b.vndf_pdf_max(nv) * area <= d * d {
+            return None;
+        }
+        let visible = |dir: V, dist: f64| {
+            self.bvh
+                .post(&s.triangles, o, dir, dist * (1. - 1e-7), true, |j| {
+                    self.occludes(j)
+                })
+                .is_none()
+        };
+        let attenuate = |x: V, dir: V, dist: f64| {
+            if MEDIA {
+                x * medium::transmittance(&s.media, o, dir, dist)
+            } else {
+                x
+            }
+        };
+        let mut sum = V::ZERO;
+        // Light strategy: the uniform area point.
+        let r2 = w.dot(w);
+        let r = r2.sqrt();
+        if r2 > 0. && r.is_finite() {
+            let dir = w * r.recip();
+            let cl = l.back.dot(dir);
+            let mut cosine = n.dot(dir) * cl.max(0.);
+            if cosine > 0. && !(smooth && ng.dot(dir) <= 0.) && visible(dir, r) {
+                if mapped {
+                    cosine *= texture::shadow(ns, n, dir);
+                }
+                let pa = r2 / (area * cl);
+                let weight = mis(pa, b.vndf_pdf(n, view, dir));
+                sum = sum
+                    + attenuate(
+                        b.eval(n, view, dir).0 * intensity * (cosine / r2 * weight),
+                        dir,
+                        r,
+                    );
+            }
+        }
+        // BSDF strategy: the bounce pair, without drawing or advancing anything.
+        let (u1, u2) = st.light(si, bounce as u64 + 1);
+        if let Some(dir) = b.sample_vndf(n, view, u1, u2) {
+            let facing = l.back.dot(dir);
+            if facing > 0. && n.dot(dir) > 0. && !(smooth && ng.dot(dir) <= 0.) {
+                let t = l.back.dot(l.position - o) / facing;
+                let q = o + dir * t - l.position;
+                let (x, y) = (q.cross(l.v).dot(nrm) / nn, l.u.cross(q).dot(nrm) / nn);
+                let inside = if ellipse {
+                    x * x + y * y <= 0.25
+                } else {
+                    x.abs() <= 0.5 && y.abs() <= 0.5
+                };
+                if t > 0. && t.is_finite() && inside && visible(dir, t) {
+                    let pb = b.vndf_pdf(n, view, dir);
+                    if !(pb > 0.) {
+                        return Some(sum);
+                    }
+                    let mut wt = b.eval(n, view, dir).0 * (n.dot(dir) / pb);
+                    if !wt.array().into_iter().all(f64::is_finite) {
+                        return Some(sum);
+                    }
+                    if mapped {
+                        wt = wt * texture::shadow(ns, n, dir);
+                    }
+                    let pa = t * t / (area * facing);
+                    let radiance = intensity * area.recip();
+                    sum = sum + attenuate(wt * radiance * mis(pb, pa), dir, t);
+                }
+            }
+        }
+        Some(sum)
+    }
     /// Whether triangle `j` blocks a light-sampling shadow ray.
     fn occludes(&self, j: usize) -> bool {
         self.no_shadow.is_empty() || !self.no_shadow[j]
@@ -747,6 +859,24 @@ impl World<'_> {
                         w = area_point(l, w, u, v);
                     }
                     intensity = intensity * PI.recip();
+                }
+                if (l.shape == Shape::Rectangle || l.shape == Shape::Ellipse)
+                    && let Some(b) = &bsdf
+                    && b.sharp()
+                    && let Some(direct) = self.rect_mis::<MEDIA>(
+                        l,
+                        b,
+                        o,
+                        w,
+                        intensity,
+                        (n, ng, ns, view, smooth, mapped),
+                        st,
+                        si,
+                        bounce,
+                    )
+                {
+                    light = light + throughput * direct;
+                    continue;
                 }
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
