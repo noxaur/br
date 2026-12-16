@@ -1,6 +1,7 @@
 #pragma once
 #include "device_types.h"
 #include <cuda_runtime.h>
+#include <cstring>
 
 struct TreeView { const float4* node; const float4* tri; };
 // One module each (build.rs), so lazy loading JITs only the kernels a render launches:
@@ -956,10 +957,25 @@ static void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) { fprintf(stderr, "cuda: %s: %s\n", what, cudaGetErrorString(e)); exit(1); }
 }
 
+// Smaller BVH blocks improved full-process time on the desktop RTX 5060
+// for large, high-sample depth-4 renders. Keep the old shape elsewhere.
+static inline bool useSmallBvhBlocks(Job job) {
+  if (job.spp < 128 || job.depth != 4 || job.ntri < 2048 ||
+      size_t(job.width) * job.height < 512 * 384) return false;
+  int device;
+  cudaDeviceProp props;
+  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&props, device) != cudaSuccess) {
+    cudaGetLastError();  // Don't attribute a failed optional query to the next launch.
+    return false;
+  }
+  return std::strcmp(props.name, "NVIDIA GeForce RTX 5060") == 0;
+}
+
 // One launch per sample keeps kernels short. kernel takes (job, args..., sample, mask).
-template<class Kernel, class... Args>
+template<bool Bvh = false, class Kernel, class... Args>
 static void launchSamples(Job job, unsigned mask, const char* what, Kernel kernel, Args... args) {
-  dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
+  const int side = Bvh && useSmallBvhBlocks(job) ? 8 : 16;
+  dim3 bs(side, side), gs((job.width + side - 1) / side, (job.height + side - 1) / side);
   for (int s = 0; s < job.spp; ++s) {
     kernel<<<gs, bs>>>(job, args..., s, mask);
     ck(cudaGetLastError(), what);

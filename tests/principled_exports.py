@@ -2,14 +2,21 @@
 
   python3 tests/principled_exports.py [path/to/Liberty Prime.blend]
 
-The synthetic scene always runs. It checks the opt-in policy (diffuse and default Principled stay legacy
-`mat name r g b`; Metallic above zero or a packed Metallic/Roughness texture adds `principled M R`, followed by
-`multiscatter` only for an authored Multiscatter GGX distribution and nothing for GGX), clamping,
-the `mr` record (green metallic, red roughness of one Non-Color Image Texture over its own UV layer, after uv
-and before normal) and warnings for unsupported links. The written file is checked through main().
+The synthetic scene always runs. It checks the opt-in policy (a Diffuse BSDF stays legacy `mat name r g b`;
+Metallic above zero or a packed Metallic/Roughness texture adds `principled M R`, followed by `multiscatter`
+only for an authored Multiscatter GGX distribution and nothing for GGX), clamping, the `mr` record (green
+metallic, red roughness of one Non-Color Image Texture over its own UV layer, after uv and before normal) and
+warnings for unsupported links and for dielectric inputs the renderer does not model. The written file is
+checked through main(). A Metallic 0 Principled BSDF keeps its dielectric specular layer; its record is not
+checked here, since tests/shading_parity.py scores those materials as rendered radiance against Cycles.
+When build/br exists, a rendered check exports one lit plane per material and renders it with build/br: a
+Principled BSDF whose dielectric layer is off (Specular IOR Level 0 or IOR 1), which Cycles renders as plain
+Lambertian, and one with an unsupported layer (Transmission or Coat) must render as the same color's Diffuse
+BSDF, while the default Principled BSDF must not.
 The Liberty Prime file is checked only when given as the argument or in BR_LIBERTY_PRIME: only the Weathered
 steel graph and its authored distribution are extracted (no pixels are read, nothing is exported or saved). Set BLENDER to choose Blender.
 """
+import array
 import contextlib
 import io
 import os
@@ -37,8 +44,9 @@ def image(name, colorspace="Non-Color"):
 
 
 def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, base=False, normal=False,
-             mix=False, layer="UVMap", distribution="GGX"):
-    """packed: None, "yx" (Metallic <- Y, Roughness <- X), "color", "swapped", "srgb", "metal_only", "math"."""
+             mix=False, layer="UVMap", distribution="GGX", inputs=None):
+    """packed: None, "yx" (Metallic <- Y, Roughness <- X), "color", "swapped", "srgb", "metal_only", "math".
+    inputs: other Principled socket default values by name."""
     import bpy
 
     mat = bpy.data.materials.new(name)
@@ -57,6 +65,8 @@ def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, 
     shader.inputs["Metallic"].default_value = metallic
     shader.inputs["Roughness"].default_value = roughness
     shader.distribution = distribution
+    for key, value in (inputs or {}).items():
+        shader.inputs[key].default_value = value
     if mix:
         m = tree.nodes.new("ShaderNodeMixShader")
         tree.links.new(shader.outputs[0], m.inputs[1])
@@ -101,26 +111,39 @@ def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, 
     return mat
 
 
-# name: (material kwargs, expected principled (M, R) or None, mr expected, warning substring or None)
+# Expected principled for a Metallic 0 Principled BSDF whose record is not checked: the default dielectric layer is
+# scored by tests/shading_parity.py and layers that are off or unsupported by rendered() below.
+UNCHECKED = "unchecked"
+
+# name: (material kwargs, expected principled (M, R), None for legacy or UNCHECKED, mr expected, warning or None)
 CASES = {
     "diffuse": (dict(kind="diffuse"), None, False, None),
-    "legacy": (dict(), None, False, None),
-    "rough_only": (dict(roughness=.2), None, False, None),
+    "legacy": (dict(), UNCHECKED, False, None),
+    "rough_only": (dict(roughness=.2), UNCHECKED, False, None),
     "metal": (dict(metallic=.7, roughness=.3), (.7, .3), False, None),
     "clamped": (dict(metallic=2.0, roughness=-1.0), (1.0, 0.0), False, None),
     "packed": (dict(packed="yx", base=True, normal=True), (0.0, .5), True, None),
     "packed_color": (dict(packed="color", metallic=.25), (.25, .5), True, None),
-    "swapped": (dict(packed="swapped"), None, False, "must read green and red of one texture"),
-    "srgb": (dict(packed="srgb"), None, False, "Metallic: unsupported link (not a Non-Color Image Texture)"),
+    "swapped": (dict(packed="swapped"), UNCHECKED, False, "must read green and red of one texture"),
+    "srgb": (dict(packed="srgb"), UNCHECKED, False, "Metallic: unsupported link (not a Non-Color Image Texture)"),
     "metal_only": (dict(packed="metal_only", metallic=.4), (.4, .5), False, "must both be linked"),
-    "math": (dict(packed="math"), None, False, "Metallic: unsupported link, using default value"),
+    "math": (dict(packed="math"), UNCHECKED, False, "Metallic: unsupported link, using default value"),
     "mixed": (dict(metallic=.5, mix=True), None, False, "not the Surface shader"),
     "no_uv": (dict(packed="yx", layer="Missing"), (0.0, .5), False, "missing Metallic/Roughness UV layer"),
     # Multiscatter GGX appends the flag only to materials that already opt into principled.
     "metal_ms": (dict(metallic=.7, roughness=.3, distribution="MULTI_GGX"), (.7, .3), False, None),
     "packed_ms": (dict(packed="yx", distribution="MULTI_GGX"), (0.0, .5), True, None),
-    "legacy_ms": (dict(distribution="MULTI_GGX"), None, False, None),
-    "diffuse_ms": (dict(roughness=.2, distribution="MULTI_GGX"), None, False, None),
+    "legacy_ms": (dict(distribution="MULTI_GGX"), UNCHECKED, False, None),
+    "diffuse_ms": (dict(roughness=.2, distribution="MULTI_GGX"), UNCHECKED, False, None),
+    # The dielectric layer is modelled at IOR 1.5, Specular IOR Level .5 and white Specular Tint only.
+    "ior": (dict(inputs={"IOR": 1.45}), UNCHECKED, False, "IOR 1.45 not modelled"),
+    "level": (dict(metallic=.5, inputs={"Specular IOR Level": .8}), (.5, .5), False,
+              "Specular IOR Level 0.8 not modelled"),
+    "tint": (dict(inputs={"Specular Tint": (1, .5, .5, 1)}), UNCHECKED, False, "Specular Tint color not modelled"),
+    "pure_metal": (dict(metallic=1.0, inputs={"IOR": 1.45}), (1.0, .5), False, None),
+    # Layers that are off or unsupported export silently; rendered() checks how they render.
+    "level_off": (dict(inputs={"Specular IOR Level": 0.0}), UNCHECKED, False, None),
+    "glass": (dict(inputs={"Transmission Weight": 1.0}), UNCHECKED, False, None),
 }
 
 
@@ -153,10 +176,13 @@ def synthetic():
         want_ms = want is not None and kwargs.get("distribution") == "MULTI_GGX"
         mid = next(m for m in mats if m.split("_", 1)[-1] == name)
         rec = mats[mid]
-        got = (float(rec[4]), float(rec[5])) if len(rec) > 3 else None
-        ok = len(rec) == (3 if want is None else 7 if want_ms else 6) and (len(rec) == 3 or rec[3] == "principled")
-        ok = ok and (got is None) == (want is None) and (not want_ms or rec[6] == "multiscatter")
-        ok = ok and (want is None or all(abs(a - b) < 1e-6 for a, b in zip(got, want)))
+        ok = True
+        if want != UNCHECKED:
+            got = (float(rec[4]), float(rec[5])) if len(rec) > 3 else None
+            ok = len(rec) == (3 if want is None else 7 if want_ms else 6)
+            ok = ok and (len(rec) == 3 or rec[3] == "principled")
+            ok = ok and (got is None) == (want is None) and (not want_ms or rec[6] == "multiscatter")
+            ok = ok and (want is None or all(abs(a - b) < 1e-6 for a, b in zip(got, want)))
         ok = ok and all(abs(float(a) - b) < 1e-6 for a, b in zip(rec[:3], (.2, .5, .7)))
         mine = [t for t in tris if t[1] == mid]
         ok = ok and len(mine) == 2
@@ -188,6 +214,66 @@ def synthetic():
         print("exporter stderr:\n" + err)
         sys.exit("%d principled export check(s) failed" % failed)
     print("synthetic principled export checks passed", flush=True)
+
+
+# Rendered fallbacks: name -> (material kwargs, renders as the Diffuse BSDF of the same color).
+RENDERED = {
+    "level_off": (dict(inputs={"Specular IOR Level": 0.0}), True),
+    "ior_one": (dict(inputs={"IOR": 1.0}), True),
+    "glass": (dict(inputs={"Transmission Weight": 1.0}), True),
+    "coat": (dict(inputs={"Coat Weight": .5}), True),
+    "default": (dict(), False),  # control: the dielectric layer adds a highlight
+}
+
+
+def rendered():
+    """Export one lit plane per material and render it with build/br. The camera looks at the plane past a point
+    light above it with a narrow view, so every pixel sees nearly the same point and there is no indirect light."""
+    import bpy
+    from mathutils import Vector
+
+    ex = exporter()
+    br = Path(__file__).resolve().parents[1] / "build" / "br"
+    if not br.exists():
+        print("skipping rendered fallback checks: build/br missing", flush=True)
+        return
+    means = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, (kwargs, _) in {"diffuse": (dict(kind="diffuse"), None), **RENDERED}.items():
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            scene = bpy.context.scene
+            scene.render.engine = "CYCLES"
+            bpy.ops.mesh.primitive_plane_add(size=20)
+            bpy.context.object.data.materials.append(material(name, **kwargs))
+            bpy.ops.object.light_add(type="POINT", location=(0, 0, 2))
+            bpy.context.object.data.energy = 100
+            bpy.context.object.data.shadow_soft_size = 0
+            bpy.ops.object.camera_add(location=(0, -1.5, 3))
+            cam = bpy.context.object
+            cam.rotation_euler = (-cam.location).to_track_quat("-Z", "Y").to_euler()
+            cam.data.lens = 1000
+            scene.camera = cam
+            out, frame = os.path.join(tmp, name + ".br"), os.path.join(tmp, name + ".pfm")
+            with contextlib.redirect_stderr(io.StringIO()):
+                ex.main(out)
+            subprocess.run([str(br), out, frame, "4", "4", "64", "2", "1"], check=True, capture_output=True)
+            with open(frame, "rb") as f:
+                for _ in range(3):
+                    f.readline()
+                values = array.array("f", f.read())
+            means[name] = [sum(values[c::3]) / 16 for c in range(3)]
+    failed = 0
+    for name, (_, lambertian) in RENDERED.items():
+        ratio = [m / d for m, d in zip(means[name], means["diffuse"])]
+        same = all(abs(r - 1) < 1e-3 for r in ratio)
+        ok = same == lambertian
+        failed += not ok
+        print("%-10s rendered / Diffuse BSDF %s, expected %s %s" % (
+            name, " ".join("%.4f" % r for r in ratio), "equal" if lambertian else "different",
+            "ok" if ok else "FAIL"))
+    if failed:
+        sys.exit("%d rendered principled fallback check(s) failed" % failed)
+    print("rendered principled fallback checks passed", flush=True)
 
 
 def liberty():
@@ -227,9 +313,10 @@ def run(*args):
 
 if __name__ == "__main__":
     if "bpy" in sys.modules:
-        synthetic() if sys.argv[-1] == "synthetic" else liberty()
+        {"synthetic": synthetic, "rendered": rendered}.get(sys.argv[-1], liberty)()
     else:
         run("synthetic")
+        run("rendered")
         given = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BR_LIBERTY_PRIME")
         if not given:
             print("skipping Liberty Prime: pass its .blend path or set BR_LIBERTY_PRIME")
