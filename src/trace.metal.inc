@@ -341,10 +341,11 @@ bool hugeFactors(float3 a,float3 b,float c) {
 }
 // a*b*c*d of nonnegative factors with a single rounding: mantissas and exponents are combined on bits,
 // so no partial product overflows and no reassociation can make one. A factor 0 (or NaN) gives 0.
-float exactProduct(float a,float b,float c,float d) {
+// scale: a further factor 2^scale.
+float exactProduct(float a,float b,float c,float d,int scale=0) {
     if(!(a>0 && b>0 && c>0 && d>0)) return 0;
     float xs[4]={a,b,c,d}, m=1;
-    int e=0;
+    int e=scale;
     for(int k=0;k<4;k++) {
         uint u=as_type<uint>(xs[k]);
         e+=int(u>>23)-126;  // xs[k] = mantissa in [0.5,1) times 2^((u>>23)-126); fast math has no subnormals
@@ -357,6 +358,17 @@ float exactProduct(float a,float b,float c,float d) {
 }
 float3 exactProduct(float3 a,float3 b,float c,float3 d) {
     return float3(exactProduct(a.x,b.x,c,d.x),exactProduct(a.y,b.y,c,d.y),exactProduct(a.z,b.z,c,d.z));
+}
+// a*b*d/pdf as one exact product: 1/pdf enters as the reciprocal of pdf's mantissa and a power of two, so
+// neither it nor a partial product such as sigma_s*sum/pdf overflows before d (the camera transmittance)
+// brings the in-scatter estimate back into range.
+float3 exactQuotient(float3 a,float3 b,float3 d,float pdf) {
+    if(!(pdf>0)) return 0;
+    uint u=as_type<uint>(pdf);
+    float inv=1/as_type<float>((u&0x007fffffu)|0x3f800000u);  // 1/mantissa, in (0.5,1]
+    int scale=127-int(u>>23);
+    return float3(exactProduct(a.x,b.x,inv,d.x,scale),exactProduct(a.y,b.y,inv,d.y,scale),
+                  exactProduct(a.z,b.z,inv,d.z,scale));
 }
 bool sealed(float3 tr) { return all(as_type<uint3>(tr)==0u); }
 // T exactly 1 in every channel: the segment meets no box (on bits, so fast math keeps the test).
@@ -558,7 +570,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
     }
 #endif
     if(all(sum==0)) return 0;
-    return attenuate(m[2].xyz*sum*(1/pdf),transmittance(media,nm,o,d,t));
+    return exactQuotient(m[2].xyz,sum,transmittance(media,nm,o,d,t),pdf);
 }
 
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],

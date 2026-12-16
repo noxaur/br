@@ -43,7 +43,9 @@ Cases (depth 1 unless stated, black world unless stated, 4 seeds 37-40):
             through a lit slab's in-scattering, and alone it leaves the frame exactly black. open: unsealed, the
             pixels near it are +inf (truly unrepresentable) and none is NaN, with or without media. surface and scatter: inside an
             absorbing box only the unattenuated terms overflow; the floor and the in-scattering through a slab
-            beside the box must match their closed forms (finite) within 5 SE + 1%.
+            beside the box must match their closed forms (finite) within 5 SE + 1%. dense: a camera inside a dense
+            scattering box looks past the light; sigma_s * sum / pdf of a sample overflows before the camera
+            transmittance, the attenuated estimate and its 8-sample sum do not. Frame mean within 5 SE + 1%.
   accel     BR_ACCEL / BR_CUDA_ACCEL linear and bvh give identical frames on scatter_point and shadow_area.
   grouped   where --grouped-lights is accepted (CUDA, Metal from 4d309b1; CUDA must accept it): shadow_many,
             scatter_many and overflow again with the flag, covering the picked and the own-ray paths.
@@ -785,6 +787,16 @@ def case_overflow(exe, grouped=False):
                 e = film_mean(cam, bx, bx + 4, by, by + 4, f, 3)
                 m, se = region(fr, range(by, by + 4), range(bx, bx + 4))
                 check(exe, "overflow scatter" + sfx, "block %d,%d" % (bx, by), m, e, se, rel=1e-2)
+    # dense: at t = 0.6 the unattenuated in-scatter estimate is 5.3e39 and the attenuated one 1.3e37; samples stay
+    # below 1.4e37, so 8 of them sum below float32's 3.4e38.
+    cam = Camera((0, 0, 0), (1, 0, 0), (0, 0, 1), 2, 4, 4)
+    hot = Light("point", (0.6, 0.3, 0), (HOT, HOT, HOT))
+    media = [Medium((-1, -1, -1), (1, 1, 1), (10, 10, 10), (0, 0, 0), 0, 0)]
+    fr = frames(exe, write("overflow_dense", cam, (0, 0, 0), [], [], [hot], media), cam, 8, grouped=grouped)
+    if all(finite_frame(exe, "overflow dense" + sfx, f) for f in fr):
+        e = film_mean(cam, 0, cam.w, 0, cam.h, lambda d: inscatter(media, cam.eye, d, [hot], segs=64, order=4), 3)
+        m, se = region(fr, range(cam.h), range(cam.w))
+        check(exe, "overflow dense" + sfx, "frame", m, e, se, rel=1e-2)
 
 
 def case_accel(exe):

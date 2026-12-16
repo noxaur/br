@@ -241,10 +241,11 @@ __device__ __forceinline__ bool hugeTerm(P3 f) {
 }
 // a b c d of nonnegative factors with a single rounding: mantissas and exponents are multiplied and
 // summed separately, so no partial product overflows or underflows. A factor 0 (or NaN) gives 0.
-__device__ __forceinline__ float exactProduct(float a, float b, float c, float d) {
+// scale: a further factor 2^scale.
+__device__ __forceinline__ float exactProduct(float a, float b, float c, float d, int scale = 0) {
   if (!(a > 0.0f && b > 0.0f && c > 0.0f && d > 0.0f)) return 0.0f;
   float xs[4] = {a, b, c, d}, m = 1.0f;
-  int e = 0;
+  int e = scale;
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     unsigned u = __float_as_uint(xs[k]);
@@ -262,6 +263,22 @@ __device__ __forceinline__ float exactProduct(float a, float b, float c, float d
 }
 __device__ __forceinline__ P3 exactProduct(P3 a, P3 b, float c, P3 d) {
   return mk(exactProduct(a.x, b.x, c, d.x), exactProduct(a.y, b.y, c, d.y), exactProduct(a.z, b.z, c, d.z));
+}
+// a b d / pdf as one exact product: 1/pdf enters as the reciprocal of pdf's mantissa and a power of two, so
+// neither it nor a partial product such as sigma_s * sum / pdf overflows before d (the camera transmittance)
+// brings the in-scatter estimate back into range.
+__device__ __forceinline__ P3 exactQuotient(P3 a, P3 b, P3 d, float pdf) {
+  if (!(pdf > 0.0f)) return mk(0, 0, 0);
+  unsigned u = __float_as_uint(pdf);
+  int e = 0;
+  if (!(u >> 23)) {  // subnormal
+    u = __float_as_uint(pdf * 16777216.0f);
+    e = 24;
+  }
+  float inv = 1.0f / __uint_as_float((u & 0x007fffffu) | 0x3f800000u);  // 1 / mantissa, in (0.5, 1]
+  int scale = 127 - (int)(u >> 23) + e;
+  return mk(exactProduct(a.x, b.x, inv, d.x, scale), exactProduct(a.y, b.y, inv, d.y, scale),
+            exactProduct(a.z, b.z, inv, d.z, scale));
 }
 // Draine(g, alpha) phase of medium m, normalised over the sphere; Henyey-Greenstein for alpha = 0.
 // mu = dot(direction of travel, direction to the light).
@@ -427,7 +444,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     }
   }
   if (sum.x == 0.0f && sum.y == 0.0f && sum.z == 0.0f) return sum;
-  return attenuate(mk(m[2]) * sum * (1.0f / pdf), transmittance(media, nm, o, d, t));
+  return exactQuotient(mk(m[2]), sum, transmittance(media, nm, o, d, t), pdf);
 }
 
 // Point light, spot or area light `light` seen from p for the grouped loop, the exhaustive
