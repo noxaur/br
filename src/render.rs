@@ -414,7 +414,11 @@ impl World<'_> {
         // Only such segments see lights; reset for every segment.
         let mut after_glass: Option<bool> = None;
         for bounce in 0..=depth {
-            let hit = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true);
+            let hit = if bounce == 0 {
+                self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true)
+            } else {
+                self.bvh.post(&s.triangles, o, d, 1e300, false, |_| true)
+            };
             if let Some(reflected) = after_glass.take() {
                 let tend = hit.map_or(f64::INFINITY, |h| h.t);
                 light = light + throughput * self.lights_seen::<MEDIA>(o, d, tend, reflected);
@@ -584,7 +588,7 @@ impl World<'_> {
                 let dir = w * r.recip();
                 if self
                     .bvh
-                    .trace(&s.triangles, o, dir, r * (1. - 1e-7), true, |j| {
+                    .post(&s.triangles, o, dir, r * (1. - 1e-7), true, |j| {
                         self.occludes(j)
                     })
                     .is_some()

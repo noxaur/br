@@ -212,11 +212,47 @@ impl Bvh {
         ts: &[Triangle],
         o: V,
         d: V,
+        limit: f64,
+        any: bool,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<Hit> {
+        self.traverse::<false>(ts, o, d, limit, any, keep)
+    }
+    // Only new path segments after a surface hit use this specialization.
+    pub fn post(
+        &self,
+        ts: &[Triangle],
+        o: V,
+        d: V,
+        limit: f64,
+        any: bool,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<Hit> {
+        self.traverse::<true>(ts, o, d, limit, any, keep)
+    }
+    fn traverse<const FAST: bool>(
+        &self,
+        ts: &[Triangle],
+        o: V,
+        d: V,
         mut limit: f64,
         any: bool,
         keep: impl Fn(usize) -> bool,
     ) -> Option<Hit> {
         let inv = d.map(f64::recip);
+        if FAST
+            && (!inv.0.is_finite()
+                || !inv.1.is_finite()
+                || !inv.2.is_finite()
+                || inv.0 == 0.
+                || inv.1 == 0.
+                || inv.2 == 0.
+                || !o.0.is_finite()
+                || !o.1.is_finite()
+                || !o.2.is_finite())
+        {
+            return self.trace(ts, o, d, limit, any, keep);
+        }
         let mut stack = [(0usize, 0.); 128];
         stack[0].1 = self.0.first()?.bounds.entry(o, inv, limit)?;
         let mut size = 1;
@@ -230,7 +266,13 @@ impl Bvh {
             let node = &self.0[i];
             if node.count == 0 {
                 let (l, r) = (i + 1, i + node.start);
-                let test = |j: usize| self.0[j].bounds.entry(o, inv, limit);
+                let test = |j: usize| {
+                    if FAST {
+                        self.0[j].bounds.slab(o, inv, limit)
+                    } else {
+                        self.0[j].bounds.entry(o, inv, limit)
+                    }
+                };
                 match (test(l), test(r)) {
                     (Some(a), Some(b)) => {
                         let (near, far) = if a <= b {
@@ -281,5 +323,20 @@ impl Bvh {
             }
         }
         hit
+    }
+}
+
+// Fast finite ray slabs. Input bound order is unchanged; avoid branching
+// independently on sign and overlap for each axis.
+impl Bounds {
+    #[inline(always)]
+    fn slab(self, o: V, inv: V, limit: f64) -> Option<f64> {
+        let a = (self.lo - o) * inv;
+        let b = (self.hi - o) * inv;
+        let min = |x: f64, y: f64| if x < y { x } else { y };
+        let max = |x: f64, y: f64| if x > y { x } else { y };
+        let near = max(0., max(min(a.0, b.0), max(min(a.1, b.1), min(a.2, b.2))));
+        let far = min(limit, min(max(a.0, b.0), min(max(a.1, b.1), max(a.2, b.2))));
+        (near <= far).then_some(near)
     }
 }
