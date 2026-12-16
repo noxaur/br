@@ -441,15 +441,14 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
 #define BR_RECT_ELIGIBLE (principled && (light[0].w==1 || light[0].w==2) && \
     principledRectMis(a2,dot(n,wo),light[0].xyz-surface,light[2].xyz,light[3].xyz,light[4].xyz,light[0].w))
 #define BR_RECT_TERM(term) { \
-    float guard=4.f*0x1p-23f, coord=max(abs(surface.x),max(abs(surface.y),abs(surface.z))); \
-    float panelMin=guard*max(coord,dist); \
+    float guard=4.f*0x1p-23f; \
     float3 c=light[0].xyz-surface,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz; \
     float area=length(cross(ax,ay))*(light[0].w==2 ? .785398163f : 1.f),r=length(l); \
     if(r>1e-5f) { \
         float3 wl=l/r; \
         float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl); \
         if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl); \
-        float limit=r-guard*(coord+r); \
+        float panelMin=guard*r, limit=r-panelMin; \
         if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && limit>panelMin && PANEL_HIT(wl,limit)<0) { \
             float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl)); \
             lightTermInto(term,sum,weight,media,nm,surface,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
@@ -464,7 +463,7 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
     if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) { \
         float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area; \
         if(mapped) g*=bumpShadowing(ns,n,wb); \
-        float limit=t-guard*(coord+t); \
+        float panelMin=guard*t, limit=t-panelMin; \
         if(g>0 && limit>panelMin && PANEL_HIT(wb,limit)<0) \
             lightTermInto(term,sum,weight,media,nm,surface,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
     } \
