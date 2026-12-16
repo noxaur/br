@@ -138,7 +138,7 @@ Workers pull parts from a shared queue, so faster machines take more. Failures a
 
 - A failed or dropped part goes back to the queue for another worker.
 - A worker that fails twice in a row is dropped.
-- Once the queue is empty, an idle worker starts a second copy of any part that has run more than 1.5 times the median part time (and at least 1 s). The first copy to finish is used and the other is stopped.
+- Once the queue is empty, the fastest idle worker starts a second copy of any part that has run more than 1.5 times the median part time (and at least 1 s). The first copy to finish is used and the other is stopped.
 - The run fails if one part fails on three workers, if every worker is dropped, or at `--timeout`.
 
 Parts land in a private directory next to the output. The merged frame is linked into place only on success, and never over an existing file. Ctrl-C or SIGTERM stops every part on every machine, removes the parts and exits with status 130. `--verbose` lists the parts, the machine each ran on, the dropped workers and the cache result.

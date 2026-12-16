@@ -734,8 +734,13 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
 
     def said():
         reader.join(1.0)
-        lines = [l.strip() for l in bytes(noise).decode("utf-8", "replace").splitlines() if l.strip()]
-        return f": {lines[-1]}" if lines else ""
+        data = bytes(noise)
+        # wsl.exe and other Windows tools write UTF-16; never pass control bytes on.
+        text = data.decode("utf-16-le", "replace") if data.count(0) > len(data) // 4 else \
+            data.decode("utf-8", "replace")
+        text = "".join(c if c.isprintable() or c == "\n" else " " for c in text)
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        return f": {lines[-1][:300]}" if lines else ""
 
     def feed():
         try:

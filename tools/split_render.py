@@ -20,7 +20,8 @@ devices reproduces the frame exactly.
 Scheduling is a shared queue: each worker takes the next part when it is free, so faster
 workers take more parts. When the queue is empty, an idle worker also starts a second copy of a
 straggler, a part still running elsewhere for over 1.5 times the median time of the finished
-parts and at least a second (at most two copies, never on the same worker); the first copy to
+parts and at least a second, preferring the fastest idle worker (at most two copies, never on
+the same worker); the first copy to
 finish is used and the other is cancelled, so a straggler cannot hold the frame and no part ever
 counts twice. A part whose worker fails goes back to the queue for another worker. A worker that
 fails twice in a row is dropped. The render fails when the same part fails on three workers
@@ -138,7 +139,8 @@ class Scheduler:
     """Hand parts to workers until every part has exactly one accepted frame.
 
     attempt(worker, part, path, cancel) renders part to the new file path or raises; it must
-    return promptly once cancel is set. Workers are opaque labels, one thread each.
+    return promptly once cancel is set. Workers are opaque labels, one thread each, listed in
+    order of preference: a straggler copy goes to the first idle one.
     """
 
     def __init__(self, parts, workers, attempt, folder, *, log, stop):
@@ -155,6 +157,7 @@ class Scheduler:
         self.serial = 0
         self.counts = collections.Counter()
         self.times = []
+        self.idle = set()
 
     def _next(self, worker):
         """(part, copy) for worker, None to wait, or False to stop. Holds cond."""
@@ -166,20 +169,29 @@ class Scheduler:
             if worker not in self.failed[part]:
                 self.pending.remove(part)
                 return part, False
-        # Duplicate the longest-running straggler another worker holds, if this worker may.
+        # Duplicate the longest-running straggler another worker holds, if this worker may and
+        # no worker listed before it (a preferred, faster one) is idle and could take it instead.
         if not self.times:
             return None
         times = sorted(self.times)
         limit = max(MIN_STRAGGLER, STRAGGLER * times[len(times) // 2])
         now = time.monotonic()
+
+        def eligible(who, part):
+            runs = self.running[part]
+            return (who not in self.failed[part] and len(runs) < COPIES
+                    and all(w != who for w, _, _ in runs))
+
         choices = [(min(s for _, _, s in runs), part) for part, runs in self.running.items()
-                   if runs and part not in self.done and len(runs) < COPIES
-                   and now - min(s for _, _, s in runs) > limit
-                   and worker not in self.failed[part]
-                   and all(w != worker for w, _, _ in runs)]
-        if choices:
-            return min(choices)[1], True
-        return None
+                   if runs and part not in self.done and now - min(s for _, _, s in runs) > limit
+                   and eligible(worker, part)]
+        if not choices:
+            return None
+        part = min(choices)[1]
+        if any(w in self.idle and w not in self.dropped and eligible(w, part)
+               for w in self.workers[:self.workers.index(worker)]):
+            return None
+        return part, True
 
     def _stuck(self):
         """Why no live worker can finish the remaining parts, or None. Holds cond."""
@@ -197,7 +209,9 @@ class Scheduler:
         while True:
             with self.cond:
                 while (choice := self._next(worker)) is None:
+                    self.idle.add(worker)
                     self.cond.wait(0.5)
+                self.idle.discard(worker)
                 if choice is False:
                     return
                 part, copy = choice
