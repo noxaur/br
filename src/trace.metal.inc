@@ -322,6 +322,203 @@ float3 emittedAt(device const float4 *data,device const float4 *corners,int h,fl
     return le;
 }
 
+// Homogeneous box media (medium.rs, contract v1; cuda_trace.cuh has the same code). data[5] =
+// {offset, count}, then per medium {min, g} {max, alpha} {sigma_s, mean sigma_s} {sigma_t, mean
+// sigma_t} (gpu.rs). Without media count is 0 and the kernel skips every medium branch. Fast math
+// may assume finite values, so finiteness and zero tests below work on bits.
+bool finiteBits(float x) { return (as_type<uint>(x)&0x7f800000u)!=0x7f800000u; }
+bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t1) {
+    if(d==0) return lo<=o && o<=hi;
+    float a=(lo-o)/d, b=(hi-o)/d;
+    t0=max(t0,min(a,b));
+    t1=min(t1,max(a,b));
+    return true;
+}
+// The part [t0,t1] of [0,tend] where o+t*d lies in the closed box m, if it has positive length.
+bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1) {
+    t0=0; t1=tend;
+    return clipAxis(o.x,d.x,m[0].x,m[1].x,t0,t1) && clipAxis(o.y,d.y,m[0].y,m[1].y,t0,t1) &&
+           clipAxis(o.z,d.z,m[0].z,m[1].z,t0,t1) && t0<t1;
+}
+// Beer-Lambert transmittance along o+t*d, t in [0,tend]: each medium adds extinction times clipped length.
+float3 transmittance(device const float4 *media,int nm,float3 o,float3 d,float tend) {
+    float3 tau=0;
+    for(int i=0;i<nm;i++) {
+        float a,b;
+        if(clipMedium(media+4*i,o,d,tend,a,b)) tau+=media[4*i+3].xyz*(b-a);
+    }
+    return exp(-tau);
+}
+// f attenuated by tr; a channel with tr exactly 0 gives 0 even when f is infinite. The mask works on
+// bits, so fast math cannot fold it into f*tr.
+float3 attenuate(float3 f,float3 tr) {
+    uint3 keep=select(uint3(0xffffffffu),uint3(0),as_type<uint3>(tr)==0u);
+    return as_type<float3>(as_type<uint3>(f)&keep)*tr;
+}
+// expm1 and log1p, which Metal lacks: short series near 0, where exp(x)-1 and log(1+x) lose digits.
+float expm1Small(float x) {
+    return abs(x)<.1f ? x*(1+x*(.5f+x*(1.f/6+x*(1.f/24+x*(1.f/120+x*(1.f/720)))))) : exp(x)-1;
+}
+float log1pSmall(float x) {
+    return abs(x)<.1f ? x*(1-x*(.5f-x*(1.f/3-x*(.25f-x*(.2f-x*(1.f/6-x*(1.f/7-x*.125f))))))) : log(1+x);
+}
+// Draine(g,alpha) phase of medium m, normalised over the sphere; Henyey-Greenstein for alpha=0.
+// mu=dot(direction of travel, direction to the light).
+float phaseDraine(device const float4 *m,float mu) {
+    float g=m[0].w, alpha=m[1].w, den=1+g*g-2*g*mu;
+    float hg=(1-g*g)/(4*M_PI_F*den*sqrt(den));
+    return hg*(1+alpha*mu*mu)/(1+alpha*(1+2*g*g)/3);
+}
+// Selection weight W_i of medium m on [0,tend] (medium.rs sample) and its clipped interval.
+float scatterWeight(device const float4 *m,float3 o,float3 d,float tend,thread float &a,thread float &b) {
+    float s=m[2].w;
+    if(!(s>0) || !clipMedium(m,o,d,tend,a,b)) return 0;
+    float l=b-a, k=m[3].w;
+    return k*l<1e-6f ? s*l : s/k*-expm1Small(-k*l);
+}
+// Unshadowed, unattenuated in-scattering term of `light` at x for direction of travel d in medium m
+// (render.rs in_scatter); the area point uses pair 0x08000000+dm. False when it cannot contribute:
+// novolume (light[4].w=1), no distance or no geometric factor.
+bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,float3 d,uint key,uint mask,int s,
+                 uint dm,thread float3 &l,thread float &r,thread float3 &f) {
+    l=light[0].xyz-x;
+    bool spot=light[0].w==3, area=light[0].w && !spot;
+    if(area) {
+        float u,v;
+        strata(key,mask,uint(s),0x08000000u+dm,u,v);
+        float2 offset=float2(u,v)-.5f;
+        if(light[0].w==2) {
+            float radius=.5f*sqrt(u), angle=2*M_PI_F*v;
+            offset=radius*float2(cos(angle),sin(angle));
+        }
+        l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
+    }
+    if(light[4].w!=0) return false;
+    float r2=dot(l,l);
+    r=sqrt(r2);
+    l/=r;
+    float g=area ? max(0.f,dot(light[4].xyz,l)) : spot ? spotAttenuation(light,-l) : 1.f;
+    if(!(r2>0 && finiteBits(r2) && g>0)) return false;
+    f=light[1].xyz*(g*phaseDraine(m,dot(d,l))/r2);
+    return true;
+}
+// Area and ellipse lights advance the pair by 128 whether or not they contribute.
+uint areaStep(device const float4 *light) { return light[0].w!=0 && light[0].w!=3 ? 128u : 0u; }
+
+// Direct single scattering of the analytic lights along o+t*d, t in [0,tend], without the path
+// throughput (render.rs in_scatter, cuda_trace.cuh inScatter): one distance with pair 0x10000000+bounce,
+// then every light without novolume, shadow-tested from the scatter point and attenuated over its full
+// distance. BR_GROUPED shadow-traces one light per group of four, picked on unattenuated terms with the
+// same hash as CUDA; two passes keep only the weights live and re-evaluate the picked term.
+float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *lights,
+#ifdef BR_BVH
+                 device const float4 *nodes,device const float4 *bvhTris,
+#endif
+                 device const float4 *media,int nm,float3 o,float3 d,float tend,uint key,uint mask,int s,
+                 int bounce,uint id) {
+    float total=0,a,c;
+    for(int i=0;i<nm;i++) total+=scatterWeight(media+4*i,o,d,tend,a,c);
+    if(!(total>0 && finiteBits(total))) return 0;
+    float u,v;
+    strata(key,mask,uint(s),0x10000000u+uint(bounce),u,v);
+    // First medium whose running weight exceeds u*total, else the last positive one.
+    int pick=0;
+    float run=0,wp=0,ap=0,bp=0;
+    for(int i=0;i<nm;i++) {
+        float w=scatterWeight(media+4*i,o,d,tend,a,c);
+        if(w>0) {
+            pick=i; wp=w; ap=a; bp=c;
+            run+=w;
+            if(u*total<run) break;
+        }
+    }
+    device const float4 *m=media+4*pick;
+    float l=bp-ap, k=m[3].w, t, q;
+    if(k*l<1e-6f) {
+        t=ap+v*l;
+        q=1/l;
+    } else {
+        float e=expm1Small(-k*l);
+        t=clamp(ap-log1pSmall(v*e)/k,ap,bp);
+        q=k*exp(-k*(t-ap))/-e;
+    }
+    float pdf=wp/total*q;
+    float3 x=o+d*t, sum=0;
+    uint dim=129u+uint(bounce);
+    float2 uv;
+#if defined(BR_GROUPED)
+    uint ikey=strataHash(strataHash(strataHash(uint(j.seed)^0x9e3779b9u)^id)^strataHash(uint(s)^0x85ebca6bu));
+    ikey=strataHash(ikey^strataHash(0x27d4eb2fu+uint(bounce)));
+    for(int g=0;4*g<j.nlight;g++) {
+        uint dim0=dim;
+        float gw[4],wmax=0;
+        bool pos[4];
+        int npos=0;
+        for(int n=0;n<4;n++) {
+            pos[n]=false;
+            int li=4*g+n;
+            if(li>=j.nlight) continue;
+            device const float4 *light=lights+5*li;
+            float3 wl,f;
+            float r;
+            bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f);
+            dim+=areaStep(light);
+            if(!ok) continue;
+            if(!(finiteBits(f.x) && finiteBits(f.y) && finiteBits(f.z))) {
+                // No finite pdf represents an inf or NaN term: its own shadow ray, out of the pick.
+                float limit=r*(1-1e-4f);
+                if(HIT(x,wl,limit,true)<0) sum+=attenuate(f,transmittance(media,nm,x,wl,r));
+                continue;
+            }
+            gw[n]=max3(abs(f.x),abs(f.y),abs(f.z));
+            if(gw[n]>0) { pos[n]=true; npos++; wmax=max(wmax,gw[n]); }
+        }
+        if(!npos) continue;
+        float wsum=0;
+        for(int n=0;n<4;n++)
+            if(pos[n]) { gw[n]/=wmax; wsum+=gw[n]; }
+        const float e=1.f/32.f;
+        float share=e*wsum/float(npos), tot=0;
+        for(int n=0;n<4;n++)
+            if(pos[n]) { gw[n]=(1.f-e)*gw[n]+share; tot+=gw[n]; }
+        float r=float(strataHash(ikey^strataHash(0xc2b2ae35u^uint(g)))>>8)*0x1p-24f*tot;
+        int kk=0;
+        uint dk=dim0,dn=dim0;
+        float qk=1,runw=0;
+        bool picked=false;
+        for(int n=0;n<4;n++) {
+            if(picked || 4*g+n>=j.nlight) continue;
+            if(pos[n]) {
+                runw+=gw[n];
+                kk=n; dk=dn; qk=gw[n];
+                picked=r<runw;
+            }
+            dn+=areaStep(lights+5*(4*g+n));
+        }
+        float3 wk,fk;
+        float rk;
+        scatterTerm(lights+5*(4*g+kk),m,x,d,key,mask,s,dk,wk,rk,fk);
+        float limit=rk*(1-1e-4f);
+        if(HIT(x,wk,limit,true)>=0) continue;
+        sum+=attenuate(fk*(tot/qk),transmittance(media,nm,x,wk,rk));
+    }
+#else
+    for(int n=0;n<j.nlight;n++) {
+        device const float4 *light=lights+5*n;
+        float3 wl,f;
+        float r;
+        bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f);
+        dim+=areaStep(light);
+        if(!ok) continue;
+        float limit=r*(1-1e-4f);
+        if(HIT(x,wl,limit,true)>=0) continue;
+        sum+=attenuate(f,transmittance(media,nm,x,wl,r));
+    }
+#endif
+    if(all(sum==0)) return 0;
+    return attenuate(m[2].xyz*sum*(1/pdf),transmittance(media,nm,o,d,t));
+}
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -342,7 +539,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         tid=slice*split.npix+id;
     }
 #endif
-    device const float4 *tris=data+5, *lights=tris+4*j.ntri;
+    device const float4 *tris=data+6, *lights=tris+4*j.ntri;
+    device const float4 *media=data+as_type<int>(data[5].x);
+    int nm=as_type<int>(data[5].y);  // 0: no media, every medium branch is skipped
     device const float4 *corners=lights+5*j.nlight;
     // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
     int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
@@ -371,6 +570,20 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
+            if(nm) {
+                // The segment to the hit, or past every box on escape: single scattering while surface NEE
+                // would still run, with the throughput before the segment, then its extinction.
+                float tend=i<0 ? 3.4e38f : dist;
+                if(bounce<j.depth) {
+#ifdef BR_BVH
+                    sum+=weight*inScatter(j,tris,lights,nodes,bvhTris,media,nm,o,d,tend,key,mask,s,bounce,id);
+#else
+                    sum+=weight*inScatter(j,tris,lights,media,nm,o,d,tend,key,mask,s,bounce,id);
+#endif
+                }
+                weight*=transmittance(media,nm,o,d,tend);
+                if(!(max3(weight.x,weight.y,weight.z)>0)) break;  // opaque: nothing further can add light
+            }
             if(i<0) { sum+=weight*data[4].xyz; break; }
             // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
             if(as_type<int>(data[1].w)) {
@@ -530,7 +743,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         // No finite pdf represents an inf or NaN term: shadow-test it on its own and keep it
                         // out of the pick.
                         float limit=r;
-                        if(HIT(o,l,limit,true)<0) sum+=f;
+                        if(HIT(o,l,limit,true)<0) sum+=nm ? attenuate(f,transmittance(media,nm,o,l,r)) : f;
                         continue;
                     }
                     gw[m]=max3(abs(f.x),abs(f.y),abs(f.z));
@@ -563,6 +776,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
                 float limit=rk;
                 if(HIT(o,lk,limit,true)>=0) continue;
+                // The pick used unattenuated terms; only the traced light is attenuated.
+                if(nm) fk=attenuate(fk,transmittance(media,nm,o,lk,rk));
                 sum+=fk*(tot/qk);
             }
 #else
@@ -591,8 +806,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
-                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
-                    else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    // Media attenuate the light over its full distance. They scale an input, not the sum,
+                    // so scenes without media keep their expressions.
+                    float3 power=light[1].xyz;
+                    if(nm) power=attenuate(power,transmittance(media,nm,o,l,r));
+                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*power*(cosine/(r*r));
+                    else sum+=weight*power*(cosine/(M_PI_F*r*r));
                 }
             }
 #endif
@@ -639,6 +858,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             f=M_1_PI_F;
                             bp=cosine*M_1_PI_F;
                         }
+                        if(nm) e=attenuate(e,transmittance(media,nm,o,l,r));
                         sum+=weight*f*e*(cosine*shadow*misPower(lp,bp)/lp);
                     }
                 }
