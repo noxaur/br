@@ -1,7 +1,7 @@
 //! Host for the CUDA and Metal kernels. All ownership stays on the Rust side
 //! of the synchronous device call. Integer lanes are bit casts, not floats.
 mod gpu_bvh;
-use br::{Frame, Mapping, Options, Result, Scene, Shape, Vec3};
+use br::{Frame, Mapping, Options, Result, Scene, Shape, Special, Vec3};
 use gpu_bvh::Tree;
 use std::{env, process, time::Instant};
 
@@ -107,12 +107,40 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     // Light-sampled constant emitters: a header {count} then {cdf, triangle, area density} per
     // emitter in ascending triangle order. The device uniforms are multiples of 2^-24.
     let emitters = br::emitters::Emitters::new(&scene, 24);
+    // Portal and image-emission materials: color.w is the negated one-based triplet index of
+    // {portal offset, 1} or {scale, bias, floor, 2} (two padding frames), shared per material;
+    // e2.w = -1 marks noshadow. Ordinary smooth and bump indices are nonnegative.
+    let mut specials = std::collections::HashMap::new();
+    let image_emission = scene
+        .special
+        .iter()
+        .flatten()
+        .any(|s| matches!(s.kind, Special::ImageEmission { .. }));
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len() + 4 * scene.media.len());
     for t in scene.triangles {
         let (mut a, mut e1, mut e2) = (frame(t.a), frame(t.e1), frame(t.e2));
         let mut color = frame(scene.materials[t.material]);
+        let special = scene.special[t.material];
+        if let Some(sp) = special {
+            let id = match specials.get(&t.material) {
+                Some(&id) => id,
+                None => {
+                    let id = index(&corners)?;
+                    corners.push(match sp.kind {
+                        Special::Portal(v) => [v.0 as f32, v.1 as f32, v.2 as f32, 1.],
+                        Special::ImageEmission { scale, bias, floor } => [scale, bias, floor, 2.],
+                    });
+                    corners.extend([[0.; 4]; 2]);
+                    specials.insert(t.material, id);
+                    id
+                }
+            };
+            color[3] = bits(-id);
+            e2[3] = bits(if sp.no_shadow { -1 } else { 0 });
+        }
         // One-based triplet indices keep the four-vector traversal stride.
-        if let Some(i) = t.smooth {
+        // Special materials ignore smooth normals: color.w holds their record.
+        if let (Some(i), None) = (t.smooth, special) {
             color[3] = bits(index(&corners)?);
             for n in scene.normals[i] {
                 corners.push(unit(frame(n))?);
@@ -140,7 +168,7 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             mapping(&mut corners, &m.mapping, false);
             corners.extend_from_slice(&m.frame[..if m.object { 6 } else { 9 }]);
         }
-        if let Some(i) = t.bump {
+        if let (Some(i), None) = (t.bump, special) {
             e2[3] = bits(index(&corners)?);
             corners.extend(scene.bumps[i]);
         }
@@ -251,6 +279,10 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             (lo[3], hi[3], s[3], e[3]) = (m.g as f32, m.alpha as f32, mean(m.scatter), mean(t));
             data.extend([lo, hi, s, e]);
         }
+    }
+    // data[5].z = 1: image emitters can be hit after the last bounce (Metal's black skip).
+    if image_emission {
+        data[5][2] = 1.;
     }
     if !emitters.is_empty() {
         data[2][3] = bits(count(data.len())?);

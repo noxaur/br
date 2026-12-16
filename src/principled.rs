@@ -115,6 +115,7 @@ impl Bsdf {
     /// Samples l from the mixture. The first uniform picks the lobe and is
     /// remapped to the azimuth; the second picks the GGX half-vector polar
     /// angle or the cosine-weighted radius. Returns l, f·cos/pdf and the pdf.
+    #[cfg(test)]
     pub fn sample(
         &self,
         n: V,
@@ -123,8 +124,21 @@ impl Bsdf {
         u2: f64,
         frame: impl Fn(V, f64, f64) -> V,
     ) -> Option<(V, V, f64)> {
+        self.sample_lobe(n, v, u1, u2, frame)
+            .map(|(l, w, pdf, _)| (l, w, pdf))
+    }
+    /// As `sample`, also returning whether the diffuse lobe was the one sampled.
+    pub fn sample_lobe(
+        &self,
+        n: V,
+        v: V,
+        u1: f64,
+        u2: f64,
+        frame: impl Fn(V, f64, f64) -> V,
+    ) -> Option<(V, V, f64, bool)> {
         let p = self.spec_probability();
-        let l = if u1 < p {
+        let diffuse = u1 >= p;
+        let l = if !diffuse {
             let phi = u1 / p;
             let sin2 = self.a2 * u2 / (1. + (self.a2 - 1.) * u2);
             let h = frame(n, phi * TAU, sin2.clamp(0., 1.));
@@ -139,7 +153,7 @@ impl Bsdf {
         };
         let (f, pdf) = self.eval(n, v, l);
         let w = f * (n.dot(l) / pdf);
-        (pdf > 0. && w.array().into_iter().all(f64::is_finite)).then_some((l, w, pdf))
+        (pdf > 0. && w.array().into_iter().all(f64::is_finite)).then_some((l, w, pdf, diffuse))
     }
 }
 

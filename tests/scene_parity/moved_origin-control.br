@@ -1,0 +1,6 @@
+# exported by export_blender.py
+camera 3 -4 7 3 -4 6 1.50995803e-07 -1 0 29.9999993
+world 0 0 0
+mat m0_target 0 0 0 emission 1.08000004 0.840000033 0.179999992
+tri m0_target 0.5 -6.5 0 5.5 -6.5 0 5.5 -1.5 0
+tri m0_target 0.5 -6.5 0 5.5 -1.5 0 0.5 -1.5 0

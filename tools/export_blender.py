@@ -80,6 +80,9 @@ BOX_AREA_TOL = 1e-4
 MEDIA_MAX = 16
 ALPHA_MAX = 1e6
 
+# The loader accepts portal offsets and image emission scale, bias and floor up to this magnitude.
+SPECIAL_MAX = 1e9
+
 # Ray visibility a medium box must keep for br's volume model to match Cycles.
 BOX_VISIBILITY = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
                   "visible_volume_scatter", "visible_shadow")
@@ -722,7 +725,7 @@ def emits(node):
             (color.is_linked or any(color.default_value[:3])))
 
 
-def unexported_emission(surface):
+def unexported_emission(surface, material_name):
     """Names of emitting nodes upstream of the Surface that are not the Surface shader itself, for example inside
     Mix or Add shaders or node groups, which the export cannot represent. Nodes inside a group are reached through
     its active Group Output and named "node group/node"; unconnected nodes are never reported."""
@@ -739,6 +742,8 @@ def unexported_emission(surface):
                 inner = prefix + n.node_tree.name + "/"
                 stack.extend((i, inner) for o in n.node_tree.nodes
                              if o.type == "GROUP_OUTPUT" and o.is_active_output for i in o.inputs if i.is_linked)
+            if link.to_socket != surface and n.type == "BSDF_RAY_PORTAL":
+                warn("material %s: unsupported nested Ray Portal %s, ignoring portal" % (material_name, prefix + n.name))
             if link.to_socket != surface and emits(n):
                 found.append(prefix + n.name)
     return sorted(found)
@@ -881,16 +886,122 @@ def medium_box(corners):
     return lo, hi
 
 
+def constant_operand(node, linked):
+    """Return (link of the one linked operand, constant value of the other) of a two-operand Math or Vector Math
+    node whose operands commute; raise ValueError unless exactly one operand matches linked(link)."""
+    a, b = node.inputs[0], node.inputs[1]
+    for x, y in ((a, b), (b, a)):
+        if x.is_linked and not y.is_linked and linked(active_link(x)):
+            v = y.default_value
+            return active_link(x), (tuple(v[:3]) if hasattr(v, "__len__") else float(v))
+    raise ValueError("unsupported %s operands" % node.name)
+
+
+def math_node(link, operation):
+    node = link.from_node
+    return (node.type == "MATH" and node.operation == operation and not node.use_clamp and
+            link.from_socket.identifier == "Value")
+
+
+def portal_params(shader):
+    """Return (tint, offset) of a Ray Portal BSDF that keeps the ray direction and moves the ray to the hit
+    position plus a constant offset: Position <- Vector Math Add(Geometry Position, constant), in either operand
+    order (an explicit zero constant keeps the hit position), and Direction unlinked.
+    Raise ValueError(reason) for any other portal graph."""
+    color = shader.inputs["Color"]
+    if color.is_linked:
+        raise ValueError("Color (tint) is linked")
+    tint = tuple(color.default_value[:3])
+    if not all(math.isfinite(c) and 0 <= c <= 1 for c in tint):
+        raise ValueError("tint %s is outside [0, 1]" % f(*tint))
+    if shader.inputs["Direction"].is_linked:
+        raise ValueError("Direction is linked; only the unchanged ray direction is supported")
+    position = shader.inputs["Position"]
+    if not position.is_linked:
+        raise ValueError("Position is unlinked, so the portal does not translate the ray")
+    link = active_link(position)
+    add = link.from_node
+    if add.type != "VECT_MATH" or add.operation != "ADD" or link.from_socket.identifier != "Vector":
+        raise ValueError("Position must be Vector Math Add of Geometry Position and a constant")
+    _, offset = constant_operand(add, lambda l: l.from_node.type == "NEW_GEOMETRY" and
+                                 l.from_socket.identifier == "Position")
+    if not all(math.isfinite(c) and abs(c) <= SPECIAL_MAX for c in offset):
+        raise ValueError("offset %s is not finite or exceeds %g" % (f(*offset), SPECIAL_MAX))
+    return tint, tuple(c + 0.0 for c in offset)
+
+
+def image_emission_params(shader, images):
+    """Return ((scale, bias, floor), (texture, mode, layer)) of an Emission shader whose Color is Vector Math
+    Multiply of one UV Image Texture Color with itself and whose Strength is a constant or
+    Maximum(Add(Multiply(Light Path Diffuse Depth, scale), bias), floor), operands in either order.
+    Raise ValueError(reason) for any other emission graph."""
+    color = active_link(shader.inputs["Color"])
+    square = color.from_node
+    if square.type != "VECT_MATH" or square.operation != "MULTIPLY" or color.from_socket.identifier != "Vector":
+        raise ValueError("Color must be Vector Math Multiply of an Image Texture Color with itself")
+    a, b = square.inputs[0], square.inputs[1]
+    if not (a.is_linked and b.is_linked) or active_link(a).from_node != active_link(b).from_node or \
+            active_link(a).from_socket != active_link(b).from_socket:
+        raise ValueError("Color must be Vector Math Multiply of an Image Texture Color with itself")
+    texture, mode, layer = image_link(a, images, "emission image")
+    strength = shader.inputs["Strength"]
+    if not strength.is_linked:
+        scale, bias, floor = 0.0, strength.default_value, 0.0
+    else:
+        maximum = active_link(strength)
+        if not math_node(maximum, "MAXIMUM"):
+            raise ValueError("Strength must be constant or Maximum(Add(Multiply(Diffuse Depth, scale), bias), floor)")
+        add, floor = constant_operand(maximum.from_node, lambda l: math_node(l, "ADD"))
+        mul, bias = constant_operand(add.from_node, lambda l: math_node(l, "MULTIPLY"))
+        _, scale = constant_operand(mul.from_node, lambda l: l.from_node.type == "LIGHT_PATH" and
+                                    l.from_socket.identifier == "Diffuse Depth")
+    if not all(math.isfinite(x) for x in (scale, bias, floor)) or abs(scale) > SPECIAL_MAX or \
+            not 0 <= bias <= SPECIAL_MAX or not 0 <= floor <= SPECIAL_MAX:
+        raise ValueError("strength scale %g, bias %g, floor %g outside the supported range" % (scale, bias, floor))
+    return (scale + 0.0, bias + 0.0, floor + 0.0), (texture, mode, layer)
+
+
+def special_params(mat, images):
+    """Return ("portal", tint, offset), ("image_emission", (scale, bias, floor), (texture, mode, layer)), None or
+    False.
+
+    None and False mean the material keeps its legacy export; False means an unsupported Ray Portal graph or
+    Emission Color link was warned about with the reason."""
+    if not (mat and mat.use_nodes and mat.node_tree):
+        return None
+    output = mat.node_tree.get_output_node("CYCLES")
+    surface = output.inputs["Surface"] if output else None
+    if not surface or not surface.is_linked:
+        return None
+    try:
+        shader = active_link(surface).from_node
+    except ValueError:
+        return None
+    try:
+        if shader.type == "BSDF_RAY_PORTAL":
+            return ("portal", *portal_params(shader))
+        if (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and emits(shader)
+                and shader.inputs["Color"].links[0].from_node.type == "VECT_MATH"):
+            return ("image_emission", *image_emission_params(shader, images))
+    except ValueError as e:
+        kind = "Ray Portal" if shader.type == "BSDF_RAY_PORTAL" else "emission"
+        warn("material %s: unsupported %s graph (%s), using the legacy export%s"
+             % (mat.name, kind, e, " without emission" if kind == "emission" else ""))
+        return False
+    return None
+
+
 def material(mat, images):
     """Return (color, base mapping, normal map, bump); see material_params for Metallic and Roughness."""
     return material_params(mat, images)[:4]
 
 
-def material_params(mat, images):
+def material_params(mat, images, special_warned=False):
     """Return (color, base mapping, normal map, bump, principled, emission) where principled is None for the legacy
     diffuse export or ((metallic, roughness), (texture, mode, layer) or None, multiscatter); see
     principled_params. multiscatter is True only for an authored Multiscatter GGX distribution. Emission is the
-    material record's emission suffix or ""; see emission_params."""
+    material record's emission suffix or ""; see emission_params. special_warned skips the linked Emission Color
+    note that special_params already reported."""
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
         output = mat.node_tree.get_output_node("CYCLES")
@@ -904,9 +1015,11 @@ def material_params(mat, images):
                 # A pure Emission surface reflects nothing.
                 emission, notes = emission_params(shader, surface, None)
                 for note in notes:
+                    if special_warned and note.startswith("Emission Color is linked"):
+                        continue
                     warn("material %s: %s" % (mat.name, note))
                 return (0.0, 0.0, 0.0), None, None, None, None, emission
-        dropped = unexported_emission(surface) if shader else []
+        dropped = unexported_emission(surface, mat.name) if shader else []
         if dropped:
             warn("material %s: emission from %s is not exported (only an Emission or Principled BSDF connected to "
                  "the Surface emits)" % (mat.name, ", ".join(dropped)))
@@ -990,6 +1103,8 @@ def collect(dg):
     mats, tris, lights = {}, [], []
     objects = 0
     material_ids, images, mappings, normals, bumps, packed = {}, {}, {}, {}, {}, {}
+    # Ray Portal and image emission materials by Blender material, and their legacy fallback record names.
+    specials, fallbacks = {}, {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -1062,6 +1177,9 @@ def collect(dg):
         me.calc_loop_triangles()
         names = []
         layers, normal_layers, frames, mr_layers = {}, {}, {}, {}
+        # Record name -> None for a portal or (texture, mode, uv layer) for image emission on this mesh, and record
+        # name -> fallback record name for faces that cannot use the special record.
+        special_layers, special_fallback = {}, {}
         active = next((uv for uv in me.uv_layers if uv.active_render), me.uv_layers.active)
         for slot in ob.material_slots or []:
             mt = slot.material
@@ -1072,12 +1190,21 @@ def collect(dg):
                 if mt not in material_ids:
                     material_ids[mt] = "m%d_%s" % (len(material_ids), safe(mt.name))
                 n = material_ids[mt]
+                if mt not in specials:
+                    specials[mt] = special_params(mt, images)
+                spec = specials[mt]
             else:
-                n = "default"
+                n, spec = "default", None
+            if spec:
+                n = special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, special_fallback,
+                                 fallbacks)
+                names.append(n)
+                continue
             if n not in mats:
                 if cycles_volume(mt):
                     warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
-                color, mappings[n], normals[n], bumps[n], principled, emission = material_params(mt, images)
+                color, mappings[n], normals[n], bumps[n], principled, emission = material_params(
+                    mt, images, special_warned=mt is not None and specials.get(mt) is False)
                 # Each entry is the rest of the mat record: color, then any principled and emission suffixes.
                 mats[n] = f(*color)
                 if principled:
@@ -1136,6 +1263,9 @@ def collect(dg):
             n = names[slot]
             if n is None:
                 omitted[ob.material_slots[slot].material.name] += 1
+                continue
+            if n in special_layers:
+                tris.append(special_tri(me, t, n, special_layers[n], special_fallback, co, corners, normal_matrix))
                 continue
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
             if t.use_smooth and normal_matrix is not None:
@@ -1197,6 +1327,75 @@ def collect(dg):
             tris.append("object -1")
         ob.to_mesh_clear()
     return mats, tris, lights, list(images.values())
+
+
+def special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, special_fallback, fallbacks):
+    """Add the special record (one per material and object shadow visibility) and return its name.
+
+    A portal or image emission object hidden from shadow rays gets a separate noshadow record, so a material
+    shared by objects with different shadow visibility exports both. Image emission binds this mesh's UV layer;
+    when it is missing, the faces use the material's legacy record (no emission) with a warning."""
+    noshadow = not getattr(ob, "visible_shadow", True)
+    name = n + ("_noshadow" if noshadow else "")
+    if name not in mats:
+        if cycles_volume(mt):
+            warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
+        if spec[0] == "portal":
+            mats[name] = f(*spec[1]) + " portal " + f(*spec[2])
+        else:
+            mats[name] = f(0, 0, 0) + " image_emission " + f(*spec[1])
+        mats[name] += " noshadow" if noshadow else ""
+    if spec[0] == "portal":
+        special_layers[name] = None
+        return name
+    texture, mode, layer = spec[2]
+    uv = me.uv_layers.get(layer) if layer else active
+    special_layers[name] = (texture, mode, uv.name) if uv else None
+    # The legacy record is added only once a face needs it.
+    special_fallback[name] = lambda: fallbacks.get(mt) or legacy_record(mt, n, images, mats, fallbacks)
+    if not uv:
+        warn("mesh %s: missing UV layer for image emission material %s, exporting its faces without emission"
+             % (me.name, mt.name))
+    return name
+
+
+def legacy_record(mt, n, images, mats, fallbacks):
+    """Add the legacy record of a special material (the export used before portal and image emission records)."""
+    name = fallbacks[mt] = n + "_legacy"
+    color, _, _, _, _, emission = material_params(mt, images, special_warned=True)
+    mats[name] = f(*color) + emission
+    return name
+
+
+def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix):
+    """Return the tri record of a portal or image emission face: positions, optional smooth normals and, for image
+    emission, the regular uv block. Image emission faces without usable UVs use the legacy record instead."""
+    suffix = ""
+    if t.use_smooth and normal_matrix is not None:
+        local = [corners[i].vector if corners else me.loops[i].normal for i in t.loops]
+        ns = [(normal_matrix @ v).normalized() for v in local]
+        if all(v.length_squared > 0 for v in ns):
+            suffix += " n " + f(*(c for v in ns for c in v))
+    if n in fallback:
+        uv = None
+        if layer:
+            texture, mode, uv_layer = layer
+            data = me.uv_layers[uv_layer].data
+            uv = [c for i in t.loops for c in data[i].uv]
+            if not all(math.isfinite(c) and abs(c) <= COORD_MAX for c in uv):
+                if (me.name, n) not in _INVALID_UV:
+                    warn("mesh %s: invalid UVs for image emission material %s, exporting affected faces without "
+                         "emission" % (me.name, n))
+                    _INVALID_UV.add((me.name, n))
+                uv = None
+        if uv is None:
+            n = fallback[n]()
+        else:
+            suffix += " uv %s %s " % (texture, mode) + f(*uv)
+    return "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]])) + suffix
+
+
+_INVALID_UV = set()
 
 
 def medium_records(ob, me, names, co, records):
