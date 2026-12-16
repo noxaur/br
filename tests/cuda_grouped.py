@@ -227,6 +227,7 @@ def main(argv=None):
 
         out.unlink(missing_ok=True)
         run = subprocess.run([exe, scene, out, str(W), str(H), "1", "1", "37", "--grouped-lights"],
+                             env={k: v for k, v in os.environ.items() if not k.startswith("BR_")},
                              stderr=subprocess.DEVNULL)
         if run.returncode != 2 or out.exists():
             raise AssertionError(f"misplaced --grouped-lights: exit {run.returncode}, frame written {out.exists()}")

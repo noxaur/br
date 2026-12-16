@@ -34,14 +34,16 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         frame = Path(tmp) / "out.pfm"
 
-        def render(exe, scene, mode, spp, depth):
+        def render(exe, scene, mode, spp, depth, stats=False):
             env = {k: v for k, v in os.environ.items() if not k.startswith("BR_")}
+            if stats:
+                env["BR_CUDA_STATS"] = "1"
             if mode:
                 env["BR_CUDA_ACCEL"] = mode
             frame.unlink(missing_ok=True)
             argv = [exe, str(scene), str(frame), str(W), str(H), str(spp), str(depth), "37"]
             run = subprocess.run(argv, env=env, stderr=subprocess.PIPE, text=True)
-            label = f"{scene} mode={mode or 'auto'} spp={spp} depth={depth}"
+            label = f"{scene} mode={mode or 'auto'} stats={stats} spp={spp} depth={depth} seed=37"
             if run.returncode:
                 raise RuntimeError(f"{label} exit {run.returncode}: {run.stderr}")
             data, header = frame.read_bytes(), b"PF\n%d %d\n-1.0\n" % (W, H)
@@ -60,7 +62,12 @@ def main():
                 raise AssertionError(f"{scene} linear output changed from baseline")
             for mode in (None, "bvh", "linear"):  # linear again: a repeated run must replay byte for byte
                 if render(args.exe, scene, mode, spp, depth)[0] != ref:
-                    raise AssertionError(f"{scene} {mode or 'auto'} differs from linear")
+                    raise AssertionError(f"{scene} spp={spp} depth={depth} seed=37 {mode or 'auto'} differs from linear")
+            # Reporting must leave the same image for every traversal choice.
+            if tol and spp == 64:
+                for mode in (None, "linear", "bvh"):
+                    if render(args.exe, scene, mode, spp, depth, stats=True)[0] != ref:
+                        raise AssertionError(f"{scene.name} {mode or 'auto'}: BR_CUDA_STATS changed the frame")
             if tol:
                 fails = len(metal_dense.FAILS)
                 metal_dense.compare(f"{scene.name} spp={spp}", pixels, expect, W, H, tol)
@@ -68,6 +75,14 @@ def main():
                     raise AssertionError(metal_dense.FAILS[-1])
             print(f"PASS {scene.name} ({count} triangles, {spp} spp, depth {depth}"
                   + (f", {len(expect)} reference pixels" if tol else "") + ")")
+
+        # A valid scene must fail cleanly when only the traversal override is invalid.
+        scene = Path("scenes/room.br")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BR_")}
+        bad = subprocess.run([args.exe, scene, frame, "48", "36", "3", "3", "37"],
+                             env=dict(env, BR_CUDA_ACCEL="bogus"), capture_output=True)
+        if bad.returncode <= 0 or frame.exists():
+            raise AssertionError(f"BR_CUDA_ACCEL=bogus: exit {bad.returncode}, frame written {frame.exists()}")
 
         for n in (1, 4, 5, 95, 96, 97):
             scene = Path(tmp) / f"boundary-{n}.br"
