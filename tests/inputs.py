@@ -1,12 +1,19 @@
-"""Exercise OBJ conversion, CLI validation and scheduling independence."""
+"""Exercise OBJ conversion, CLI validation and scheduling independence.
+
+Record arity, name, material, light and argument range rejections live in
+tests/property_inputs.py as randomized command-line properties."""
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from verify import read
+from cycles_parity import Render
+from property_inputs import check_edges
 
 
 def check(exe):
+    with Render(exe) as render:
+        check_edges(render)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         obj, scene, frame = [root/name for name in ('a.obj','a.br','a.pfm')]
@@ -23,8 +30,8 @@ def check(exe):
         if Path(exe).name=='br':
             subprocess.run([*command,'1'],check=True)
             assert rgb==read(frame,33,33)
-        for arg in ['-1','1x','2147483648']:
-            assert subprocess.run(command[:-1]+[arg],capture_output=True).returncode>0
+        # tests/property_inputs.py covers numeric argument ranges; only non-numeric text stays here.
+        assert subprocess.run(command[:-1]+['1x'],capture_output=True).returncode>0
         # --grouped-lights is for the CUDA and Metal renderers, and only as the first argument.
         grouped = '--grouped-lights'
         if Path(exe).name not in ('br-cuda', 'br-metal'):
@@ -42,9 +49,6 @@ def check(exe):
             for record in ('world 0 1e-999 1','mat a 1e-999 0 0','point 0 1 0 1e-999 0 1'):
                 scene.write_text(camera+record+'\n')
                 assert subprocess.run(command,capture_output=True).returncode != 0
-        for record in ['tri unknown 1 2 3 4 5 6 7 8 9','mat red 1 1 1','bad','world -1 0 0']:
-            scene.write_text('camera 0 0 1 0 0 0 0 1 0 45\nmat red 1 0 0\n'+record+'\n')
-            assert subprocess.run(command,capture_output=True).returncode>0
         # A tiny field of view samples the center with barycentrics (1/4,1/4,1/2).
         # The normalized interpolation of (0,0,1), (0,0,1), (.96,0,.28)
         # has z=.8. Check both sides, and reject lights below the geometric plane.
@@ -66,11 +70,6 @@ def check(exe):
                          + area.replace('area', 'ellipse') + '\n')
         subprocess.run(command,check=True)
         assert abs(read(frame,33,33)[544*3] - 2.4) < .002
-        for bad in (area + ' 0', area[:-2], area.replace('9.8696044', '-1'),
-                    area.replace('0 .001 0 9', '.001 0 0 9')):
-            for record in (bad, bad.replace('area', 'ellipse')):
-                scene.write_text(base + record + '\n')
-                assert subprocess.run(command,capture_output=True).returncode > 0
         # A cosine lobe tilted by acos(.8) has 90% of its weight above the plane.
         scene.write_text(camera + tri + normals + '\nworld 1 1 1\n')
         subprocess.run([exe,scene,frame,'1','1','4096','1','9'],check=True)

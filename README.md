@@ -223,6 +223,26 @@ Use one camera, optional constant world (default black), two-sided Lambertian or
 
 ## Verify and profile
 
+### Generated renderer properties
+
+`make test` and CI run `python3 tests/properties.py build/br` on CPU. It uses the public scene format and renderer executable, with no Blender, private assets or Python packages required. Each property gets six cases by default, starting with deliberate edges. Success is silent.
+
+```sh
+python3 tests/properties.py build/br --seed 2026 --cases 40
+python3 tests/properties.py build/br --property box-absorption --verbose
+python3 tests/properties.py build/br --replay box-absorption:37:4
+./br run --device omarchy --backend cuda --fixture properties
+./br run --device mac --backend metal --fixture properties
+```
+
+The generator derives each case from the property name, seed and zero-based index. On failure it tries up to 48 simpler inputs that still fail at the same assertion. Run the printed `--replay` command against the same revision and backend. Its extra numbers are the reduced parameter values in sorted key order. Omit them to see the original case. Use `--verbose` to see the named parameters.
+
+The suite checks linear RGB against point-light falloff, spotlight footprints, area and ellipse irradiance, diffuse reflection under a constant world and Beer–Lambert attenuation along clipped rays. It also tests radiance scaling, light superposition and rigid motion. Noise allowances depend on the measurement. For example, the transform check compares spatial blocks over four seeds using five estimated standard errors plus a 0.5% relative margin and a small absolute floor. Invalid inputs must fail with a diagnostic and leave no frame. The standalone `inputs` fixture retains the migrated edge cases on every backend.
+
+For Cycles comparisons, `tests/cycles_parity.py` provides `Render` and `read_pfm` for linear RGB triples in bottom-row-first order. Store `provenance(scene_path, frame=..., camera=..., width=..., height=..., depth=..., inputs=...)` with the generated reference. Call `require_match(reference, candidate)` before scoring, using independently recorded candidate settings. The fingerprint covers the public scene source and any additional input files in the supplied order. Use the authored source for exporter comparisons and separately verify the exported file digest for frozen exports. Frame, camera, dimensions, depth and color space must match. Seeds and sample counts may differ. Keep Blender regeneration separate from ordinary fixture execution.
+
+### Test commands
+
 Run `make test` before committing. It builds `build/br`, then runs formatting, Clippy, CLI and parser, queue, preflight, regression-tool, silhouette and Blender exporter checks in parallel. It never needs a GPU, CUDA or Metal. Like `make check` and `make check-cuda`, it prints nothing when everything passes. A failing step prints its command, the end of its output and a fix. Checks that need NumPy or Blender are skipped when those are missing, and the skips are listed only when another check fails or with `CHECK_FLAGS=--verbose`. `python3 tools/check.py --list` shows each step, and `python3 tools/check.py NAME` runs one check after the build. Set `BR_CHECK_JOBS` to a positive integer to limit parallel checks, and `BLENDER` to choose the Blender executable. Pushes and pull requests run `make test` in GitHub Actions without Blender.
 
 `make hooks` makes `git push` run `make test` first, for every worktree of this clone, by setting `core.hooksPath` to `tools/hooks`. That setting replaces `.git/hooks`, so `make hooks` changes nothing and explains what to do if the clone already sets `core.hooksPath` or has active hooks in `.git/hooks`. Skip the hook once with `git push --no-verify`, and remove it with `git config --unset core.hooksPath`.
