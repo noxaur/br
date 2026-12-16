@@ -68,8 +68,9 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
     m.diffuse = rest > 0 ? rest < 1 ? rest : 1.f : 0.f;
     return m;
 }
-BR_FN float principledD(float a2, float c) {
-    float k = c*c*(a2-1) + 1;
+// SCRATCH: s2 = |n x h|^2, so nh^2 (a2-1) + 1 = nh^2 a2 + s2 keeps narrow lobes resolved in f32.
+BR_FN float principledD(float a2, float c, float s2) {
+    float k = c*c*a2 + s2;
     return a2/(3.14159265f*k*k);
 }
 // f (without the cosine) and the mixture pdf of wi. pdf 0 marks an invalid wi.
@@ -92,7 +93,8 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     float ps = .5f + .5f*metallic;
     r.pdf = (1-ps)*ci*.318309886f;
     if (ch > 0 && voh > 0) {
-        float D = principledD(a2, ch);
+        BR_VEC xh = cross(n,h);
+        float D = principledD(a2, ch, dot(xh,xh));
         if (co > 0) {
             BR_VEC Fc = Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
             float k = ci*sqrt(a2 + (1-a2)*co*co) + co*sqrt(a2 + (1-a2)*ci*ci);
@@ -111,7 +113,8 @@ BR_FN BR_VEC principledSample(float metallic, float a2, BR_VEC n, BR_VEC tu, BR_
     u = spec ? u/ps : (u-ps)/(1-ps);
     float phi = 6.28318530718f*u, c = cos(phi), sn = sin(phi);
     if (spec) {
-        float ct2 = (1-v)/(1 + (a2-1)*v), st = sqrt(1-ct2 > 0 ? 1-ct2 : 0.f);
+        // SCRATCH: sin^2 directly (CPU form), not 1 - cos^2, which f32 cannot resolve for small a2.
+        float den = 1 + (a2-1)*v, st2 = a2*v/den, ct2 = (1-v)/den, st = sqrt(st2 < 1 ? st2 : 1.f);
         BR_VEC h = BR_NORM(tu*(st*c) + tv*(st*sn) + n*sqrt(ct2));
         float voh = dot(wo,h);
         if (!(voh > 0)) return BR_VEC{0.f, 0.f, 0.f};
@@ -131,7 +134,8 @@ BR_FN float principledVndfPdf(float a2, BR_VEC n, BR_VEC wo, BR_VEC wi) {
     BR_VEC h = hv*(1/sqrt(l2));
     float ch = dot(n,h), voh = dot(wo,h);
     if (!(ch > 0) || !(voh > 0)) return 0.f;
-    return .5f*principledD(a2, ch)/(co + sqrt(a2 + (1-a2)*co*co));
+    BR_VEC xh = cross(n,h);
+    return .5f*principledD(a2, ch, dot(xh,xh))/(co + sqrt(a2 + (1-a2)*co*co));
 }
 // VNDF sample for uniforms (u, v) in the frame tu, tv, n: u the azimuth, v the squared radius on the
 // projected disk. wi may lie below n; 0 when wo is below n or h faces away from wo.
@@ -162,9 +166,10 @@ BR_FN BR_VEC principledSampleVndf(float a2, BR_VEC n, BR_VEC tu, BR_VEC tv, BR_V
 // bound of the distance to any light point, every area sample has density r^2/(A cos) >= d^2/A. Where that
 // is at least the VNDF peak 1/(2 pi a2 (co + sqrt(a2 + (1-a2) co^2))) at h = n, the light density dominates
 // over the whole light, light sampling alone stays bounded and MIS would give VNDF at most half the weight.
-BR_FN bool principledRectMis(float a2, float co, BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back) {
+BR_FN bool principledRectMis(float a2, float co, BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, float shape = 1) {
     BR_VEC nrm = cross(ax,ay);
-    float area = sqrt(dot(nrm,nrm));
+    // SCRATCH: shape 2 is an ellipse of area pi/4 |ax x ay|; the distance bound holds (inside the rectangle).
+    float area = sqrt(dot(nrm,nrm))*(shape == 2 ? .785398163f : 1.f);
     if (!(co > 0) || !(area > 0)) return false;
     float d = sqrt(dot(c,c)) - .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay))), dp = dot(back,c);
     dp = dp < 0 ? 0 - dp : dp;
@@ -172,7 +177,7 @@ BR_FN bool principledRectMis(float a2, float co, BR_VEC c, BR_VEC ax, BR_VEC ay,
     return !(d > 0 && area <= d*d*(6.28318530718f*a2*(co + sqrt(a2 + (1-a2)*co*co))));
 }
 // Distance along unit wi from the hit to the front of that rectangle, 0 for a miss.
-BR_FN float principledRectHit(BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, BR_VEC wi) {
+BR_FN float principledRectHit(BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, BR_VEC wi, float shape = 1) {
     float dn = dot(wi,back);
     if (!(dn > 0)) return 0.f;
     float t = dot(c,back)/dn;
@@ -180,6 +185,7 @@ BR_FN float principledRectHit(BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, BR_VE
     float nn = dot(nrm,nrm);
     if (!(t > 0) || !(t < 3.0e38f) || !(nn > 0)) return 0.f;
     float x = dot(cross(q,ay),nrm)/nn, y = dot(cross(ax,q),nrm)/nn;
+    if (shape == 2) return x*x + y*y <= .25f ? t : 0.f;
     return x >= -.5f && x <= .5f && y >= -.5f && y <= .5f ? t : 0.f;
 }
 )

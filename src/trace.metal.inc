@@ -912,8 +912,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     metallic=clamp(metallic,0.f,1.f);
                     rough=clamp(rough,0.f,1.f);
-                    float alpha=max(.01f,rough*rough);
-                    a2=alpha*alpha;
+                    a2=max(rough*rough*(rough*rough),1.4210855e-14f); // SCRATCH: as principled.rs (Metal untested)
                     // The energy LUT sits just before the frames. pr.w=1: multiscatter compensation.
                     ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d),pr.w!=0);
                 }

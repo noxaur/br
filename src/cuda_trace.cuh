@@ -759,8 +759,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
         metallic = fminf(fmaxf(metallic, 0.0f), 1.0f);
         rough = fminf(fmaxf(rough, 0.0f), 1.0f);
-        float alpha = fmaxf(.01f, rough * rough);
-        a2 = alpha * alpha;
+        // SCRATCH: a2 = roughness^4 floored at FLT_EPSILON, as render.rs/principled.rs.
+        a2 = fmaxf(rough * rough * (rough * rough), 1.4210855e-14f);  // alpha >= FLT_EPSILON
         // The energy LUT sits just before the frames. pr.w = 1: multiscatter compensation.
         ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f), pr.w != 0);
       }
@@ -788,11 +788,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // Rectangles on Principled hits (render.rs rect_mis): the area sample and one VNDF sample of the
         // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
         // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
-        if (principled && light[0].w == 1 &&
-            principledRectMis(a2, dot(n, wo), mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]))) {
+        if (principled && (light[0].w == 1 || light[0].w == 2) &&
+            principledRectMis(a2, dot(n, wo), mk(light[0]) - p, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w)) {
           P3 c = mk(light[0]) - p, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
           P3 nrm = cross(ax, ay);
-          float area = sqrtf(dot(nrm, nrm)), d2 = dot(tl, tl), dist = sqrtf(d2), ts;
+          float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2), ts;
           if (d2 > 0.0f) {
             P3 wl = tl * (1.0f / dist);
             float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
@@ -809,7 +809,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, bu, bv);
           P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
           P3 tu = norm(cross(aux, n)), wb = principledSampleVndf(a2, n, tu, cross(n, tu), wo, bu, bv);
-          float nb = dot(n, wb), pb = principledVndfPdf(a2, n, wo, wb), t = principledRectHit(c, ax, ay, back, wb);
+          float nb = dot(n, wb), pb = principledVndfPdf(a2, n, wo, wb), t = principledRectHit(c, ax, ay, back, wb, light[0].w);
           if (nb > 0.0f && pb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
             // Radiance light[1]/area over the VNDF density, weighted against the area density.
             float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;

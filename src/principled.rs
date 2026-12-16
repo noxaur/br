@@ -48,11 +48,13 @@ fn dielectric(c: f64) -> f64 {
 }
 impl Bsdf {
     pub fn new(base: V, metallic: f64, roughness: f64) -> Self {
-        let alpha = (roughness * roughness).max(0.01);
+        // SCRATCH: alpha floored at f32 machine epsilon, the angular resolution of an f32 unit vector,
+        // below which a lobe cannot be told from a mirror; shared by every backend (a2 = eps^2).
+        let a2 = (roughness * roughness).powi(2).max((f32::EPSILON as f64).powi(2));
         Self {
             base,
             metallic,
-            a2: alpha * alpha,
+            a2,
             ms: None,
         }
     }
@@ -71,8 +73,10 @@ impl Bsdf {
     fn spec_probability(&self) -> f64 {
         0.5 + 0.5 * self.metallic
     }
-    fn ndf(&self, nh: f64) -> f64 {
-        let t = nh * nh * (self.a2 - 1.) + 1.;
+    /// GGX D from n.h and s2 = |n x h|^2: nh^2 (a2 - 1) + 1 = nh^2 a2 + s2 without the
+    /// cancellation of 1 - nh^2 in narrow lobes.
+    fn ndf(&self, nh: f64, s2: f64) -> f64 {
+        let t = nh * nh * self.a2 + s2;
         self.a2 / (PI * t * t)
     }
     /// BRDF value f(v, l) and the mixture PDF of sampling l. Zero for
@@ -96,7 +100,8 @@ impl Bsdf {
             }
         };
         let (d, spec_pdf) = if nh > 0. && vh > 0. {
-            let d = self.ndf(nh);
+            let c = n.cross(h);
+            let d = self.ndf(nh, c.dot(c));
             (d, d * nh / (4. * vh))
         } else {
             (0., 0.)
@@ -140,7 +145,8 @@ impl Bsdf {
             return 0.;
         }
         let a2 = self.a2;
-        self.ndf(nh) * 0.5 / (nv + (a2 + (1. - a2) * nv * nv).sqrt())
+        let c = n.cross(h);
+        self.ndf(nh, c.dot(c)) * 0.5 / (nv + (a2 + (1. - a2) * nv * nv).sqrt())
     }
     /// Spec-only GGX VNDF sample: u1 the azimuth, u2 the squared radius of the
     /// projected-disk point. Returns l = reflect(v, h), possibly below n.
@@ -390,7 +396,7 @@ mod tests {
         let metal = Bsdf::new(V(0.8, 0.8, 0.8), 1., 0.5);
         let (f, _) = metal.eval(N, N, N);
         // At n = v = l the visibility is 1/(2·(1 + 1)) = 1/4 for any roughness.
-        let d = metal.ndf(1.) * 0.25;
+        let d = metal.ndf(1., 0.) * 0.25;
         assert!((f.0 - 0.8 * d).abs() < 1e-12);
     }
 }

@@ -85,7 +85,9 @@ impl World<'_> {
         let s = self.scene;
         let nrm = l.u.cross(l.v);
         let nn = nrm.dot(nrm);
-        let area = nn.sqrt();
+        // SCRATCH: ellipses too; uniform area sampling (area_point) and the same bound (inside the rectangle).
+        let ellipse = l.shape == Shape::Ellipse;
+        let area = nn.sqrt() * if ellipse { PI * 0.25 } else { 1. };
         if !(area > 0. && area.is_finite()) {
             return None;
         }
@@ -153,7 +155,12 @@ impl World<'_> {
                 let t = l.back.dot(l.position - o) / facing;
                 let q = o + dir * t - l.position;
                 let (x, y) = (q.cross(l.v).dot(nrm) / nn, l.u.cross(q).dot(nrm) / nn);
-                if t > 0. && t.is_finite() && x.abs() <= 0.5 && y.abs() <= 0.5 && visible(dir, t) {
+                let inside = if ellipse {
+                    x * x + y * y <= 0.25
+                } else {
+                    x.abs() <= 0.5 && y.abs() <= 0.5
+                };
+                if t > 0. && t.is_finite() && inside && visible(dir, t) {
                     if mapped {
                         wt = wt * texture::shadow(ns, n, dir);
                     }
@@ -677,7 +684,7 @@ impl World<'_> {
                     w = area_point(l, w, u, v);
                     intensity = intensity * PI.recip();
                 }
-                if l.shape == Shape::Rectangle
+                if (l.shape == Shape::Rectangle || l.shape == Shape::Ellipse)
                     && let Some(b) = &bsdf
                     && let Some(direct) = self.rect_mis::<MEDIA>(
                         l,
