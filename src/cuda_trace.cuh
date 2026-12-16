@@ -62,11 +62,44 @@ __device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, 
   v = (b >> 8) * (1.0f / 16777216.0f);
 }
 
+// Panel shadow queries only. Project along the dominant ray axis. Evaluate
+// each edge in canonical order so both triangles use the same rounded
+// determinant (up to sign), without expanding either across a real gap.
+__device__ __forceinline__ float panelSide(P3 a, P3 b) {
+    bool reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
+    P3 first = reverse ? b : a, last = reverse ? a : b;
+    float value = first.x * last.y - first.y * last.x;
+    return reverse ? -value : value;
+}
+__device__ __forceinline__ P3 panelPermute(P3 p, int axis) {
+    if (axis == 0) return mk(p.y, p.z, p.x);
+    if (axis == 1) return mk(p.z, p.x, p.y);
+    return p;
+}
+__device__ __forceinline__ bool panelInside(P3 a, P3 b, P3 c, P3 o, P3 d) {
+    int axis = fabsf(d.x) > fabsf(d.y) ? 0 : 1;
+    if (fabsf(d.z) > fabsf(axis == 0 ? d.x : d.y)) axis = 2;
+    d = panelPermute(d, axis);
+    P3 shear = mk(d.x / d.z, d.y / d.z, 0.f);
+    a = panelPermute(a - o, axis);
+    b = panelPermute(b - o, axis);
+    c = panelPermute(c - o, axis);
+    a = a - shear * a.z;
+    b = b - shear * b.z;
+    c = c - shear * c.z;
+    float u = panelSide(b,c), v = panelSide(c,a), w = panelSide(a,b);
+    return ((u >= 0 && v >= 0 && w >= 0) || (u <= 0 && v <= 0 && w <= 0))
+        && (u != 0 || v != 0 || w != 0);
+}
 // Moller-Trumbore, shared by both traversals. Returns t, or -1 when the triangle is missed.
-__device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& uv) {
+__device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& uv, bool panel = false) {
   P3 p = cross(d, e2);
   float det = dot(e1, p);
   if (fabsf(det) < 1e-12f) return -1.0f;
+  if (panel) {
+    if (!panelInside(a, a + e1, a + e2, o, d)) return -1.f;
+    return dot(e2, cross(o - a, e1)) * (1.f / det);
+  }
   float inv = 1.0f / det;
   P3 s = o - a;
   float u = dot(s, p) * inv;
@@ -110,7 +143,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_NORM norm
 #include "normal.inc"
 #include "spot.inc"
-#include "principled.inc"
+#include "principled_sharp.inc"
 // Bump gets a private copy of the noise, as in trace.metal.inc, so the overlay
 // in sampleImage keeps its single caller and its codegen.
 #define noiseStep bumpNoiseStep
@@ -777,6 +810,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 alb = mapping ? sampleImage(data + __float_as_int(data[4].w), mp, uv)
                      : mk(tri[4 * h + 3]);
     bool screen = mapping && (int(mp[1].w) & 4);
+    const P3 surface = o + d * t;  // Physical point for panel sampling. Other paths keep p.
     P3 p = o + d * t + n * 1e-4f;
     P3 ng = n;
     int index = __float_as_int(tri[4 * h + 3].w);
@@ -852,8 +886,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
         metallic = fminf(fmaxf(metallic, 0.0f), 1.0f);
         rough = fminf(fmaxf(rough, 0.0f), 1.0f);
-        float alpha = fmaxf(.01f, rough * rough);
-        a2 = alpha * alpha;
+        // SCRATCH: a2 = roughness^4 floored at FLT_EPSILON, as render.rs/principled.rs.
+        a2 = fmaxf(rough * rough * (rough * rough), 1.4210855e-14f);  // alpha >= FLT_EPSILON
         // The energy LUT sits just before the frames. pr.w = 1: multiscatter compensation.
         ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f), pr.w != 0);
       }
@@ -861,6 +895,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     bool principled = metallic >= 0;
     P3 wo = d * -1.0f;
     unsigned dim = 129u + b;
+    // Test an open segment on the actual sampled line. The source triangle
+    // cannot intersect that line again. Leave a small rounding interval at
+    // both ends, relative to this segment, independent of world translation.
+    auto panelVisible = [&](P3 wi, float r) {
+      constexpr float guard = 4.0f * 0x1p-23f;
+      float start = 0.f;
+      float end = r - guard * r, ts;
+      if (!(end > start)) return false;
+      return trace(scene, surface, wi, end, true, ts, uv, true, start, h) < 0;
+    };
     if constexpr (!Grouped) {
       // Point clamp: each light's weighted contribution, throughput included, is clamped at
       // p * limit, p its selection probability: the direct limit at the first scatter vertex,
@@ -872,7 +916,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       }
       for (int l = 0; l < job.nlight; ++l) {
         const V* light = lit + 5 * l;
-        P3 tl = mk(light[0]) - p;
+        bool panel = principled && a2 < .0001f && (light[0].w == 1 || light[0].w == 2) &&
+            principledRectMis(a2, dot(n, wo), mk(light[0]) - surface, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w);
+        P3 tl = mk(light[0]) - (panel ? surface : p);
         bool spot = light[0].w == 3, area = light[0].w && !spot;
         // Non-Principled (Lambert) vertices sample rectangles by solid angle: ratio = omega / area, else 0.
         float ratio = 0.0f;
@@ -890,6 +936,48 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             }
             tl = tl + mk(light[2]) * x + mk(light[3]) * y;
           }
+        }
+        // Rectangles on Principled hits (render.rs rect_mis): the area sample and one VNDF sample of the
+        // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
+        if (panel) {
+          P3 c = mk(light[0]) - surface, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
+          P3 nrm = cross(ax, ay);
+          float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2);
+          if (d2 > 0.0f) {
+            P3 wl = tl * (1.0f / dist);
+            float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
+            if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
+            if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
+                panelVisible(wl, dist)) {
+              P3 tr = nm ? transmittance(media, nm, surface, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
+              if (nm) power = attenuate(power, tr);
+              float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
+              P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, x = fa * power * (cs / d2 * w);
+              // SCRATCH: a narrow lobe times a huge light can overflow f * power before the small weight;
+              // such a term (inf, NaN or >= 2^115) is the exact product of its factors instead.
+              if (hugeTerm(x)) L = L + exactProduct(T * fa, mk(light[1]), cs / d2 * w, tr);
+              else term = term + x;
+            }
+          }
+          float bu, bv;
+          sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, bu, bv);
+          P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
+          P3 tu = norm(cross(aux, n)), wb = principledSampleVndf(a2, n, tu, cross(n, tu), wo, bu, bv);
+          float nb = dot(n, wb), pb = principledVndfPdf(a2, n, wo, wb), t = principledRectHit(c, ax, ay, back, wb, light[0].w);
+          if (nb > 0.0f && pb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
+            // Radiance light[1]/area over the VNDF density, weighted against the area density.
+            float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
+            if (mapped) g *= bumpShadowingOnce(ns, n, wb);
+            if (g > 0.0f && panelVisible(wb, t)) {
+              P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
+              if (nm) power = attenuate(power, tr);
+              P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
+              if (hugeTerm(x)) L = L + exactProduct(T * fb, mk(light[1]), g, tr);
+              else term = term + x;
+            }
+          }
+          L = L + T * term;
+          continue;
         }
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
@@ -911,15 +999,62 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
         // surface supplies f(wo, wl) without the cosine. Media attenuate the light over the full
         // distance. They scale an input, not the sum, so scenes without media keep their FMAs.
-        P3 power = mk(light[1]);
-        if (nm) power = attenuate(power, transmittance(media, nm, p, wl, dist));
-        // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
+        P3 tr = nm ? transmittance(media, nm, p, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
+        if (nm) power = attenuate(power, tr);
         if (lightCap > 0.0f) L = L + capHit(T * alb * power * (c * invPi / d2), lightCap);
-        else if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (c / d2);
+        else if (principled) {
+          // SCRATCH: same product as before; one that reaches 2^115 or overflows is the exact product.
+          P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, a = T * fa * power;
+          float gc = c / d2;
+          if (a2 < .0001f && hugeTerm(a * gc)) L = L + exactProduct(T * fa, mk(light[1]), gc, tr);
+          else L = L + a * gc;
+        }
         else if (ratio > 0.0f) L = L + T * alb * power * (c * ratio * invPi);
         else L = L + T * alb * power * (c * invPi / d2);
       }
     } else {
+      // SCRATCH grouped: an eligible principled rectangle or ellipse (the same per-hit test as the exhaustive
+      // path) leaves the group's candidate set and gets the exhaustive area+VNDF term exactly once, from the
+      // same area pair (dim, then +128) and the bounce pair; the rest of the group is picked as before.
+      auto rectMisTerm = [&](const V* light, P3 tl) {
+      P3 c = mk(light[0]) - surface, ax = mk(light[2]), ay = mk(light[3]), back = mk(light[4]), term = mk(0, 0, 0);
+      P3 nrm = cross(ax, ay);
+      float area = sqrtf(dot(nrm, nrm)) * (light[0].w == 2 ? .785398163f : 1.0f), d2 = dot(tl, tl), dist = sqrtf(d2);
+      if (d2 > 0.0f) {
+        P3 wl = tl * (1.0f / dist);
+        float cl = dot(back, wl), cs = dot(n, wl) * fmaxf(0.0f, cl);
+        if (mapped && cs > 0.0f) cs *= bumpShadowingOnce(ns, n, wl);
+        if (cs > 0.0f && (!(index || mapped) || dot(ng, wl) > 0) &&
+            panelVisible(wl, dist)) {
+          P3 tr = nm ? transmittance(media, nm, surface, wl, dist) : mk(1, 1, 1), power = mk(light[1]);
+          if (nm) power = attenuate(power, tr);
+          float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
+          P3 fa = principledEval(alb, metallic, a2, n, wo, wl, ms).f, x = fa * power * (cs / d2 * w);
+          // SCRATCH: a narrow lobe times a huge light can overflow f * power before the small weight;
+          // such a term (inf, NaN or >= 2^115) is the exact product of its factors instead.
+          if (hugeTerm(x)) L = L + exactProduct(T * fa, mk(light[1]), cs / d2 * w, tr);
+          else term = term + x;
+        }
+      }
+      float bu, bv;
+      sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, bu, bv);
+      P3 aux = fabsf(n.x) > 0.5f ? mk(0, 1, 0) : mk(1, 0, 0);
+      P3 tu = norm(cross(aux, n)), wb = principledSampleVndf(a2, n, tu, cross(n, tu), wo, bu, bv);
+      float nb = dot(n, wb), pb = principledVndfPdf(a2, n, wo, wb), t = principledRectHit(c, ax, ay, back, wb, light[0].w);
+      if (nb > 0.0f && pb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
+        // Radiance light[1]/area over the VNDF density, weighted against the area density.
+        float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
+        if (mapped) g *= bumpShadowingOnce(ns, n, wb);
+        if (g > 0.0f && panelVisible(wb, t)) {
+          P3 tr = nm ? transmittance(media, nm, surface, wb, t) : mk(1, 1, 1), power = mk(light[1]);
+          if (nm) power = attenuate(power, tr);
+          P3 fb = principledEval(alb, metallic, a2, n, wo, wb, ms).f, x = fb * power * g;
+          if (hugeTerm(x)) L = L + exactProduct(T * fb, mk(light[1]), g, tr);
+          else term = term + x;
+        }
+      }
+        return term;
+      };
       // Unoccluded contribution of a light that passed lightGeometry, as accumulated above.
       auto unoccluded = [&](const V* light, P3 wl, float c, float d2) {
         return principled ? T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2)
@@ -939,6 +1074,23 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (l >= job.nlight) continue;
           const V* light = lit + 5 * l;
           float d2, c, ts;
+          if (principled && a2 < .0001f && (light[0].w == 1 || light[0].w == 2) &&
+              principledRectMis(a2, dot(n, wo), mk(light[0]) - surface, mk(light[2]), mk(light[3]), mk(light[4]), light[0].w)) {
+            float u, v;
+            sobol2(key, mask, s, dim, u, v);  // the pair lightGeometry would draw, advanced alike
+            dim += 128u;
+            float x = u - .5f, y = v - .5f;
+            if (light[0].w == 2) {
+              float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
+              x = radius * __cosf(angle);
+              y = radius * __sinf(angle);
+            }
+            P3 tl = mk(light[0]) - surface;
+            tl = tl + mk(light[2]) * x + mk(light[3]) * y;
+            P3 rt = rectMisTerm(light, tl);  // may add exact huge parts to L itself: call first
+            L = L + T * rt;
+            continue;  // pos[j] stays false: never a candidate, never picked, never traced again
+          }
           if (!lightGeometry(light, p, n, ng, ns, index, mapped, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
           f[j] = unoccluded(light, wl[j], c, d2);
           if (hugeTerm(f[j])) {
