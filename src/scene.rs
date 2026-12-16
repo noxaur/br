@@ -90,6 +90,22 @@ impl MapRange {
         }
     }
 }
+/// A material that replaces surface shading (`portal` or `image_emission` after the color).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Special {
+    /// Translates the ray by the offset at the hit, keeping its direction; the
+    /// material color is a constant tint.
+    Portal(V),
+    /// Ends the path with the squared filtered linear texture RGB times
+    /// max(floor, bias + scale * diffuse depth). Hit only, never light sampled.
+    ImageEmission { scale: f32, bias: f32, floor: f32 },
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpecialMaterial {
+    pub kind: Special,
+    /// Trailing `noshadow`: never occludes light-sampling shadow rays.
+    pub no_shadow: bool,
+}
 #[derive(Clone, Copy, PartialEq)]
 pub enum Shape {
     Point,
@@ -158,6 +174,8 @@ pub struct Scene {
     pub principled: Vec<Option<Principled>>,
     /// Parallel to `materials`; `None` emits nothing.
     pub emission: Vec<Option<Emission>>,
+    /// Parallel to `materials`; `None` for ordinary materials.
+    pub special: Vec<Option<SpecialMaterial>>,
     pub triangles: Vec<Triangle>,
     pub lights: Vec<Light>,
     /// Homogeneous box media; empty for scenes without haze.
@@ -471,6 +489,35 @@ impl<'a> Fields<'a> {
             blue: Some(map),
         })
     }
+    /// The fields after `portal` or `image_emission`, with an optional trailing `noshadow`.
+    fn special(&mut self, kind: &str) -> Option<SpecialMaterial> {
+        let x: [f64; 3] = self.numbers();
+        if self.bad {
+            return None;
+        }
+        let kind = if kind == "portal" {
+            if x.iter().any(|v| v.abs() > 1e9) {
+                return None;
+            }
+            Special::Portal(V(x[0], x[1], x[2]))
+        } else {
+            let [scale, bias, floor] = x;
+            if scale.abs() > 1e9 || !(0. ..=1e9).contains(&bias) || !(0. ..=1e9).contains(&floor) {
+                return None;
+            }
+            Special::ImageEmission {
+                scale: scale as f32,
+                bias: bias as f32,
+                floor: floor as f32,
+            }
+        };
+        let rest = self.rest;
+        let no_shadow = self.word() == "noshadow";
+        if !no_shadow {
+            self.rest = rest;
+        }
+        Some(SpecialMaterial { kind, no_shadow })
+    }
     fn bump(&mut self) -> Option<[Frame; 6]> {
         let x = self.numbers::<23>();
         if self.bad
@@ -572,6 +619,7 @@ impl Parser {
             let start = self.scene.triangles.len();
             let object = self.object;
             let materials = &self.materials;
+            let special = &self.scene.special;
             let triangles = &mut self.scene.triangles;
             let fallback = std::sync::atomic::AtomicBool::new(false);
             triangles.par_extend(lines.par_iter().map(|line| {
@@ -583,7 +631,16 @@ impl Parser {
                 let material = materials.get(f.word());
                 let tri = f.triangle(material.copied().unwrap_or_default(), object);
                 f.skip();
-                if material.is_none() || f.bad || !f.rest.is_empty() || tri.normal == V::ZERO {
+                // Image emitters need a uv suffix: the record grammar reports it.
+                let needs_uv = material.is_some_and(|&m| {
+                    special[m].is_some_and(|sp| matches!(sp.kind, Special::ImageEmission { .. }))
+                });
+                if material.is_none()
+                    || needs_uv
+                    || f.bad
+                    || !f.rest.is_empty()
+                    || tri.normal == V::ZERO
+                {
                     fallback.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 tri
@@ -644,37 +701,49 @@ impl Parser {
                     return Err(format!("invalid material {name}"));
                 }
                 let mut word = f.word();
-                let principled = if word == "principled" {
-                    let [m, r] = f.numbers();
-                    if f.bad || !(0. ..=1.).contains(&m) || !(0. ..=1.).contains(&r) {
-                        return Err(format!("invalid principled material {name}"));
-                    }
-                    word = f.word();
-                    let multiscatter = word == "multiscatter";
-                    if multiscatter {
-                        word = f.word();
-                    }
-                    if !matches!(word, "" | "emission") {
-                        return Err(format!("invalid principled material {name}"));
-                    }
-                    Some(Principled {
-                        metallic: m as f32,
-                        roughness: r as f32,
-                        multiscatter,
-                    })
+                if matches!(word, "portal" | "image_emission") {
+                    let special = f
+                        .special(word)
+                        .filter(|sp| matches!(sp.kind, Special::Portal(_)) || c == V::ZERO)
+                        .ok_or_else(|| format!("line {ln}: invalid {word} material {name}"))?;
+                    s.materials.push(c);
+                    s.principled.push(None);
+                    s.emission.push(None);
+                    s.special.push(Some(special));
                 } else {
-                    None
-                };
-                let emission = match word {
-                    "" => None,
-                    "emission" => Some(f.emission(principled.is_some()).ok_or_else(|| {
-                        format!("line {ln}: invalid emission for material {name}")
-                    })?),
-                    _ => return Err(error("trailing data")),
-                };
-                s.materials.push(c);
-                s.principled.push(principled);
-                s.emission.push(emission);
+                    let principled = if word == "principled" {
+                        let [m, r] = f.numbers();
+                        if f.bad || !(0. ..=1.).contains(&m) || !(0. ..=1.).contains(&r) {
+                            return Err(format!("invalid principled material {name}"));
+                        }
+                        word = f.word();
+                        let multiscatter = word == "multiscatter";
+                        if multiscatter {
+                            word = f.word();
+                        }
+                        if !matches!(word, "" | "emission") {
+                            return Err(format!("invalid principled material {name}"));
+                        }
+                        Some(Principled {
+                            metallic: m as f32,
+                            roughness: r as f32,
+                            multiscatter,
+                        })
+                    } else {
+                        None
+                    };
+                    let emission = match word {
+                        "" => None,
+                        "emission" => Some(f.emission(principled.is_some()).ok_or_else(|| {
+                            format!("line {ln}: invalid emission for material {name}")
+                        })?),
+                        _ => return Err(error("trailing data")),
+                    };
+                    s.materials.push(c);
+                    s.principled.push(principled);
+                    s.emission.push(emission);
+                    s.special.push(None);
+                }
             }
             "tri" => {
                 let name = f.word();
@@ -683,10 +752,15 @@ impl Parser {
                     .get(name)
                     .ok_or_else(|| format!("line {ln}: unknown material {name}"))?;
                 let mut t = f.triangle(material, self.object);
+                let special = s.special[material];
                 while !f.bad {
                     let marker = f.word();
                     match marker {
                         "" => break,
+                        // Specials take only smooth normals (ignored) and a plain UV mapping.
+                        _ if special.is_some() && !matches!(marker, "n" | "uv") => {
+                            return Err(error("invalid suffix on special material"));
+                        }
                         "bump" => {
                             t.bump =
                                 push(&mut s.bumps, f.bump().ok_or_else(|| error("invalid bump"))?);
@@ -706,8 +780,11 @@ impl Parser {
                             t.smooth = push(&mut s.normals, normals);
                         }
                         "uv" if t.mapping.is_none() && t.mr.is_none() => {
-                            t.mapping =
-                                push(&mut s.mappings, f.mapping(&self.images, self.remaining)?)
+                            let m = f.mapping(&self.images, self.remaining)?;
+                            if special.is_some() && m.overlay.is_some() {
+                                return Err(error("invalid suffix on special material"));
+                            }
+                            t.mapping = push(&mut s.mappings, m)
                         }
                         "screen" if t.mapping.is_some() && t.screen.is_none() && t.mr.is_none() => {
                             t.screen = push(&mut s.screens, f.screen()?)
@@ -733,6 +810,12 @@ impl Parser {
                         }
                         _ => return Err(error("trailing data")),
                     }
+                }
+                if !f.bad
+                    && t.mapping.is_none()
+                    && special.is_some_and(|sp| matches!(sp.kind, Special::ImageEmission { .. }))
+                {
+                    return Err(error("image_emission requires a uv mapping"));
                 }
                 if self.gpu || t.normal != V::ZERO {
                     s.triangles.push(t);

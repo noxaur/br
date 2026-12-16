@@ -1,0 +1,9 @@
+# exported by export_blender.py
+camera 3 -4 7 3 -4 6 1.50995803e-07 -1 0 29.9999993
+world 0 0 0
+mat m0_portal 0.600000024 0.600000024 0.899999976 portal 0 12 0
+mat m1_target 0 0 0 emission 1.79999995 1.39999998 0.200000003
+tri m0_portal 2 -5 2 4 -5 2 4 -3 2
+tri m0_portal 2 -5 2 4 -3 2 2 -3 2
+tri m1_target 0.5 5.5 0 5.5 5.5 0 5.5 10.5 0
+tri m1_target 0.5 5.5 0 5.5 10.5 0 0.5 10.5 0

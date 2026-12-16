@@ -23,12 +23,14 @@ __device__ __forceinline__ bool slab(float4 lo, float4 hi, P3 o, P3 inv, float t
   return t0 <= t1 * 1.0000005f;  // relax for rounding; boxes are also padded on the host
 }
 
-__device__ __forceinline__ bool leaf(const TreeView& b, int ref, P3 o, P3 d, bool any, float& tmax, int& best, float2& uv) {
+__device__ __forceinline__ bool leaf(const TreeView& b, int ref, P3 o, P3 d, bool any, bool shadow, float& tmax,
+                                     int& best, float2& uv) {
   int r = ~ref, s = r >> 4, n = r & 15;
   for (int k = s; k < s + n; ++k) {
-    float4 a = __ldg(&b.tri[3 * k]);
+    float4 a = __ldg(&b.tri[3 * k]), e2 = __ldg(&b.tri[3 * k + 2]);
+    if (shadow && passesShadow(e2.w)) continue;
     float2 hit;
-    float t = isect(mk(a), mk(__ldg(&b.tri[3 * k + 1])), mk(__ldg(&b.tri[3 * k + 2])), o, d, hit);
+    float t = isect(mk(a), mk(__ldg(&b.tri[3 * k + 1])), mk(e2), o, d, hit);
     int i = __float_as_int(a.w);
     // Same result as the ascending linear scan: smallest t, ties to the lowest index.
     if (t > 1e-4f && (t < tmax || (t == tmax && i < best))) {
@@ -40,7 +42,9 @@ __device__ __forceinline__ bool leaf(const TreeView& b, int ref, P3 o, P3 d, boo
   return false;
 }
 
-__device__ inline int trace(const TreeView& b, P3 o, P3 d, float tmax, bool any, float& tout, float2& uv) {
+// shadow: a light visibility query, which passes through noshadow triangles (e2.w = -1).
+__device__ inline int trace(const TreeView& b, P3 o, P3 d, float tmax, bool any, float& tout, float2& uv,
+                            bool shadow = false) {
   int best = -1;  // with best=-1 an exact t==tmax tie is rejected, as in the linear scan
   P3 inv = mk(1.0f / d.x, 1.0f / d.y, 1.0f / d.z);
   int stack[64], sp = 0, nd = 0;
@@ -50,8 +54,8 @@ __device__ inline int trace(const TreeView& b, P3 o, P3 d, float tmax, bool any,
     int r0 = __float_as_int(n0.w), r1 = __float_as_int(n1.w);
     float ta, tb;
     bool ha = slab(n0, n1, o, inv, tmax, ta), hb = slab(n2, n3, o, inv, tmax, tb);
-    if (ha && r0 < 0) { if (leaf(b, r0, o, d, any, tmax, best, uv)) break; ha = false; }
-    if (hb && r1 < 0) { if (leaf(b, r1, o, d, any, tmax, best, uv)) break; hb = false; }
+    if (ha && r0 < 0) { if (leaf(b, r0, o, d, any, shadow, tmax, best, uv)) break; ha = false; }
+    if (hb && r1 < 0) { if (leaf(b, r1, o, d, any, shadow, tmax, best, uv)) break; hb = false; }
     if (ha && hb) {
       if (tb < ta) { int t = r0; r0 = r1; r1 = t; }
       stack[sp++] = r1; nd = r0;
