@@ -15,7 +15,7 @@ def read_pfm(path, width, height):
         except ValueError:
             scale = None
         if (header[0] != [b"PF"] or header[1] != [str(width).encode(), str(height).encode()]
-                or scale != -1:
+                or scale != -1):
             raise AssertionError(f"expected {width}x{height} little-endian RGB PFM, got {header!r}")
         size = 12 * width * height
         data = stream.read(size + 1)
