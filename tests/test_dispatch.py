@@ -399,6 +399,15 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("unreachable", err)
         self.assertEqual(fake.runs, [])
 
+    def test_pinned_scratch_failure_does_not_suggest_network_fix(self):
+        for cause in ("Disk quota exceeded", "No space left on device", "TMPDIR is not writable"):
+            fake = FakeTransport({None: RuntimeError(cause)})
+            status, err, _ = self.go(self.render("--device", "local"), fake)
+            self.assertEqual(status, 1)
+            self.assertIn(cause, err)
+            self.assertNotIn("unreachable", err)
+            self.assertEqual(fake.runs, [])
+
     def test_pinned_backend_missing_fails(self):
         fake = FakeTransport({None: info(["cpu"])})
         status, err, _ = self.go(self.render("--device", "local", "--backend", "cuda"), fake)
