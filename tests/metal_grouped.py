@@ -25,7 +25,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from cuda_grouped import W, H, SPP, SEED, SCENES, SAME, WALL, floor, write, pixels, energy, rel_l2
+from cuda_grouped import W, H, SPP, SEED, SCENES, SAME, WALL, floor, write, pixels, energy, rel_l2, check_point
 
 FLOORS = {1: 1, 7: 7, 8: 31, 9: 65}  # grid side -> samples per pixel
 
@@ -59,30 +59,6 @@ def split_close(name, a, b):
         raise AssertionError(f"{name}: grouped BR_SLICES=1 differs from the split frame by relative L2 above 1e-5")
 
 
-def check_floor(values, label):
-    """Bound every sample by the closest and farthest points of its pixel footprint.
-
-    The camera is four units above a horizontal Lambertian floor. A point
-    light at (0, 0, 2) gives rho * intensity * 2 / (pi * distance**3).
-    These bounds need no assumption about jitter, sample order or traversal.
-    """
-    pitch = 8 * math.tan(math.radians(25)) / H
-    for i, value in enumerate(values):
-        pixel, channel = divmod(i, 3)
-        row, col = divmod(pixel, W)
-        x = abs(col + 0.5 - W / 2)
-        y = abs(row + 0.5 - H / 2)
-
-        def radiance(offset):
-            d2 = 4 + pitch**2 * ((x + offset)**2 + (y + offset)**2)
-            return 0.6 * (6, 3, 1)[channel] * 2 / (math.pi * d2**1.5)
-
-        lo, hi = radiance(0.5), radiance(-0.5)
-        if not lo * (1 - 1e-5) <= value <= hi * (1 + 1e-5):
-            raise AssertionError(f"{label}: pixel ({col},{row}) {'RGB'[channel]} measured {value:.7g}, "
-                                 f"expected [{lo:.7g}, {hi:.7g}] from point-light falloff")
-
-
 def test_floor(exe, tmp, out, only):
     # Retessellating a uniformly shaded plane cannot change its radiance.
     for n, spp in FLOORS.items():
@@ -93,9 +69,9 @@ def test_floor(exe, tmp, out, only):
                                     "mat white 0.6 0.6 0.6", *floor(n=n), "point 0 0 2 6 3 1"]) + "\n")
         label = f"--floor {n} spp={spp} seed={SEED}"
         frame = render(exe, scene, out, True, 1, spp=spp)
-        check_floor(pixels(frame), label)
+        check_point(pixels(frame), label)
         single = render(exe, scene, out, True, 1, slices=1, spp=spp)
-        check_floor(pixels(single), label + " BR_SLICES=1")
+        check_point(pixels(single), label + " BR_SLICES=1")
         split_close(label, frame, single)
 
 
