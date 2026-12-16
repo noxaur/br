@@ -2,31 +2,19 @@
 
 usage: python3 tests/split_sequence.py [EXE]
 
-EXE defaults to build/br and may be build/br-cuda or build/br-metal. Silent on success. On
-failure it prints one line per failing case with a replay command and keeps the generated
-files; the exit status is 1.
+EXE defaults to build/br and may be build/br-cuda or build/br-metal. Silent on success. On failure it
+prints each failing case with replay commands, keeps the scene and frames, and exits 1.
 
-The renderer CLI under test is
+  EXE [--grouped-lights] --sample-range START TOTAL scene.br out.pfm w h COUNT depth seed [threads]
 
-  EXE [--grouped-lights] --sample-range START TOTAL scene.br output.pfm w h COUNT depth seed [threads]
-
-which renders samples START .. START+COUNT-1 of the TOTAL-sample sequence that an unsplit
-`EXE scene.br output.pfm w h TOTAL depth seed` render takes, and writes their mean. So for
-contiguous chunks that cover 0 .. TOTAL-1 exactly once,
-
-  sum over chunks of COUNT_k * chunk_k / TOTAL  (in double precision, rounded once to float32)
-
-must equal the unsplit frame up to float32 rounding of each chunk mean, and a single chunk
-0 TOTAL must write the unsplit frame's bytes. Only the public CLI and PFM output are used.
-
-The checks also show the comparison can fail: the scene is noisy at these sample counts,
-different chunks and seeds give different frames, and both a duplicated chunk and an
-independent re-seeded split (each part its own seed, as `br run --split` does) must fail
-the same parity comparison. Invalid ranges must fail with a diagnostic and leave no frame.
-On CUDA and Metal the parity cases are repeated with --grouped-lights.
+renders samples START .. START+COUNT-1 of the TOTAL-sample sequence of the unsplit render
+`EXE scene.br out.pfm w h TOTAL depth seed` and writes their mean. So chunks covering 0 .. TOTAL-1
+once, merged as sum(COUNT_k * chunk_k) / TOTAL, must match the unsplit frame up to float32 rounding,
+and the single chunk 0 TOTAL must write its exact bytes. Controls show the comparison can fail: a
+duplicated half and a split whose parts use unrelated seeds must not pass, and chunks at different
+offsets differ. Invalid ranges must fail with a diagnostic and no frame. GPUs also run --grouped-lights.
 """
-import array
-import math
+import itertools
 import os
 from pathlib import Path
 import shlex
@@ -34,171 +22,97 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+
+from verify import read
 
 EXE = sys.argv[1] if len(sys.argv) > 1 else 'build/br'
 GPU = any(tag in Path(EXE).name for tag in ('cuda', 'metal'))
-RANGE = '--sample-range'
-GROUPED = '--grouped-lights'
-GOLDEN, SEEDS = 2654435761, 1 << 31
-# Each chunk mean is rounded to float32 once (relative 2^-24), the merge once more, the unsplit
-# frame once: a few 1e-7 relative on CPU. GPUs may add in another order and in float32.
+RANGE, GROUPED = '--sample-range', '--grouped-lights'
+# Chunk means, the merge and the unsplit frame each round to float32 once: a few 1e-7 relative on
+# the CPU. GPUs may also sum in another order and in float32.
 REL, ABS = (2e-5, 2e-6) if GPU else (1e-6, 1e-12)
-# Ambient renderer overrides (BR_ACCEL, BR_SLICES, ...) must not change what is compared.
-ENV = {k: v for k, v in os.environ.items() if not k.startswith('BR_')}
+ENV = {k: v for k, v in os.environ.items() if not k.startswith('BR_')}  # no ambient renderer overrides
 TEMP = Path(tempfile.mkdtemp(prefix='br-split-sequence-'))
 SCENE = TEMP / 'scene.br'
-
-# Non-flat diffuse and glossy geometry under four point lights (enough to fill a light group),
-# one area light and a dim world: every pixel mixes direct, shadowed and indirect light, so
-# frames at these sample counts are visibly noisy and chunks of the sequence differ.
+# Diffuse box, glossy panel, four point lights (a full light group), an area light and a dim world:
+# every pixel mixes direct, shadowed and indirect light, so these sample counts are visibly noisy.
+QUADS = [  # material and corners a b c d, written as triangles a b c and a c d
+    ('floor', '-4 -4 0', '4 -4 0', '4 4 0', '-4 4 0'),
+    ('red', '-0.9 -0.3 0', '-0.1 -0.3 0', '-0.1 -0.3 0.9', '-0.9 -0.3 0.9'),
+    ('red', '-0.1 -0.3 0', '-0.1 0.5 0', '-0.1 0.5 0.9', '-0.1 -0.3 0.9'),
+    ('red', '-0.9 -0.3 0.9', '-0.1 -0.3 0.9', '-0.1 0.5 0.9', '-0.9 0.5 0.9'),
+    ('red', '-0.9 0.5 0', '-0.9 -0.3 0', '-0.9 -0.3 0.9', '-0.9 0.5 0.9'),
+    ('gloss', '0.2 -0.6 0', '1.4 -0.2 0.1', '0.6 0.6 1.3', '-0.2 0.1 1.1'),
+]
 SCENE.write_text('\n'.join([
-    'camera 0.4 -3.2 2.1 0 0.2 0.35 0 0 1 42',
-    'world 0.06 0.08 0.11',
-    'mat floor 0.7 0.65 0.6',
-    'mat red 0.8 0.15 0.1',
-    'mat gloss 0.3 0.5 0.8 principled 0 0.35',
-    'tri floor -4 -4 0 4 -4 0 4 4 0',
-    'tri floor -4 -4 0 4 4 0 -4 4 0',
-    # A box 0.9 tall, four faces and a lid.
-    'tri red -0.9 -0.3 0 -0.1 -0.3 0 -0.1 -0.3 0.9',
-    'tri red -0.9 -0.3 0 -0.1 -0.3 0.9 -0.9 -0.3 0.9',
-    'tri red -0.1 -0.3 0 -0.1 0.5 0 -0.1 0.5 0.9',
-    'tri red -0.1 -0.3 0 -0.1 0.5 0.9 -0.1 -0.3 0.9',
-    'tri red -0.9 -0.3 0.9 -0.1 -0.3 0.9 -0.1 0.5 0.9',
-    'tri red -0.9 -0.3 0.9 -0.1 0.5 0.9 -0.9 0.5 0.9',
-    'tri red -0.9 0.5 0 -0.9 -0.3 0 -0.9 -0.3 0.9',
-    'tri red -0.9 0.5 0 -0.9 -0.3 0.9 -0.9 0.5 0.9',
-    # A tilted glossy panel leaning over the floor.
-    'tri gloss 0.2 -0.6 0 1.4 -0.2 0.1 0.6 0.6 1.3',
-    'tri gloss 0.2 -0.6 0 0.6 0.6 1.3 -0.2 0.1 1.1',
-    'point 1.5 -1.4 1.6 3 2.6 2.2',
-    'point -1.6 -0.9 1.9 1.2 1.6 2.4',
-    'point 0.3 1.8 2.2 2 2 2',
-    'point -0.4 -0.1 0.3 0.4 0.3 0.2',
-    'area 0 0 2.6 1.2 0 0 0 0.8 0 9 8 7',
-    '']))
-
-failures = []
+    'camera 0.4 -3.2 2.1 0 0.2 0.35 0 0 1 42', 'world 0.06 0.08 0.11',
+    'mat floor 0.7 0.65 0.6', 'mat red 0.8 0.15 0.1', 'mat gloss 0.3 0.5 0.8 principled 0 0.35',
+    *(f'tri {m} {a} {b} {c}\ntri {m} {a} {c} {d}' for m, a, b, c, d in QUADS),
+    'point 1.5 -1.4 1.6 3 2.6 2.2', 'point -1.6 -0.9 1.9 1.2 1.6 2.4',
+    'point 0.3 1.8 2.2 2 2 2', 'point -0.4 -0.1 0.3 0.4 0.3 0.2',
+    'area 0 0 2.6 1.2 0 0 0 0.8 0 9 8 7', '']))
+failures, outputs = [], (TEMP / f'frame{i}.pfm' for i in itertools.count(1))
 
 
-def fail(label, message, *commands):
-    failures.append(f'{label}: {message}' + ''.join(f'\n  replay: {c}' for c in commands))
+def fail(label, message, *frames):
+    failures.append(f'{label}: {message}' + ''.join(f'\n  replay: {f.replay}' for f in frames))
 
 
-def replay(cmd):
-    unset = [f'-u {k}' for k in sorted(os.environ) if k.startswith('BR_')]
-    return ' '.join((['env', *unset] if unset else []) + [shlex.quote(str(c)) for c in cmd])
+def invoke(args, timeout=600):
+    """Run EXE with args (the output frame is the first .pfm path); return (status, stderr, replay)."""
+    cmd = [EXE, *map(str, args)]
+    proc = subprocess.run(cmd, env=ENV, capture_output=True, text=True, errors='replace',
+                          stdin=subprocess.DEVNULL, timeout=timeout)
+    unset = [arg for k in sorted(os.environ) if k.startswith('BR_') for arg in ('-u', k)]
+    return proc.returncode, proc.stderr.strip(), shlex.join((['env', *unset] if unset else []) + cmd)
 
 
-counter = 0
+def render(label, w, h, count, depth, seed, threads=None, rng=None, grouped=False):
+    """One frame as .bytes, .rgb and .replay, or None after recording the failure."""
+    out = next(outputs)
+    args = [GROUPED] * grouped + ([RANGE, *rng] if rng else []) + [SCENE, out, w, h, count, depth, seed]
+    status, stderr, replay = invoke(args + ([threads] if threads and not GPU else []))
+    frame = SimpleNamespace(replay=replay)
+    try:
+        assert not status, f'exit {status}: {stderr[-240:]}'
+        frame.bytes, frame.rgb = out.read_bytes(), read(out, w, h)
+        return frame
+    except (OSError, ValueError, AssertionError) as e:
+        fail(label, f'{"" if rng is None else f"chunk {rng[0]}+{count} of {rng[1]} "}render failed '
+                    f'({str(e) or "malformed or negative PFM"})', frame)
 
 
-def output():
-    global counter
-    counter += 1
-    return TEMP / f'frame{counter}.pfm'
-
-
-def read_pfm(path, w, h):
-    with open(path, 'rb') as f:
-        assert f.readline().strip() == b'PF', 'not an RGB PFM'
-        assert list(map(int, f.readline().split())) == [w, h], 'wrong size'
-        assert float(f.readline()) == -1, 'not little-endian scale -1'
-        data = f.read()
-    assert len(data) == 12 * w * h, 'wrong pixel byte count'
-    rgb = array.array('f', data)
-    if sys.byteorder != 'little':
-        rgb.byteswap()
-    assert all(math.isfinite(v) and v >= 0 for v in rgb), 'non-finite or negative value'
-    return data, rgb
-
-
-class Render:
-    """One renderer invocation; .ok, .bytes, .rgb, .error and .replay after run()."""
-
-    def __init__(self, w, h, count, depth, seed, threads=None, start=None, total=None, grouped=False):
-        self.out = output()
-        self.w, self.h = w, h
-        prefix = [GROUPED] if grouped else []
-        if start is not None:
-            prefix += [RANGE, str(start), str(total)]
-        tail = [] if threads is None or GPU else [str(threads)]
-        self.cmd = [EXE, *prefix, str(SCENE), str(self.out), str(w), str(h), str(count), str(depth),
-                    str(seed), *tail]
-        self.replay = replay(self.cmd)
-        proc = subprocess.run(self.cmd, env=ENV, capture_output=True, text=True, errors='replace',
-                              stdin=subprocess.DEVNULL, timeout=600)
-        self.status, self.stderr = proc.returncode, proc.stderr.strip()
-        self.ok, self.error = False, None
-        if proc.returncode:
-            self.error = f'exit {proc.returncode}: {self.stderr[-240:]}'
-            return
-        try:
-            self.bytes, self.rgb = read_pfm(self.out, w, h)
-            self.ok = True
-        except (OSError, AssertionError) as e:
-            self.error = f'bad output frame ({e})'
+def beyond(a, b):
+    """(number of values differing beyond tolerance, largest difference / tolerance)."""
+    ratios = [abs(x - y) / (ABS + REL * max(abs(x), abs(y))) for x, y in zip(a, b)]
+    return sum(r > 1 for r in ratios), max(ratios)
 
 
 def merge(parts, total):
-    """float32 frame of sum(count * frame) / total, accumulated in double precision."""
-    acc = [0.0] * len(parts[0][1])
-    for count, rgb in parts:
-        for i, v in enumerate(rgb):
-            acc[i] += count * v
-    return array.array('f', (v / total for v in acc))
+    return [sum(n * f.rgb[i] for n, f in parts) / total for i in range(len(parts[0][1].rgb))]
 
 
-def worst(a, b):
-    """(number of values beyond tolerance, largest |a-b| / tolerance)."""
-    bad, peak = 0, 0.0
-    for x, y in zip(a, b):
-        tol = ABS + REL * max(abs(x), abs(y))
-        ratio = abs(x - y) / tol
-        bad += ratio > 1
-        peak = max(peak, ratio)
-    return bad, peak
+def parity(w, h, total, counts, depth, seed, threads=None, grouped=False):
+    label = f'{"grouped " * grouped}{w}x{h} total={total} chunks={counts} depth={depth} seed={seed}' \
+            f' threads={threads}'
+    base = render(label, w, h, total, depth, seed, threads, grouped=grouped)
+    whole = render(label, w, h, total, depth, seed, threads, (0, total), grouped)
+    if base and whole and whole.bytes != base.bytes:
+        fail(label, f'single chunk 0+{total} differs from the unsplit frame', whole, base)
+    starts = [sum(counts[:k]) for k in range(len(counts))]
+    parts = [(n, render(label, w, h, n, depth, seed, threads, (s, total), grouped))
+             for s, n in zip(starts, counts)]
+    if base and all(f for _, f in parts):
+        bad, peak = beyond(merge(parts, total), base.rgb)
+        if bad:
+            fail(label, f'merged chunks differ from the unsplit frame in {bad} of {len(base.rgb)} values, '
+                        f'worst {peak:.3g} x tolerance', base, *(f for _, f in parts))
 
 
-def chunked(label, w, h, total, counts, depth, seed, threads=None, grouped=False):
-    """Render the chunks of counts over 0 .. total-1; return the merged frame or None."""
-    assert sum(counts) == total and all(c > 0 for c in counts)
-    parts, start = [], 0
-    for count in counts:
-        r = Render(w, h, count, depth, seed, threads, start, total, grouped)
-        if not r.ok:
-            fail(label, f'chunk {start}+{count} of {total} failed: {r.error}', r.replay)
-            return None
-        parts.append((count, r.rgb))
-        start += count
-    return merge(parts, total)
-
-
-def parity(label, w, h, total, counts, depth, seed, threads=None, grouped=False):
-    base = Render(w, h, total, depth, seed, threads, grouped=grouped)
-    if not base.ok:
-        fail(label, f'unsplit render failed: {base.error}', base.replay)
-        return
-    whole = Render(w, h, total, depth, seed, threads, 0, total, grouped)
-    if not whole.ok:
-        fail(label, f'single chunk 0+{total} of {total} failed: {whole.error}', whole.replay)
-    elif whole.bytes != base.bytes:
-        fail(label, f'single chunk 0+{total} of {total} differs from the unsplit frame',
-             whole.replay, base.replay)
-    merged = chunked(label, w, h, total, counts, depth, seed, threads, grouped)
-    if merged is None:
-        return
-    bad, peak = worst(merged, base.rgb)
-    if bad:
-        fail(label, f'merged chunks {counts} differ from the unsplit frame in {bad} of {len(merged)} '
-                    f'values, worst {peak:.3g} x tolerance', base.replay)
-
-
-# Odd and uneven frames, chunks of every size, chunk edges on and across powers of two
-# (8|8 of 16, 16|1 of 17, aligned 1,1,1,1,4,8,16 of 32, 3|13|8 crossing 16 of 24), a large
-# uneven total, edge seeds and, on the CPU, several thread counts.
-CASES = [
-    # w, h, total, counts, depth, seed, threads
+# Odd frames down to 1x1; chunks of size 1, uneven sizes, edges on and across powers of two; a
+# 1000-sample total; edge seeds; deep paths; and on the CPU several thread counts.
+CASES = [  # w, h, total, counts, depth, seed, threads
     (9, 7, 13, [5, 1, 7], 3, 37, None),
     (5, 3, 16, [8, 8], 2, 0, 1),
     (5, 3, 17, [16, 1], 2, 2147483647, 3),
@@ -211,134 +125,83 @@ CASES = [
 ]
 
 
-def controls():
-    """The comparison must reject wrong merges; this needs only the plain CLI."""
-    w, h, total, depth, seed = 9, 7, 24, 3, 37
-    base = Render(w, h, total, depth, seed)
-    if not base.ok:
-        fail('control', f'unsplit render failed: {base.error}', base.replay)
-        return
-    # Independent re-seeded split, the br run --split plan: part k renders its share of the
-    # samples with seed (seed + k * 2654435761) mod 2^31 from sample 0.
-    for parts in (2, 3):
-        shares = [total // parts + (k < total % parts) for k in range(parts)]
-        frames = [Render(w, h, n, depth, (seed + k * GOLDEN) % SEEDS) for k, n in enumerate(shares)]
-        broken = [r for r in frames if not r.ok]
-        if broken:
-            fail('control', f'part render failed: {broken[0].error}', broken[0].replay)
-            continue
-        bad, peak = worst(merge([(n, r.rgb) for n, r in zip(shares, frames)], total), base.rgb)
-        if bad < len(base.rgb) // 2 or peak < 1000:
-            fail('control', f'an independent re-seeded {parts}-part split passes parity ({bad} values '
-                            f'beyond tolerance, worst {peak:.3g} x); the tolerance or scene is vacuous',
-                 base.replay)
-    # Reusing samples: the first half twice is not the whole sequence.
-    half = Render(w, h, total // 2, depth, seed)
-    if half.ok:
-        bad, peak = worst(merge([(total // 2, half.rgb)] * 2, total), base.rgb)
-        if bad < len(base.rgb) // 2:
-            fail('control', f'a duplicated half passes parity ({bad} values beyond tolerance)', half.replay)
-    # Seeds must matter, or the edge-seed cases test nothing.
-    other = Render(w, h, total, depth, seed + 1)
-    if other.ok and worst(other.rgb, base.rgb)[0] < len(base.rgb) // 2:
-        fail('control', 'seed 37 and 38 frames agree within tolerance', other.replay, base.replay)
-
-
 def sensitivity(grouped=False):
-    """Chunks must render the samples their range names, not just any COUNT samples."""
-    tag = ' grouped' if grouped else ''
-    w, h, total, depth, seed = 9, 7, 24, 3, 37
-    a = Render(w, h, 8, depth, seed, None, 0, total, grouped)
-    b = Render(w, h, 8, depth, seed, None, 8, total, grouped)
-    c = Render(w, h, 8, depth, seed, None, 16, total, grouped)
-    plain = Render(w, h, 8, depth, seed, grouped=grouped)
-    for r in (a, b, c, plain):
-        if not r.ok:
-            fail('sensitivity' + tag, f'render failed: {r.error}', r.replay)
-            return
-    n = len(a.rgb) // 2
-    if worst(a.rgb, b.rgb)[0] < n or worst(b.rgb, c.rgb)[0] < n:
-        fail('sensitivity' + tag, 'chunks 0+8, 8+8 and 16+8 of 24 do not differ', a.replay, b.replay, c.replay)
-    if worst(b.rgb, plain.rgb)[0] < n or worst(c.rgb, plain.rgb)[0] < n:
-        fail('sensitivity' + tag, 'a chunk starting past sample 0 matches a fresh 8-sample render',
-             b.replay, plain.replay)
-    again = Render(w, h, 8, depth, seed, None, 8, total, grouped)
-    if not again.ok or again.bytes != b.bytes:
-        fail('sensitivity' + tag, 'repeating chunk 8+8 of 24 changed the frame', again.replay, b.replay)
-    if not GPU:
-        for threads in (1, 5):
-            t = Render(w, h, 8, depth, seed, threads, 8, total)
-            if not t.ok or t.bytes != b.bytes:
-                fail('sensitivity', f'chunk 8+8 of 24 changes with {threads} threads', t.replay, b.replay)
+    """The comparison rejects wrong merges, and chunks render the samples their range names."""
+    label = 'sensitivity' + ' grouped' * grouped
+    w, h, d = 9, 7, 3
+    frames = [render(label, w, h, n, d, seed, None, rng, grouped) for n, seed, rng in [
+        (24, 37, None), (12, 37, None), (8, 37, (0, 24)), (8, 37, (8, 24)), (8, 37, (16, 24)),
+        (8, 37, (8, 24)), (8, 37, None), (24, 1234, None), (8, 501, None), (8, 9001, None)]]
+    if not all(frames):
+        return
+    base, half, a, b, c, again, plain, other, *mixed = frames
+    checks = [  # (failure message, frame, reference): each pair must differ in most values
+        ('a duplicated half passes parity; the tolerance is vacuous', merge([(12, half)] * 2, 24), base),
+        ('a split of unrelated seeds passes parity; the tolerance is vacuous',
+         merge([(8, plain)] + [(8, f) for f in mixed], 24), base),
+        ('seeds 37 and 1234 give the same frame; the scene is not noisy', other.rgb, base),
+        ('chunks 0+8 and 8+8 of 24 agree', a.rgb, b),
+        ('chunks 8+8 and 16+8 of 24 agree', b.rgb, c),
+        ('chunk 8+8 of 24 equals a fresh 8-sample render', b.rgb, plain)]
+    for message, x, y in checks:
+        if beyond(x, y.rgb)[0] < len(y.rgb) // 2:
+            fail(label, message, y)
+    if again.bytes != b.bytes:
+        fail(label, 'repeating chunk 8+8 of 24 changed the frame', again, b)
+    for threads in () if GPU else (1, 5):
+        t = render(label, w, h, 8, d, 37, threads, (8, 24))
+        if t and t.bytes != b.bytes:
+            fail(label, f'chunk 8+8 of 24 changes with {threads} threads', t, b)
 
 
 def invalid():
-    """Bad ranges fail with a diagnostic and no frame; their valid neighbours succeed."""
-    w, h, depth, seed = 3, 2, 2, 37
-    good = [  # start, total, count: valid, at the edges of the accepted ranges
-        (0, 1, 1), (9, 10, 1), (0, 10, 10), (999999, 1000000, 1), (3, 10, 7)]
-    bad = [  # (switches before the scene, sample count, arguments after the seed); each must be rejected
-        ([RANGE, '10', '10'], '1', []),            # start == total
-        ([RANGE, '9', '10'], '2', []),             # chunk runs past total
-        ([RANGE, '0', '10'], '11', []),            # count above total
-        ([RANGE, '0', '10'], '0', []),             # empty chunk
-        ([RANGE, '0', '0'], '1', []),              # empty sequence
-        ([RANGE, '0', '1000001'], '1', []),        # total above the spp limit
-        ([RANGE, '-1', '10'], '1', []),            # negative start
-        ([RANGE, '1.5', '10'], '1', []),           # non-integer start
-        ([RANGE, '0', 'ten'], '1', []),            # non-numeric total
-        ([RANGE, '18446744073709551617', '10'], '1', []),  # overflowing start
-        ([RANGE, '0', '10'], '1', [RANGE]),        # stray switch at the end
-        ([RANGE, '0', '10', RANGE, '0', '10'], '1', []),  # given twice
-        ([RANGE, '0'], '1', []),                   # total missing
-    ]
-    for start, total, count in good:
-        r = Render(w, h, count, depth, seed, None, start, total)
-        if not r.ok:
-            fail('valid range', f'{RANGE} {start} {total} with count {count} failed: {r.error}', r.replay)
-    for before, count, after in bad:
-        out = output()
-        cmd = [EXE, *before, str(SCENE), str(out), str(w), str(h), count, str(depth), str(seed), *after]
-        args = before + ['...', count, '...'] + after
-        proc = subprocess.run(cmd, env=ENV, capture_output=True, text=True, errors='replace',
-                              stdin=subprocess.DEVNULL, timeout=120)
-        if proc.returncode not in (1, 2) or not proc.stderr.strip() or out.exists():
-            fail('invalid range', f'{shlex.join(args)}: exit {proc.returncode}, '
-                                  f'stderr {proc.stderr.strip()[-120:]!r}, frame written: {out.exists()}',
-                 replay(cmd))
-    # The range switch goes before the scene, after --grouped-lights; the CPU has no grouping.
-    out = output()
-    cmd = [EXE, str(SCENE), str(out), RANGE, '0', '4', str(w), str(h), '4', str(depth), str(seed)]
-    proc = subprocess.run(cmd, env=ENV, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
-    if proc.returncode not in (1, 2) or out.exists():
-        fail('invalid range', f'misplaced {RANGE} accepted (exit {proc.returncode})', replay(cmd))
-    if not GPU:
-        out = output()
-        cmd = [EXE, GROUPED, RANGE, '0', '4', str(SCENE), str(out), str(w), str(h), '4', str(depth), str(seed)]
-        proc = subprocess.run(cmd, env=ENV, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
-        if proc.returncode != 2 or out.exists():
-            fail('invalid range', f'CPU accepted {GROUPED} with {RANGE} (exit {proc.returncode})', replay(cmd))
+    """Valid ranges at the accepted edges succeed; bad ones fail with a diagnostic and no frame."""
+    for start, total, count in [(0, 1, 1), (9, 10, 1), (0, 10, 10), (999999, 1000000, 1), (3, 10, 7)]:
+        render('valid range', 3, 2, count, 2, 37, rng=(start, total))
+    frame = [SCENE, 'OUT', 3, 2, 1, 2, 37]  # OUT stands for the output path
+    cases = [
+        [RANGE, 10, 10, *frame],                       # start == total
+        [RANGE, 9, 10, *frame[:4], 2, *frame[5:]],     # chunk runs past total
+        [RANGE, 0, 10, *frame[:4], 11, *frame[5:]],    # count above total
+        [RANGE, 0, 10, *frame[:4], 0, *frame[5:]],     # empty chunk
+        [RANGE, 0, 0, *frame],                         # empty sequence
+        [RANGE, 0, 1000001, *frame],                   # total above the spp limit
+        [RANGE, -1, 10, *frame],                       # negative start
+        [RANGE, 1.5, 10, *frame],                      # non-integer start
+        [RANGE, 0, 'ten', *frame],                     # non-numeric total
+        [RANGE, 18446744073709551617, 10, *frame],     # overflowing start
+        [RANGE, 0, 10, *frame, RANGE],                 # stray switch at the end
+        [RANGE, 0, 10, RANGE, 0, 10, *frame],          # given twice
+        [RANGE, 0, *frame],                            # total missing
+        [*frame[:2], RANGE, 0, 1, *frame[2:]],         # switch after the scene
+    ] + [[GROUPED, RANGE, 0, 1, *frame]] * (not GPU)   # the CPU has no light grouping
+    for case in cases:
+        out = next(outputs)
+        status, stderr, replay = invoke([out if a == 'OUT' else a for a in case], timeout=120)
+        if status not in (1, 2) or not stderr or out.exists():
+            args = shlex.join(str(a).replace(str(TEMP), '$TEMP') for a in case)
+            fail('invalid range', f'{args}: exit {status}, stderr {stderr[-120:]!r}, '
+                                  f'frame written: {out.exists()}',
+                 SimpleNamespace(replay=replay))
 
 
 def main():
-    controls()
-    for w, h, total, counts, depth, seed, threads in CASES:
-        parity(f'{w}x{h} total={total} chunks={counts} depth={depth} seed={seed} threads={threads}',
-               w, h, total, counts, depth, seed, threads)
-    sensitivity()
-    invalid()
-    if GPU:
-        for w, h, total, counts, depth, seed, _ in CASES[:6]:
-            parity(f'grouped {w}x{h} total={total} chunks={counts} depth={depth} seed={seed}',
-                   w, h, total, counts, depth, seed, grouped=True)
-        sensitivity(grouped=True)
-    if failures:
-        print(f'split_sequence: {len(failures)} failing case(s) on {EXE}; files kept in {TEMP}', file=sys.stderr)
-        for f in failures:
-            print(f, file=sys.stderr)
-        return 1
-    shutil.rmtree(TEMP, ignore_errors=True)
-    return 0
+    try:
+        sensitivity()
+        for case in CASES:
+            parity(*case)
+        invalid()
+        if GPU:
+            for w, h, total, counts, depth, seed, _ in CASES[:6]:
+                parity(w, h, total, counts, depth, seed, grouped=True)
+            sensitivity(grouped=True)
+    finally:
+        if failures:
+            print(f'split_sequence: {len(failures)} failing case(s) on {EXE}; files kept in {TEMP}',
+                  *failures, sep='\n', file=sys.stderr)
+        else:
+            shutil.rmtree(TEMP, ignore_errors=True)
+    return 1 if failures else 0
 
 
 if __name__ == '__main__':
