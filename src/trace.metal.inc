@@ -1045,7 +1045,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl);
                         float limit=r;
                         if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && HIT(o,wl,limit,true)<0) {
-                            float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl));
+                            float w=principledAreaShare(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl));
                             term+=lightTerm(media,nm,o,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f,
                                             light[1].xyz,cosine/(r*r)*w);
                         }
@@ -1059,8 +1059,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(nb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) {
                         float pb=principledVndfPdf(a2,n,wo,wb);
                         if(pb>0) {
-                            // Radiance light[1]/area over the VNDF density, weighted against the area density.
-                            float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area;
+                            // Radiance light[1]/area over the VNDF density, times its density excess share;
+                            // a zero share (area density at least the VNDF one) traces no ray.
+                            float g=nb/pb*(1-principledAreaShare(t*t/(area*dot(wb,back)),pb))/area;
                             if(mapped) g*=bumpShadowing(ns,n,wb);
                             float limit=t;
                             if(g>0 && HIT(o,wb,limit,true)<0)

@@ -133,6 +133,12 @@ BR_FN float principledVndfPdf(float a2, BR_VEC n, BR_VEC wo, BR_VEC wi) {
     if (!(ch > 0) || !(voh > 0)) return 0.f;
     return .5f*principledD(a2, ch)/(co + sqrt(a2 + (1-a2)*co*co));
 }
+// Area-sample share of a rectangle-light direction with area density pa and VNDF density pb:
+// min(1, pa / pb). It is the largest share that keeps the area sample's term at or below
+// the VNDF sample's own bounded f cos / pb, so light sampling stays whole wherever pa >= pb (the
+// broad shoulders) and VNDF takes 1 - share, only its density excess, with exactly 0 and no ray
+// elsewhere. Shares depend on the direction alone and sum to 1 on the common support.
+BR_FN float principledAreaShare(float pa, float pb) { return pb > pa ? pa/pb : 1.f; }
 // VNDF sample for uniforms (u, v) in the frame tu, tv, n: u the azimuth, v the squared radius on the
 // projected disk. wi may lie below n; 0 when wo is below n or h faces away from wo.
 BR_FN BR_VEC principledSampleVndf(float a2, BR_VEC n, BR_VEC tu, BR_VEC tv, BR_VEC wo, float u, float v) {

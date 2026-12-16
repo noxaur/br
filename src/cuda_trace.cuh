@@ -801,7 +801,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                 trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
               P3 power = mk(light[1]);
               if (nm) power = attenuate(power, transmittance(media, nm, p, wl, dist));
-              float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
+              float w = principledAreaShare(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
               term = term + principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (cs / d2 * w);
             }
           }
@@ -814,8 +814,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (nb > 0.0f && t > 0.0f && (!(index || mapped) || dot(ng, wb) > 0)) {
             float pb = principledVndfPdf(a2, n, wo, wb);
             if (pb > 0.0f) {
-              // Radiance light[1]/area over the VNDF density, weighted against the area density.
-              float g = nb / pb * misPower(pb, t * t / (area * dot(wb, back))) / area;
+              // Radiance light[1]/area over the VNDF density, times its density excess share; a zero
+              // share (area density at least the VNDF one) traces no ray.
+              float g = nb / pb * (1 - principledAreaShare(t * t / (area * dot(wb, back)), pb)) / area;
               if (mapped) g *= bumpShadowingOnce(ns, n, wb);
               if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
                 P3 power = mk(light[1]);

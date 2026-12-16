@@ -61,6 +61,16 @@ fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     let r = r2.sqrt();
     (u * (angle.cos() * r) + n.cross(u) * (angle.sin() * r) + n * (1. - r2).max(0.).sqrt()).unit()
 }
+/// Area-sample share of a rectangle-light direction with area density `pa` and
+/// VNDF density `pb`: min(1, pa / pb). It is the largest share that keeps the
+/// area sample's term at or below the VNDF sample's own bounded f cos / pb, so
+/// light sampling stays whole wherever pa >= pb (the broad shoulders) and VNDF
+/// takes 1 - share, only its density excess, with exactly 0 and no ray
+/// elsewhere. Shares depend on the direction alone and sum to 1 on the common
+/// support.
+fn area_share(pa: f64, pb: f64) -> f64 {
+    if pb > pa { pa / pb } else { 1. }
+}
 impl World<'_> {
     /// Direct light of rectangle `l` at a Principled vertex: the uniform area
     /// sample (w, already drawn) and one spec-only GGX VNDF sample of the bounce
@@ -129,7 +139,7 @@ impl World<'_> {
                     cosine *= texture::shadow(ns, n, dir);
                 }
                 let pa = r2 / (area * cl);
-                let weight = mis(pa, b.vndf_pdf(n, view, dir));
+                let weight = area_share(pa, b.vndf_pdf(n, view, dir));
                 sum = sum
                     + attenuate(
                         b.eval(n, view, dir).0 * intensity * (cosine / r2 * weight),
@@ -151,14 +161,18 @@ impl World<'_> {
                 let (x, y) = (q.cross(l.v).dot(nrm) / nn, l.u.cross(q).dot(nrm) / nn);
                 if t > 0. && t.is_finite() && x.abs() <= 0.5 && y.abs() <= 0.5 {
                     let pb = b.vndf_pdf(n, view, dir);
+                    // Only the VNDF density excess: weight 0 (pa >= pb) traces no ray.
+                    let weight = 1. - area_share(t * t / (area * facing), pb);
                     let mut wt = b.eval(n, view, dir).0 * (nl / pb);
-                    if pb > 0. && wt.array().into_iter().all(f64::is_finite) && visible(dir, t) {
+                    if weight > 0.
+                        && wt.array().into_iter().all(f64::is_finite)
+                        && visible(dir, t)
+                    {
                         if mapped {
                             wt = wt * texture::shadow(ns, n, dir);
                         }
-                        let pa = t * t / (area * facing);
                         let radiance = intensity * area.recip();
-                        sum = sum + attenuate(wt * radiance * mis(pb, pa), dir, t);
+                        sum = sum + attenuate(wt * radiance * weight, dir, t);
                     }
                 }
             }
