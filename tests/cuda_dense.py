@@ -1,49 +1,73 @@
 #!/usr/bin/env python3
-"""Compare full CUDA PFMs against linear traversal and optionally a pre-BVH executable, then run
-tests/cuda_grouped.py on the same executable."""
+"""Compare full CUDA PFMs across BR_CUDA_ACCEL=linear, bvh and unset, against a repeated run and optionally a
+pre-BVH executable, check pixels against the independent tests/metal_dense.py direct-light reference, then run
+tests/cuda_grouped.py on the same executable.
+
+Only decoded PFM output and exit status are asserted, never which traversal the renderer picks. Every frame must
+be finite and nonnegative. On the dense scene at depth 1, pixels the reference finds unambiguous (with cpu=True,
+so exact-distance ties between materials, whose winner is a private rule, are not asserted) must match its
+direct lighting, and shadowed or empty pixels must be exactly 0.0."""
 import argparse
+import array
+import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import cuda_grouped
-from metal_dense import FULL, CORE, CAM, write_scene
+import metal_dense
+from metal_dense import FULL, CORE, CAM, W, H, write_scene
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("exe", nargs="?", default="build/br-cuda")
     parser.add_argument("--baseline")
     parser.add_argument("--scene", type=Path, action="append", default=[])
     args = parser.parse_args()
+    expect, seen = metal_dense.reference(CORE, CAM, W, H, cpu=True)
+    metal_dense.coverage(expect, seen, True)
+    if metal_dense.FAILS:
+        raise AssertionError(f"reference coverage: {metal_dense.FAILS}")
     with tempfile.TemporaryDirectory() as tmp:
         frame = Path(tmp) / "out.pfm"
 
-        def render(exe, scene, mode, expected, spp, depth):
-            env = dict(os.environ, BR_CUDA_STATS="1")
-            env.pop("BR_CUDA_ACCEL", None)
+        def render(exe, scene, mode, spp, depth):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BR_")}
             if mode:
                 env["BR_CUDA_ACCEL"] = mode
             frame.unlink(missing_ok=True)
-            run = subprocess.run([exe, scene, frame, "48", "36", str(spp), str(depth), "37"],
-                                 env=env, stderr=subprocess.PIPE, text=True)
-            if run.returncode or (expected and f"accel={expected}" not in run.stderr.splitlines()):
-                raise RuntimeError(f"{scene} {mode} expected {expected}: {run.stderr}")
-            data = frame.read_bytes()
-            if not data.startswith(b"PF\n48 36\n-1.0\n") or len(data.split(b"\n", 3)[-1]) != 48*36*12:
-                raise ValueError("invalid PFM")
-            return data
+            argv = [exe, str(scene), str(frame), str(W), str(H), str(spp), str(depth), "37"]
+            run = subprocess.run(argv, env=env, stderr=subprocess.PIPE, text=True)
+            label = f"{scene} mode={mode or 'auto'} spp={spp} depth={depth}"
+            if run.returncode:
+                raise RuntimeError(f"{label} exit {run.returncode}: {run.stderr}")
+            data, header = frame.read_bytes(), b"PF\n%d %d\n-1.0\n" % (W, H)
+            if not data.startswith(header) or len(data) != len(header) + W * H * 12:
+                raise ValueError(f"{label}: invalid PFM")
+            pixels = array.array("f", data[len(header):])
+            if sys.byteorder == "big":
+                pixels.byteswap()
+            if not all(math.isfinite(v) and v >= 0 for v in pixels):
+                raise AssertionError(f"{label}: non-finite or negative pixel")
+            return data, pixels
 
-        def compare(scene, count, spp=3, depth=3):
-            ref = render(args.exe, scene, "linear", "linear", spp, depth)
-            if args.baseline and render(args.baseline, scene, None, None, spp, depth) != ref:
+        def compare(scene, count, spp=3, depth=3, tol=None):
+            ref, pixels = render(args.exe, scene, "linear", spp, depth)
+            if args.baseline and render(args.baseline, scene, None, spp, depth)[0] != ref:
                 raise AssertionError(f"{scene} linear output changed from baseline")
-            auto = "bvh" if count >= 96 else "linear"
-            for mode in (None, "bvh"):
-                if render(args.exe, scene, mode, mode or auto, spp, depth) != ref:
+            for mode in (None, "bvh", "linear"):  # linear again: a repeated run must replay byte for byte
+                if render(args.exe, scene, mode, spp, depth)[0] != ref:
                     raise AssertionError(f"{scene} {mode or 'auto'} differs from linear")
-            print(f"PASS {scene.name} ({count} triangles, {spp} spp, depth {depth})")
+            if tol:
+                fails = len(metal_dense.FAILS)
+                metal_dense.compare(f"{scene.name} spp={spp}", pixels, expect, W, H, tol)
+                if len(metal_dense.FAILS) > fails:
+                    raise AssertionError(metal_dense.FAILS[-1])
+            print(f"PASS {scene.name} ({count} triangles, {spp} spp, depth {depth}"
+                  + (f", {len(expect)} reference pixels" if tol else "") + ")")
 
         for n in (1, 4, 5, 95, 96, 97):
             scene = Path(tmp) / f"boundary-{n}.br"
@@ -53,8 +77,11 @@ def main():
                                 ("coincident", CORE[100:102] * 64, 40)):
             scene = Path(tmp) / f"{name}.br"
             write_scene(scene, tris, cam=(*CAM[:3], fov))
-            compare(scene, len(tris), 1, 1)
+            physical = name == "ties"  # the metal_dense scene and camera
+            compare(scene, len(tris), 1, 1, .12 if physical else None)
             compare(scene, len(tris), 7, 4)
+            if physical:
+                compare(scene, len(tris), 64, 1, .03)
         # Interpolate corner normals using the winning hit, including exact ties.
         scene = Path(tmp) / "smooth.br"
         write_scene(scene, FULL)
