@@ -132,7 +132,7 @@ The file must be a regular file you own and that group and others cannot write. 
 - The frame is Σ spp_k · part_k / spp per channel, summed in double precision in part order and rounded once to float32. Every sample counts once with weight 1/spp. `--split 1` writes the same bytes as an unsplit render.
 - The plan depends only on spp, seed and N, not on which workers ran which parts. A repeat with the same backend and devices therefore writes the same bytes.
 
-Each part is one ordinary `br run` job, with its build, cache, compute queue, timeout and cancellation. The parts go to every free reachable slot, one per machine and each on its best backend. When any free GPU slot exists, CPU slots are skipped. When every slot is busy, all parts go to the best busy slot. A pinned `--device` or `--backend` holds for every part. `--grouped-lights` passes to every part.
+Each part is one ordinary `br run` job, with its build, cache, compute queue, timeout and cancellation. The parts go to every free reachable slot, one per machine and each on its best backend. When any free GPU slot exists, CPU slots are skipped. When every slot is busy, all parts go to the best busy slot. A pinned `--device` or `--backend` holds for every part. `--grouped-lights` and `--fp64-accum` pass to every part and every retry.
 
 Workers pull parts from a shared queue, so faster machines take more. Failures and stragglers are handled as follows:
 
@@ -170,7 +170,7 @@ Each split costs about 3–8 s of fixed overhead for probing five hosts and movi
 `--split-sequence N` is opt-in and cannot be combined with `--split`. It uses the same budgets spp_k, the same scheduling, retries, straggler copies and merge, but every part keeps the requested seed and renders a consecutive range of the unsplit render's sample indices: part k starts at start_k = spp_0 + … + spp_(k−1), so the ranges tile [0, spp) exactly once, uneven budgets included. A retry or straggler copy of a part renders the same range. Each part is sent as
 
 ```text
-[--grouped-lights] --sample-range START TOTAL scene.br part.pfm width height COUNT depth SEED
+[--grouped-lights] [--fp64-accum] --sample-range START TOTAL scene.br part.pfm width height COUNT depth SEED
 ```
 
 with TOTAL the full spp and SEED the original seed. `--split-sequence 1` sends one part with `--sample-range 0 spp`. Every worker and renderer that takes a part must understand `--sample-range`. One that does not fails the part, which is retried elsewhere and fails the run as usual; the part is never sent as an ordinary render. A Mac worker needs a `tools/job_reverse.py connect` restarted from a snapshot with this support for this mode only; `--split` and unsplit runs need no restart.
@@ -242,6 +242,23 @@ On an Apple M4, the same gallery at 128×96 and depth 4 took a median of 51.24 m
 GPU time excludes job dispatch. A cached distributed `./br run` took about 0.78 s for either matched-time configuration in the test harness, which rendered one warm-up and three timed passes per job. Small remote jobs can spend most of their time outside the renderer.
 
 `tests/metal_grouped.py` checks Metal the way `tests/cuda_grouped.py` checks CUDA, using the same generated scenes and limits. It also requires frames to match across `BR_ACCEL=linear` and `bvh` and requires `BR_SLICES=1` to match the split frame up to rounding.
+
+## Double-precision CUDA accumulation
+
+At high sample counts, or with very bright samples, a float32 running sum per pixel can lose precision or overflow to +inf before it is divided by the sample count. `--fp64-accum` keeps that sum in double on the CUDA device. It is opt-in and CUDA only; the defaults, the other flags and all shading are unchanged.
+
+```sh
+./br cuda --fp64-accum scenes/room.br build/fp64.pfm 640 480 4096 4 37
+./br cuda --grouped-lights --fp64-accum scenes/room.br build/fp64-grouped.pfm 640 480 4096 4 37
+./br run --backend cuda --fp64-accum scenes/room.br build/fp64-job.pfm 640 480 4096 4 37
+./br run --backend cuda --fp64-accum --split-sequence 4 scenes/room.br build/fp64-split.pfm 1920 1080 4096 4 37
+```
+
+The renderer syntax is `build/br-cuda [--grouped-lights] [--fp64-accum] [--sample-range START TOTAL] scene.br out.pfm width height spp depth seed`, flags in that order and once each. Every sample still comes out of the unchanged float32 shading code. The renderer adds those float32 values into a double per channel, divides that sum by the sample count in double and rounds once to float32, so the frame is the same float32 PFM. The device accumulator grows from 12 to 24 bytes per pixel. The host frame stays 12 bytes per pixel.
+
+The flag helps most at high spp and with bright samples, where float32 sums lose low bits or overflow although the mean fits. It cannot fix a sample that is already +inf or beyond float32 before accumulation, for example from an extremely bright light very close to a surface. Such a sample still makes its pixel +inf. It also cannot help a mean that exceeds float32. That mean becomes +inf when the result is rounded.
+
+For `br run`, select `--backend cuda` explicitly. `auto`, `cpu` and `metal`, `--check` and `--fixture` reject the flag with exit status 2. A split sends it with every part and retry. A commit whose renderer predates the flag fails before it renders, with no frame and no fallback to float32 accumulation. `tests/cuda_fp64.py` checks the renderer (`make check-cuda` runs it), and `python3 tests/cuda_fp64_cli.py WORKER SHA` checks `br run` against one trusted CUDA worker.
 
 ## Scene interchange
 
@@ -405,7 +422,7 @@ Metal checks compare rendered images across the default settings and the public 
 
 `make check-metal` runs `./br run --device mac --backend metal --check`: it builds this checkout's `HEAD` on the Mac and runs `tests/inputs.py`, `tests/slices.py` and `tests/metal_dense.py` against `build/br-metal` there, with no Blender on the Mac. Run it from the Mac itself, or from Omarchy while the Mac worker is connected (see [Run on another device](#run-on-another-device)). `CHECK_FLAGS=--verbose` shows routing and each step.
 
-`make check` is `make test` plus the Cycles references and `tests/verify.py`, and it fails, rather than skips, when NumPy or Blender is missing. `make check-cuda` is `make check` plus `build/br-cuda` and runs `tests/inputs.py`, `tests/verify.py` and `tests/cuda_dense.py` on it. Each target runs its stages in this order and stops after the first failing stage: the CUDA preflight (`make check-cuda` only), the NumPy and Blender check (`make check` and `make check-cuda`), `build/br`, `build/br-cuda`, the references, then the remaining checks in parallel. The preflight and prerequisite checks therefore fail before anything is built, even under `make -j`. When the preflight fails, only its `FAIL` lines are printed. `python3 tools/check.py --cuda --list` shows every step. The commands below cover other GPU backends, optional fixtures and benchmarks.
+`make check` is `make test` plus the Cycles references and `tests/verify.py`, and it fails, rather than skips, when NumPy or Blender is missing. `make check-cuda` is `make check` plus `build/br-cuda` and runs `tests/inputs.py`, `tests/verify.py`, `tests/cuda_dense.py` and `tests/cuda_fp64.py` on it. Each target runs its stages in this order and stops after the first failing stage: the CUDA preflight (`make check-cuda` only), the NumPy and Blender check (`make check` and `make check-cuda`), `build/br`, `build/br-cuda`, the references, then the remaining checks in parallel. The preflight and prerequisite checks therefore fail before anything is built, even under `make -j`. When the preflight fails, only its `FAIL` lines are printed. `python3 tools/check.py --cuda --list` shows every step. The commands below cover other GPU backends, optional fixtures and benchmarks.
 
 ```sh
 make check

@@ -2,7 +2,7 @@
 
   br run [--device auto|local|omarchy|mac|NAME] [--backend auto|cpu|cuda|metal]
          [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
-         [--split N | --split-sequence N]
+         [--fp64-accum] [--split N | --split-sequence N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
 
 Devices
@@ -32,7 +32,7 @@ there; a pinned --backend keeps every part on that backend.
 --split-sequence N (opt-in, exclusive with --split) splits the same sample
 budgets as consecutive ranges of the unsplit render's sample sequence, all
 with the original seed. Every part job is sent as
-  [--grouped-lights] --sample-range START TOTAL scene frame w h COUNT depth SEED
+  [--grouped-lights] [--fp64-accum] --sample-range START TOTAL scene frame w h COUNT depth SEED
 with TOTAL the full spp. A worker or renderer without --sample-range fails
 that part; it is never sent, or retried as, an ordinary render.
 
@@ -50,6 +50,10 @@ nothing; failures print one actionable line and exit nonzero
 renderer. It needs an explicit --backend cuda or --backend metal and a render
 (not --check or --fixture), and fails on a commit whose renderer for that
 backend predates it rather than rendering without it.
+--fp64-accum keeps each pixel's sample sum in double on the CUDA device and
+writes the same float32 frame. It needs an explicit --backend cuda and a render,
+goes to every part and retry of a split, and fails on a commit whose renderer
+predates it rather than rendering without it.
 --verbose also reports routing and whether the job's build was a cache hit,
 miss or bypass on the device that ran it ("cache unknown" for a peer that
 predates that report).
@@ -94,6 +98,7 @@ ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
 # Build cache results transport.run may return; anything else is reported as unknown.
 CACHE_STATUSES = ("hit", "miss", "bypass")
 GROUPED = "--grouped-lights"
+FP64 = "--fp64-accum"
 SAMPLE_RANGE = "--sample-range"
 # Render operand limits, as every renderer and tools/job_worker.py enforce them.
 LIMITS = (("width", 1, 16384), ("height", 1, 16384), ("spp", 1, 1000000), ("depth", 1, 128),
@@ -500,6 +505,8 @@ def parse(argv):
     parser.add_argument("--fixture", metavar="NAME", help="run a named noninteractive fixture job")
     parser.add_argument(GROUPED, dest="grouped_lights", action="store_true",
                         help="render with the grouped light path (needs --backend cuda or metal)")
+    parser.add_argument(FP64, dest="fp64_accum", action="store_true",
+                        help="accumulate samples in double on the device (needs --backend cuda)")
     parser.add_argument("--split", type=int, metavar="N",
                         help="render N sample parts on every free device and merge them")
     parser.add_argument("--split-sequence", type=int, metavar="N",
@@ -520,6 +527,11 @@ def parse(argv):
                      f"or --backend metal (not {opt.backend})")
     if opt.grouped_lights and not opt.job:
         parser.error(f"{GROUPED} applies to a render, not --check or --fixture")
+    if opt.fp64_accum and opt.backend != "cuda":
+        parser.error(f"{FP64} runs only on the CUDA renderer; add --backend cuda "
+                     f"(not {opt.backend})")
+    if opt.fp64_accum and not opt.job:
+        parser.error(f"{FP64} applies to a render, not --check or --fixture")
     if opt.device != "auto" and not worker_config.NAME.match(opt.device):
         parser.error(f"--device {opt.device!r} is not a device name; use auto, local, omarchy, "
                      f"mac or a worker NAME from the workers file")
@@ -559,6 +571,8 @@ def dispatch(opt, *, log, root=ROOT, env=None):
         args = fixture_args(opt.fixture, sha, root)
     else:
         args = render_args(opt.job, sha, root)
+        if getattr(opt, "fp64_accum", False):
+            args = [FP64, *args]
         if opt.grouped_lights:
             args = [GROUPED, *args]
     sequence = getattr(opt, "split_sequence", None)
@@ -639,8 +653,8 @@ def split_workers(results, opt, fleet):
 def split(opt, sha, args, results, fleet, deadline, log):
     """Render args as opt.split (or opt.split_sequence) parts across free devices and publish
     the merged frame."""
-    grouped = args[:1] == [GROUPED]
-    scene, frame, width, height, spp, depth, seed = args[1:] if grouped else args
+    flags = args[:-7]  # [--grouped-lights] [--fp64-accum], sent with every part and retry
+    scene, frame, width, height, spp, depth, seed = args[-7:]
     width, height, spp, seed = int(width), int(height), int(spp), int(seed)
     sequence = getattr(opt, "split_sequence", None)
     parts = (split_render.sequence_plan(spp, seed, sequence) if sequence is not None
@@ -666,7 +680,7 @@ def split(opt, sha, args, results, fleet, deadline, log):
             raise TimeoutError("the deadline passed")
         try:
             status = run_on(fleet, device, host, sha, backend,
-                            [GROUPED, *job] if grouped else job, remaining, cancel)
+                            [*flags, *job], remaining, cancel)
         except RuntimeError as exc:
             if cancel.is_set() or stop.is_set():
                 raise

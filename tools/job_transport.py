@@ -26,7 +26,10 @@ input output width height spp depth seed, which a cuda or metal job may prefix w
 also carry '--sample-range', START, TOTAL right before the input (after '--grouped-lights' when both
 are given): it renders samples START .. START+spp-1 of a TOTAL-sample sequence, with START >= 0,
 TOTAL <= 1000000 and START + spp <= TOTAL. Both flags go to the renderer literally; a commit whose
-renderer predates --sample-range rejects the extra arguments and the job fails. The input comes from the commit (a repo-relative path,
+renderer predates --sample-range rejects the extra arguments and the job fails. A cuda render may
+also carry '--fp64-accum' (double-precision device accumulation) after '--grouped-lights' and before
+'--sample-range'; it is refused on other backends and on unix: hosts, and the worker refuses it on a
+commit whose renderer predates it. The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
 atomically and only on success, and a file that appears there mid-job is kept, not clobbered.
@@ -102,6 +105,7 @@ KILL_GRACE = 3.0
 CHUNK = 1 << 16
 CACHE_STATUSES = ("hit", "miss", "bypass")
 SAMPLE_RANGE = "--sample-range"
+FP64 = "--fp64-accum"
 MAX_SPP = 1_000_000
 
 BOOTSTRAP = r'''
@@ -645,10 +649,17 @@ def _job(sha, backend, args, backends, local, in_commit):
     if args[:1] == ["--grouped-lights"]:
         if backend not in ("cuda", "metal"):
             _fail(f"--grouped-lights needs the cuda or metal backend, not {backend!r}")
-        if len(args) not in (8, 11):
+        if len(args) not in (8, 9, 11, 12):
             _fail("--grouped-lights takes input output width height spp depth seed, optionally after "
-                  "--sample-range START TOTAL")
+                  "--fp64-accum and --sample-range START TOTAL")
         flags, args = args[:1], args[1:]
+    if args[:1] == [FP64]:
+        if backend != "cuda":
+            _fail(f"{FP64} needs the cuda backend, not {backend!r}")
+        if len(args) not in (8, 11):
+            _fail(f"{FP64} takes input output width height spp depth seed, optionally after "
+                  "--sample-range START TOTAL")
+        flags, args = flags + args[:1], args[1:]
     if args[:1] == [SAMPLE_RANGE]:
         if len(args) != 10:
             _fail("--sample-range takes START TOTAL, then input output width height spp depth seed")
@@ -661,9 +672,9 @@ def _job(sha, backend, args, backends, local, in_commit):
             _fail(f"--sample-range TOTAL must be from 1 to {MAX_SPP}, got {total}")
         if int(start) + int(args[4]) > int(total):
             _fail(f"--sample-range {start} {total} with spp {args[4]} runs past sample {total}")
-    if "--grouped-lights" in args or SAMPLE_RANGE in args:
+    if "--grouped-lights" in args or FP64 in args or SAMPLE_RANGE in args:
         _fail("render flags must come first, once each, in the order --grouped-lights, "
-              "--sample-range START TOTAL, before the input")
+              "--fp64-accum, --sample-range START TOTAL, before the input")
     if len(args) == 2 and args[0] == "--fixture":
         if not FIXTURE.match(args[1]):
             _fail(f"fixture name must be a simple identifier, got {args[1]!r}")
@@ -973,6 +984,8 @@ def run(host, sha, backend, args, timeout, *, cancel=None, shell=None):
     if host is None:
         return local_run(archive_commit(sha), sha, backend, args, timeout, cancel=cancel)
     if isinstance(host, str) and host.startswith("unix:"):
+        if FP64 in args:  # the reverse bridge serves the Mac, which has no CUDA renderer
+            _fail(f"{FP64} needs a cuda worker; {host} is the reverse bridge")
         if cancel is None:
             status = _reverse().run(host, sha, backend, args, timeout)
         else:
