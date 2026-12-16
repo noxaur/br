@@ -22,7 +22,8 @@
 // (br::ggx_energy) that gpu.rs packs just before the per-triangle frames.
 // Sampling is unchanged.
 BR_SHADER(
-struct Principled { BR_VEC f; float pdf; };
+// f = fd + fs: the diffuse and specular lobes, kept apart for the rectangle-light split.
+struct Principled { BR_VEC f; float pdf; BR_VEC fd; BR_VEC fs; };
 // Per-hit compensation factors: C for the conductor Fresnel per channel and
 // for the dielectric Fresnel (1 for single scattering), and the diffuse
 // remainder under the dielectric.
@@ -76,6 +77,8 @@ BR_FN float principledD(float a2, float c) {
 BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, PrincipledMs ms) {
     Principled r;
     r.f = BR_VEC{0.f, 0.f, 0.f};
+    r.fd = BR_VEC{0.f, 0.f, 0.f};
+    r.fs = BR_VEC{0.f, 0.f, 0.f};
     r.pdf = 0;
     float ci = dot(n,wi), co = dot(n,wo);
     BR_VEC hv = wo + wi;
@@ -88,7 +91,8 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     float s = 1-(voh > 0 ? voh < 1 ? voh : 1.f : 0.f), s5 = s*s*s*s*s;
     float fd = principledFresnel(1-s);
     BR_VEC Fm = base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
-    r.f = base*((1-metallic)*ms.diffuse*.318309886f);
+    r.fd = base*((1-metallic)*ms.diffuse*.318309886f);
+    r.f = r.fd;
     float ps = .5f + .5f*metallic;
     r.pdf = (1-ps)*ci*.318309886f;
     if (ch > 0 && voh > 0) {
@@ -96,7 +100,8 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
         if (co > 0) {
             BR_VEC Fc = Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
             float k = ci*sqrt(a2 + (1-a2)*co*co) + co*sqrt(a2 + (1-a2)*ci*ci);
-            r.f = r.f + Fc*(.5f*D/k);
+            r.fs = Fc*(.5f*D/k);
+            r.f = r.f + r.fs;
         }
         r.pdf += ps*D*ch/(4*voh);
     }

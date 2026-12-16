@@ -1045,9 +1045,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl);
                         float limit=r;
                         if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && HIT(o,wl,limit,true)<0) {
+                            // All of the diffuse lobe, which VNDF never samples, and the specular under the
+                            // power heuristic.
                             float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl));
-                            term+=lightTerm(media,nm,o,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f,
-                                            light[1].xyz,cosine/(r*r)*w);
+                            Principled pe=principledEval(albedo,metallic,a2,n,wo,wl,ms);
+                            term+=lightTerm(media,nm,o,wl,r,pe.fd+pe.fs*w,light[1].xyz,cosine/(r*r));
                         }
                     }
                     float bu,bv;
@@ -1064,7 +1066,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             if(mapped) g*=bumpShadowing(ns,n,wb);
                             float limit=t;
                             if(g>0 && HIT(o,wb,limit,true)<0)
-                                term+=lightTerm(media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,
+                                // The complementary specular share only.
+                                term+=lightTerm(media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).fs,
                                                 light[1].xyz,g);
                         }
                     }

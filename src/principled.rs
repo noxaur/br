@@ -78,11 +78,16 @@ impl Bsdf {
     /// BRDF value f(v, l) and the mixture PDF of sampling l. Zero for
     /// directions below n or a degenerate half vector.
     pub fn eval(&self, n: V, v: V, l: V) -> (V, f64) {
+        let (diffuse, specular, pdf) = self.eval_split(n, v, l);
+        (diffuse + specular, pdf)
+    }
+    /// `eval` with f split into its diffuse and specular lobes.
+    pub fn eval_split(&self, n: V, v: V, l: V) -> (V, V, f64) {
         let nl = n.dot(l);
         let h = v + l;
         let hl = h.dot(h);
         if nl <= 0. || hl <= 1e-24 || !hl.is_finite() {
-            return (V::ZERO, 0.);
+            return (V::ZERO, V::ZERO, 0.);
         }
         let h = h * hl.sqrt().recip();
         let nv = n.dot(v).max(0.);
@@ -114,9 +119,12 @@ impl Bsdf {
             Some((_, _, rest)) => rest,
         };
         let diffuse = (1. - self.metallic) * rest * FRAC_1_PI;
-        let f = self.base * diffuse + fresnel * (d * vis);
         let p = self.spec_probability();
-        (f, p * spec_pdf + (1. - p) * nl * FRAC_1_PI)
+        (
+            self.base * diffuse,
+            fresnel * (d * vis),
+            p * spec_pdf + (1. - p) * nl * FRAC_1_PI,
+        )
     }
     /// Upper bound of `vndf_pdf` over all l at view cosine nv > 0: D peaks at
     /// h = n with 1 / (pi a2), so G1 D / (4 nv) <= 1 / (2 pi a2 (nv + lambda)).

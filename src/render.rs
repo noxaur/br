@@ -129,13 +129,11 @@ impl World<'_> {
                     cosine *= texture::shadow(ns, n, dir);
                 }
                 let pa = r2 / (area * cl);
+                // The area sample carries all of the diffuse lobe, which VNDF never
+                // samples, and the specular lobe under the power heuristic.
                 let weight = mis(pa, b.vndf_pdf(n, view, dir));
-                sum = sum
-                    + attenuate(
-                        b.eval(n, view, dir).0 * intensity * (cosine / r2 * weight),
-                        dir,
-                        r,
-                    );
+                let (fd, fs, _) = b.eval_split(n, view, dir);
+                sum = sum + attenuate((fd + fs * weight) * intensity * (cosine / r2), dir, r);
             }
         }
         // BSDF strategy: the bounce pair, without drawing or advancing anything. Its density, f
@@ -151,7 +149,8 @@ impl World<'_> {
                 let (x, y) = (q.cross(l.v).dot(nrm) / nn, l.u.cross(q).dot(nrm) / nn);
                 if t > 0. && t.is_finite() && x.abs() <= 0.5 && y.abs() <= 0.5 {
                     let pb = b.vndf_pdf(n, view, dir);
-                    let mut wt = b.eval(n, view, dir).0 * (nl / pb);
+                    // The VNDF sample carries the complementary specular share only.
+                    let mut wt = b.eval_split(n, view, dir).1 * (nl / pb);
                     if pb > 0. && wt.array().into_iter().all(f64::is_finite) && visible(dir, t) {
                         if mapped {
                             wt = wt * texture::shadow(ns, n, dir);

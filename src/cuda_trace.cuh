@@ -801,8 +801,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                 trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
               P3 power = mk(light[1]);
               if (nm) power = attenuate(power, transmittance(media, nm, p, wl, dist));
+              // All of the diffuse lobe, which VNDF never samples, and the specular under the power heuristic.
               float w = misPower(d2 / (area * cl), principledVndfPdf(a2, n, wo, wl));
-              term = term + principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (cs / d2 * w);
+              Principled pe = principledEval(alb, metallic, a2, n, wo, wl, ms);
+              term = term + (pe.fd + pe.fs * w) * power * (cs / d2);
             }
           }
           float bu, bv;
@@ -820,7 +822,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               if (g > 0.0f && trace(scene, p, wb, t * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
                 P3 power = mk(light[1]);
                 if (nm) power = attenuate(power, transmittance(media, nm, p, wb, t));
-                term = term + principledEval(alb, metallic, a2, n, wo, wb, ms).f * power * g;
+                // The complementary specular share only.
+                term = term + principledEval(alb, metallic, a2, n, wo, wb, ms).fs * power * g;
               }
             }
           }
