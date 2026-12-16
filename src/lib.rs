@@ -84,7 +84,11 @@ impl Options {
                  depth seed{}",
                 args[0].display(),
                 if cpu { "" } else { "[--grouped-lights] " },
-                if fp64_supported { "[--fp64-accum] " } else { "" },
+                if fp64_supported {
+                    "[--fp64-accum] "
+                } else {
+                    ""
+                },
                 if cpu { " [threads]" } else { "" }
             );
             process::exit(2);
