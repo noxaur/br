@@ -1,0 +1,10 @@
+{
+ "set": "panel-v2",
+ "generator_sha256": "3d0d1b0169a91955c09b9a008f815eb3ba3a5c8078a8c164a2be4bb73a9f8532",
+ "cycles_seeds": [
+  1682352349,
+  58843593
+ ],
+ "spp": 4096,
+ "note": "Cycles reference seeds only. Renderer evaluation seeds are held privately and are not in this ref."
+}
