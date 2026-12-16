@@ -501,6 +501,64 @@ class FarmTests(unittest.TestCase):
                 self.assertIn("line", proc.stderr)
                 self.assertFalse((f.out / "c2.pfm").exists())
 
+    def test_out_of_range_operands_fail_before_any_work_with_or_without_split(self):
+        f = self.farm
+        f.host("gpu0")
+        bad = [("width", 0), ("width", 16385), ("height", 0), ("height", 16385), ("spp", 0),
+               ("spp", 1000001), ("depth", 0), ("depth", 129), ("seed", -1),
+               ("seed", 2147483648), ("seed", 2147483650), ("seed", 2 ** 63), ("seed", "1.5"),
+               ("width", "x")]
+        good = {"width": 2, "height": 2, "spp": 4, "depth": 2, "seed": 1}
+        for name, value in bad:
+            for flags in ([], ["--split", "1"], ["--split", "2"]):
+                with self.subTest(name=name, value=value, flags=flags):
+                    ops = dict(good, **{name: value})
+                    proc = f.run(*flags, "scenes/room.br", f.out / "bad.pfm", ops["width"],
+                                 ops["height"], ops["spp"], ops["depth"], ops["seed"])
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn(name, proc.stderr)
+                    self.assertEqual(len(proc.stderr.strip().splitlines()), 1, proc.stderr)
+                    self.assertFalse((f.out / "bad.pfm").exists())
+        self.assertEqual(f.ledger("gpu0"), [])
+        self.assertEqual(f.leftovers(), [])
+
+    def test_limits_themselves_are_accepted_and_split_keeps_the_seed_range(self):
+        f = self.farm
+        f.host("gpu0")
+        f.host("gpu1")
+        for case, (width, height, spp, depth, seed, parts) in enumerate((
+                (1, 1, 1, 1, 0, 1), (1, 1, 1, 128, 2147483647, 1), (2, 1, 7, 128, 2147483647, 7),
+                (1, 2, 5, 1, 2147483646, 5))):
+            with self.subTest(case=case):
+                proc = f.run("--split", parts, "scenes/room.br", f.out / f"l{case}.pfm", width,
+                             height, spp, depth, seed)
+                self.assertOk(proc)
+                self.assertEqual((f.out / f"l{case}.pfm").read_bytes(),
+                                 expected(width, height, spp, seed, parts))
+        seeds = {int(line.split()[2]) for n in ("gpu0", "gpu1") for line in f.ledger(n)}
+        self.assertTrue(all(0 <= seed <= 2147483647 for seed in seeds), seeds)
+
+    def test_many_parts_finishing_out_of_order_merge_in_part_order(self):
+        f = self.farm
+        rng = random.Random(3)
+        for i in range(4):
+            f.host(f"gpu{i}", delay=rng.choice([0, 0.05, 0.3]))
+        spp, parts, seed = 41, 37, 123456789
+        proc = f.render("many.pfm", 3, 2, spp, seed, "--split", parts)
+        self.assertOk(proc)
+        self.assertEqual((f.out / "many.pfm").read_bytes(), expected(3, 2, spp, seed, parts))
+        self.assertEqual(f.leftovers(), [])
+
+    def test_a_deadline_that_passes_mid_split_writes_nothing(self):
+        f = self.farm
+        f.host("slow", delay=30)
+        start = time.monotonic()
+        proc = f.render("t.pfm", 2, 2, 4, 1, "--split", 2, "--timeout", 12)
+        self.assertEqual(proc.returncode, 124, proc.stderr)
+        self.assertLess(time.monotonic() - start, 25)
+        self.assertFalse((f.out / "t.pfm").exists())
+        self.assertEqual(f.leftovers(), [])
+
     def test_split_usage_errors(self):
         f = self.farm
         f.host("gpu0")

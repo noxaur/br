@@ -87,6 +87,9 @@ ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
 # Build cache results transport.run may return; anything else is reported as unknown.
 CACHE_STATUSES = ("hit", "miss", "bypass")
 GROUPED = "--grouped-lights"
+# Render operand limits, as every renderer and tools/job_worker.py enforce them.
+LIMITS = (("width", 1, 16384), ("height", 1, 16384), ("spp", 1, 1000000), ("depth", 1, 128),
+          ("seed", 0, 2147483647))
 # Committed symlinks followed inside the commit before giving up.
 MAX_LINKS = 16
 
@@ -455,16 +458,15 @@ def scene_path(value, sha, root=ROOT):
 def render_args(values, sha, root=ROOT):
     """Validate the 7 render operands; return them as strings with absolute paths."""
     scene, frame, *numbers = values
-    names = ("width", "height", "spp", "depth", "seed")
     parsed = []
-    for name, text in zip(names, numbers):
+    # The renderers' own limits, checked before anything is probed, planned or sent.
+    for (name, low, high), text in zip(LIMITS, numbers):
         try:
             value = int(text)
         except ValueError:
             raise DispatchError(f"{name} must be an integer, got {text!r}", 2)
-        if name != "seed" and value <= 0 or name == "seed" and value < 0:
-            raise DispatchError(f"{name} must be {'>= 0' if name == 'seed' else '> 0'}, "
-                                f"got {value}", 2)
+        if not low <= value <= high:
+            raise DispatchError(f"{name} must be from {low} to {high}, got {value}", 2)
         parsed.append(str(value))
     # Never clobber: refuse anything already at the output path, symlinks included.
     frame = Path(os.path.abspath(frame))
@@ -646,8 +648,18 @@ def split(opt, sha, args, results, fleet, deadline, log):
 
     try:
         scheduler = split_render.Scheduler(parts, list(labels), attempt, folder, log=log, stop=stop)
+        total = split_render.Accumulator(3 * width * height)
+
+        def fold(part, path):
+            # Parts fold into one double-precision sum in part order as they arrive, so only
+            # the sum and one part frame are ever in memory, and folded parts leave the disk.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("the deadline passed while merging parts")
+            total.add(part[1], split_render.read_pfm(path, width, height))
+            path.unlink()
+
         try:
-            done = scheduler.run()
+            scheduler.run(fold)
         except TimeoutError as exc:
             raise DispatchError(f"the split render exceeded the {opt.timeout:g}s deadline: "
                                 f"{brief(exc)}", 124)
@@ -657,10 +669,12 @@ def split(opt, sha, args, results, fleet, deadline, log):
             raise DispatchError(f"split render failed: {exc}", exc.status)
         except RuntimeError as exc:
             raise DispatchError(f"split render failed: {brief(exc)}")
-        frames = [(count, split_render.read_pfm(done[k], width, height)) for k, count, _ in parts]
+        if time.monotonic() >= deadline:
+            raise DispatchError(f"the split render exceeded the {opt.timeout:g}s deadline "
+                                f"before its frame was written", 124)
         try:
             split_render.publish(output, split_render.frame_bytes(
-                width, height, split_render.merge(frames, spp)))
+                width, height, total.values(spp)))
         except split_render.SplitError as exc:
             raise DispatchError(str(exc))
         for label, status in statuses.items():

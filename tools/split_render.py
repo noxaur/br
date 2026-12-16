@@ -89,27 +89,48 @@ def read_pfm(path, width, height):
     return data
 
 
-def merge(frames, spp):
-    """PFM bytes of (sum of spp_k * frame_k) / spp for [(spp_k, array('f'))] in part order."""
-    try:
-        import numpy
-    except ImportError:
-        numpy = None
-    if numpy is not None:
-        total = numpy.zeros(len(frames[0][1]), dtype=numpy.float64)
-        for count, frame in frames:
-            total += float(count) * numpy.frombuffer(frame, dtype=numpy.float32).astype(numpy.float64)
-        out = array.array("f", (total / float(spp)).astype(numpy.float32).tobytes())
-    else:
-        total = array.array("d", bytes(8 * len(frames[0][1])))
-        for count, frame in frames:
-            weight = float(count)
+class Accumulator:
+    """The running sum of spp_k * part_k in double precision, one part frame in memory at a time.
+
+    Parts must be added in part order; values() then gives (sum) / spp rounded once to float32.
+    """
+
+    def __init__(self, size):
+        try:
+            import numpy
+        except ImportError:
+            numpy = None
+        self.numpy = numpy
+        self.total = (numpy.zeros(size, dtype=numpy.float64) if numpy is not None
+                      else array.array("d", bytes(8 * size)))
+
+    def add(self, count, frame):
+        """Fold in one part frame, an array('f') of native floats, rendered with count samples."""
+        numpy, weight = self.numpy, float(count)
+        if numpy is not None:
+            self.total += weight * numpy.frombuffer(frame, dtype=numpy.float32).astype(numpy.float64)
+        else:
+            total = self.total
             for i, value in enumerate(frame):
                 total[i] += weight * value
-        out = array.array("f", (value / spp for value in total))
-    if sys.byteorder != "little":
-        out.byteswap()
-    return out
+
+    def values(self, spp):
+        """The merged frame as an array('f') in little-endian file order."""
+        if self.numpy is not None:
+            out = array.array("f", (self.total / float(spp)).astype(self.numpy.float32).tobytes())
+        else:
+            out = array.array("f", (value / spp for value in self.total))
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out
+
+
+def merge(frames, spp):
+    """(sum of spp_k * frame_k) / spp for [(spp_k, array('f'))] in part order."""
+    total = Accumulator(len(frames[0][1]))
+    for count, frame in frames:
+        total.add(count, frame)
+    return total.values(spp)
 
 
 def frame_bytes(width, height, values):
@@ -263,32 +284,50 @@ class Scheduler:
                     self.last_error = (worker, error)
                 self.cond.notify_all()
 
-    def run(self):
-        """{part: path} once every part is done. Raises the failure, or Cancelled."""
+    def run(self, consume=None):
+        """{part: path} once every part is done. Raises the failure, or Cancelled.
+
+        consume(part, path), when given, is called from this thread outside the lock for each
+        part in part order as soon as that part and every earlier one are done, while later
+        parts still render; whatever it raises stops every worker and is raised here.
+        """
         self.last_error = None
         threads = [threading.Thread(target=self._work, args=(w,), daemon=True,
                                     name=f"split-{w}") for w in self.workers]
         for thread in threads:
             thread.start()
+        consumed = 0
         try:
-            with self.cond:
-                while len(self.done) < len(self.parts) and not self.fatal:
-                    if self.stop.is_set():
+            while True:
+                ready = None
+                with self.cond:
+                    if self.fatal or self.stop.is_set():
                         break
-                    why = self._stuck()
-                    if why:
-                        self.fatal = SplitError(self._failure(why))
+                    if consume is not None and consumed < len(self.parts) \
+                            and self.parts[consumed][0] in self.done:
+                        ready = self.parts[consumed], self.done[self.parts[consumed][0]][0]
+                    elif len(self.done) == len(self.parts) and (
+                            consume is None or consumed == len(self.parts)):
                         break
-                    if not any(t.is_alive() for t in threads):
-                        self.fatal = SplitError(self._failure("every worker stopped"))
-                        break
-                    self.cond.wait(0.2)
+                    else:
+                        why = self._stuck()
+                        if why:
+                            self.fatal = SplitError(self._failure(why))
+                            break
+                        if not any(t.is_alive() for t in threads) \
+                                and len(self.done) < len(self.parts):
+                            self.fatal = SplitError(self._failure("every worker stopped"))
+                            break
+                        self.cond.wait(0.2)
+                        continue
+                consume(*ready)
+                consumed += 1
         except BaseException:
             self.stop.set()
             raise
         finally:
             with self.cond:
-                if len(self.done) < len(self.parts):
+                if len(self.done) < len(self.parts) or consumed < len(self.parts) and consume:
                     self.stop.set()
                 for runs in self.running.values():
                     for _, cancel, _ in runs:
@@ -296,10 +335,10 @@ class Scheduler:
                 self.cond.notify_all()
             for thread in threads:
                 thread.join()
-        if self.stop.is_set() and not self.fatal and len(self.done) < len(self.parts):
-            raise Cancelled()
         if self.fatal:
             raise self.fatal
+        if len(self.done) < len(self.parts) or consume is not None and consumed < len(self.parts):
+            raise Cancelled()
         return {part: path for part, (path, _) in self.done.items()}
 
     def _failure(self, why):
