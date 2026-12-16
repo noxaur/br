@@ -87,6 +87,8 @@ CHECKS = [
           "compare finite point lights after reflection and transmission with Cycles"),
     Check("hit-clamp", [PY, "tests/hit_clamp.py", "build/br"], [],
           "compare individual ray hits, tint and depth boundaries with the frozen Cycles controls"),
+    Check("clamp-paths", [PY, "tests/clamp_paths.py", "build/br"], [],
+          "check held-out Fresnel, world and transmission controls against Cycles"),
     Check("clamp-export", [PY, "tests/glass_paths/clamp.py", "build/br"], ["blender"],
           "compare default and opt-in sample clamping with Cycles"),
     Check("cpu-boundaries", [PY, "tests/cpu_boundaries.py", "build/br"], [],

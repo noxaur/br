@@ -302,6 +302,10 @@ python3 tests/glass_points/regenerate.py
 python3 tests/glass_paths/clamp.py build/br  # live Cycles comparison of default and opt-in exports
 python3 tests/hit_clamp.py build/br  # frozen colored hit, transmission and portal controls
 python3 tests/hit_clamp/regenerate.py
+python3 tests/clamp_paths.py build/br  # held-out Fresnel, world and transmission cases plus unclamped controls
+python3 tests/clamp_paths/regenerate.py
+# Include cases with Russian roulette or sampled lighting. Exits 1 on mismatches.
+python3 tests/clamp_paths.py build/br --all
 # Independent live diagnostic. Exits 1 for any mismatch. Currently 14/48 sampled-light cases differ.
 python3 tests/clamp_selection.py build/br
 python3 tests/scene_parity/regenerate.py
