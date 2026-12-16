@@ -4,6 +4,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -56,8 +57,19 @@ class Base(unittest.TestCase):
         self.tmp = Path(folder.name)
         self.home = self.tmp / "cargo-home"
         self.home.mkdir()
-        self.env = {"PATH": str(self.tmp / "bin"), "HOME": str(self.tmp), "CARGO_HOME": str(self.home)}
+        self.bin = self.tmp / "bin"
+        self.env = {"PATH": str(self.bin), "HOME": str(self.tmp), "CARGO_HOME": str(self.home)}
+        for name in ("rustc", "cargo", "ld", "cc", "c++", "clang", "clang++", "ccache", "sccache", "g++-14"):
+            self.tool(name)
         self.probe = Fake()
+
+    def tool(self, name, folder=None, body="#!/bin/sh\n"):
+        """An executable on PATH; probes are faked, but PATH resolution and stat are real."""
+        path = (folder or self.bin) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        path.chmod(0o755)
+        return path
 
     def checkout(self, name="job"):
         """A fresh job directory, as the transport unpacks one per job."""
@@ -93,11 +105,7 @@ class Keys(Base):
                 self.assertNotEqual(base, self.key(probe=probe))
 
     def _with_nvcc(self):
-        bin_dir = self.tmp / "bin"
-        bin_dir.mkdir(exist_ok=True)
-        nvcc = bin_dir / "nvcc"
-        nvcc.write_text("#!/bin/sh\n")
-        nvcc.chmod(0o755)
+        self.tool("nvcc")
         self.probe.out[("nvcc", "--version")] = "Cuda compilation tools, release 13.1, V13.1.80\n"
         return self.env
 
@@ -125,7 +133,12 @@ class Keys(Base):
         base = self.key()
         for extra in ({"PWD": "/tmp/job-1234"}, {"OLDPWD": "/x"}, {"TERM": "xterm"},
                       {"CARGO_TARGET_DIR": "/tmp/job-1234/target"}, {"CARGO_BUILD_JOBS": "4"},
-                      {"BR_JOB_VERBOSE": "1"}, {"PATH": "/opt/homebrew/bin:/usr/bin"}):
+                      {"BR_JOB_VERBOSE": "1"},
+                      {"PATH": str(self.tmp / "empty") + os.pathsep + str(self.bin)},
+                      {"CARGO_REGISTRIES_PRIVATE_TOKEN": "hunter2"}, {"CARGO_REGISTRY_TOKEN": "hunter2"},
+                      {"CARGO_NET_OFFLINE": "true"}, {"CARGO_HTTP_PROXY": "http://proxy"},
+                      {"CARGO_BUILD_SECRET_KEY": "x"}, {"CCACHE_DIR": "/tmp/ccache"},
+                      {"MAKEFLAGS": "s -j8 --jobserver-auth=fifo:/tmp/GMfifo123"}, {"MAKEFLAGS": "ks"}):
             with self.subTest(extra):
                 self.assertEqual(base, self.key(env=dict(self.env, **extra)))
 
@@ -181,6 +194,46 @@ class Keys(Base):
         outside = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, outside)
         self.assertEqual(self.key(root=self.checkout(), env=env), self.key(root=outside, env=env))
+
+    def test_tool_replaced_on_path_changes_the_key(self):
+        base = self.key()
+        first = self.tmp / "first"
+        self.tool("cc", first, "#!/bin/sh\n# a different cc reporting the same version\n")
+        self.assertNotEqual(base, self.key(env=dict(self.env, PATH=str(first) + os.pathsep + str(self.bin))))
+
+    def test_symlinked_spelling_of_one_tool_keeps_the_key(self):
+        base = self.key()
+        links = self.tmp / "links"  # like /opt/homebrew/bin -> Cellar, or ~/.cargo/bin proxies
+        links.mkdir()
+        for path in self.bin.iterdir():
+            (links / path.name).symlink_to(path)
+        self.assertEqual(base, self.key(env=dict(self.env, PATH=str(links))))
+
+    def test_make_overrides_change_the_key(self):
+        base = self.key()
+        self.assertNotEqual(base, self.key(env=dict(self.env, MAKEFLAGS="s -j8 -- PROFILE=dev")))
+        self.assertNotEqual(base, self.key(env=dict(self.env, MAKEFLAGS="es")))
+
+    def test_rustc_and_wrapper_overrides_are_probed(self):
+        base = self.key()
+        rustc = self.tool("rustc", self.tmp / "toolchain/bin")
+        self.probe.out[(str(rustc), "-vV")] = "rustc 1.90.0\nhost: %s\n" % TRIPLE
+        self.assertNotEqual(base, self.key(env=dict(self.env, RUSTC=str(rustc))))
+        self.assertIn([str(rustc), "-vV"], self.probe.calls)
+        self.probe.out[("sccache", "--version")] = "sccache 0.10.0\n"
+        wrapped = self.key(env=dict(self.env, RUSTC_WRAPPER="sccache"))
+        self.assertNotEqual(base, wrapped)
+        self.assertIn(["sccache", "--version"], self.probe.calls)
+        self.probe.out[("sccache", "--version")] = "sccache 0.11.0\n"
+        self.assertNotEqual(wrapped, self.key(env=dict(self.env, RUSTC_WRAPPER="sccache")))
+
+    def test_private_values_never_enter_the_fingerprint(self):
+        env = dict(self.env, CARGO_REGISTRIES_CORP_TOKEN="hunter2", CARGO_HTTP_PROXY="http://u:hunter2@p",
+                   CARGO_NET_GIT_FETCH_WITH_CLI="true", NPM_TOKEN="hunter2")
+        data = fp.fingerprint(self.checkout(), "cpu", DIGEST, env=env, system="linux",
+                              machine="x86_64", probe=self.probe)
+        self.assertNotIn("hunter2", repr(data))
+        self.assertNotIn("CARGO_NET", repr(data))
 
     def test_cpu_runs_no_gpu_probes(self):
         self.key("cpu")
@@ -288,25 +341,19 @@ class Bypass(Base):
         self.assertIsNone(self.key())
 
     def test_cuda_without_nvcc(self):
-        self.assertIsNone(self.key("cuda"))
         with mock.patch.object(fp, "NVCC_DIRS", ()):
+            self.assertIsNone(self.key("cuda"))
             self.assertIsNone(self.key("cuda", env=dict(self.env, NVCC="")))
             self.assertIsNone(self.key("cuda", env=dict(self.env, NVCC="/nonexistent/nvcc")))
 
     def test_nvcc_override_wins_over_path(self):
         env = self._nvcc_on_path()
-        other = self.tmp / "toolkit/bin/nvcc"
-        other.parent.mkdir(parents=True)
-        other.write_text("#!/bin/sh\n")
-        other.chmod(0o755)
+        other = self.tool("nvcc", self.tmp / "toolkit/bin")
         self.key("cuda", env=dict(env, NVCC_x86_64_unknown_linux_gnu=str(other)))
         self.assertIn([str(other), "--version"], self.probe.calls)
 
     def _nvcc_on_path(self):
-        bin_dir = self.tmp / "bin"
-        bin_dir.mkdir(exist_ok=True)
-        (bin_dir / "nvcc").write_text("#!/bin/sh\n")
-        (bin_dir / "nvcc").chmod(0o755)
+        self.tool("nvcc")
         self.probe.out[("nvcc", "--version")] = "release 13.1\n"
         return self.env
 
@@ -320,6 +367,45 @@ class Bypass(Base):
         self.assertIsNone(self.key(env=dict(self.env, CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=" ")))
         self.assertIsNone(self.key("cuda", env=dict(self._nvcc_on_path(), CXX="")))
 
+    def test_unusual_overrides_bypass(self):
+        self.tool("nvcc")
+        self.probe.out[("nvcc", "--version")] = "release 13.1\n"
+        for extra in ({"RUSTFLAGS": "-C linker=/opt/mold/cc"},
+                      {"CARGO_ENCODED_RUSTFLAGS": "-Clink-arg=-fuse-ld=lld"},
+                      {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-Clinker=clang"},
+                      {"NVCCFLAGS": "-ccbin=/usr/bin/g++-13"},
+                      {"NVCC_CCBIN": "/usr/bin/g++-13"},
+                      {"MAKEFILES": "/tmp/extra.mk"},
+                      {"CXX": "g++ -m32"},
+                      {"CXX": "env CC=x g++"},
+                      {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "ccache cc"},
+                      {"RUSTC_WRAPPER": "sccache --flag"}):
+            with self.subTest(extra):
+                self.assertIsNone(self.key("cuda", env=dict(self.env, **extra)))
+
+    def test_unpinned_cargo_config_bypasses(self):
+        for text in ('[build]\nrustc = "/opt/rustc"\n', '[build]\nrustc-wrapper = "sccache"\n',
+                     "[target.x86_64-unknown-linux-gnu]\nlinker = 'clang'\n",
+                     "[target.x86_64-unknown-linux-gnu]\nrustflags = ['-C', 'link-arg=-fuse-ld=mold']\n",
+                     '[env]\nCC = "clang"\n', 'include = ["other.toml"]\n'):
+            with self.subTest(text):
+                root = self.checkout()
+                (root / ".cargo").mkdir()
+                (root / ".cargo/config.toml").write_text(text)
+                self.assertIsNone(self.key(root=root))
+        root = self.checkout()
+        (root / ".cargo").mkdir()
+        (root / ".cargo/config.toml").write_text("# linker = 'clang' is commented out\n[build]\n")
+        self.assertIsNotNone(self.key(root=root))
+
+    def test_failing_wrapper_bypasses(self):
+        self.assertIsNone(self.key(env=dict(self.env, RUSTC_WORKSPACE_WRAPPER="sccache")))
+        self.assertIsNone(self.key(env=dict(self.env, RUSTC_WRAPPER="/missing/wrapper")))
+
+    def test_tool_missing_from_path_bypasses(self):
+        os.remove(self.bin / "cc")
+        self.assertIsNone(self.key())
+
     def test_unreadable_cargo_config(self):
         root = self.checkout()
         (root / ".cargo/config.toml").mkdir(parents=True)  # a directory cannot be read as a file
@@ -331,6 +417,23 @@ class Bypass(Base):
         (self.home / "config.toml").chmod(0)
         self.addCleanup((self.home / "config.toml").chmod, stat.S_IRUSR | stat.S_IWUSR)
         self.assertIsNone(self.key())
+
+
+class Cli(unittest.TestCase):
+    def test_prints_only_the_key_or_reason(self):
+        env = dict(os.environ, RUSTFLAGS="-Clinker=/private/hunter2/cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run([sys.executable, str(ROOT / "tools/job_fingerprint.py"), tmp, "cpu", DIGEST],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(out.stdout, "bypass: RUSTFLAGS chooses a linker or host compiler\n")
+        self.assertNotIn("hunter2", out.stdout + out.stderr)
+
+    def test_make_flags(self):
+        self.assertEqual(fp.make_flags("s -j8 --jobserver-auth=fifo:/tmp/GMfifo1"), "")
+        self.assertEqual(fp.make_flags("ks -- PROFILE=dev X=1"), "PROFILE=dev X=1")
+        self.assertEqual(fp.make_flags("es"), "-e")
+        self.assertEqual(fp.make_flags(" --environment-overrides"), "-e")
 
 
 @unittest.skipUnless(shutil.which("rustc") and shutil.which("cargo") and shutil.which("cc")
