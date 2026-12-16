@@ -52,28 +52,28 @@ tri slab -2 -2 0 0 2 0 2 -2 0
         render.reject(scene.format(suffix), 3, 3, 1, 2, 7)
 
 
-def main(renderer, only=()):
-    metrics_path = HERE / "metrics.json"
-    assert metrics_path.is_file(), "no frozen metrics; run tests/glass_paths/regenerate.py"
+def check_regions(renderer, only, *, root, camera, spp, tolerances, inputs=None):
+    metrics_path = root / "metrics.json"
+    assert metrics_path.is_file(), f"no frozen metrics; run {root}/regenerate.py"
     metrics = json.loads(metrics_path.read_text())
-    require_match(metrics["reference"], provenance(HERE / "scene.py", frame=FRAME, camera=CAMERA, width=WIDTH,
+    require_match(metrics["reference"], provenance(root / "scene.py", frame=FRAME, camera=camera, width=WIDTH,
                                                    height=HEIGHT, depth=DEPTH, inputs=()))
     unknown = set(only) - set(metrics["cases"])
     assert not unknown, f"unknown cases {sorted(unknown)}"
     w, h, failures = WIDTH, HEIGHT, []
     with Render(renderer) as render:
-        if not only:
-            check_inputs(render)
+        if inputs and not only:
+            inputs(render)
         for case, frozen in metrics["cases"].items():
             if only and case not in only:
                 continue
-            scene = HERE / f"{case}.br"
+            scene = root / f"{case}.br"
             assert hashlib.sha256(scene.read_bytes()).hexdigest() == frozen["candidate_sha256"], \
                 f"{scene.name} changed since regeneration"
             for warning in frozen["export_warnings"]:
                 failures.append(f"{case}: exporter warned: {warning}")
             try:
-                pixels = render.file(scene, w, h, SPP, DEPTH, SEED)
+                pixels = render.file(scene, w, h, spp, DEPTH, SEED)
             except AssertionError as error:
                 failures.append(f"{case}: {error}")
                 continue
@@ -85,7 +85,7 @@ def main(renderer, only=()):
                 x0, y0, x1, y1 = roi["box"]
                 got = [sum(pixels[(h - 1 - y) * w + x][c] for y in range(y0, y1) for x in range(x0, x1))
                        / ((x1 - x0) * (y1 - y0)) for c in range(3)]
-                rel, abs_ = LIMITS[name]
+                rel, abs_ = tolerances[name]
                 limits = [rel * abs(v) + abs_ + 3 * roi["spread"] for v in roi["rgb"]]
                 if any(abs(g - v) > lim for g, v, lim in zip(got, roi["rgb"], limits)):
                     failures.append(f"{case} {name}: got {[round(v, 5) for v in got]}, "
@@ -94,6 +94,10 @@ def main(renderer, only=()):
     for line in failures:
         print(line)
     return 1 if failures else 0
+
+
+def main(renderer, only=()):
+    return check_regions(renderer, only, root=HERE, camera=CAMERA, spp=SPP, tolerances=LIMITS, inputs=check_inputs)
 
 
 if __name__ == "__main__":

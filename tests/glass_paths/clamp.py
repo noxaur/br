@@ -8,7 +8,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import scene
 from cycles_parity import Render
-from regenerate import blender, EXPORTER
+from glass_regenerate import blender, EXPORTER
 
 
 def generate(root):

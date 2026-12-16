@@ -226,7 +226,7 @@ The optional `multiscatter` word after roughness turns on view-dependent energy 
 
 A standalone `glass` material uses the ratio of inside to outside IOR in [0.1, 10]. For example, a glass shell of IOR 1.5 enclosing an air bubble uses 1.5 on the outer mesh and 0.66666667 on the bubble. Each boundary uses its own ratio. Triangle winding determines entry and exit. Optional corner normals smooth the interface. At each hit the renderer samples reflection or Snell refraction using dielectric Fresnel, including total internal reflection. Each hit consumes one depth step, so crossing a slab takes two. Glass tints both events by RGB. With the `principled` flag, reflection stays white and transmission uses the square root of RGB at each crossing. At a glass boundary the renderer samples only the outgoing direction. That ray sees emissive geometry, the world and analytic lights before the next surface. Each light adds radiance without blocking the ray. Each contribution includes medium attenuation up to the light.
 
-On the segment leaving glass, rectangle and ellipse lights emit from their front face. A point light with positive `radius` appears as a disk facing the ray origin, with radiance equal to its intensity divided by πR². A zero or omitted radius gives no visible disk. The flags `noglossy` and `notransmission` hide a light on reflected and transmitted glass rays respectively. These options leave ordinary direct lighting and volume sampling unchanged.
+On the segment leaving glass, rectangle and ellipse lights emit from their front face. A point light with positive `radius` appears as a disk facing the ray origin, with radiance equal to its intensity divided by πR². A zero or omitted radius gives no visible disk. The flags `noglossy` and `notransmission` hide a light on reflected and transmitted glass rays respectively. These options leave ordinary direct lighting and volume sampling unchanged. Direct camera visibility of analytic lights is unsupported.
 
 The `portal` and `image_emission` forms are standalone materials. Use a zero translation to pass through in place with the specified tint. An image emitter needs a `uv` mapping on every triangle. On glass, portals and image emitters, `noshadow` preserves a Blender object's disabled shadow visibility for direct lighting, including single scattering in media. Camera and bounce rays still see the surface.
 
@@ -283,9 +283,11 @@ python3 tests/sky_parity.py build/br  # UV emission and Diffuse Depth
 python3 tests/portal_paths.py build/br  # filtering, visibility, media and invalid input
 python3 tests/glass_parity.py build/br  # slabs, smooth spheres and a nested air bubble
 python3 tests/glass_paths.py build/br  # critical angles, grazing reflection, tint and area lights
+python3 tests/glass_points.py build/br  # point-light radius and visibility through glass
 # Optional reference regeneration with Blender and Cycles
 python3 tests/glass_parity/regenerate.py --rerender
 python3 tests/glass_paths/regenerate.py
+python3 tests/glass_points/regenerate.py
 python3 tests/glass_paths/clamp.py build/br  # optional Cycles comparison with indirect clamping on and off
 python3 tests/scene_parity/regenerate.py
 python3 tests/sky_parity/regenerate.py

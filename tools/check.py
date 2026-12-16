@@ -83,6 +83,8 @@ CHECKS = [
           "compare transmitted patterns and reflected highlights with the Cycles slabs and spheres"),
     Check("glass-paths", [PY, "tests/glass_paths.py", "build/br"], [],
           "check dielectric reflection, refraction and tint at the critical and grazing angles"),
+    Check("glass-points", [PY, "tests/glass_points.py", "build/br"], [],
+          "compare finite point lights after reflection and transmission with Cycles"),
     Check("cpu-boundaries", [PY, "tests/cpu_boundaries.py", "build/br"], [],
           "the CPU renderer's thread count, size limits or seed range changed behavior; see the assertion"),
     Check("unit", [PY, "-m", "unittest", "discover", "-q", "-s", "tests", "-p", "test_*.py"], [],
