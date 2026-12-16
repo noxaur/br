@@ -3,7 +3,8 @@
 
   br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
   br run [--device auto|local|omarchy|mac|NAME] [--backend auto|cpu|cuda|metal]
-         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights] [--split N]
+         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
+         [--split N | --split-sequence N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
   br [cpu|cuda|metal] scene.br frame.pfm width height spp depth seed
   br (cuda|metal) --grouped-lights scene.br frame.pfm width height spp depth seed

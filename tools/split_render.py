@@ -17,6 +17,13 @@ with N = 1), because each part scrambles its own Sobol sequence. The plan depend
 seed and N, never on which or how many workers take part, so a repeat with the same backend and
 devices reproduces the frame exactly.
 
+br run --split-sequence N splits the same budget along one sample sequence instead: part k renders
+the spp_k samples at indices start_k .. start_k + spp_k - 1 of the unsplit render's sequence, with
+start_k = spp_0 + ... + spp_(k-1), the original seed and the full spp as the sequence length, so
+the parts tile [0, spp) exactly once and keep its stratification. The merge is the same weighted
+sum. It needs workers and renderers that accept --sample-range START TOTAL; see
+tools/dispatch.py.
+
 Scheduling is a shared queue: each worker takes the next part when it is free, so faster
 workers take more parts. When the queue is empty, an idle worker also starts a second copy of a
 straggler, a part still running elsewhere for over 1.5 times the median time of the finished
@@ -64,6 +71,19 @@ def plan(spp, seed, parts):
                          f"and {MAX_PARTS}), got {parts}", 2)
     base, extra = divmod(spp, parts)
     return [(k, base + (k < extra), (seed + k * GOLDEN) % SEEDS) for k in range(parts)]
+
+
+def sequence_plan(spp, seed, parts):
+    """[(k, spp_k, seed, start_k)]: the same budgets as plan, as consecutive ranges of one
+    sequence that keep the requested seed. start_0 = 0 and start_k + spp_k = start_(k+1)."""
+    if not 1 <= parts <= min(spp, MAX_PARTS):
+        raise SplitError(f"--split-sequence must be from 1 to {min(spp, MAX_PARTS)} (at most "
+                         f"spp and {MAX_PARTS}), got {parts}", 2)
+    out, start = [], 0
+    for k, count, _ in plan(spp, seed, parts):
+        out.append((k, count, seed, start))
+        start += count
+    return out
 
 
 def read_pfm(path, width, height):

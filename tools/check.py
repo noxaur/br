@@ -87,6 +87,9 @@ CHECKS = [
           "compare finite point lights after reflection and transmission with Cycles"),
     Check("cpu-boundaries", [PY, "tests/cpu_boundaries.py", "build/br"], [],
           "the CPU renderer's thread count, size limits or seed range changed behavior; see the assertion"),
+    Check("split-sequence", [PY, "tests/split_sequence.py", "build/br"], [],
+          "merged --sample-range chunks no longer reproduce the unsplit CPU frame; run the printed replay "
+          "commands"),
     Check("unit", [PY, "-m", "unittest", "discover", "-q", "-s", "tests", "-p", "test_*.py"], [],
           "rerun with python3 -m unittest discover -v -s tests -p 'test_*.py' and BR_QUEUE_DIR set to a "
           "private directory"),

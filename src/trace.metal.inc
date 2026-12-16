@@ -1,7 +1,7 @@
 @R"MSL(
 #include <metal_stdlib>
 using namespace metal;
-struct Job { int width,height,spp,depth,seed,ntri,nlight; };
+struct Job { int width,height,spp,depth,seed,ntri,nlight,sample_start,sample_total; };
 // Sample-space split: thread t handles pixel t%npix, samples [k*spp/slices,(k+1)*spp/slices) with k=t/npix.
 struct Split { uint slices,npix; };
 
@@ -620,9 +620,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     // each, cdf on the 2^-24 grid of strata, so each step is the exact selection probability.
     device const float4 *em=as_type<int>(data[2].w) ? data+as_type<int>(data[2].w) : nullptr;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
-    // so the sample set is the unsplit one for any slice count.
-    uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.spp));
-    int begin=int(slice*uint(j.spp)/split.slices), end=int((slice+1)*uint(j.spp)/split.slices);
+    // so the sample set is the unsplit one for any slice count. Global index = sample_start + local.
+    // slices <= 64 and spp <= 1e6, so the slice products fit uint (no ulong division on some targets).
+    uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.sample_total));
+    int begin=j.sample_start+int(slice*uint(j.spp)/split.slices);
+    int end=j.sample_start+int((slice+1)*uint(j.spp)/split.slices);
     for(int s=begin;s<end;s++) {
         float jx,jy;
         strata(key,mask,uint(s),0,jx,jy);
