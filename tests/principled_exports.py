@@ -141,9 +141,9 @@ CASES = {
               "Specular IOR Level 0.8 not modelled"),
     "tint": (dict(inputs={"Specular Tint": (1, .5, .5, 1)}), UNCHECKED, False, "Specular Tint color not modelled"),
     "pure_metal": (dict(metallic=1.0, inputs={"IOR": 1.45}), (1.0, .5), False, None),
-    # Layers that are off or unsupported export silently; rendered() checks how they render.
+    # A disabled layer is silent. Rough glass warns before falling back to diffuse.
     "level_off": (dict(inputs={"Specular IOR Level": 0.0}), UNCHECKED, False, None),
-    "glass": (dict(inputs={"Transmission Weight": 1.0}), UNCHECKED, False, None),
+    "glass": (dict(inputs={"Transmission Weight": 1.0}), UNCHECKED, False, "only smooth glass is supported"),
 }
 
 

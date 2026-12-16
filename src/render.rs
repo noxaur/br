@@ -205,6 +205,113 @@ impl World<'_> {
         }
         medium::transmittance(&s.media, o, d, sc.t) * m.scatter * sum * sc.pdf.recip()
     }
+    /// Radiance of the lights the ray o + t d leaving a glass event meets for t in
+    /// (0, tend), each attenuated by media up to the light: rectangles and ellipses on
+    /// their front side, and points with a radius as a disk facing o. Lights disabled
+    /// for the event (`reflected` or transmitted) are skipped. Lights neither block
+    /// nor end the path.
+    fn lights_seen<const MEDIA: bool>(&self, o: V, d: V, tend: f64, reflected: bool) -> V {
+        let s = self.scene;
+        let mut sum = V::ZERO;
+        let attenuate = |le: V, t: f64| {
+            if MEDIA {
+                le * medium::transmittance(&s.media, o, d, t)
+            } else {
+                le
+            }
+        };
+        for l in &s.lights {
+            if !(if reflected { l.glossy } else { l.transmission }) {
+                continue;
+            }
+            if l.shape == Shape::Point {
+                if l.radius <= 0. {
+                    continue;
+                }
+                let c = l.position - o;
+                let distance = c.length();
+                if !(distance > 0. && distance.is_finite()) {
+                    continue;
+                }
+                let facing = d.dot(c) / distance;
+                if facing <= 0. {
+                    continue;
+                }
+                let t = distance / facing;
+                let q = d * t - c;
+                if t > 0. && t < tend && q.dot(q) <= l.radius * l.radius {
+                    sum = sum + attenuate(l.power * (PI * l.radius * l.radius).recip(), t);
+                }
+                continue;
+            }
+            if l.shape != Shape::Rectangle && l.shape != Shape::Ellipse {
+                continue;
+            }
+            let facing = d.dot(l.back);
+            if facing <= 0. {
+                continue;
+            }
+            let t = l.back.dot(l.position - o) / facing;
+            if !(t > 0. && t < tend) {
+                continue;
+            }
+            // Skewed full-width axes: solve q = x u + y v in the light plane.
+            let n = l.u.cross(l.v);
+            let nn = n.dot(n);
+            let q = o + d * t - l.position;
+            let (x, y) = (q.cross(l.v).dot(n) / nn, l.u.cross(q).dot(n) / nn);
+            let area = nn.sqrt();
+            let (inside, area) = if l.shape == Shape::Ellipse {
+                (x * x + y * y <= 0.25, area * PI * 0.25)
+            } else {
+                (x.abs() <= 0.5 && y.abs() <= 0.5, area)
+            };
+            if !inside {
+                continue;
+            }
+            sum = sum + attenuate(l.power * (PI * area).recip(), t);
+        }
+        sum
+    }
+    /// Scatters `d` at a smooth dielectric hit: reflection with the exact
+    /// unpolarized Fresnel probability (picked by `u`), else Snell refraction.
+    /// Winding decides entering (relative eta 1 / ior) or exiting (eta ior).
+    /// Returns the unit outgoing direction and whether it reflected.
+    fn glass(&self, h: Hit, d: V, ior: f64, u: f64) -> (V, bool) {
+        if ior == 1. {
+            return (d, false);
+        }
+        let normal = self.scene.triangles[h.index].normal;
+        let entering = d.dot(normal) < 0.;
+        let eta = if entering { ior.recip() } else { ior };
+        let ng = if entering { normal } else { -normal };
+        let scatter = |n: V| {
+            let cosi = -d.dot(n);
+            if cosi <= 0. {
+                return None;
+            }
+            let sin2t = eta * eta * (1. - cosi * cosi);
+            let (out, reflected) = if sin2t >= 1. {
+                (d + n * (2. * cosi), true)
+            } else {
+                let cost = (1. - sin2t).sqrt();
+                let rs = (eta * cosi - cost) / (eta * cosi + cost);
+                let rp = (cosi - eta * cost) / (cosi + eta * cost);
+                if u < 0.5 * (rs * rs + rp * rp) {
+                    (d + n * (2. * cosi), true)
+                } else {
+                    (d * eta + n * (eta * cosi - cost), false)
+                }
+            };
+            let out = out.unit();
+            let side = out.dot(ng);
+            (if reflected { side > 0. } else { side < 0. }).then_some((out, reflected))
+        };
+        let ns = self.smooth(h, ng);
+        (if ns == ng { None } else { scatter(ns) })
+            .or_else(|| scatter(ng))
+            .unwrap_or((d, false))
+    }
     fn smooth(&self, h: Hit, ng: V) -> V {
         let Some(i) = self.scene.triangles[h.index].smooth else {
             return ng;
@@ -303,8 +410,15 @@ impl World<'_> {
         let mut bsdf_pdf = None;
         // Diffuse lobes sampled so far; portals and specular lobes leave it unchanged.
         let mut diffuse_depth = 0u32;
+        // For a segment leaving a glass event, whether it reflected (else transmitted).
+        // Only such segments see lights; reset for every segment.
+        let mut after_glass: Option<bool> = None;
         for bounce in 0..=depth {
             let hit = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true);
+            if let Some(reflected) = after_glass.take() {
+                let tend = hit.map_or(f64::INFINITY, |h| h.t);
+                light = light + throughput * self.lights_seen::<MEDIA>(o, d, tend, reflected);
+            }
             if MEDIA {
                 // The segment to the hit, or to infinity on escape: single scattering
                 // along it while surface NEE would still be allowed, then extinction.
@@ -341,6 +455,37 @@ impl World<'_> {
                     let strength =
                         (floor as f64).max(bias as f64 + scale as f64 * diffuse_depth as f64);
                     return light + throughput * (rgb * rgb) * strength;
+                }
+                Some(Special::Glass { ior, principled }) => {
+                    if bounce == depth {
+                        break;
+                    }
+                    dp += h.t * spread;
+                    let p = o + d * h.t;
+                    let (u, _) = st.get(si, bounce + 1);
+                    let (out, reflected) = self.glass(h, d, ior as f64, u);
+                    let tint = s.materials[tri.material];
+                    throughput = throughput
+                        * match (principled, reflected) {
+                            (false, _) => tint,
+                            (true, true) => V::splat(1.),
+                            (true, false) => tint.map(f64::sqrt),
+                        };
+                    // Leave from the side the new direction points to, so the
+                    // boundary is not hit again.
+                    let side = if tri.normal.dot(out) > 0. {
+                        tri.normal
+                    } else {
+                        -tri.normal
+                    };
+                    o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
+                    d = out;
+                    bsdf_pdf = None;
+                    after_glass = Some(reflected);
+                    if throughput.largest() <= 0. {
+                        break;
+                    }
+                    continue;
                 }
                 Some(Special::Portal(offset)) => {
                     // Translate without scattering. The jump is free, but the hit

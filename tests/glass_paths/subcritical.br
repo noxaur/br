@@ -1,0 +1,15 @@
+# exported by export_blender.py
+camera 0 -8 1 0 -7 1.00000012 0 -1.62920685e-07 1 18.0490809
+world 0.100000001 0.25 0.600000024
+mat m0_Lamp 0 0 0 emission 1 0.600000024 0.25
+mat m1_Glass 1 1 1 glass 1.38
+tri m0_Lamp -5 -2.5 -1 -5 2.5 -1 -5 2.5 3
+tri m0_Lamp -5 -2.5 -1 -5 2.5 3 -5 -2.5 3
+tri m1_Glass -1 -1 0 -1 1 0 1 -1 0
+tri m1_Glass -1 -1 2 1 -1 2 -1 1 2
+tri m1_Glass -1 -1 0 1 -1 0 1 -1 2
+tri m1_Glass -1 -1 0 1 -1 2 -1 -1 2
+tri m1_Glass 1 -1 0 -1 1 0 -1 1 2
+tri m1_Glass 1 -1 0 -1 1 2 1 -1 2
+tri m1_Glass -1 1 0 -1 -1 0 -1 -1 2
+tri m1_Glass -1 1 0 -1 -1 2 -1 1 2
