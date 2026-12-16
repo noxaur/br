@@ -3,15 +3,18 @@
 
   br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
   br run [--device auto|local|omarchy|mac] [--backend auto|cpu|cuda|metal]
-         [--timeout SECONDS] [--commit REV] [--verbose]
+         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
   br [cpu|cuda|metal] scene.br frame.pfm width height spp depth seed
+  br cuda --grouped-lights scene.br frame.pfm width height spp depth seed
   br queue [cancel ID]
   br export scene.blend scene.br
   br obj model.obj scene.br
   br preview frame.pfm frame.png [exposure]
 
 Rendering defaults to CPU. Bench compares all installed backends.
+--grouped-lights renders with CUDA's grouped light path; it needs an explicit
+cuda backend (br cuda, or br run --backend cuda) and a render, not a check.
 Run br bench --help for benchmark options.
 """
 import argparse
@@ -407,6 +410,12 @@ def main(args):
             sys.exit("usage: br preview frame.pfm frame.png [exposure]")
         os.execv(sys.executable, [sys.executable, str(ROOT / "tools" / (command + ".py")), *args[1:]])
     name = args.pop(0) if command in BACKENDS else "cpu"
+    if "--grouped-lights" in args and (name != "cuda" or args[0] != "--grouped-lights"):
+        print("usage: br cuda --grouped-lights scene.br frame.pfm width height spp depth seed"
+              if name == "cuda" else
+              f"br: --grouped-lights needs the CUDA renderer: br cuda --grouped-lights "
+              f"scene.br ... (the {name} renderer does not support it)", file=sys.stderr)
+        sys.exit(2)
     result, _ = run_job("cpu" if name == "cpu" else "gpu",
                         [BACKENDS[name], *args], interactive=True)
     sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)

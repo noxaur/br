@@ -27,6 +27,16 @@ struct Buffers {
 unsafe extern "C" {
     fn br_render(job: Job, buffers: Buffers) -> i32;
 }
+// The grouped light path exists only in the CUDA backend; Options rejects
+// --grouped-lights everywhere else, so other builds never reach it.
+#[cfg(feature = "cuda")]
+unsafe extern "C" {
+    fn br_render_grouped(job: Job, buffers: Buffers) -> i32;
+}
+#[cfg(not(feature = "cuda"))]
+unsafe fn br_render_grouped(_: Job, _: Buffers) -> i32 {
+    unreachable!("--grouped-lights is CUDA-only")
+}
 
 fn frame(v: Vec3) -> Frame {
     [v.0 as f32, v.1 as f32, v.2 as f32, 0.]
@@ -305,7 +315,14 @@ fn run() -> Result<()> {
     };
     // SAFETY: Job and Buffers match device_types.h. pack and Tree provide
     // all referenced lanes, and the backend synchronizes before returning.
-    if unsafe { br_render(job, buffers) } != 0 {
+    let status = unsafe {
+        if opts.grouped_lights {
+            br_render_grouped(job, buffers)
+        } else {
+            br_render(job, buffers)
+        }
+    };
+    if status != 0 {
         return Err("device render failed".into());
     }
     opts.write(pixels.into_iter().map(|[r, g, b, _]| [r, g, b]))?;

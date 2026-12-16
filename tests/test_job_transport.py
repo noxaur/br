@@ -63,8 +63,10 @@ if behave == "fail":
     print("worker: boom", file=sys.stderr)
     sys.exit(7)
 args = sys.argv[4:]
+grouped = args[:1] == ["--grouped-lights"]
+args = args[grouped:]
 if len(args) == 7 and behave != "nooutput":
-    data = pathlib.Path(args[0]).read_bytes() + b"|" + " ".join(args[2:]).encode()
+    data = pathlib.Path(args[0]).read_bytes() + b"|" + " ".join(args[2:]).encode() + b"|grouped" * grouped
     pathlib.Path(args[1]).write_bytes(data)
 cache = os.environ.get("FAKE_CACHE")
 if report and cache == "symlink":
@@ -253,6 +255,35 @@ class Transport(unittest.TestCase):
     def test_ssh_cuda_render(self):
         # The remote worker, not the transport, decides whether a backend works there.
         self.check_render("omarchy", "cuda")
+
+    def test_grouped_lights_cuda_render(self):
+        for host in (None, "omarchy"):
+            with self.subTest(host=host):
+                name = "grouped-%s.png" % (host or "local")
+                jt.run(host, self.sha, "cuda", ["--grouped-lights", *self.render_args(name)], 30)
+                self.assertEqual((self.out / name).read_bytes(), b"two|8 6 4 3 1|grouped")
+                argv = self.workers()[-1]["argv"]
+                self.assertEqual(argv[:2] + argv[3:5], ["run", "cuda", "--grouped-lights", "scenes/a.br"])
+                self.assertEqual(Path(argv[5]).name, "output.png")
+                self.assertEqual(argv[6:], ["8", "6", "4", "3", "1"])
+        self.assertEqual(self.scratch(), [])
+
+    def test_grouped_lights_is_refused_before_any_job(self):
+        cases = [("cpu", ["--grouped-lights", *self.render_args()], "cuda backend"),
+                 ("metal", ["--grouped-lights", *self.render_args()], "cuda backend"),
+                 ("cuda", ["--grouped-lights"], "takes input"),
+                 ("cuda", ["--grouped-lights", "--fixture", "inputs"], "takes input"),
+                 ("cuda", [*self.render_args()[:6], "--grouped-lights"], "must come first"),
+                 ("cuda", ["--grouped-lights", "--grouped-lights", *self.render_args()[1:]], "must come first")]
+        for backend, args, message in cases:
+            for host in (None, "omarchy"):
+                with self.subTest(backend=backend, args=args, host=host):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        jt.run(host, self.sha, backend, args, 30)
+        with self.assertRaisesRegex(RuntimeError, "args must be"):
+            jt.run("unix:/nonexistent", self.sha, "metal", ["--grouped-lights", *self.render_args()], 30)
+        self.assertEqual(self.workers(), [])
+        self.assertEqual(list(self.out.iterdir()), [])
 
     def test_absolute_input_inside_the_checkout_still_comes_from_the_commit(self):
         args = self.render_args()

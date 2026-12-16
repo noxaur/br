@@ -32,11 +32,22 @@ __device__ int traceLocal(Linear scene, const int* objects, int object, int skip
   return best;
 }
 
+template<bool Grouped>
 __global__ void sample(Job job, const V* data, float* acc, int s, unsigned mask) {
-  shade(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
+  shade<Linear, Grouped>(Linear{data + 5, job.ntri}, job, data, acc, s, mask);
 }
 
-extern "C" int br_render(Job job, Buffers buffers) noexcept {
+template<bool Grouped>
+static void launch_linear(Job job, const V* data, float* acc, unsigned mask) {
+  dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
+  for (int s = 0; s < job.spp; ++s) {  // one launch per sample keeps kernels short
+    sample<Grouped><<<gs, bs>>>(job, data, acc, s, mask);
+    ck(cudaGetLastError(), "launch");
+  }
+}
+
+// Shared by both entry points; grouped picks the visibility estimator (cuda_trace.cuh shade).
+static int render(Job job, Buffers buffers, bool grouped) {
   auto [data, nd, pixels, hostNodes, nodeCount, hostTris] = buffers;
   size_t np = (size_t)job.width * job.height;
   V* dd; float* da;
@@ -55,15 +66,13 @@ extern "C" int br_render(Job job, Buffers buffers) noexcept {
     ck(cudaMalloc(&tris, tb), "malloc bvh triangles");
     ck(cudaMemcpy(nodes, hostNodes, nb, cudaMemcpyHostToDevice), "copy bvh");
     ck(cudaMemcpy(tris, hostTris, tb, cudaMemcpyHostToDevice), "copy bvh triangles");
-    launch_bvh(job, dd, {nodes, tris}, da, mask);
+    launch_bvh(job, dd, {nodes, tris}, da, mask, grouped);
     ck(cudaFree(nodes), "free bvh");
     ck(cudaFree(tris), "free bvh triangles");
+  } else if (grouped) {
+    launch_linear<true>(job, dd, da, mask);
   } else {
-    dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
-    for (int s = 0; s < job.spp; ++s) {  // one launch per sample keeps kernels short
-      sample<<<gs, bs>>>(job, dd, da, s, mask);
-      ck(cudaGetLastError(), "launch");
-    }
+    launch_linear<false>(job, dd, da, mask);
   }
   if (getenv("BR_CUDA_STATS")) fprintf(stderr, "accel=%s\n", dense ? "bvh" : "linear");
   float* h = (float*)malloc(np * 3 * sizeof(float));
@@ -74,3 +83,10 @@ extern "C" int br_render(Job job, Buffers buffers) noexcept {
   free(h); cudaFree(dd); cudaFree(da);
   return 0;
 }
+
+// Exhaustive direct light: one shadow ray per light that passes its masks.
+extern "C" int br_render(Job job, Buffers buffers) noexcept { return render(job, buffers, false); }
+
+// Explicit opt-in: one shadow ray per group of four analytic lights, chosen by unoccluded
+// contribution (cuda_trace.cuh shade). Same ABI, inputs and output layout as br_render.
+extern "C" int br_render_grouped(Job job, Buffers buffers) noexcept { return render(job, buffers, true); }

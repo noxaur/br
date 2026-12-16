@@ -98,14 +98,21 @@ __device__ int traceLocal(const TreeView& b, const int* objects, int object, int
   return best;
 }
 
+template<bool Grouped>
 __global__ void sample_bvh(Job job, const V* data, TreeView tree, float* acc, int s, unsigned mask) {
-  shade(tree, job, data, acc, s, mask);
+  shade<TreeView, Grouped>(tree, job, data, acc, s, mask);
 }
 
-void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask) {
+template<bool Grouped>
+static void launch(Job job, const V* data, TreeView tree, float* acc, unsigned mask) {
   dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
   for (int s = 0; s < job.spp; ++s) {
-    sample_bvh<<<gs, bs>>>(job, data, tree, acc, s, mask);
+    sample_bvh<Grouped><<<gs, bs>>>(job, data, tree, acc, s, mask);
     ck(cudaGetLastError(), "launch bvh");
   }
+}
+
+void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask, bool grouped) {
+  if (grouped) launch<true>(job, data, tree, acc, mask);
+  else launch<false>(job, data, tree, acc, mask);
 }
