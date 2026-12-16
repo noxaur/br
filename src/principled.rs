@@ -1,10 +1,13 @@
 //! Single-scatter isotropic GGX with a metallic blend. Specular Fresnel is
 //! m·Schlick(base) + (1 − m)·F_d, where F_d is the exact dielectric reflectance
 //! of the default IOR 1.5 (0.04 at normal incidence). Diffuse sits under that
-//! dielectric, independent of metallic: (1 − m)·base·(1 − E_D)/π, where E_D is
-//! the dielectric lobe's directional albedo at the view, the light it reflects.
-//! The renderer always sets E_D with `multiscatter`; without it, plain `new`
-//! falls back to 1 − F_d(v·h) per direction.
+//! dielectric, independent of metallic: (1 − m)·base·(1 − R)/π, where R is the
+//! layer's reflectance at the view. For single scattering R = E_D/E, the mean
+//! Fresnel reflectance of the light the microsurface sends back out (E_D the
+//! escaping albedo weighted by F_d(v·h), E the same with F = 1), which is
+//! F_d(n·v) on a smooth surface. The renderer always sets R with
+//! `multiscatter`; without it, plain `new` falls back to 1 − F_d(v·h) per
+//! direction.
 //! Shading cosines use the shading normal n. Masking and shadowing use the
 //! height-correlated Smith G2 = 1/(1 + Λ(v) + Λ(l)), the same term the energy
 //! LUT integrates, folded into the visibility G2/(4·n·v·n·l), which is zero for
@@ -12,7 +15,7 @@
 //! compensation C(F_avg) = 1 + (1 − E)/E · F_avg·E_avg/(1 − F_avg(1 − E_avg)).
 //! Like Cycles' layering, its diffuse lobe then sits under the compensated
 //! dielectric albedo: clamp(1 − E_D·C_d, 0, 1) per hit, with C_d using F_d's
-//! average. Single scattering is the same with E = 1, so every C is 1.
+//! average. Single scattering passes E = 1, so every C is 1, and E_D/E.
 use br::Vec3 as V;
 use std::f64::consts::{FRAC_1_PI, PI, TAU};
 
@@ -56,7 +59,8 @@ impl Bsdf {
     /// Sets the layer energy from the GGX directional albedo `e` at the view
     /// angle, the cosine-weighted average albedo `eavg` and `ed`, the
     /// directional albedo weighted by the dielectric Fresnel F_d(v·h).
-    /// `e` = 1 is single scattering: no compensation, diffuse 1 − `ed`.
+    /// `e` = 1 is single scattering: no compensation, diffuse 1 − `ed`, where
+    /// the caller passes E_D/E as `ed`.
     pub fn multiscatter(mut self, e: f64, eavg: f64, ed: f64) -> Self {
         let favg = self.base + (V::splat(1.) - self.base) * (1. / 21.);
         let cd = compensation(e, eavg, DIELECTRIC_FAVG);

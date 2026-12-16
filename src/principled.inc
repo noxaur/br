@@ -4,8 +4,10 @@
 // (zero for nv <= 0), the term the energy LUT integrates, and
 // Fresnel F = metallic*Schlick(base) + (1-metallic)*Fd, where Fd is the
 // exact dielectric reflectance of the default IOR 1.5 (.04 at normal incidence),
-// plus a Lambert lobe (1-metallic)*base*(1-ED)/pi under that dielectric, where
-// ED(roughness, nv) is the dielectric lobe's directional albedo at the view.
+// plus a Lambert lobe (1-metallic)*base*(1-ED/E)/pi under that dielectric. ED/E
+// is the mean Fresnel reflectance of the light the microsurface sends back out:
+// ED(roughness, nv) is the dielectric lobe's escaping albedo at the view and
+// E(roughness, nv) the same with F = 1. It is F(nv) on a smooth surface.
 // alpha = max(.01, roughness^2) and a2 = alpha^2. n is the shading
 // normal, wo points back toward the viewer and wi toward the light or bounce.
 // Directions are sampled from the mixture p(spec) = .5+.5*metallic: specular
@@ -15,7 +17,7 @@
 // m*Schlick(base)*C(base+(1-base)/21) + (1-m)*Fd*C(Fd_avg), with Fd_avg the
 // cosine-weighted average of Fd, and the diffuse remainder becomes
 // clamp(1-ED*C(Fd_avg), 0, 1), the rest of the compensated dielectric albedo.
-// Single scattering uses C = 1. E(roughness, nv), Eavg(roughness) and
+// Single scattering uses C = 1 and the remainder 1-ED/E above. E, Eavg(roughness) and
 // ED(roughness, nv), the albedo weighted by Fd(VdotH), come from the 17x17 LUT
 // (br::ggx_energy) that gpu.rs packs just before the per-triangle frames.
 // Sampling is unchanged.
@@ -38,7 +40,8 @@ BR_FN float principledFresnel(float c) {
 }
 // Bilinear LUT read: row 16*roughness, column 16*sqrt(nv), both clamped, entry
 // 17*row+col holding E in x, Eavg in y and ED in z. Without compensation
-// (single scattering) E counts as 1, so every C is 1.
+// (single scattering) the diffuse remainder is 1-ED/E and E counts as 1, so
+// every C is 1.
 BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, float nv, bool compensate) {
     float y = 16*(rough > 0 ? rough < 1 ? rough : 1.f : 0.f);
     float x = 16*sqrt(nv > 0 ? nv < 1 ? nv : 1.f : 0.f);
@@ -50,7 +53,11 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
     float e = (lut[i].x*(1-tx) + lut[i+1].x*tx)*(1-ty) + (lut[i+17].x*(1-tx) + lut[i+18].x*tx)*ty;
     float eavg = (lut[i].y*(1-tx) + lut[i+1].y*tx)*(1-ty) + (lut[i+17].y*(1-tx) + lut[i+18].y*tx)*ty;
     float ed = (lut[i].z*(1-tx) + lut[i+1].z*tx)*(1-ty) + (lut[i+17].z*(1-tx) + lut[i+18].z*tx)*ty;
-    e = !compensate ? 1.f : e > 1e-6f ? e : 1e-6f;
+    e = e > 1e-6f ? e : 1e-6f;
+    if (!compensate) {
+        ed /= e;
+        e = 1;
+    }
     PrincipledMs m;
     m.conductor = BR_VEC{principledC(e, eavg, base.x + (1-base.x)*(1.f/21)),
                      principledC(e, eavg, base.y + (1-base.y)*(1.f/21)),

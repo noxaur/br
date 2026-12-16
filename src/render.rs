@@ -398,10 +398,14 @@ impl World<'_> {
                     let t = texture::sample(&s.pixels, &s.mappings[i], h);
                     (t.1.clamp(0., 1.), t.0.clamp(0., 1.))
                 });
-                // Single scattering keeps the diffuse under the lobe's albedo ED;
-                // E = 1 turns the compensation off.
+                // Single scattering turns the compensation off (E = 1) and keeps the
+                // diffuse under ED/E, the dielectric reflectance of escaping light.
                 let (e, eavg, ed) = br::ggx_energy::lookup(r, n.dot(-d).clamp(0., 1.));
-                let e = if c.multiscatter { e } else { 1. };
+                let (e, ed) = if c.multiscatter {
+                    (e, ed)
+                } else {
+                    (1., ed / e.max(1e-6))
+                };
                 Bsdf::new(albedo, m, r).multiscatter(e, eavg, ed)
             });
             let view = -d;
