@@ -1,7 +1,7 @@
 """br run: send one render (or self-check) to the best device for it.
 
   br run [--device auto|local|omarchy|mac] [--backend auto|cpu|cuda|metal]
-         [--timeout SECONDS] [--commit REV] [--verbose]
+         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
 
 Devices
@@ -27,6 +27,9 @@ and the script must be a regular file there, not a symlink. dense instead runs
 tests/metal_dense.py (Metal, and CPU) or tests/cuda_dense.py (CUDA). Success prints
 nothing; failures print one actionable line and exit nonzero
 (2 usage, 1 failure, 124 deadline). The output frame must not exist yet.
+--grouped-lights renders with the CUDA grouped light path. It needs an explicit
+--backend cuda and a render (not --check or --fixture), and fails on a commit
+whose renderer predates it rather than rendering without it.
 --verbose also reports routing and whether the job's build was a cache hit,
 miss or bypass on the device that ran it ("cache unknown" for a peer that
 predates that report).
@@ -57,6 +60,7 @@ FIXTURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
 # Build cache results transport.run may return; anything else is reported as unknown.
 CACHE_STATUSES = ("hit", "miss", "bypass")
+GROUPED = "--grouped-lights"
 # Committed symlinks followed inside the commit before giving up.
 MAX_LINKS = 16
 
@@ -414,6 +418,8 @@ def parse(argv):
     parser.add_argument("--verbose", "-v", action="store_true")
     parser.add_argument("--check", action="store_true", help="run the self-check instead")
     parser.add_argument("--fixture", metavar="NAME", help="run a named noninteractive fixture job")
+    parser.add_argument(GROUPED, dest="grouped_lights", action="store_true",
+                        help="render with CUDA's grouped light path (needs --backend cuda)")
     parser.add_argument("job", nargs="*",
                         metavar="scene.br frame.pfm width height spp depth seed")
     opt = parser.parse_args(argv)
@@ -425,6 +431,11 @@ def parse(argv):
         parser.error(f"--fixture {opt.fixture!r} is not a fixture name; give the NAME of "
                      f"tests/NAME.py (letters, digits and _, not starting with a digit, "
                      f"at most 64)")
+    if opt.grouped_lights and opt.backend != "cuda":
+        parser.error(f"{GROUPED} runs only on the CUDA renderer; add --backend cuda "
+                     f"(not {opt.backend})")
+    if opt.grouped_lights and not opt.job:
+        parser.error(f"{GROUPED} applies to a render, not --check or --fixture")
     if not (math.isfinite(opt.timeout) and opt.timeout > 0):
         parser.error("--timeout must be a positive finite number of seconds")
     mac = opt.device == "mac" or opt.device == "local" and is_mac()
@@ -450,6 +461,8 @@ def dispatch(opt, *, log, root=ROOT, env=None):
         args = fixture_args(opt.fixture, sha, root)
     else:
         args = render_args(opt.job, sha, root)
+        if opt.grouped_lights:
+            args = [GROUPED, *args]
     if opt.commit == "HEAD" and dirty(root):
         log(f"uncommitted edits are not included; running {sha[:12]}")
     log(f"commit {sha}")

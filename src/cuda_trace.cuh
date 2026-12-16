@@ -3,7 +3,11 @@
 #include <cuda_runtime.h>
 
 struct TreeView { const float4* node; const float4* tri; };
+// One module each (build.rs), so lazy loading JITs only the kernels a render launches:
+// br_render's in cuda.cu and cuda_bvh.cu, br_render_grouped's in the *_grouped.cu twins.
 void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask);
+void launch_grouped(Job job, const V* data, float* acc, unsigned mask);
+void launch_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, unsigned mask);
 
 struct P3 { float x, y, z; };
 __device__ __forceinline__ P3 mk(float x, float y, float z) { P3 r = {x, y, z}; return r; }
@@ -169,6 +173,22 @@ __device__ __forceinline__ float misPower(float a, float b) {
   float r = b / a;
   return 1.0f / (1.0f + r * r);
 }
+// Emitted radiance of triangle h at barycentrics uv (data[1].w: one float4 per triangle, emitters.rs):
+// the radiance, or with a nonzero w (a one-based Map Range, negative when unclamped) Emission Color times
+// the Map Range of the mr texel's blue channel. Out of line so BSDF hits and light samples share one body.
+static __device__ __noinline__ P3 emittedAt(const V* data, const V* corners, int h, float2 uv) {
+  V e = data[__float_as_int(data[1].w) + h];
+  P3 le = mk(e);
+  if (int k = __float_as_int(e.w)) {
+    V m = corners[3 * (abs(k) - 1)];
+    int pm = __float_as_int(data[__float_as_int(data[0].w) + h].z);
+    float blue = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (pm - 1), uv).z;
+    float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
+    if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
+    le = le * strength;
+  }
+  return le;
+}
 // Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
 __device__ __forceinline__ float emitterDensity(const V* em, int h) {
   int lo = 0, hi = __float_as_int(em[0].x) - 1;
@@ -179,7 +199,51 @@ __device__ __forceinline__ float emitterDensity(const V* em, int h) {
   return __float_as_int(em[1 + lo].y) == h ? em[1 + lo].z : 0.0f;
 }
 
-template<class Scene>
+// Point light, spot or area light `light` seen from p for the grouped loop, the exhaustive
+// loop's body in shade up to its shadow ray; keep the two in step. The exhaustive loop keeps
+// its own copy because routing it through this helper changes NVVM's inlining and control flow
+// in the default kernels. An area light takes Sobol pair dim and advances it
+// by 128, even when it is then masked. Returns false when the light cannot contribute;
+// otherwise the unit direction wl, distance, squared distance and every geometric factor in c
+// (n.wl, emitter facing, spot cone, bump shadowing).
+__device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng, P3 ns, int index, bool mapped,
+                                              unsigned key, unsigned mask, int s, unsigned& dim, P3& wl,
+                                              float& dist, float& d2, float& c) {
+  P3 tl = mk(light[0]) - p;
+  bool spot = light[0].w == 3, area = light[0].w && !spot;
+  if (area) {
+    float u, v;
+    sobol2(key, mask, s, dim, u, v);
+    dim += 128u;
+    float x = u - .5f, y = v - .5f;
+    if (light[0].w == 2) {
+      float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
+      x = radius * __cosf(angle);
+      y = radius * __sinf(angle);
+    }
+    tl = tl + mk(light[2]) * x + mk(light[3]) * y;
+  }
+  d2 = dot(tl, tl), dist = sqrtf(d2);
+  wl = tl * (1.0f / dist);
+  c = dot(n, wl);
+  if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+  if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
+  if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) return false;
+  if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) return false;
+  return true;
+}
+
+// Grouped = false: every light that passes its masks gets a shadow ray (br_render).
+// Grouped = true (br_render_grouped): lights are taken in fixed groups of four in scene order,
+// the last possibly partial. Every member is drawn and masked exactly as above and its
+// unoccluded contribution f_j is evaluated. Among the members with finite, nonzero f_j, one is
+// shadow-traced, picked with p_j = q_j / sum(q), q_j = (1 - e) w_j + e mean(w),
+// w_j = max(|f_j.r|, |f_j.g|, |f_j.b|) / max_i w_i, e = 1/32, and L += V_k f_k / p_k. Every
+// such contributor, signed ones included, keeps p_j >= e / 4, so the estimate is unbiased for
+// the exhaustive sum. A member with an inf or NaN f_j gets its own shadow ray, as in br_render.
+// The pick uses a hash keyed by seed, pixel, sample, bounce and group, so no Sobol dimension
+// moves: camera, area, Screen, emitter and BSDF draws match br_render.
+template<class Scene, bool Grouped = false>
 __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float* acc, int s, unsigned mask) {
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
   if (x >= job.width || y >= job.height) return;
@@ -198,7 +262,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   P3 c = fw + rt * sx + up * sy, ex = norm(c + rt * (2.0f / job.width)) - d, ey = norm(c + up * (2.0f / job.height)) - d;
   float rayDP = 0, rayDD = .5f * (sqrtf(dot(ex, ex)) + sqrtf(dot(ey, ey)));
   const float invPi = 0.31830988618f;
-  // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+  // Light-sampled emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
   // each, cdf on the 2^-24 grid of sobol2, so each step is the exact selection probability.
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
@@ -207,19 +271,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (h < 0) { L = L + T * world; break; }  // escape, incl. the ray after the last bounce
-    // Emission (data[1].w: one float4 per triangle), found by camera and BSDF rays; constant emitters are also light-sampled.
-    // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
-    if (int eo = __float_as_int(data[1].w)) {
-      V e = data[eo + h];
-      P3 le = mk(e);
-      if (int k = __float_as_int(e.w)) {
-        V m = corners[3 * (abs(k) - 1)];
-        int pm = __float_as_int(data[__float_as_int(data[0].w) + h].z);
-        float blue = sampleImage(data + __float_as_int(data[4].w), corners + 3 * (pm - 1), uv).z;
-        float strength = m.z + (blue - m.x) / (m.y - m.x) * (m.w - m.z);
-        if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
-        le = le * strength;
-      } else if (b > 0 && em) {
+    // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
+    if (__float_as_int(data[1].w)) {
+      P3 le = emittedAt(data, corners, h, uv);
+      if (b > 0 && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
         // Triangles missing from the table (zero probability) keep full weight.
         float density = emitterDensity(em, h);
@@ -323,34 +378,97 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     bool principled = metallic >= 0;
     P3 wo = d * -1.0f;
     unsigned dim = 129u + b;
-    for (int l = 0; l < job.nlight; ++l) {
-      const V* light = lit + 5 * l;
-      P3 tl = mk(light[0]) - p;
-      bool spot = light[0].w == 3, area = light[0].w && !spot;
-      if (area) {
-        float u, v;
-        sobol2(key, mask, s, dim, u, v);
-        dim += 128u;
-        float x = u - .5f, y = v - .5f;
-        if (light[0].w == 2) {
-          float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
-          x = radius * __cosf(angle);
-          y = radius * __sinf(angle);
+    if constexpr (!Grouped) {
+      for (int l = 0; l < job.nlight; ++l) {
+        const V* light = lit + 5 * l;
+        P3 tl = mk(light[0]) - p;
+        bool spot = light[0].w == 3, area = light[0].w && !spot;
+        if (area) {
+          float u, v;
+          sobol2(key, mask, s, dim, u, v);
+          dim += 128u;
+          float x = u - .5f, y = v - .5f;
+          if (light[0].w == 2) {
+            float radius = .5f * sqrtf(u), angle = 6.28318530718f * v;
+            x = radius * __cosf(angle);
+            y = radius * __sinf(angle);
+          }
+          tl = tl + mk(light[2]) * x + mk(light[3]) * y;
         }
-        tl = tl + mk(light[2]) * x + mk(light[3]) * y;
+        float d2 = dot(tl, tl), dist = sqrtf(d2);
+        P3 wl = tl * (1.0f / dist);
+        float c = dot(n, wl), ts;
+        if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+        if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
+        if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
+        if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
+        if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
+        // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
+        // surface supplies f(wo, wl) without the cosine.
+        if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2);
+        else L = L + T * alb * mk(light[1]) * (c * invPi / d2);
       }
-      float d2 = dot(tl, tl), dist = sqrtf(d2);
-      P3 wl = tl * (1.0f / dist);
-      float c = dot(n, wl), ts;
-      if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
-      if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
-      if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
-      if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
-      if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
-      // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
-      // surface supplies f(wo, wl) without the cosine.
-      if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2);
-      else L = L + T * alb * mk(light[1]) * (c * invPi / d2);
+    } else {
+      // Unoccluded contribution of a light that passed lightGeometry, as accumulated above.
+      auto unoccluded = [&](const V* light, P3 wl, float c, float d2) {
+        return principled ? T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2)
+                          : T * alb * mk(light[1]) * (c * invPi / d2);
+      };
+      unsigned bkey = hash(hash(hash((unsigned)job.seed ^ 0x9e3779b9u) ^ (unsigned)pix) ^ hash((unsigned)s ^ 0x85ebca6bu));
+      bkey = hash(bkey ^ hash(0x632be5abu + (unsigned)b));
+      for (int g = 0; 4 * g < job.nlight; ++g) {
+        P3 f[4], wl[4];
+        float dist[4], w[4], wmax = 0;
+        bool pos[4];  // a finite, nonzero contribution: a candidate for the pick
+        int npos = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          pos[j] = false;
+          int l = 4 * g + j;
+          if (l >= job.nlight) continue;
+          const V* light = lit + 5 * l;
+          float d2, c, ts;
+          if (!lightGeometry(light, p, n, ng, ns, index, mapped, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
+          f[j] = unoccluded(light, wl[j], c, d2);
+          if (!(isfinite(f[j].x) && isfinite(f[j].y) && isfinite(f[j].z))) {
+            // No finite pdf represents an inf or NaN term: shadow-test it on its own, as
+            // br_render does, and keep it out of the pick.
+            if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv) < 0) L = L + f[j];
+            continue;
+          }
+          w[j] = fmaxf(fabsf(f[j].x), fmaxf(fabsf(f[j].y), fabsf(f[j].z)));
+          if (w[j] > 0.0f) { pos[j] = true; ++npos; wmax = fmaxf(wmax, w[j]); }
+        }
+        if (!npos) continue;  // every member is masked, zero or already traced
+        // Normalized by the largest member, w lies in [0, 1] with sum in [1, 4], so the mixture
+        // neither overflows nor underflows. A contributor whose w/wmax underflows to 0 keeps
+        // q >= share through pos, so every candidate has p_j = q_j / sum(q) >= e / npos >= e / 4.
+        float sum = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (pos[j]) { w[j] /= wmax; sum += w[j]; }
+        const float e = 1.0f / 32.0f;
+        float share = e * sum / npos, tot = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          if (pos[j]) { w[j] = (1.0f - e) * w[j] + share; tot += w[j]; }
+        float r = (hash(bkey ^ hash(0xc2b2ae35u ^ (unsigned)g)) >> 8) * (1.0f / 16777216.0f) * tot;
+        // Pick and pdf use the same float q. A pick that rounds past the end of the running sum
+        // falls back to the last candidate. Scalars rather than an index keep the arrays in registers.
+        P3 fk = mk(0, 0, 0), wk = fk;
+        float dk = 0, qk = 1, run = 0;
+        bool picked = false;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (picked || !pos[j]) continue;
+          run += w[j];
+          fk = f[j]; wk = wl[j]; dk = dist[j]; qk = w[j];
+          picked = r < run;
+        }
+        float ts;
+        if (trace(scene, p, wk, dk * (1.0f - 1e-4f), true, ts, uv) >= 0) continue;
+        L = L + fk * (tot / qk);
+      }
     }
     if (em) {
       // One emitter sample: pick a triangle by power with u (remapped), a uniform point with (u, v).
@@ -364,10 +482,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float c0 = lo ? em[lo].x : 0.0f, span = em[1 + lo].x - c0;
       u = span > 0.0f ? fminf((u - c0) / span, 0.99999994f) : 0.0f;
       int li = __float_as_int(em[1 + lo].y);
-      if (li != h) {
+      float su = sqrtf(u);
+      float2 lb = make_float2(su * (1 - v), su * v);
+      // A Map Range emitter is evaluated where it is sampled; a dark point needs no shadow ray.
+      P3 e = li != h ? emittedAt(data, corners, li, lb) : mk(0, 0, 0);
+      if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
         P3 le1 = mk(tri[4 * li + 1]), le2 = mk(tri[4 * li + 2]);
-        float su = sqrtf(u);
-        P3 tl = mk(tri[4 * li]) + le1 * (su * (1 - v)) + le2 * (su * v) - p;
+        P3 tl = mk(tri[4 * li]) + le1 * lb.x + le2 * lb.y - p;
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
         float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = dot(n, wl);
@@ -379,7 +500,6 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         int k;
         if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
             ((k = trace(scene, p, wl, dist * 1.001f, false, ts, suv)) < 0 || k == li || ts >= dist)) {
-          V e = data[__float_as_int(data[1].w) + li];
           float lp = em[1 + lo].z * d2 / facing;
           P3 f;
           float bp;
@@ -391,7 +511,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             f = alb * invPi;
             bp = c * invPi;
           }
-          L = L + T * f * mk(e) * (c * shadow * misPower(lp, bp) / lp);
+          L = L + T * f * e * (c * shadow * misPower(lp, bp) / lp);
         }
       }
     }
@@ -429,4 +549,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
 
 static void ck(cudaError_t e, const char* what) {
   if (e != cudaSuccess) { fprintf(stderr, "cuda: %s: %s\n", what, cudaGetErrorString(e)); exit(1); }
+}
+
+// One launch per sample keeps kernels short. kernel takes (job, args..., sample, mask).
+template<class Kernel, class... Args>
+static void launchSamples(Job job, unsigned mask, const char* what, Kernel kernel, Args... args) {
+  dim3 bs(16, 16), gs((job.width + 15) / 16, (job.height + 15) / 16);
+  for (int s = 0; s < job.spp; ++s) {
+    kernel<<<gs, bs>>>(job, args..., s, mask);
+    ck(cudaGetLastError(), what);
+  }
 }

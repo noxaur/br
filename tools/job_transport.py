@@ -16,7 +16,8 @@ keys and no forwarding, so it never prompts, never learns a host key and never h
 anything but the job.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
-input output width height spp depth seed. The input comes from the commit (a repo-relative path,
+input output width height spp depth seed, which a cuda job may prefix with '--grouped-lights'
+(the worker refuses it on other backends and on commits whose renderer predates it). The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
 atomically and only on success, and a file that appears there mid-job is kept, not clobbered.
@@ -441,7 +442,8 @@ def main():
                 raise Timeout("the deadline passed before the worker could start")
             args = list(header["args"])
             if header.get("artifact"):
-                args[1] = os.path.join(out, header["artifact"])
+                at = 2 if args[:1] == ["--grouped-lights"] else 1
+                args[at] = os.path.join(out, header["artifact"])
             argv += [header["backend"], str(seconds)] + args
         # The worker's own messages travel only in the error reply, never on a side channel.
         probing = header["mode"] == "probe"
@@ -628,6 +630,15 @@ def _job(sha, backend, args, backends, local, in_commit):
     args = list(args)
     if not args:
         return {"args": []}, None
+    flags = []
+    if args[:1] == ["--grouped-lights"]:
+        if backend != "cuda":
+            _fail(f"--grouped-lights needs the cuda backend, not {backend!r}")
+        if len(args) != 8:
+            _fail("--grouped-lights takes input output width height spp depth seed")
+        flags, args = args[:1], args[1:]
+    if "--grouped-lights" in args:
+        _fail("--grouped-lights must come first, once, before the input")
     if len(args) == 2 and args[0] == "--fixture":
         if not FIXTURE.match(args[1]):
             _fail(f"fixture name must be a simple identifier, got {args[1]!r}")
@@ -649,7 +660,7 @@ def _job(sha, backend, args, backends, local, in_commit):
     args[0] = _input(args[0], sha, local, in_commit)
     suffix = output.suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", output.suffix) else ""
     args[1] = "output" + suffix
-    return {"args": args, "artifact": args[1]}, output
+    return {"args": flags + args, "artifact": args[1]}, output
 
 
 def _ssh_command(host, timeout):

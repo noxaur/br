@@ -3,6 +3,7 @@
 
   python3 tools/job_worker.py probe
   python3 tools/job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]
+  python3 tools/job_worker.py run cuda TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT --fixture NAME
 
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
@@ -19,6 +20,8 @@ emission. NAME is ASCII letters, digits and underscores, starts with a letter or
 most 64 characters. dense is special: tests/metal_dense.py (Metal; --cpu on CPU) or
 tests/cuda_dense.py (CUDA). The script must be a regular file, not a symlink, in a real tests
 directory. A bad or missing name fails with a fix before anything is built.
+--grouped-lights renders with build/br-cuda --grouped-lights. It is refused, before anything is built,
+on any backend but cuda and on a commit whose src/gpu.rs does not call br_render_grouped.
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
@@ -63,8 +66,10 @@ if SCRATCH:
 PY = sys.executable
 TAIL = 30
 EXES = {"cpu": "build/br", "cuda": "build/br-cuda", "metal": "build/br-metal"}
+GROUPED = "--grouped-lights"
 USAGE = ("usage: job_worker.py probe\n"
          "       job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]\n"
+         "       job_worker.py run cuda TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run BACKEND TIMEOUT --fixture NAME")
 
 # Each check is (script, extra args). Missing scripts (older commits) are skipped.
@@ -280,6 +285,20 @@ def parse_render(args):
     if not frame.resolve().parent.is_dir():
         raise Failure("output directory does not exist: %s" % frame.resolve().parent, 2)
     return [str(scene.resolve()), str(frame.resolve()), *args[2:]]
+
+
+def check_grouped(backend, root=None):
+    """Fail with status 2 unless this commit's backend renders --grouped-lights."""
+    root = ROOT if root is None else root
+    if backend != "cuda":
+        raise Failure("%s runs only on the cuda backend, not %s; use --backend cuda" % (GROUPED, backend), 2)
+    try:
+        known = b"br_render_grouped" in (root / "src/gpu.rs").read_bytes()
+    except OSError:
+        known = False
+    if not known:
+        raise Failure("this commit's CUDA renderer predates %s, so it cannot honor it; pick a newer --commit "
+                      "or render without %s" % (GROUPED, GROUPED), 2)
 
 
 def check_backend(backend):
@@ -541,6 +560,13 @@ def run(args):
     if not (math.isfinite(timeout) and timeout > 0):
         raise Failure("TIMEOUT must be a positive number of seconds, not %r" % raw, 2)
     rest, fixture, render_args = args[2:], None, None
+    grouped = rest[:1] == [GROUPED]
+    if grouped:
+        rest = rest[1:]
+        if not rest or rest[:1] == ["--fixture"]:
+            raise Failure("%s applies to a render: %s scene.br frame.pfm width height spp depth seed"
+                          % (GROUPED, GROUPED), 2)
+        check_grouped(backend)
     if rest[:1] == ["--fixture"]:
         if len(rest) != 2:
             raise Failure("--fixture takes one name, as in tests/NAME.py (for example %s)"
@@ -550,6 +576,8 @@ def run(args):
     check_backend(backend)
     if rest and not fixture:
         render_args = parse_render(rest)
+    if grouped:
+        render_args = [GROUPED, *render_args]
     job = Job(backend, os.environ.get("BR_JOB_VERBOSE", "") not in ("", "0"))
 
     def expire(signum, frame):
