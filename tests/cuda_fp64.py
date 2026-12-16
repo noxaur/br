@@ -7,7 +7,9 @@ Each case runs plain, grouped and as uneven original-sequence chunks merged in d
 (odd wide 347x5 control, 3e37 whose float32 running sum overflows, 3e38 at 1000 spp); a (3e38, 1, 0)
 point light equal to 3e38 x a unit light in R, unit G, 0 B, +inf only past FLT_MAX, never NaN or
 negative; a noisy box matching the default frame, repeating, splitting exactly, rejecting a duplicated
-chunk. Range limits match runs without the flag; misplaced or repeated flags exit 2 with no frame.
+chunk. A one-sample 347x31 floor under colored lights, varying in every row and column, keeps the
+default bytes under --fp64-accum. Range limits match runs without the flag; misplaced or repeated
+flags exit 2 with no frame.
 Silent on success; on failure prints each case with replay commands, keeps its files and exits 1.
 """
 import array, itertools, math, os, shlex, shutil, subprocess, sys, tempfile
@@ -105,6 +107,25 @@ def world(label, rgb, spp, counts, w=7, h=5):
                       f'{bad[0][0]} {bad[0][1]} = {bad[0][2]!r}', f)
 
 
+def spatial():
+    """One sample, plain and grouped: two --fp64-accum frames keep the default bytes of a varied image."""
+    w, h, row = 347, 31, 12 * 347
+    sc = scene('spatial', 'camera 0.3 -0.2 6 0 0 0 0 1 0 60\n' + FLOOR + 'point -2 1 1 5 1 0.5\n'
+               'point 1.5 -0.7 0.6 0.3 2 4\npoint 0.4 1.8 1.2 1 0.2 3\n')
+    for grouped in (False, True):
+        tag = 'spatial' + ' grouped' * grouped
+        base, *fp64 = (render(tag, sc, w, h, 1, 1, 7, grouped, flag) for flag in (False, True, True))
+        if not (base and all(fp64)):
+            continue
+        rows = [base.bytes[y * row:(y + 1) * row] for y in range(h)]
+        if (len(set(rows)) < h or any(len({r[x:x + 12] for x in range(0, row, 12)}) < 2 for r in rows)
+                or all(base.rgb[i] == base.rgb[i + 1] == base.rgb[i + 2] for i in range(0, 3 * w * h, 3))):
+            fail(tag, 'rows repeat, a row is uniform or the frame is gray; the control does not vary', base)
+        for f in fp64:
+            if f.bytes != base.bytes:
+                fail(tag, '--fp64-accum changes the one-sample default frame bytes', f, base)
+
+
 def point(label, height, cam, spp, hot):
     counts = [spp // 2 + 3, spp - spp // 2 - 3]
     lit, unit = (scene(label + tag, cam + FLOOR + f'point 0 0 {height} {r} 1 0\n') for tag, r in
@@ -172,6 +193,7 @@ def limits():
 if __name__ == '__main__':
     try:
         world('control', (1.5, 0.25, 0.0625), 64, [5, 59], 347, 5)
+        spatial()
         world('world_sum', (3e37, 0.5, 0.0), 64, [5, 59])
         world('world_max', (3e38, 3e38, 3e38), 1000, [1, 611, 388])
         point('point_sum', 1.0, 'camera 0 0 10 0 0 0 0 1 0 20\n', 64, hot=False)
