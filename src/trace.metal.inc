@@ -494,7 +494,7 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
         float3 wl=l/r; \
         float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl); \
         if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl); \
-        float panelMin=guard*r, limit=r-panelMin; \
+        float panelMin=0.f, limit=r-guard*r; \
         if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && limit>panelMin && PANEL_HIT(wl,limit)<0) { \
             float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl)); \
             lightTermInto(term,sum,weight,media,nm,surface,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
@@ -509,7 +509,7 @@ void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device c
     if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) { \
         float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area; \
         if(mapped) g*=bumpShadowing(ns,n,wb); \
-        float panelMin=guard*t, limit=t-panelMin; \
+        float panelMin=0.f, limit=t-guard*t; \
         if(g>0 && limit>panelMin && PANEL_HIT(wb,limit)<0) \
             lightTermInto(term,sum,weight,media,nm,surface,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
     } \

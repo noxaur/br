@@ -807,8 +807,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     // both ends, relative to this segment, independent of world translation.
     auto panelVisible = [&](P3 wi, float r) {
       constexpr float guard = 4.0f * 0x1p-23f;
-      float start = guard * r;
-      float end = r - start, ts;
+      float start = 0.f;
+      float end = r - guard * r, ts;
       if (!(end > start)) return false;
       return trace(scene, surface, wi, end, true, ts, uv, true, start, h) < 0;
     };
