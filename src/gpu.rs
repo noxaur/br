@@ -275,7 +275,7 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
         data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
     }
     if principled {
-        // Multiscatter reads the GGX energy LUT at data[0].w − 289.
+        // Every principled material reads the GGX energy LUT at data[0].w − 289.
         data.extend(br::ggx_energy::ENERGY);
         data[0][3] = bits(count(data.len())?);
         data.extend(surfaces);
