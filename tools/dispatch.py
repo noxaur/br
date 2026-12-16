@@ -27,6 +27,9 @@ and the script must be a regular file there, not a symlink. dense instead runs
 tests/metal_dense.py (Metal, and CPU) or tests/cuda_dense.py (CUDA). Success prints
 nothing; failures print one actionable line and exit nonzero
 (2 usage, 1 failure, 124 deadline). The output frame must not exist yet.
+--verbose also reports routing and whether the job's build was a cache hit,
+miss or bypass on the device that ran it ("cache unknown" for a peer that
+predates that report).
 """
 import argparse
 import math
@@ -52,6 +55,8 @@ FIXTURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 # Fixtures that do not map to tests/NAME.py: dense picks its script by backend
 # (tools/job_worker.py DENSE), so it needs one of these.
 ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
+# Build cache results transport.run may return; anything else is reported as unknown.
+CACHE_STATUSES = ("hit", "miss", "bypass")
 # Committed symlinks followed inside the commit before giving up.
 MAX_LINKS = 16
 
@@ -456,7 +461,7 @@ def dispatch(opt, *, log, root=ROOT, env=None):
     if remaining <= 0:
         check_deadline("before the job started")
     try:
-        transport().run(host, sha, backend, args, remaining)
+        status = transport().run(host, sha, backend, args, remaining)
     except TimeoutError as exc:
         raise DispatchError(f"{device} {backend} exceeded the {opt.timeout:g}s deadline: {brief(exc)}",
                             124)
@@ -465,6 +470,8 @@ def dispatch(opt, *, log, root=ROOT, env=None):
             raise DispatchError(f"{device} {backend} exceeded the {opt.timeout:g}s deadline: "
                                 f"{brief(exc)}", 124)
         raise DispatchError(f"{device} {backend} failed: {summary(exc)}")
+    status = status if status in CACHE_STATUSES else "unknown"
+    log(f"cache {status} on {device} {backend}")
     return device, backend
 
 

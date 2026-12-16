@@ -5,9 +5,9 @@ Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's
 
     probe(host, timeout) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
                              'load': {'cpu': float, 'gpu': float}}
-    run(host, sha, backend, args, timeout) -> None
+    run(host, sha, backend, args, timeout) -> 'hit' | 'miss' | 'bypass' | None
     local_probe(timeout) -> dict
-    local_run(archive, sha, backend, args, timeout, *, cancel=None) -> None
+    local_run(archive, sha, backend, args, timeout, *, cancel=None) -> 'hit' | 'miss' | 'bypass' | None
     archive_commit(sha) -> bytes
 
 host is None for this machine, 'unix:...' for the reverse bridge in tools/job_reverse.py, or a trusted SSH destination such as
@@ -20,18 +20,26 @@ input output width height spp depth seed. The input comes from the commit (a rep
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
 atomically and only on success, and a file that appears there mid-job is kept, not clobbered.
-The worker's output is not passed through; a failure carries its last 8 KiB in the
-exception message, so the caller reports one actionable error.
+The worker's output is not passed through, BR_JOB_VERBOSE included; a failure carries its last
+8 KiB in the exception message, so the caller reports one actionable error. A successful run
+returns only the build's executable cache result: 'hit', 'miss' or 'bypass', or None when the
+worker or a reverse-bridge peer predates that report. The worker writes that one word to a private
+file the scratch side names in BR_JOB_CACHE_REPORT, and the scratch side checks it is exactly one
+of the three before adding it to its success reply as "cache"; nothing else the worker prints or
+writes travels back.
 
 Every job extracts `git archive SHA` into a fresh private scratch directory, so uncommitted edits
-in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py runs there as `python3 tools/job_worker.py probe` or
-`python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`. Probes ship only the worker and the
-tools/compute_queue.py and tools/contention.py it needs. A commit that predates the worker gets
-those three files from the controller's checkout; a commit that has a worker uses its own.
-A --fixture job always runs the controller's three files, which accept any NAME and run the
-commit's tests/NAME.py, so fixtures work on commits whose worker predates NAME or that have no
-worker. They go to a separate private directory next to the commit, never over its files, and the
-worker runs from there with the commit as its working directory and BR_JOB_SCRATCH=1.
+in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py runs as
+`python3 tools/job_worker.py probe` or `python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`.
+Every job ships the controller's WORKER_FILES: the worker, tools/compute_queue.py and
+tools/contention.py it needs, and tools/job_cache.py and tools/job_fingerprint.py for its private
+executable cache. A probe has no commit and runs them from an empty scratch root. A run always
+uses them, never the commit's own copies, so render, --check and --fixture jobs work the same on
+commits whose worker predates a fixture name, the cache or the worker itself (for example the Metal
+revision 00fbeda). They go to a separate private directory next to the commit, never over its files,
+and the worker runs from there with the commit as its working directory, BR_JOB_SCRATCH=1 and
+BR_JOB_SOURCE_DIGEST set to the SHA-256 of the exact archive bytes the scratch side received and
+checked against SHA. Neither variable is inherited from the caller's environment.
 
 The scratch side is the BOOTSTRAP program below, fed over stdin by python3 -c locally or over SSH.
 It holds a lock for the job's life, runs the worker in its own process group with a deadline, and
@@ -54,7 +62,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "tools/job_worker.py"
-WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py")
+WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py", "tools/job_cache.py",
+                "tools/job_fingerprint.py")
 BACKENDS = ("cpu", "cuda", "metal")
 SSH_OPTIONS = (
     "-T", "-e", "none",
@@ -72,9 +81,10 @@ SSH_OPTIONS = (
 FIXTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 KILL_GRACE = 3.0
 CHUNK = 1 << 16
+CACHE_STATUSES = ("hit", "miss", "bypass")
 
 BOOTSTRAP = r'''
-import fcntl, json, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
+import fcntl, hashlib, json, os, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
 
 GRACE = 3.0
 EXTRA_PATH = ("~/.cargo/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin")
@@ -99,10 +109,14 @@ def exact(stream, n):
 
 
 class Frames:
-    """The archive arrives as 4-byte big-endian length frames ended by an empty frame."""
+    """The archive arrives as 4-byte big-endian length frames ended by an empty frame.
+
+    digest hashes every payload byte read, including any drained after the tar's end.
+    """
 
     def __init__(self, stream):
         self.stream, self.left, self.done = stream, 0, False
+        self.digest = hashlib.sha256()
 
     def read(self, n=-1):
         out = bytearray()
@@ -113,7 +127,9 @@ class Frames:
                     self.done = True
                     break
             want = self.left if n is None or n < 0 else min(self.left, n - len(out))
-            out += exact(self.stream, want)
+            chunk = exact(self.stream, want)
+            self.digest.update(chunk)
+            out += chunk
             self.left -= want
         return bytes(out)
 
@@ -181,6 +197,7 @@ def extract(tar, root):
 
 
 def receive(stream, root, sha):
+    """Extract the archive into root, check it is sha and return the SHA-256 of its bytes."""
     frames = Frames(stream)
     with tarfile.open(fileobj=frames, mode="r|") as tar:
         extract(tar, root)
@@ -188,6 +205,7 @@ def receive(stream, root, sha):
     frames.drain()
     if comment != sha:
         raise Failure("the archive is commit %s, expected %s" % (comment, sha))
+    return frames.digest.hexdigest()
 
 
 def place(files, dest, flags):
@@ -233,6 +251,19 @@ def collect(stream, keep, limit=None):
             del keep[:-limit]
 
 
+def cache_status(path):
+    """The worker's one-word cache report, or None if it is missing or anything else."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        data = f.read(16)
+    return {b"hit\n": "hit", b"miss\n": "miss", b"bypass\n": "bypass"}.get(data)
+
+
 def interrupted(sig, frame):
     raise SystemExit(128 + sig)
 
@@ -260,16 +291,21 @@ def main():
         root, out = os.path.join(job, "root"), os.path.join(job, "out")
         os.mkdir(root, 0o700)
         os.mkdir(out, 0o700)
-        if header.get("sha"):
-            receive(stdin, root, header["sha"])
+        digest = receive(stdin, root, header["sha"]) if header.get("sha") else None
         command, env = [sys.executable, header["worker"]], dict(os.environ, PATH=mac_path(os.environ))
-        if header["mode"] == "run" and header["args"][:1] == ["--fixture"]:
+        for name in ("BR_JOB_SCRATCH", "BR_JOB_SOURCE_DIGEST", "BR_JOB_CACHE_REPORT"):
+            env.pop(name, None)  # only a verified job sets these
+        report = None
+        if header["mode"] == "run" and digest:
+            # The supplied worker runs beside the commit, never over its files.
             supplied = os.path.join(job, "worker")
             os.mkdir(supplied, 0o700)
             place(files, supplied, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW)
             command = [sys.executable, os.path.join(supplied, header["worker"])]
-            env["BR_JOB_SCRATCH"] = "1"
-        elif not header.get("sha") or not os.path.exists(os.path.join(root, header["worker"])):
+            env["BR_JOB_SCRATCH"], env["BR_JOB_SOURCE_DIGEST"] = "1", digest
+            report = os.path.join(job, "cache")  # private, outside the commit and the output
+            env["BR_JOB_CACHE_REPORT"] = report
+        else:  # a probe: no commit, so the worker files are the whole root
             place(files, root, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
 
         def watch():
@@ -340,6 +376,9 @@ def main():
             reply = ({"ok": True, "size": os.path.getsize(path)}, path)
         else:
             reply = ({"ok": True}, None)
+        status = cache_status(report) if report else None
+        if status and header["mode"] == "run":
+            reply[0]["cache"] = status
     except Failure as e:
         reply = ({"ok": False, "error": str(e), "timeout": e.timeout}, None)
     except Exception as e:
@@ -646,6 +685,12 @@ def _local_command():
     return [sys.executable, "-c", BOOTSTRAP], "local job"
 
 
+def cache_status(reply):
+    """The validated cache result in a success reply, or None when absent or malformed."""
+    status = reply.get("cache") if isinstance(reply, dict) else None
+    return status if isinstance(status, str) and status in CACHE_STATUSES else None
+
+
 def _probe_result(data, where):
     try:
         backends = data["backends"]
@@ -681,6 +726,7 @@ def local_run(archive, sha, backend, args, timeout, *, cancel=None):
     The commit need not be in this checkout. Paths in args are local to this machine. The
     scratch side checks that the archive really is sha before running anything. Setting the
     optional cancel event stops the job and its worker group and raises RuntimeError.
+    Returns the build's cache result ('hit', 'miss' or 'bypass') or None.
     """
     timeout = _timeout(timeout)
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
@@ -695,8 +741,8 @@ def local_run(archive, sha, backend, args, timeout, *, cancel=None):
     view = memoryview(archive)
     chunks = (view[i:i + CHUNK] for i in range(0, len(view), CHUNK))
     command, where = _local_command()
-    _exchange(command, where, dict(job, mode="run", sha=sha, backend=backend), chunks, timeout,
-              output, cancel)
+    return cache_status(_exchange(command, where, dict(job, mode="run", sha=sha, backend=backend),
+                                  chunks, timeout, output, cancel))
 
 
 def _reverse():
@@ -721,10 +767,12 @@ def probe(host, timeout):
 
 
 def run(host, sha, backend, args, timeout):
+    """Run one job; return its cache result ('hit', 'miss' or 'bypass') or None."""
     if host is None:
         return local_run(archive_commit(sha), sha, backend, args, timeout)
     if isinstance(host, str) and host.startswith("unix:"):
-        return _reverse().run(host, sha, backend, args, timeout)
+        status = _reverse().run(host, sha, backend, args, timeout)
+        return status if status in CACHE_STATUSES else None
     timeout = _timeout(timeout)
     command, where = _ssh_command(host, timeout)
     _commit(sha)
@@ -739,8 +787,8 @@ def run(host, sha, backend, args, timeout):
             raise RuntimeError(f"git archive {sha} failed")
 
     try:
-        _exchange(command, where, dict(job, mode="run", sha=sha, backend=backend), chunks(),
-                  timeout, output)
+        return cache_status(_exchange(command, where, dict(job, mode="run", sha=sha, backend=backend),
+                                      chunks(), timeout, output))
     finally:
         git.stdout.close()
         if git.poll() is None:

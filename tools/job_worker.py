@@ -23,7 +23,16 @@ macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
 Success prints nothing. A failure prints what failed, the end of its output and a fix.
-Set BR_JOB_VERBOSE=1 to list each step and skipped check on stderr.
+Set BR_JOB_VERBOSE=1 to list each step and skipped check on stderr; tools/job_transport.py never passes
+that output on, so ./br run --verbose reports the cache result through BR_JOB_CACHE_REPORT instead.
+
+A job that tools/job_transport.py verified (BR_JOB_SCRATCH=1 with BR_JOB_SOURCE_DIGEST, the SHA-256
+of the received archive) reuses a privately cached executable for the same source, backend and
+toolchain instead of rebuilding: tools/job_fingerprint.py names the key and tools/job_cache.py stores
+the executable under BR_JOB_CACHE_DIR. BR_JOB_CACHE=0 turns this off. Any other run builds as usual.
+In such a job the transport also sets BR_JOB_CACHE_REPORT to a private file outside the commit; the
+worker writes exactly one word there after the build, hit, miss or bypass, and the transport hands
+only that validated word back to the caller.
 
 Exit status: 0 success, 1 build/render/check failure, 2 usage or unsupported backend,
 124 timeout, 129/143 hangup/terminate, 130 cancelled.
@@ -44,7 +53,11 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import compute_queue, contention  # noqa: E402
-if os.environ.pop("BR_JOB_SCRATCH", None) == "1":
+# Read once and removed, so no build, renderer or test script inherits them.
+SCRATCH = os.environ.pop("BR_JOB_SCRATCH", None) == "1"
+SOURCE_DIGEST = os.environ.pop("BR_JOB_SOURCE_DIGEST", None)
+CACHE_REPORT = os.environ.pop("BR_JOB_CACHE_REPORT", None)
+if SCRATCH:
     ROOT = Path.cwd().resolve()  # job_transport runs this copy beside the commit, from its root
 
 PY = sys.executable
@@ -302,6 +315,39 @@ def find_tools():
             raise Failure("%s is not on PATH; %s" % (tool, fix))
 
 
+def cache_digest(scratch=None, digest=None, env=None):
+    """The verified source digest when this job may use the executable cache, else None."""
+    scratch = SCRATCH if scratch is None else scratch
+    digest = SOURCE_DIGEST if digest is None else digest
+    env = os.environ if env is None else env
+    if not scratch or env.get("BR_JOB_CACHE", "") == "0":
+        return None
+    if not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return None
+    return digest
+
+
+CACHE_STATUSES = ("hit", "miss", "bypass")
+
+
+def report_cache(status, path=None, scratch=None):
+    """Tell the transport this job's cache result through its private report file, if it gave one.
+
+    Only verified scratch jobs report. The file must be new (never a symlink or an existing file);
+    any failure to write it is ignored, so the job's own result never depends on it.
+    """
+    path = CACHE_REPORT if path is None else path
+    scratch = SCRATCH if scratch is None else scratch
+    if not (scratch and path and status in CACHE_STATUSES and os.path.isabs(path)):
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return
+    with os.fdopen(fd, "w") as f:
+        f.write(status + "\n")
+
+
 class Job:
     def __init__(self, backend, verbose):
         self.backend = backend
@@ -346,8 +392,37 @@ class Job:
                     raise Failure("\n".join(fails)) from None
                 raise
         exe = EXES[self.backend]
-        self.step("build " + exe, "cpu", ["make", "-s", "--no-print-directory", exe],
-                  "fix the compile error above in this commit, then rerun")
+
+        def compile():
+            self.step("build " + exe, "cpu", ["make", "-s", "--no-print-directory", exe],
+                      "fix the compile error above in this commit, then rerun")
+
+        digest = cache_digest()
+        if digest is None:
+            compile()
+            report_cache("bypass")
+            return ROOT / exe
+        try:
+            from tools import job_cache, job_fingerprint
+        except ImportError:  # shipped without the cache modules: build as before
+            compile()
+            report_cache("bypass")
+            return ROOT / exe
+        key = job_fingerprint.cache_key(ROOT, self.backend, digest)
+        if key is None:  # the fingerprint could not pin the toolchain; never reuse
+            compile()
+            status = "bypass"
+        else:
+            folder = ROOT / Path(exe).parent
+            if not os.path.lexists(folder):
+                folder.mkdir(mode=0o755)
+            if folder.is_symlink() or not folder.is_dir():
+                raise Failure("%s in this commit is not a real directory, so the job cannot place %s there"
+                              % (folder.relative_to(ROOT), exe))
+            status = job_cache.materialize(key, ROOT / exe, compile)
+        report_cache(status)
+        if self.verbose:
+            say("cache %s %s%s" % (status, exe, " (%s)" % key[:12] if key else ""))
         return ROOT / exe
 
     def render(self, args):

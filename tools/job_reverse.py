@@ -19,7 +19,7 @@ On Omarchy, tools/dispatch.py finds the socket and calls, through
 tools/job_transport.py:
 
   probe("unix:/abs/path/mac.sock", timeout) -> dict
-  run("unix:/abs/path/mac.sock", sha, "metal", args, timeout) -> None
+  run("unix:/abs/path/mac.sock", sha, "metal", args, timeout) -> "hit" | "miss" | "bypass" | None
 
 args is [] for --check, ["--fixture", NAME] for a fixture job (NAME a simple
 identifier; no files travel), otherwise [input, output, width, height, spp,
@@ -31,7 +31,9 @@ it refuses an output that already exists, and if a file appears there while
 the job runs, that file is kept and run raises RuntimeError. As
 on every device, a scene inside this checkout is read from the commit (only
 its path travels); a scene outside the checkout is shipped. Failures raise RuntimeError; a passed deadline
-raises TimeoutError.
+raises TimeoutError. run returns the Mac build's executable cache result, or
+None when the Mac's worker predates that report; nothing else from the Mac's
+worker travels back.
 
 Probes are answered while jobs run; each connection is its own SSH channel.
 
@@ -42,7 +44,7 @@ byte payloads it announces.
              "fixture": NAME | null, "in_commit": REL | null, "timeout",
              "archive": N, "input": M}
              + N + M bytes
-         <- {"ok": true, "output": K} + K bytes
+         <- {"ok": true, "output": K[, "cache": "hit" | "miss" | "bypass"]} + K bytes
   error  <- {"ok": false, "error": "...", "timeout": bool}
 """
 import argparse
@@ -86,6 +88,7 @@ BACKOFF_MAX = 60.0
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 _REL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,1023}\Z")
 FIXTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+CACHE_STATUSES = ("hit", "miss", "bypass")
 # Homebrew's prefix on Apple silicon; the pinned Rust toolchain lives there.
 MAC_PATHS = ("/opt/homebrew/bin",)
 
@@ -329,7 +332,7 @@ def _scene(value):
 
 
 def run(host, sha, backend, args, timeout):
-    """Run one job on the Mac. Returns None; raises RuntimeError or TimeoutError."""
+    """Run one job on the Mac. Returns its cache result or None; raises RuntimeError or TimeoutError."""
     deadline = time.monotonic() + max(0.0, float(timeout))
     if backend != "metal":
         raise RuntimeError(f"the Mac runs only the metal backend, not {backend!r}")
@@ -367,14 +370,16 @@ def run(host, sha, backend, args, timeout):
         size = reply.get("output", 0)
         if not isinstance(size, int) or size < 0:
             raise RuntimeError("Mac job: bad output size in reply")
+        status = _cache_status(reply.get("cache"))
         if numbers is None:
             if size:
                 raise RuntimeError("Mac job: unexpected output for a job without a frame")
-            return None
+            return status
         width, height = numbers[0], numbers[1]
         if size == 0 or size > width * height * 12 + 4096:
             raise RuntimeError(f"Mac job: implausible frame size {size} for {width}x{height}")
         _receive_frame(sock, size, output, deadline)
+        return status
     except TimeoutError:
         # TimeoutError is an OSError too. Preserve the worker’s phase and fix.
         raise
@@ -382,7 +387,11 @@ def run(host, sha, backend, args, timeout):
         raise _exchange_error(exc, "Mac job") from None
     finally:
         sock.close()
-    return None
+
+
+def _cache_status(value):
+    """A cache result from a reply or local_run, or None when absent (older peers) or malformed."""
+    return value if isinstance(value, str) and value in CACHE_STATUSES else None
 
 
 def _receive_frame(sock, size, output, deadline):
@@ -551,8 +560,8 @@ class _Handler(socketserver.BaseRequestHandler):
             cancel = threading.Event()
             watcher = _HangupWatcher(self.request, cancel)
             try:
-                server.api().local_run(archive, sha, backend, args, _remaining(deadline),
-                                       cancel=cancel)
+                status = _cache_status(server.api().local_run(
+                    archive, sha, backend, args, _remaining(deadline), cancel=cancel))
             except TimeoutError as exc:
                 return self._reply({"ok": False, "timeout": True,
                                     "error": f"Mac deadline passed: {exc}"})
@@ -566,14 +575,18 @@ class _Handler(socketserver.BaseRequestHandler):
             if cancel.is_set():
                 server.log(f"job {sha[:12]} finished after Omarchy hung up; dropped")
                 return None
-            server.log(f"job {sha[:12]} done in {time.monotonic() - started:.1f}s")
+            server.log(f"job {sha[:12]} done in {time.monotonic() - started:.1f}s"
+                       + (f", cache {status}" if status else ""))
+            done = {"ok": True, "output": 0}
+            if status:
+                done["cache"] = status
             if numbers is None:
-                return self._reply({"ok": True, "output": 0})
+                return self._reply(done)
             frame = scratch / "frame.pfm"
             if not frame.is_file():
                 return self._reply({"ok": False, "error": "the Mac job produced no frame"})
-            size = frame.stat().st_size
-            self._reply({"ok": True, "output": size})
+            done["output"] = frame.stat().st_size
+            self._reply(done)
             with open(frame, "rb") as handle:
                 while chunk := handle.read(CHUNK):
                     _send(self.request, chunk, receive_deadline + 60.0)
