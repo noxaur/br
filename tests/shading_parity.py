@@ -115,11 +115,19 @@ def live_exports(doc, tmp):
         return dict(pool.map(export, [c["name"] for c in doc["cases"]]))
 
 
+def seed_count(text):
+    """Standard errors need at least two independent seeds."""
+    n = int(text)
+    if n < 2:
+        raise argparse.ArgumentTypeError(f"need at least 2 seeds for standard errors, got {n}")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("renderer")
     ap.add_argument("--seed", type=int, help="replay the br seeds printed by an earlier run")
-    ap.add_argument("--seeds", type=int, default=4)
+    ap.add_argument("--seeds", type=seed_count, default=4, help="independent br seeds per case, at least 2")
     ap.add_argument("--spp", type=int, default=256)
     ap.add_argument("--live", choices=("auto", "on", "off"), default="auto")
     ap.add_argument("--verbose", action="store_true", help="print br/Cycles ratios for every case and region")
