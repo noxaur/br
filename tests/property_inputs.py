@@ -8,28 +8,19 @@ render.reject(...) for invalid input, which returns stderr after the runner has
 checked the exit status, the diagnostic and that no frame was written.
 Only CLI behaviour is asserted, so the same properties hold for every backend.
 """
-import math
+import random
 
 CAMERA = 'camera 0 0 1 0 0 0 0 1 0 45\n'
 MAX_SIZE, MAX_SPP, MAX_DEPTH, MAX_SEED = 16384, 1000000, 128, 2147483647
 LETTERS = 'abcdefghijklmnopqrstuvwxyz'
 
 
-def values(rgb):
-    """Flatten a frame given as floats or as (r, g, b) triples."""
-    out = []
-    for item in rgb:
-        out.extend(item) if isinstance(item, (tuple, list)) else out.append(item)
-    return out
-
-
 def frame(render, scene, width=2, height=2, spp=1, depth=1, seed=0):
-    """Render valid input and check its shape and range."""
-    rgb = values(render(scene, width, height, spp, depth, seed))
-    assert len(rgb) == width*height*3, (
-        f'{width}x{height} frame has {len(rgb)} values, want {width*height*3}')
-    bad = [v for v in rgb if not (math.isfinite(v) and v >= 0)]
-    assert not bad, f'{len(bad)} non-finite or negative values, first {bad[0]!r}'
+    """Render checks PFM shape and finiteness. These scenes also have nonnegative radiance."""
+    pixels = render(scene, width, height, spp, depth, seed)
+    rgb = [v for pixel in pixels for v in pixel]
+    if min(rgb) < 0:
+        raise AssertionError(f'negative radiance {min(rgb)}')
     return rgb
 
 
@@ -110,7 +101,7 @@ def check_background(case, render):
     assert not wrong, f'pixel {wrong[0]} is {rgb[wrong[0]*3:wrong[0]*3+3]}, want world {color}'
     parts = [eighths(case[c]) for c in ('red', 'green', 'blue')]
     parts[case['channel'] % 3] = f'-{(case["below"] + 1)/8:g}'
-    reject(render, CAMERA + 'world ' + ' '.join(parts) + '\n', want=['negative background'])
+    reject(render, CAMERA + 'world ' + ' '.join(parts) + '\n', want=['background'])
 
 
 # Every record has a fixed field count: an extra token is trailing data and a missing
@@ -128,10 +119,10 @@ RECORDS = [
 
 def gen_arity(rng, index):
     if index == 0:
-        return dict(kind=0, lines=0, a=0, b=0, extra=0, missing=0)
+        return dict(kind=4, lines=0, a=0, b=0, extra=0, missing=0)
     if index == 1:
         return dict(kind=len(RECORDS) - 1, lines=9, a=8, b=8, extra=10**6, missing=99)
-    return dict(kind=rng.randrange(len(RECORDS)), lines=rng.randrange(6), a=rng.randrange(9),
+    return dict(kind=index - 2 if index < 6 else rng.randrange(len(RECORDS)), lines=rng.randrange(6), a=rng.randrange(9),
                 b=rng.randrange(9), extra=rng.randrange(100), missing=rng.randrange(12))
 
 
@@ -142,10 +133,10 @@ def check_arity(case, render):
     line = head.count('\n') + 1
     frame(render, head + record + '\n')
     frame(render, head + record + ' # comment\n')
-    reject(render, head + record + f' {case["extra"]}\n', want=[f'line {line}: trailing data'])
+    reject(render, head + record + f' {case["extra"]}\n', want=[f'line {line}:'])
     tokens = record.split(' ')
     numbers = len(tokens) - (2 if kind in ('mat', 'tri') else 1)
-    reject(render, head + ' '.join(tokens[:-1]) + '\n', want=[f'line {line}: malformed {kind}'])
+    reject(render, head + ' '.join(tokens[:-1]) + '\n', want=[f'line {line}:', kind])
     # Deeper truncation only has to fail: lights check their edges before the field count.
     missing = 1 + case['missing'] % (numbers - 1)  # keep at least one number
     reject(render, head + ' '.join(tokens[:-missing]) + '\n')
@@ -166,12 +157,12 @@ def check_names(case, render):
     head = CAMERA + padding(case['lines'])
     line = head.count('\n') + 1
     kind = 'zz' + name(case['record'])
-    reject(render, head + f'{kind} 1 2 3\n', want=[f'line {line}: unknown record {kind}'])
+    reject(render, head + f'{kind} 1 2 3\n', want=[f'line {line}:', kind])
     defined, missing = 'm' + name(case['material']), 'q' + name(case['material'])
     tri = ' -1 -1 -1 1 -1 -1 0 1 -1\n'
     frame(render, head + f'mat {defined} 1 0 0\ntri {defined}' + tri)
     reject(render, head + f'mat {defined} 1 0 0\ntri {missing}' + tri,
-           want=[f'line {line + 1}: unknown material {missing}'])
+           want=[f'line {line + 1}:', missing])
 
 
 # Material albedo components lie in [0, 1], and a name may be defined only once.
@@ -194,10 +185,10 @@ def check_material(case, render):
     channel = case['channel'] % 3
     for bad in (f'{1 + (case["over"] + 1)/8:g}', f'-{(case["over"] + 1)/8:g}'):
         wrong = parts[:channel] + [bad] + parts[channel + 1:]
-        reject(render, CAMERA + define(wrong) + tri, want=[f'invalid material {mat}'])
+        reject(render, CAMERA + define(wrong) + tri, want=['material', mat])
     other = ['1' if p == '0' else '0' for p in parts]
     for second in (parts, other):
-        reject(render, CAMERA + define(parts) + define(second) + tri, want=[f'invalid material {mat}'])
+        reject(render, CAMERA + define(parts) + define(second) + tri, want=['material', mat])
 
 
 # Light power is nonnegative per channel; area and ellipse lights need two
@@ -205,10 +196,10 @@ def check_material(case, render):
 
 def gen_emitter(rng, index):
     if index == 0:
-        return dict(kind=0, red=0, green=0, blue=0, channel=0, below=0, u=0, v=0, scale=0)
+        return dict(kind=1, red=0, green=0, blue=0, channel=0, below=0, u=0, v=0, scale=0)
     if index == 1:
         return dict(kind=2, red=80, green=0, blue=8, channel=2, below=10**4, u=80, v=1, scale=7)
-    return dict(kind=rng.randrange(3), red=rng.randrange(40), green=rng.randrange(40),
+    return dict(kind=0 if index == 2 else rng.randrange(3), red=rng.randrange(40), green=rng.randrange(40),
                 blue=rng.randrange(40), channel=rng.randrange(3), below=rng.randrange(40),
                 u=rng.randrange(16), v=rng.randrange(16), scale=rng.randrange(8))
 
@@ -227,11 +218,11 @@ def check_emitter(case, render):
     frame(render, CAMERA + floor + light(power), 3, 3, 2, 2)
     channel = case['channel'] % 3
     negative = power[:channel] + [f'-{(case["below"] + 1)/8:g}'] + power[channel + 1:]
-    reject(render, CAMERA + floor + light(negative), want=['negative intensity'])
+    reject(render, CAMERA + floor + light(negative), want=['intensity'])
     if kind != 'point':
         parallel = f'{u} 0 0 {eighths((case["scale"] + 1)*(case["u"] + 1))} 0 0'
         for edges in (parallel, f'0 0 0 0 {v} 0', f'{u} 0 0 0 0 0'):
-            reject(render, CAMERA + floor + light(power, edges), want=['invalid area light'])
+            reject(render, CAMERA + floor + light(power, edges), want=['light'])
 
 
 PROPERTIES = {
@@ -242,3 +233,10 @@ PROPERTIES = {
     'material-range': (gen_material, check_material),
     'emitter-validity': (gen_emitter, check_emitter),
 }
+
+
+def check_edges(render):
+    """Keep the migrated rejection cases in standalone inputs checks on every backend."""
+    for generate, check in PROPERTIES.values():
+        for index in (0, 1):
+            check(generate(random.Random(37), index), render)

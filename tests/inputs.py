@@ -7,9 +7,13 @@ import subprocess
 import sys
 import tempfile
 from verify import read
+from cycles_parity import Render
+from property_inputs import check_edges
 
 
 def check(exe):
+    with Render(exe) as render:
+        check_edges(render)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         obj, scene, frame = [root/name for name in ('a.obj','a.br','a.pfm')]
