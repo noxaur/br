@@ -43,6 +43,13 @@ class SplitSequenceCli(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def br_run(self, *args):
+        """The process of one br run --device local --backend cpu with args."""
+        argv = [sys.executable, str(ROOT / "br"), "run", "--device", "local", "--backend", "cpu",
+                *map(str, args)]
+        return subprocess.run(argv, cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace", timeout=600)
+
     def run_br(self, *options, scene="scenes/room.br", seed=SEED, out=None):
         """(process, output path) of one br run into a fresh empty directory unless out is given."""
         if out is None:
@@ -50,20 +57,25 @@ class SplitSequenceCli(unittest.TestCase):
             folder = self.dir / f"out{self.n}"
             folder.mkdir()
             out = folder / "frame.pfm"
-        argv = [sys.executable, str(ROOT / "br"), "run", "--device", "local", "--backend", "cpu",
-                *map(str, options), str(scene), str(out), *map(str, (W, H, SPP, DEPTH, seed))]
-        proc = subprocess.run(argv, cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace", timeout=600)
+        proc = self.br_run(*options, scene, out, W, H, SPP, DEPTH, seed)
         return proc, out
 
-    def render(self, *options, seed=SEED):
+    def render_bytes(self, *options, seed=SEED, fresh=False):
+        """Raw .pfm bytes of one render; fresh=True renders again instead of reusing a frame."""
         key = (options, seed)
-        if key not in self.frames:
+        if fresh or key not in self.frames:
             proc, out = self.run_br(*options, seed=seed)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(list(out.parent.iterdir()), [out], "only the frame may be left behind")
-            self.frames[key] = read_pfm(out, W, H)
-        return self.frames[key]
+            read_pfm(out, W, H)  # the frame must also be a valid PFM
+            if fresh:
+                return out.read_bytes()
+            self.frames[key] = out
+        return self.frames[key].read_bytes()
+
+    def render(self, *options, seed=SEED):
+        self.render_bytes(*options, seed=seed)
+        return read_pfm(self.frames[(options, seed)], W, H)
 
     def assertRejected(self, proc, out):
         self.assertEqual(proc.returncode, 2, proc.stderr)
@@ -71,7 +83,11 @@ class SplitSequenceCli(unittest.TestCase):
         self.assertFalse(out.exists())
 
     def test_one_part_is_bit_identical(self):
-        self.assertEqual(self.render("--split-sequence", 1), self.render())
+        self.assertEqual(self.render_bytes("--split-sequence", 1), self.render_bytes())
+
+    def test_rerun_of_parts_is_bit_identical(self):
+        self.assertEqual(self.render_bytes("--split-sequence", 5, fresh=True),
+                         self.render_bytes("--split-sequence", 5, fresh=True))
 
     def test_parts_match_unsplit_and_ordinary_split_does_not(self):
         for parts, seed in ((3, SEED), (5, SEED), (SPP, SEED), (3, 0), (3, 2147483647)):
@@ -83,9 +99,18 @@ class SplitSequenceCli(unittest.TestCase):
 
     def test_rejects_bad_usage(self):
         for options in (("--split", 3, "--split-sequence", 3), ("--split-sequence", 0),
-                        ("--split-sequence", SPP + 1), ("--split-sequence", "three")):
+                        ("--split-sequence", SPP + 1), ("--split-sequence", "three"),
+                        ("--split-sequence", 1025), ("--split-sequence", 2.5)):
             with self.subTest(options=options):
                 self.assertRejected(*self.run_br(*options))
+
+    def test_rejects_split_sequence_without_a_render(self):
+        for job in (("--check",), ("--fixture", "split_sequence")):
+            for parts in (3, 1025, "three"):
+                with self.subTest(job=job, parts=parts):
+                    proc = self.br_run("--split-sequence", parts, *job)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("--split-sequence", proc.stderr)
 
     def test_keeps_an_existing_frame(self):
         out = self.dir / "existing.pfm"
