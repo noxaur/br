@@ -62,11 +62,44 @@ __device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, 
   v = (b >> 8) * (1.0f / 16777216.0f);
 }
 
+// Panel shadow queries only. Project along the dominant ray axis. Evaluate
+// each edge in canonical order so both triangles use the same rounded
+// determinant (up to sign), without expanding either across a real gap.
+__device__ __forceinline__ float panelSide(P3 a, P3 b) {
+    bool reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
+    P3 first = reverse ? b : a, last = reverse ? a : b;
+    float value = first.x * last.y - first.y * last.x;
+    return reverse ? -value : value;
+}
+__device__ __forceinline__ P3 panelPermute(P3 p, int axis) {
+    if (axis == 0) return mk(p.y, p.z, p.x);
+    if (axis == 1) return mk(p.z, p.x, p.y);
+    return p;
+}
+__device__ __forceinline__ bool panelInside(P3 a, P3 b, P3 c, P3 o, P3 d) {
+    int axis = fabsf(d.x) > fabsf(d.y) ? 0 : 1;
+    if (fabsf(d.z) > fabsf(axis == 0 ? d.x : d.y)) axis = 2;
+    d = panelPermute(d, axis);
+    P3 shear = mk(d.x / d.z, d.y / d.z, 0.f);
+    a = panelPermute(a - o, axis);
+    b = panelPermute(b - o, axis);
+    c = panelPermute(c - o, axis);
+    a = a - shear * a.z;
+    b = b - shear * b.z;
+    c = c - shear * c.z;
+    float u = panelSide(b,c), v = panelSide(c,a), w = panelSide(a,b);
+    return ((u >= 0 && v >= 0 && w >= 0) || (u <= 0 && v <= 0 && w <= 0))
+        && (u != 0 || v != 0 || w != 0);
+}
 // Moller-Trumbore, shared by both traversals. Returns t, or -1 when the triangle is missed.
-__device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& uv) {
+__device__ __forceinline__ float isect(P3 a, P3 e1, P3 e2, P3 o, P3 d, float2& uv, bool panel = false) {
   P3 p = cross(d, e2);
   float det = dot(e1, p);
   if (fabsf(det) < 1e-12f) return -1.0f;
+  if (panel) {
+    if (!panelInside(a, a + e1, a + e2, o, d)) return -1.f;
+    return dot(e2, cross(o - a, e1)) * (1.f / det);
+  }
   float inv = 1.0f / det;
   P3 s = o - a;
   float u = dot(s, p) * inv;

@@ -54,6 +54,35 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
     v=float(b>>8)*0x1p-24f;
 }
 // END STRATA
+// Panel shadow queries only. Project along the dominant ray axis. Evaluate
+// each edge in canonical order so both triangles use the same rounded
+// determinant (up to sign), without expanding either across a real gap.
+inline float panelSide(float3 a, float3 b) {
+    bool reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
+    float3 first = reverse ? b : a, last = reverse ? a : b;
+    float value = first.x * last.y - first.y * last.x;
+    return reverse ? -value : value;
+}
+inline float3 panelPermute(float3 p, int axis) {
+    if (axis == 0) return float3(p.y, p.z, p.x);
+    if (axis == 1) return float3(p.z, p.x, p.y);
+    return p;
+}
+inline bool panelInside(float3 a, float3 b, float3 c, float3 o, float3 d) {
+    int axis = abs(d.x) > abs(d.y) ? 0 : 1;
+    if (abs(d.z) > abs(axis == 0 ? d.x : d.y)) axis = 2;
+    d = panelPermute(d, axis);
+    float3 shear = float3(d.x / d.z, d.y / d.z, 0.f);
+    a = panelPermute(a - o, axis);
+    b = panelPermute(b - o, axis);
+    c = panelPermute(c - o, axis);
+    a = a - shear * a.z;
+    b = b - shear * b.z;
+    c = c - shear * c.z;
+    float u = panelSide(b,c), v = panelSide(c,a), w = panelSide(a,b);
+    return ((u >= 0 && v >= 0 && w >= 0) || (u <= 0 && v <= 0 && w <= 0))
+        && (u != 0 || v != 0 || w != 0);
+}
 
 // light: a light-visibility query, which passes through noshadow triangles (e2.w = -1, scene.rs Special).
 // shadow: any hit ends the query. Regular path rays pass light=false.
@@ -63,6 +92,14 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
         float3 e=tris[1].xyz,f=tris[2].xyz,p=cross(d,f);
         float det=dot(e,p);
         if(abs(det)<1e-9f) continue;
+        if(skip>=0) {
+            float3 a=tris[0].xyz;
+            if(i!=skip && as_type<int>(tris[2].w)>=0 && panelInside(a,a+e,a+f,o,d)) {
+                float r=dot(f,cross(o-a,e))/det;
+                if(r>tmin && r<limit) return i;
+            }
+            continue;
+        }
         float3 t=o-tris[0].xyz;
         float u=dot(t,p)/det;
         if(u<0 || u>1) continue;
@@ -165,6 +202,15 @@ bool leaf(device const float4 *tris,int ref,float3 o,float3 d,thread float &limi
         float3 e=tri[1].xyz,f=tri[2].xyz,p=cross(d,f);
         float det=dot(e,p);
         if(abs(det)<1e-9f) continue;
+        if(skip>=0) {
+            float3 a=tri[0].xyz;
+            int id=as_type<int>(tri[0].w);
+            if(id!=skip && as_type<int>(tri[2].w)>=0 && panelInside(a,a+e,a+f,o,d)) {
+                float r=dot(f,cross(o-a,e))/det;
+                if(r>tmin && r<limit) { best=id; return true; }
+            }
+            continue;
+        }
         float3 t=o-tri[0].xyz;
         float u=dot(t,p)/det;
         if(u<0 || u>1) continue;

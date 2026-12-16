@@ -16,7 +16,7 @@ __device__ inline int trace(Linear scene, P3 o, P3 d, float tmax, bool any, floa
     V e2v = tri[4 * i + 2];
     P3 a = mk(tri[4 * i]), e1 = mk(tri[4 * i + 1]), e2 = mk(e2v);
     float2 hit;
-    float t = isect(a, e1, e2, o, d, hit);
+    float t = isect(a, e1, e2, o, d, hit, skip >= 0);
     if (i != skip && t > tmin && t < tmax && !(shadow && passesShadow(e2v.w))) { tmax = t; best = i; if (any) break; uv = hit; }
   }
   tout = tmax;

@@ -30,7 +30,7 @@ __device__ __forceinline__ bool leaf(const TreeView& b, int ref, P3 o, P3 d, boo
     float4 a = __ldg(&b.tri[3 * k]), e2 = __ldg(&b.tri[3 * k + 2]);
     if (shadow && passesShadow(e2.w)) continue;
     float2 hit;
-    float t = isect(mk(a), mk(__ldg(&b.tri[3 * k + 1])), mk(e2), o, d, hit);
+    float t = isect(mk(a), mk(__ldg(&b.tri[3 * k + 1])), mk(e2), o, d, hit, skip >= 0);
     int i = __float_as_int(a.w);
     // Same result as the ascending linear scan: smallest t, ties to the lowest index.
     if (i != skip && t > tmin && (t < tmax || (t == tmax && i < best))) {
