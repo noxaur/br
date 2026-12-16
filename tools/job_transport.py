@@ -16,7 +16,7 @@ keys and no forwarding, so it never prompts, never learns a host key and never h
 anything but the job.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
-input output width height spp depth seed, which a cuda job may prefix with '--grouped-lights'
+input output width height spp depth seed, which a cuda or metal job may prefix with '--grouped-lights'
 (the worker refuses it on other backends and on commits whose renderer predates it). The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
@@ -632,8 +632,8 @@ def _job(sha, backend, args, backends, local, in_commit):
         return {"args": []}, None
     flags = []
     if args[:1] == ["--grouped-lights"]:
-        if backend != "cuda":
-            _fail(f"--grouped-lights needs the cuda backend, not {backend!r}")
+        if backend not in ("cuda", "metal"):
+            _fail(f"--grouped-lights needs the cuda or metal backend, not {backend!r}")
         if len(args) != 8:
             _fail("--grouped-lights takes input output width height spp depth seed")
         flags, args = args[:1], args[1:]

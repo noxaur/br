@@ -176,10 +176,14 @@ class WorkerTests(Checkout):
                  (("run", "cpu", "5", "--fixture", "inputs", "x"), "--fixture takes one name"),
                  (("run", "cuda", "5", "--grouped-lights"), "--grouped-lights applies to a render"),
                  (("run", "cuda", "5", "--grouped-lights", "--fixture", "inputs"), "applies to a render"),
-                 (("run", "cpu", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "only on the cuda backend"),
-                 (("run", "metal", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "only on the cuda backend"),
+                 (("run", "metal", "5", "--grouped-lights"), "--grouped-lights applies to a render"),
+                 (("run", "cpu", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"),
+                  "only on the cuda and metal backends"),
                  # This checkout has no src/gpu.rs, like a commit from before the flag.
-                 (("run", "cuda", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"), "predates --grouped-lights")]
+                 (("run", "cuda", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"),
+                  "CUDA renderer predates --grouped-lights"),
+                 (("run", "metal", "5", "--grouped-lights", "a.br", "f.pfm", "1", "1", "1", "1", "1"),
+                  "Metal renderer predates --grouped-lights")]
         if LINUX:
             cases += [(("run", "metal", "5"), "use --device mac"),
                       (("run", "cpu", "5", "missing.br", "f.pfm", "1", "1", "1", "1", "1"), "scene not found"),
@@ -215,8 +219,7 @@ class RunTests(Checkout):
         for name, body in (("nvidia-smi", "echo 'GPU 0: Fake'"), ("nvcc", "exit 0")):
             (fake / name).write_text("#!/bin/sh\n%s\n" % body)
             (fake / name).chmod(0o755)
-        (self.root / "src").mkdir()
-        (self.root / "src/gpu.rs").write_text("fn br_render_grouped(job: Job, buffers: Buffers) -> i32;\n")
+        self.grouped_sources("cuda")
         (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
         (self.tmp / "out").mkdir()
         path = "%s%s%s" % (fake, os.pathsep, self.env["PATH"])
@@ -229,6 +232,47 @@ class RunTests(Checkout):
         self.assertEqual((self.tmp / "build.log").read_text().split(), ["build/br-cuda"])
         self.assertTrue((self.tmp / "out/frame.pfm").read_bytes().startswith(b"PF"))
         self.assertEqual((self.tmp / "scene.br").read_text(), "camera 0 0 1 0 0 0 0 1 0 45\n")
+
+    def grouped_sources(self, *backends):
+        """A commit whose host calls br_render_grouped and whose given backends define it."""
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "src/gpu.rs").write_text("fn br_render_grouped(job: Job, buffers: Buffers) -> i32;\n")
+        names = {"cuda": "cuda.cu", "metal": "metal.mm"}
+        for backend in names:
+            body = "extern \"C\" int br_render_grouped(Job, Buffers)\n" if backend in backends else "br_render\n"
+            (self.root / "src" / names[backend]).write_text(body)
+
+    def test_grouped_lights_metal_refuses_a_cuda_only_commit(self):
+        # Like #26: src/gpu.rs and src/cuda.cu have br_render_grouped, src/metal.mm does not.
+        self.grouped_sources("cuda")
+        (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
+        (self.tmp / "out").mkdir()
+        result = self.worker("run", "metal", "30", "--grouped-lights", "scene.br", "out/frame.pfm",
+                             "4", "3", "2", "1", "7")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertIn("Metal renderer predates --grouped-lights", result.stderr)
+        self.assertFalse((self.root / "build").exists())
+        self.assertFalse((self.tmp / "out/frame.pfm").exists())
+
+    def test_grouped_lights_passes_the_backend_check_on_a_metal_commit(self):
+        sys.path.insert(0, str(self.root))
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("isolated_worker", self.root / "tools/job_worker.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(self.root))
+        self.grouped_sources("metal")
+        module.check_grouped("metal", self.root)
+        with self.assertRaisesRegex(module.Failure, "CUDA renderer predates"):
+            module.check_grouped("cuda", self.root)
+        self.grouped_sources("cuda", "metal")
+        module.check_grouped("cuda", self.root)
+        module.check_grouped("metal", self.root)
+        (self.root / "src/gpu.rs").write_text("fn br_render(job: Job, buffers: Buffers) -> i32;\n")
+        with self.assertRaisesRegex(module.Failure, "Metal renderer predates"):
+            module.check_grouped("metal", self.root)
 
     def test_missing_output_directory_fails_before_building(self):
         result = self.render()
