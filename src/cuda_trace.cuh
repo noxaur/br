@@ -674,18 +674,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           float d2, c, ts;
           if (!lightGeometry(light, p, n, ng, ns, index, mapped, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
           f[j] = unoccluded(light, wl[j], c, d2);
-          if (!(isfinite(f[j].x) && isfinite(f[j].y) && isfinite(f[j].z)) || (nm && hugeTerm(f[j]))) {
-            // No finite pdf represents an inf or NaN term: shadow-test it on its own, as
-            // br_render does, and keep it out of the pick. With media its contribution is the exact
-            // product of its factors and T, so it is finite when the attenuated term is.
+          if (hugeTerm(f[j])) {
+            // No finite pdf represents an inf or NaN term: shadow-test it on its own, as br_render
+            // does, and keep it out of the pick. Its contribution is the exact product of its factors
+            // (and T with media), so it is finite whenever the light it adds is.
             if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv) < 0) {
-              if (nm) {
-                P3 a = principled ? T * principledEval(alb, metallic, a2, n, wo, wl[j], ms).f : T * alb;
-                L = L + exactProduct(a, mk(light[1]), principled ? c / d2 : c * invPi / d2,
-                                     transmittance(media, nm, p, wl[j], dist[j]));
-              } else {
-                L = L + f[j];
-              }
+              P3 a = principled ? T * principledEval(alb, metallic, a2, n, wo, wl[j], ms).f : T * alb;
+              L = L + exactProduct(a, mk(light[1]), principled ? c / d2 : c * invPi / d2,
+                                   nm ? transmittance(media, nm, p, wl[j], dist[j]) : mk(1, 1, 1));
             }
             continue;
           }

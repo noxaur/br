@@ -41,7 +41,7 @@ Cases (depth 1 unless stated, black world unless stated, 4 seeds 37-40):
   overflow  a 3e38 point light, which the float32 loaders accept, whose unattenuated light terms overflow float32
             near it. sealed: in an opaque box (T = 0) it changes nothing at depth 2, byte for byte, on the floor or
             through a lit slab's in-scattering, and alone it leaves the frame exactly black. open: unsealed, the
-            pixels near it are +inf (truly unrepresentable) and none is NaN. surface and scatter: inside an
+            pixels near it are +inf (truly unrepresentable) and none is NaN, with or without media. surface and scatter: inside an
             absorbing box only the unattenuated terms overflow; the floor and the in-scattering through a slab
             beside the box must match their closed forms (finite) within 5 SE + 1%.
   accel     BR_ACCEL / BR_CUDA_ACCEL linear and bvh give identical frames on scatter_point and shadow_area.
@@ -734,19 +734,21 @@ def case_overflow(exe, grouped=False):
     seal = Medium((0.25, 0.15, 0.05), (0.35, 0.25, 0.15), (0, 0, 0), (1e6, 1e6, 1e6), 0, 0)
     out = {}
     for name, ls, media in (("overflow_ref", lights, [slab, seal]), ("overflow_sealed", lights + [hot], [slab, seal]),
-                            ("overflow_black", [hot], [slab, seal]), ("overflow_open", lights + [hot], [slab])):
+                            ("overflow_black", [hot], [slab, seal]), ("overflow_open", lights + [hot], [slab]),
+                            ("overflow_vacuum", lights + [hot], [])):
         out[name] = render(exe, write(name, cam, (0, 0, 0), [FLOOR], geo, ls, media), cam, 16, 2, 37, grouped)
     if finite_frame(exe, "overflow sealed" + sfx, out["overflow_sealed"][0]) and \
             out["overflow_sealed"][1] != out["overflow_ref"][1]:
         FAILS.append("%s overflow sealed%s: a sealed 3e38 light changes the frame" % (exe, sfx))
     if any(v != (0.0, 0.0, 0.0) for row in out["overflow_black"][0] for v in row):
         FAILS.append("%s overflow black%s: a sealed 3e38 light alone is not exactly black" % (exe, sfx))
-    img = out["overflow_open"][0]
-    nan = sum(1 for row in img for v in row if any(math.isnan(c) for c in v))
-    inf = sum(1 for row in img for v in row if any(c == math.inf for c in v))
-    if nan or not inf:
-        FAILS.append("%s overflow open%s: %d NaN and %d +inf pixels, expected +inf near the light and no NaN"
-                     % (exe, sfx, nan, inf))
+    for name in ("open", "vacuum"):  # vacuum: the same without any medium
+        img = out["overflow_" + name][0]
+        nan = sum(1 for row in img for v in row if any(math.isnan(c) for c in v))
+        inf = sum(1 for row in img for v in row if any(c == math.inf for c in v))
+        if nan or not inf:
+            FAILS.append("%s overflow %s%s: %d NaN and %d +inf pixels, expected +inf near the light and no NaN"
+                         % (exe, name, sfx, nan, inf))
     # surface: the floor beside a 3e38 light inside an absorbing box, seen from above so no camera ray meets the
     # box, plus an ordinary light in the same group. Unattenuated terms reach 9.8e38; attenuated ones, 7e36.
     cam = Camera((0.45, 0, 3), (0.45, 0, 0), (0, 1, 0), 11.4, 16, 16)

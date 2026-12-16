@@ -779,19 +779,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float geo=principled ? cosine/(r*r) : cosine/(M_PI_F*r*r);
                     float3 f=a*light[1].xyz*geo;
                     gf[m]=f; gl[m]=l; gr[m]=r;
-                    // Bit test: fast math may fold isfinite() to true.
-                    uint3 fb=as_type<uint3>(f)&0x7f800000u;
-                    bool own=any(fb==0x7f800000u);
-                    // Media: the test above may be folded away, so decide from f's finite factors.
-                    if(nm) own=own || hugeFactors(a,light[1].xyz,geo);
-                    if(own) {
+                    // Fast math may fold any finiteness test of f, so decide from its finite factors.
+                    if(hugeFactors(a,light[1].xyz,geo)) {
                         // No finite pdf represents an inf or NaN term: shadow-test it on its own and keep it
-                        // out of the pick. With media its contribution is the exact product of its factors
-                        // and T, finite when the attenuated term is, and a sealed light adds nothing.
+                        // out of the pick. Its contribution is the exact product of its factors (and T with
+                        // media), finite whenever the light it adds is, and a sealed light adds nothing.
                         float3 tr=1;
                         if(nm) tr=transmittance(media,nm,o,l,r);
                         float limit=r;
-                        if(!sealed(tr) && HIT(o,l,limit,true)<0) sum+=nm ? exactProduct(a,light[1].xyz,geo,tr) : f;
+                        if(!sealed(tr) && HIT(o,l,limit,true)<0) sum+=exactProduct(a,light[1].xyz,geo,tr);
                         continue;
                     }
                     gw[m]=max3(abs(f.x),abs(f.y),abs(f.z));
