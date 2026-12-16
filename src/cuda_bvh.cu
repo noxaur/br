@@ -8,5 +8,5 @@ __global__ void sample_bvh(Job job, const V* data, TreeView tree, float* acc, in
 }
 
 void launch_bvh(Job job, const V* data, TreeView tree, float* acc, unsigned mask) {
-  launchSamples(job, mask, "launch bvh", sample_bvh, data, tree, acc);
+  launchSamples<true>(job, mask, "launch bvh", sample_bvh, data, tree, acc);
 }
