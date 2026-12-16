@@ -114,7 +114,7 @@ impl Bsdf {
     }
     /// Samples l from the mixture. The first uniform picks the lobe and is
     /// remapped to the azimuth; the second picks the GGX half-vector polar
-    /// angle or the cosine-weighted radius. Returns l and f·cos/pdf.
+    /// angle or the cosine-weighted radius. Returns l, f·cos/pdf and the pdf.
     pub fn sample(
         &self,
         n: V,
@@ -122,7 +122,7 @@ impl Bsdf {
         u1: f64,
         u2: f64,
         frame: impl Fn(V, f64, f64) -> V,
-    ) -> Option<(V, V)> {
+    ) -> Option<(V, V, f64)> {
         let p = self.spec_probability();
         let l = if u1 < p {
             let phi = u1 / p;
@@ -139,7 +139,7 @@ impl Bsdf {
         };
         let (f, pdf) = self.eval(n, v, l);
         let w = f * (n.dot(l) / pdf);
-        (pdf > 0. && w.array().into_iter().all(f64::is_finite)).then_some((l, w))
+        (pdf > 0. && w.array().into_iter().all(f64::is_finite)).then_some((l, w, pdf))
     }
 }
 
@@ -179,7 +179,7 @@ mod tests {
             let (mut is, mut brute) = (V::ZERO, V::ZERO);
             for i in 1..=n {
                 let (u1, u2) = (halton(i, 2), halton(i, 3));
-                if let Some((_, w)) = b.sample(N, v, u1, u2, hemi) {
+                if let Some((_, w, _)) = b.sample(N, v, u1, u2, hemi) {
                     is = is + w;
                 }
                 let l = hemi(N, u1 * TAU, u2);
@@ -290,7 +290,7 @@ mod tests {
             let n = 200_000;
             let mut is = V::ZERO;
             for i in 1..=n {
-                if let Some((_, w)) = b.sample(N, v, halton(i, 2), halton(i, 3), hemi) {
+                if let Some((_, w, _)) = b.sample(N, v, halton(i, 2), halton(i, 3), hemi) {
                     is = is + w;
                 }
             }
