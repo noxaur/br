@@ -23,8 +23,12 @@ lobe, shadow edges). Properties, each checked per ROI:
 The noise bounds scale as 1/sqrt(spp) when --spp differs from the frozen count. Roles: failing = the large panel
 reflection family; holdout = same family, never used to choose limits; control = Lambertian floor under the same
 panel and a small lamp on rough steel. Silent on pass; otherwise one line per failing property, then the replay
-seed, exit status 1. --report writes every metric and its bound as JSON for later comparisons. Without
-metrics.json it never passes: it prints br's seed-to-seed noise for each exported CASE.br and exits 1.
+seed, the counts per property and the worst failure, exit status 1. A missing metrics.json, a changed frozen file,
+an invalid --spp, or a frame that is missing, malformed or non-finite fails. --report writes every metric and its
+bound as JSON for later comparisons; each ROI also carries br's empirical across-seed spread about its own seed
+mean (spread_rms_own_mean, spread_p99_own_mean: RMS and pooled 99th percentile of each seed's deviation from the
+mean of all K seeds, scaled by sqrt(K / (K - 1)) and divided by the reference ROI mean). The spread is
+informational: it separates variance from bias and is never checked.
 tests/panel_parity/regenerate.py rebuilds the frozen files with Blender.
 """
 import argparse
@@ -47,7 +51,7 @@ REL, ABS, Z = 0.02, 1e-4, 5.0
 TILE_REL, Z_TILE = 0.05, 8.0
 RMS_FACTOR, TAIL_FACTOR = 3.0, 4.0
 TIMEOUT = 1800  # seconds per frame, queue wait included
-PRELIM_SPP = (64, 256)  # sample counts of the reference-free seed-disagreement mode
+MAX_SPP = 1000000  # the CLI's accepted samples per pixel are 1 to 1000000
 
 
 def mean_se(values):
@@ -104,6 +108,22 @@ def noise(frames, ref, idx):
     return sum(rms) / len(rms), errs[min(len(errs) - 1, int(0.99 * len(errs)))]
 
 
+def spread(frames, ref, idx):
+    """br's across-seed spread about its own seed mean, over the reference ROI mean (informational).
+
+    Returns (mean over seeds of each seed's RMS deviation, 99th percentile of the pooled absolute deviations),
+    each multiplied by sqrt(K / (K - 1)) so that the deviation from a K-seed mean estimates one seed's spread.
+    """
+    k, scale = len(frames), sum(ref[i] for i in idx) / len(idx)
+    if scale <= 0 or k < 2:
+        return 0.0, 0.0
+    fix = math.sqrt(k / (k - 1))
+    own = {i: sum(g[i] for g in frames) / k for i in idx}
+    rms = [math.sqrt(sum((g[i] - own[i]) ** 2 for i in idx) / len(idx)) * fix / scale for g in frames]
+    devs = sorted(abs(g[i] - own[i]) * fix / scale for g in frames for i in idx)
+    return sum(rms) / k, devs[min(len(devs) - 1, int(0.99 * len(devs)))]
+
+
 def roi_means(frame, idx):
     return [sum(frame[i][c] for i in idx) / len(idx) for c in range(3)]
 
@@ -123,6 +143,13 @@ class QueuedRender(Render):
         return frame, proc
 
 
+def spp_count(text):
+    n = int(text)
+    if not 1 <= n <= MAX_SPP:
+        raise argparse.ArgumentTypeError(f"samples per pixel must be 1 to {MAX_SPP}, got {n}")
+    return n
+
+
 def seed_count(text):
     n = int(text)
     if n < 2:
@@ -131,7 +158,7 @@ def seed_count(text):
 
 
 def check_case(case, frozen, metrics, frames, spp):
-    """Return (failures, report) for one case's RGB frames."""
+    """Return (failures, report) for one case's RGB frames; failures are (property, value / limit, line)."""
     w, h = WIDTH, HEIGHT
     ref = read_grey_pfm(HERE / f"{case}.ref.pf", w, h)
     masks, top = rois(ref)
@@ -148,23 +175,28 @@ def check_case(case, frozen, metrics, frames, spp):
         limits = [REL * abs(v) + ABS + Z * math.hypot(se, rse)
                   for v, (_, se), rse in zip(want["mean"], got, want["se"])]
         rms, tail = noise(greys, ref, idx)
+        own_rms, own_tail = spread(greys, ref, idx)
         rms_cap = RMS_FACTOR * want["cycles_rms"] * scale
         tail_cap = TAIL_FACTOR * want["cycles_tail"] * scale
         ratio = sum(m for m, _ in got) / sum(want["mean"]) if sum(want["mean"]) else math.inf
         report["rois"][name] = dict(pixels=len(idx), br=[m for m, _ in got], br_se=[se for _, se in got],
                                     cycles=want["mean"], limit=limits, energy_ratio=ratio, rms=rms,
                                     rms_cap=rms_cap, cycles_rms=want["cycles_rms"] * scale, tail=tail,
-                                    tail_cap=tail_cap, cycles_tail=want["cycles_tail"] * scale)
-        if any(abs(m - v) > lim for (m, _), v, lim in zip(got, want["mean"], limits)):
-            failures.append(f"{tag} {name} energy: br {[round(m, 5) for m, _ in got]} ± "
+                                    tail_cap=tail_cap, cycles_tail=want["cycles_tail"] * scale,
+                                    spread_rms_own_mean=own_rms, spread_p99_own_mean=own_tail,
+                                    spread_note="informational, not checked: across-seed deviation about br's own "
+                                                "seed mean x sqrt(K/(K-1)), over the reference ROI mean")
+        energy = max(abs(m - v) / lim for (m, _), v, lim in zip(got, want["mean"], limits))
+        if energy > 1:
+            failures.append(("energy", energy, f"{tag} {name} energy: br {[round(m, 5) for m, _ in got]} ± "
                             f"{max(se for _, se in got):.1e}, Cycles {[round(v, 5) for v in want['mean']]}, "
-                            f"limit {[round(v, 5) for v in limits]}, ratio {ratio:.3f}")
+                            f"limit {[round(v, 5) for v in limits]}, ratio {ratio:.3f}"))
         if rms > rms_cap:
-            failures.append(f"{tag} {name} rms: {rms:.4f} > {rms_cap:.4f} "
-                            f"({rms / (want['cycles_rms'] * scale):.2f} x Cycles {want['cycles_rms'] * scale:.4f})")
+            failures.append(("rms", rms / rms_cap, f"{tag} {name} rms: {rms:.4f} > {rms_cap:.4f} "
+                            f"({rms / (want['cycles_rms'] * scale):.2f} x Cycles {want['cycles_rms'] * scale:.4f})"))
         if tail > tail_cap:
-            failures.append(f"{tag} {name} tail p99: {tail:.4f} > {tail_cap:.4f} "
-                            f"({tail / (want['cycles_tail'] * scale):.2f} x Cycles {want['cycles_tail'] * scale:.4f})")
+            failures.append(("tail", tail / tail_cap, f"{tag} {name} tail p99: {tail:.4f} > {tail_cap:.4f} "
+                            f"({tail / (want['cycles_tail'] * scale):.2f} x Cycles {want['cycles_tail'] * scale:.4f})"))
     worst = None
     for key, idx in tiles(ref, top):
         per_seed = [sum(g[i] for i in idx) / len(idx) for g in greys]
@@ -176,59 +208,10 @@ def check_case(case, frozen, metrics, frames, spp):
             worst = (abs(m - v) / lim, key, m, se, v, lim)
     bad = sum(1 for t in report["tiles"].values() if abs(t["br"] - t["cycles"]) > t["limit"])
     if worst:
-        _, key, m, se, v, lim = worst
-        failures.append(f"{tag} bias: {bad}/{len(report['tiles'])} tiles out; worst tile {key} br {m:.5f} ± "
-                        f"{se:.1e}, Cycles {v:.5f}, limit {lim:.5f}, ratio {m / v:.3f}")
+        excess, key, m, se, v, lim = worst
+        failures.append(("bias", excess, f"{tag} bias: {bad}/{len(report['tiles'])} tiles out; worst tile {key} "
+                                         f"br {m:.5f} ± {se:.1e}, Cycles {v:.5f}, limit {lim:.5f}, ratio {m / v:.3f}"))
     return failures, report
-
-
-def preliminary(args):
-    """Without frozen references: seed disagreement of every exported CASE.br, always exit 1.
-
-    For each case and PRELIM_SPP count, the mean over seeds stands in for the reference. Prints each ROI's
-    channel-mean energy and the per-seed RMS and 99th-percentile deviation from that mean over the ROI mean
-    (RMS corrected by sqrt(K / (K - 1)) for the mean's own share). Not a parity verdict: there is no Cycles bound.
-    """
-    scenes = sorted(p for p in HERE.glob("*.br") if not args.case or p.stem in args.case)
-    master = args.seed if args.seed is not None else random.SystemRandom().randrange(2 ** 31)
-    rng = random.Random(master)
-    seeds = [rng.randrange(2 ** 31 - 1) for _ in range(args.seeds)]
-    k, report = len(seeds), dict(master_seed=master, seeds=seeds, cases={})
-    print(f"panel_parity: no frozen Cycles references; preliminary seed disagreement of {len(scenes)} scenes")
-    with QueuedRender(args.renderer) as render:
-        for path in scenes:
-            for spp in ([args.spp] if args.spp else PRELIM_SPP):
-                frames = [render.file(path, WIDTH, HEIGHT, spp, DEPTH, s) for s in seeds]
-                greys = [grey(f) for f in frames]
-                mean = [sum(g[i] for g in greys) / k for i in range(WIDTH * HEIGHT)]
-                masks, top = rois(mean)
-                parts, entry = [], {}
-                for name in ("frame", "panel", "falloff"):
-                    idx = masks[name]
-                    if not idx:
-                        continue
-                    rms, tail = noise(greys, mean, idx)
-                    rms *= math.sqrt(k / (k - 1))
-                    level = sum(mean[i] for i in idx) / len(idx)
-                    entry[name] = dict(pixels=len(idx), mean=level, rms=rms, tail=tail)
-                    parts.append(f"{name} {level:.4f} rms {rms:.3f} p99 {tail:.3f}")
-                report["cases"][f"{path.stem}@{spp}"] = entry
-                print(f"{path.stem} {spp} spp: " + "; ".join(parts))
-    if args.report:
-        Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
-    print(f"panel_parity: preliminary only ({k} seeds, master {master}); regenerate references to score parity")
-    # br run --fixture returns only the last line (at most 400 characters), so end with a compact summary:
-    # CODE@SPP E frame mean, P panel RMS/p99, F falloff RMS (all relative), CODE = kind letter, roughness, view.
-    short = []
-    for key, entry in report["cases"].items():
-        name, spp = key.split("@")
-        part = name.split("_")
-        code = part[0][0] + part[1][1:] + part[-1][0]
-        p, f = entry.get("panel", {}), entry.get("falloff", {})
-        short.append(f"{code}@{spp} E{entry['frame']['mean']:.3g} P{p.get('rms', 0):.2g}/{p.get('tail', 0):.2g} "
-                     f"F{f.get('rms', 0):.2g}")
-    print(f"prelim {len(scenes)} scenes {k} seeds m{master}: " + ", ".join(short))
-    return 1
 
 
 def main():
@@ -236,14 +219,14 @@ def main():
     ap.add_argument("renderer")
     ap.add_argument("--seed", type=int, help="replay the br seeds printed by an earlier run")
     ap.add_argument("--seeds", type=seed_count, default=6, help="independent br seeds per case, at least 2")
-    ap.add_argument("--spp", type=int, help="samples per pixel (default: the frozen Cycles noise count)")
+    ap.add_argument("--spp", type=spp_count, help="samples per pixel (default: the frozen Cycles noise count)")
     ap.add_argument("--case", action="append", help="run only this case; repeat for several")
     ap.add_argument("--report", help="write every metric and bound as JSON here")
     args = ap.parse_args()
 
     metrics_path = HERE / "metrics.json"
     if not metrics_path.is_file():
-        return preliminary(args)
+        sys.exit(f"panel_parity: no frozen references at {metrics_path}; run tests/panel_parity/regenerate.py")
     metrics = json.loads(metrics_path.read_text())
     require_match(metrics["reference"], provenance(HERE / "scene.py", frame=FRAME, camera=CAMERA, width=WIDTH,
                                                    height=HEIGHT, depth=DEPTH, inputs=()))
@@ -256,7 +239,7 @@ def main():
             path = HERE / f"{case}{suffix}"
             if hashlib.sha256(path.read_bytes()).hexdigest() != frozen[key]:
                 raise AssertionError(f"{path.name} changed since regeneration")
-    spp = args.spp or metrics["noise_spp"]
+    spp = args.spp or spp_count(str(metrics["noise_spp"]))
 
     master = args.seed if args.seed is not None else random.SystemRandom().randrange(2 ** 31)
     rng = random.Random(master)
@@ -267,17 +250,22 @@ def main():
             try:
                 frames = [render.file(HERE / f"{case}.br", WIDTH, HEIGHT, spp, DEPTH, s) for s in seeds]
             except AssertionError as error:
-                failures.append(f"{case}: {error}")
+                failures.append(("render", math.inf, f"{case}: {error}"))
                 continue
             got, report["cases"][case] = check_case(case, frozen, metrics, frames, spp)
             failures += got
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=1) + "\n")
-    for line in failures:
+    for _, _, line in failures:
         print(line)
     if failures:
-        print(f"panel_parity: {len(failures)} failures; br seed {master} ({args.seeds} x {spp} spp), "
-              f"replay with --seed {master}")
+        counts = {}
+        for kind, _, _ in failures:
+            counts[kind] = counts.get(kind, 0) + 1
+        excess, worst = max(((e, line) for _, e, line in failures), key=lambda f: f[0])
+        print(f"panel_parity: {len(failures)} failures "
+              f"({', '.join(f'{k} {n}' for k, n in sorted(counts.items()))}); br seed {master} "
+              f"({args.seeds} x {spp} spp), replay with --seed {master}; worst ({excess:.3g} x limit): {worst}")
     return 1 if failures else 0
 
 
