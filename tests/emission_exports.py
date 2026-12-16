@@ -136,6 +136,8 @@ C = (.3 * 7, .8 * 7, 7.0)
 M = (6.2, .304 * 6.2, .037 * 6.2)
 B = (.09, .8, 1)
 # name: (material args, expected base, expected principled, expected emission, blue map, warning substring)
+# Expected principled None leaves the reflection unchecked here: a Metallic 0 Principled BSDF reflects through its
+# dielectric layer, which tests/shading_parity.py scores as rendered radiance against Cycles.
 CASES = {
     "glow": (("emission",), (0, 0, 0), False, C, None, None),
     "dark": (("emission", dict(strength=0)), (0, 0, 0), False, None, None, None),
@@ -143,8 +145,8 @@ CASES = {
     "light_path": (("emission", dict(link="light_path")), (0, 0, 0), False, None, None,
                    "Emission Strength: unsupported link (LIGHT_PATH), ignoring emission"),
     "textured": (("emission", dict(link="color")), (0, 0, 0), False, None, None, "Emission Color is linked"),
-    "marrow": (("principled",), (.98, .412, .079), False, M, None, None),
-    "plain": (("principled", dict(strength=0)), (.98, .412, .079), False, None, None, None),
+    "marrow": (("principled",), (.98, .412, .079), None, M, None, None),
+    "plain": (("principled", dict(strength=0)), (.98, .412, .079), None, None, None, None),
     "steel": (("principled", dict(link="blue")), (.98, .412, .079), True, B, (.195, .957, 0, 7.2, 1), None),
     "unclamped": (("principled", dict(link="unclamped")), (.98, .412, .079), True, None, None,
                   "negative or huge strength"),
@@ -152,14 +154,14 @@ CASES = {
               "blue channel of the Metallic/Roughness texture"),
     "other": (("principled", dict(link="other")), (.98, .412, .079), True, None, None,
               "blue channel of the Metallic/Roughness texture"),
-    "zero_color": (("principled", dict(link="zero_color")), (.98, .412, .079), False, None, None, None),
+    "zero_color": (("principled", dict(link="zero_color")), (.98, .412, .079), None, None, None, None),
     # The material keeps its blue emission; this mesh has no such UV layer, so it gets no mr and does not emit.
     "no_uv": (("principled", dict(link="blue", layer="Missing")), (.98, .412, .079), True, B,
               (.195, .957, 0, 7.2, 1), "blue-channel Emission Strength is lost"),
     "mix": (("mix",), None, False, None, None, "emission from Emission is not exported"),
     "group": (("group",), None, False, None, None,
               "emission from group_outer/group_inner/Emission is not exported"),
-    "dangling": (("dangling",), None, False, None, None, None),
+    "dangling": (("dangling",), None, None, None, None, None),
 }
 
 
@@ -199,7 +201,7 @@ def synthetic():
         mid = next(m for m in mats if m.split("_", 1)[-1] == name)
         rec = mats[mid]
         ok = base is None or close(rec[:3], base)
-        ok = ok and ("principled" in rec) == principled
+        ok = ok and (principled is None or ("principled" in rec) == principled)
         k = rec.index("emission") if "emission" in rec else None
         ok = ok and (k is None) == (want is None)
         if k is not None:

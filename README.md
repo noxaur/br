@@ -280,7 +280,7 @@ python3 tests/spotlights.py build/br build/br-metal  # spot cone, blend, directi
 cargo test --release --locked --lib  # medium clipping, Beer-Lambert overlap, Draine normalisation and the single-scatter estimator against quadrature; medium and novolume parsing; spot and emission record parsing, cone attenuation, Map Range, emitter selection (including `blue` bounds, quadrature and budgets) and MIS weights
 cargo test --release --locked --bin br  # CPU principled sampling; a `blue` emitter left out of the light table keeps its energy through BSDF hits; media: unreached boxes and novolume leave frames byte-identical, camera, shadow and emitter segments attenuate, in-scattering of point, spot, area and ellipse lights matches quadrature
 python3 tests/principled.py build/br  # principled and mr records against Lambertian controls
-python3 tests/principled_exports.py  # Principled Metallic/Roughness opt-in, clamping and mr export
+python3 tests/principled_exports.py  # Principled Metallic/Roughness opt-in, clamping, mr export and dielectric warnings; with build/br, off and unsupported dielectric layers render as Diffuse BSDF
 python3 tests/emission_exports.py  # Emission and Principled emission export, blue Map Range, dropped links; loads with build/br
 python3 tests/mesh_light_endpoint.py build/br  # emitter shadow rays: a blocker 2e-5 of the distance in front, no self-shadowing; add GPU executables
 python3 tests/principled_spot.py build/br build/br-metal  # metallic GGX lit by a spot: matches a point on axis, black outside the cone
