@@ -22,7 +22,11 @@ or cargo.
 
 args is [] (--check), ['--fixture', NAME], or the seven strings
 input output width height spp depth seed, which a cuda or metal job may prefix with '--grouped-lights'
-(the worker refuses it on other backends and on commits whose renderer predates it). The input comes from the commit (a repo-relative path,
+(the worker refuses it on other backends and on commits whose renderer predates it). A render may
+also carry '--sample-range', START, TOTAL right before the input (after '--grouped-lights' when both
+are given): it renders samples START .. START+spp-1 of a TOTAL-sample sequence, with START >= 0,
+TOTAL <= 1000000 and START + spp <= TOTAL. Both flags go to the renderer literally; a commit whose
+renderer predates --sample-range rejects the extra arguments and the job fails. The input comes from the commit (a repo-relative path,
 or a path inside this checkout) unless local_run is given a file outside the checkout. The output
 is a path on the machine that calls run or local_run. It must not exist; it is linked in
 atomically and only on success, and a file that appears there mid-job is kept, not clobbered.
@@ -97,6 +101,8 @@ FIXTURE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z", re.ASCII)
 KILL_GRACE = 3.0
 CHUNK = 1 << 16
 CACHE_STATUSES = ("hit", "miss", "bypass")
+SAMPLE_RANGE = "--sample-range"
+MAX_SPP = 1_000_000
 
 BOOTSTRAP = r'''
 import errno, fcntl, hashlib, json, os, pwd, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
@@ -448,8 +454,7 @@ def main():
                 raise Timeout("the deadline passed before the worker could start")
             args = list(header["args"])
             if header.get("artifact"):
-                at = 2 if args[:1] == ["--grouped-lights"] else 1
-                args[at] = os.path.join(out, header["artifact"])
+                args[len(args) - 6] = os.path.join(out, header["artifact"])
             argv += [header["backend"], str(seconds)] + args
         # The worker's own messages travel only in the error reply, never on a side channel.
         probing = header["mode"] == "probe"
@@ -640,11 +645,25 @@ def _job(sha, backend, args, backends, local, in_commit):
     if args[:1] == ["--grouped-lights"]:
         if backend not in ("cuda", "metal"):
             _fail(f"--grouped-lights needs the cuda or metal backend, not {backend!r}")
-        if len(args) != 8:
-            _fail("--grouped-lights takes input output width height spp depth seed")
+        if len(args) not in (8, 11):
+            _fail("--grouped-lights takes input output width height spp depth seed, optionally after "
+                  "--sample-range START TOTAL")
         flags, args = args[:1], args[1:]
-    if "--grouped-lights" in args:
-        _fail("--grouped-lights must come first, once, before the input")
+    if args[:1] == [SAMPLE_RANGE]:
+        if len(args) != 10:
+            _fail("--sample-range takes START TOTAL, then input output width height spp depth seed")
+        flags, args = flags + args[:3], args[3:]
+        start, total = flags[-2:]
+        for name, value in (("START", start), ("TOTAL", total), ("spp", args[4])):
+            if not re.fullmatch(r"[0-9]+", value):
+                _fail(f"--sample-range {name} must be a non-negative integer, got {value!r}")
+        if not 1 <= int(total) <= MAX_SPP:
+            _fail(f"--sample-range TOTAL must be from 1 to {MAX_SPP}, got {total}")
+        if int(start) + int(args[4]) > int(total):
+            _fail(f"--sample-range {start} {total} with spp {args[4]} runs past sample {total}")
+    if "--grouped-lights" in args or SAMPLE_RANGE in args:
+        _fail("render flags must come first, once each, in the order --grouped-lights, "
+              "--sample-range START TOTAL, before the input")
     if len(args) == 2 and args[0] == "--fixture":
         if not FIXTURE.match(args[1]):
             _fail(f"fixture name must be a simple identifier, got {args[1]!r}")

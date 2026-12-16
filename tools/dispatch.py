@@ -1,7 +1,8 @@
 """br run: send one render (or self-check) to the best device for it.
 
   br run [--device auto|local|omarchy|mac|NAME] [--backend auto|cpu|cuda|metal]
-         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights] [--split N]
+         [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
+         [--split N | --split-sequence N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
 
 Devices
@@ -28,6 +29,12 @@ on every free device at once and merges them, so one expensive render
 finishes sooner; tools/split_render.py documents the exact sample plan and
 merge. Without --split nothing changes. A pinned --device keeps every part
 there; a pinned --backend keeps every part on that backend.
+--split-sequence N (opt-in, exclusive with --split) splits the same sample
+budgets as consecutive ranges of the unsplit render's sample sequence, all
+with the original seed. Every part job is sent as
+  [--grouped-lights] --sample-range START TOTAL scene frame w h COUNT depth SEED
+with TOTAL the full spp. A worker or renderer without --sample-range fails
+that part; it is never sent, or retried as, an ordinary render.
 
 The job builds the given commit (default HEAD) resolved to a SHA, so
 uncommitted edits are never shipped and never touched. A scene inside this
@@ -87,6 +94,7 @@ ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
 # Build cache results transport.run may return; anything else is reported as unknown.
 CACHE_STATUSES = ("hit", "miss", "bypass")
 GROUPED = "--grouped-lights"
+SAMPLE_RANGE = "--sample-range"
 # Render operand limits, as every renderer and tools/job_worker.py enforce them.
 LIMITS = (("width", 1, 16384), ("height", 1, 16384), ("spp", 1, 1000000), ("depth", 1, 128),
           ("seed", 0, 2147483647))
@@ -494,6 +502,8 @@ def parse(argv):
                         help="render with the grouped light path (needs --backend cuda or metal)")
     parser.add_argument("--split", type=int, metavar="N",
                         help="render N sample parts on every free device and merge them")
+    parser.add_argument("--split-sequence", type=int, metavar="N",
+                        help="like --split, but as N consecutive ranges of one sample sequence")
     parser.add_argument("job", nargs="*",
                         metavar="scene.br frame.pfm width height spp depth seed")
     opt = parser.parse_args(argv)
@@ -517,6 +527,13 @@ def parse(argv):
         parser.error("--split applies to a render, not --check or --fixture")
     if opt.split is not None and not 1 <= opt.split <= split_render.MAX_PARTS:
         parser.error(f"--split must be from 1 to {split_render.MAX_PARTS}")
+    if opt.split_sequence is not None:
+        if opt.split is not None:
+            parser.error("give --split or --split-sequence, not both")
+        if not opt.job:
+            parser.error("--split-sequence applies to a render, not --check or --fixture")
+        if not 1 <= opt.split_sequence <= split_render.MAX_PARTS:
+            parser.error(f"--split-sequence must be from 1 to {split_render.MAX_PARTS}")
     if not (math.isfinite(opt.timeout) and opt.timeout > 0):
         parser.error("--timeout must be a positive finite number of seconds")
     mac = opt.device == "mac" or opt.device == "local" and is_mac()
@@ -544,9 +561,13 @@ def dispatch(opt, *, log, root=ROOT, env=None):
         args = render_args(opt.job, sha, root)
         if opt.grouped_lights:
             args = [GROUPED, *args]
-    if opt.split is not None:
+    sequence = getattr(opt, "split_sequence", None)
+    if opt.split is not None or sequence is not None:
         try:  # usage errors before probing
-            split_render.plan(int(args[-3]), int(args[-1]), opt.split)
+            if sequence is not None:
+                split_render.sequence_plan(int(args[-3]), int(args[-1]), sequence)
+            else:
+                split_render.plan(int(args[-3]), int(args[-1]), opt.split)
         except split_render.SplitError as exc:
             raise DispatchError(str(exc), exc.status)
     if opt.commit == "HEAD" and dirty(root):
@@ -560,7 +581,7 @@ def dispatch(opt, *, log, root=ROOT, env=None):
     # Probes cut short by the deadline say nothing about the devices.
     check_deadline("while probing devices")
     choice = choose(results, opt.device, opt.backend, fleet)
-    if opt.split is not None:
+    if opt.split is not None or sequence is not None:
         return split(opt, sha, args, results, fleet, deadline, log)
     # A pinned device has one slot. With auto, an unreachable choice falls to the next machine.
     tried = set()
@@ -616,14 +637,18 @@ def split_workers(results, opt, fleet):
 
 
 def split(opt, sha, args, results, fleet, deadline, log):
-    """Render args as opt.split parts across free devices and publish the merged frame."""
+    """Render args as opt.split (or opt.split_sequence) parts across free devices and publish
+    the merged frame."""
     grouped = args[:1] == [GROUPED]
     scene, frame, width, height, spp, depth, seed = args[1:] if grouped else args
     width, height, spp, seed = int(width), int(height), int(spp), int(seed)
-    parts = split_render.plan(spp, seed, opt.split)
+    sequence = getattr(opt, "split_sequence", None)
+    parts = (split_render.sequence_plan(spp, seed, sequence) if sequence is not None
+             else split_render.plan(spp, seed, opt.split))
     pool = split_workers(results, opt, fleet)
     labels = {f"{s[0]} {s[2]}": s for s in pool}
-    log(f"split {spp} samples into {len(parts)} parts over " + ", ".join(labels)
+    log(f"split {spp} samples into {len(parts)} "
+        + ("sequence ranges" if sequence is not None else "parts") + " over " + ", ".join(labels)
         + (" (busy, every slot is)" if pool[0][3] else ""))
     output = Path(frame)
     folder = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.split-"))
@@ -632,8 +657,10 @@ def split(opt, sha, args, results, fleet, deadline, log):
 
     def attempt(label, part, path, cancel):
         device, host, backend = labels[label][:3]
-        _, count, part_seed = part
+        count, part_seed = part[1], part[2]
         job = [scene, str(path), str(width), str(height), str(count), depth, str(part_seed)]
+        if sequence is not None:  # never sent without its range, so never an ordinary render
+            job = [SAMPLE_RANGE, str(part[3]), str(spp), *job]
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("the deadline passed")
