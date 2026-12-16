@@ -648,6 +648,11 @@ bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread f
     return true;
 }
 
+// Keep the same mesh-light product and rounding with or without BR_MEDIA.
+__attribute__((noinline)) float3 meshContribution(float3 weight,float3 f,float3 e,float cosine,float shadow,float lp,float bp) {
+    return weight*f*e*(cosine*shadow*misPower(lp,bp)/lp);
+}
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -1234,7 +1239,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float3 tr=transmittance(media,nm,o,l,r);
                         if(!untouched(tr)) e=attenuate(e,tr);
 #endif
-                        sum+=weight*f*e*(cosine*shadow*misPower(lp,bp)/lp);
+                        sum+=meshContribution(weight,f,e,cosine,shadow,lp,bp);
                     }
                 }
             }
