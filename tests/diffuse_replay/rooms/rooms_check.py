@@ -96,7 +96,7 @@ with Render(args.renderer) as render:
         for name, roi in frozen["rois"].items():
             idx = [i for a, b in roi["ranges"] for i in range(a, b)]
             scale = roi["ref_grey_mean"]
-            ref_se = (statistics.stdev(sum(grey(f)[i] for i in idx) / len(idx) for f in ref_frames)
+            ref_se = (statistics.stdev(sum(sum(f[i]) / 3 for i in idx) / len(idx) for f in ref_frames)
                       / len(ref_frames) ** .5)
             rows = {}
             for spp, (frames, secs) in runs.items():
