@@ -56,7 +56,7 @@ impl World<'_> {
             e.color * map.eval(blue)
         })
     }
-    /// One light sample of the constant emissive triangles, without the path
+    /// One light sample of the emissive triangles, without the path
     /// throughput, weighted by the power heuristic against BSDF sampling.
     /// `bsdf` is None for the legacy Lambertian, whose albedo is already in
     /// the throughput.
@@ -76,7 +76,21 @@ impl World<'_> {
             return V::ZERO;
         }
         let t = &s.triangles[i];
-        let w = emitters::point(t, u, v) - at.o;
+        let (b1, b2) = emitters::barycentrics(u, v);
+        // A `blue` emitter is evaluated where it is sampled, as a BSDF hit there would.
+        let e = s.emission[t.material].as_ref().map_or(V::ZERO, |e| {
+            let h = Hit {
+                index: i,
+                t: 0.,
+                u: b1,
+                v: b2,
+            };
+            self.emitted(e, t, h)
+        });
+        if e == V::ZERO {
+            return V::ZERO;
+        }
+        let w = t.a + t.e1 * b1 + t.e2 * b2 - at.o;
         let r2 = w.dot(w);
         let r = r2.sqrt();
         if r2 <= 0. || !r2.is_finite() {
@@ -105,7 +119,6 @@ impl World<'_> {
         } else {
             1.
         };
-        let e = s.emission[t.material].as_ref().map_or(V::ZERO, |e| e.color);
         let light_pdf = self.emitters.density[k] * r2 / facing;
         e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf)
     }
@@ -209,8 +222,9 @@ impl World<'_> {
                 return light + throughput * s.world;
             };
             let tri = &s.triangles[h.index];
-            // Camera rays and BSDF rays find every emitter. Constant emitters are
-            // also light-sampled, so BSDF hits on them take the power heuristic weight.
+            // Camera rays and BSDF rays find every emitter. Emitters in the light
+            // table are also light-sampled, so BSDF hits on them take the power
+            // heuristic weight; the rest keep full weight.
             if let Some(e) = &s.emission[tri.material] {
                 let mut le = self.emitted(e, tri, h);
                 let density = self.emitters.density_of(h.index);
@@ -414,4 +428,69 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
             }
         });
     Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Mean pixel of a 32 x 32, depth 1 render of `scene` over seeds 1 to 4.
+    fn mean(name: &str, scene: &str, spp: u32) -> (Scene, V) {
+        let path = std::env::temp_dir().join(format!("br-render-{}-{name}.br", std::process::id()));
+        std::fs::write(&path, scene).unwrap();
+        let mut s = Scene::load(&path, false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bvh = Bvh::new(&mut s.triangles);
+        let mut sum = V::ZERO;
+        for seed in 1..=4 {
+            let opts = Options {
+                scene: PathBuf::new(),
+                output: PathBuf::new(),
+                width: 32,
+                height: 32,
+                spp,
+                depth: 1,
+                seed,
+                threads: 1,
+            };
+            for p in render(&s, &bvh, &opts).unwrap() {
+                sum = sum + V::from(p) * (1. / (4. * 1024.));
+            }
+        }
+        (s, sum)
+    }
+
+    // A `blue` emitter left out of the light table, here because a far
+    // brighter constant emitter under the floor makes its share negligible,
+    // is found only by BSDF rays, at full weight: the frame keeps the energy
+    // it has when the emitter is light sampled.
+    #[test]
+    fn masked_emitters_left_to_bsdf_rays_keep_their_energy() {
+        let plate = "camera 0 0 5 0 0 4 0 1 0 50\n\
+            mat floor 0.8 0.8 0.8\n\
+            mat steel 0.8 0.8 0.8 principled 0 0.5 emission 0.09 0.8 1 blue 0.195 0.957 0 7.2 1\n\
+            tex t 2 2 linear\n\
+            row 3f000000000000003f8000003f000000000000003e000000\n\
+            row 3f000000000000003f0000003f000000000000003f400000\n\
+            tri floor -9 -9 0 9 -9 0 9 9 0\n\
+            tri floor -9 -9 0 9 9 0 -9 9 0\n\
+            tri steel -0.5 -0.5 1 0.5 -0.5 1 0.5 0.5 1 mr t linear 0 0 1 0 1 1\n\
+            tri steel -0.5 -0.5 1 0.5 0.5 1 -0.5 0.5 1 mr t linear 0 0 1 1 0 1\n";
+        let sun = "mat sun 0 0 0 emission 1e9 1e9 1e9\ntri sun -1 -1 -1 1 -1 -1 0 1 -1\n";
+        let (lit, a) = mean("sampled", plate, 256);
+        let steel = |s: &Scene| {
+            let e = Emitters::new(s, 53);
+            (0..s.triangles.len())
+                .filter(|&i| s.emission[s.triangles[i].material].is_some_and(|e| e.blue.is_some()))
+                .map(|i| e.density_of(i) > 0.)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steel(&lit), [true, true]);
+        let (dark, b) = mean("skipped", &(plate.to_owned() + sun), 256);
+        assert_eq!(steel(&dark), [false, false]);
+        for (x, y) in a.array().into_iter().zip(b.array()) {
+            assert!(x > 0. && (x - y).abs() < 0.01 * x, "{a:?} {b:?}");
+        }
+    }
 }

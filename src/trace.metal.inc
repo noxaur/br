@@ -305,6 +305,23 @@ float emitterDensity(device const float4 *em,int h) {
     return as_type<int>(em[1+lo].y)==h ? em[1+lo].z : 0.f;
 }
 
+// Emitted radiance of triangle h at barycentrics uv (data[1].w: one float4 per triangle, emitters.rs):
+// the radiance, or with a nonzero w (a one-based Map Range, negative when unclamped) Emission Color times
+// the Map Range of the mr texel's blue channel. BSDF hits and light samples share it.
+float3 emittedAt(device const float4 *data,device const float4 *corners,int h,float2 uv) {
+    float4 e=data[as_type<int>(data[1].w)+h];
+    float3 le=e.xyz;
+    if(int k=as_type<int>(e.w)) {
+        float4 m=corners[3*(abs(k)-1)];
+        int pm=as_type<int>(data[as_type<int>(data[0].w)+h].z);
+        float blue=sampleImage(data+as_type<int>(data[4].w),corners+3*(pm-1),uv).z;
+        float strength=m.z+(blue-m.x)/(m.y-m.x)*(m.w-m.z);
+        if(k>0) strength=clamp(strength,min(m.z,m.w),max(m.z,m.w));
+        le*=strength;
+    }
+    return le;
+}
+
 kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buffer(1)]],
                   device float4 *pixels [[buffer(2)]],constant int &skipBlack [[buffer(3)]],
                   constant Split &split [[buffer(4)]],
@@ -330,7 +347,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     // Emissive scenes keep the ray after the last bounce, which can hit an emitter.
     int last=j.depth-int(skipBlack && all(data[4].xyz==0) && !as_type<int>(data[1].w));
     float3 sum=0;
-    // Light-sampled constant emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
+    // Light-sampled emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
     // each, cdf on the 2^-24 grid of strata, so each step is the exact selection probability.
     device const float4 *em=as_type<int>(data[2].w) ? data+as_type<int>(data[2].w) : nullptr;
     // Every slice samples its own range of the pixel's global sample indices with the total-spp mask,
@@ -355,19 +372,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float2 uv;
             int i=HIT(o,d,dist,false);
             if(i<0) { sum+=weight*data[4].xyz; break; }
-            // Emission (data[1].w: one float4 per triangle), found by camera and BSDF rays; constant emitters are also light-sampled.
-            // A nonzero w is a one-based Map Range (negative: unclamped) of the mr texel's blue channel.
-            if(int eo=as_type<int>(data[1].w)) {
-                float4 e=data[eo+i];
-                float3 le=e.xyz;
-                if(int k=as_type<int>(e.w)) {
-                    float4 m=corners[3*(abs(k)-1)];
-                    int pm=as_type<int>(data[as_type<int>(data[0].w)+i].z);
-                    float blue=sampleImage(data+as_type<int>(data[4].w),corners+3*(pm-1),uv).z;
-                    float strength=m.z+(blue-m.x)/(m.y-m.x)*(m.w-m.z);
-                    if(k>0) strength=clamp(strength,min(m.z,m.w),max(m.z,m.w));
-                    le*=strength;
-                } else if(bounce>0 && em) {
+            // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
+            if(as_type<int>(data[1].w)) {
+                float3 le=emittedAt(data,corners,i,uv);
+                if(bounce>0 && em && max3(le.x,le.y,le.z)>0) {
                     // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
                     // Triangles missing from the table (zero probability) keep full weight.
                     float density=emitterDensity(em,i);
@@ -513,10 +521,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float c0=lo ? em[lo].x : 0.f, span=em[1+lo].x-c0;
                 u=span>0 ? min((u-c0)/span,0.99999994f) : 0.f;
                 int li=as_type<int>(em[1+lo].y);
-                if(li!=i) {
+                float su=sqrt(u);
+                float2 lb=float2(su*(1-v),su*v);
+                // A Map Range emitter is evaluated where it is sampled; a dark point needs no shadow ray.
+                float3 e=li!=i ? emittedAt(data,corners,li,lb) : float3(0);
+                if(max3(e.x,e.y,e.z)>0) {
                     device const float4 *lt=tris+4*li;
-                    float su=sqrt(u);
-                    float3 l=lt[0].xyz+lt[1].xyz*(su*(1-v))+lt[2].xyz*(su*v)-o;
+                    float3 l=lt[0].xyz+lt[1].xyz*lb.x+lt[2].xyz*lb.y-o;
                     float r2=dot(l,l),r=sqrt(r2);
                     l/=r;
                     float facing=abs(dot(normalize(cross(lt[1].xyz,lt[2].xyz)),l)),cosine=dot(n,l);
@@ -530,7 +541,6 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     int k=-1;
                     if(r2>0 && facing>0 && cosine>0 && shadow>0 && (!(index || mapped) || dot(ng,l)>0) &&
                        ((k=HIT(o,l,limit,false))<0 || k==li || limit>=r)) {
-                        float4 e=data[as_type<int>(data[1].w)+li];
                         float lp=em[1+lo].z*r2/facing;
                         float3 f;
                         float bp;
@@ -542,7 +552,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             f=M_1_PI_F;
                             bp=cosine*M_1_PI_F;
                         }
-                        sum+=weight*f*e.xyz*(cosine*shadow*misPower(lp,bp)/lp);
+                        sum+=weight*f*e*(cosine*shadow*misPower(lp,bp)/lp);
                     }
                 }
             }
