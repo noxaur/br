@@ -69,7 +69,7 @@ class Modes(unittest.TestCase):
         r = Recorder()
         status, out = execute("full", r, needs)
         self.assertEqual((status, r.calls), (1, []))
-        self.assertIn("FAIL references, bump-exports, volume-exports: Blender is not on PATH", out)
+        self.assertIn("FAIL references, clamp-export, bump-exports, volume-exports: Blender is not on PATH", out)
         self.assertIn("fix:", out)
         self.assertEqual(out.count("Blender is not on PATH"), 1, out)
 
@@ -78,10 +78,10 @@ class Modes(unittest.TestCase):
         self.assertEqual(execute("test", Recorder(), needs), (0, ""))
         status, out = execute("test", Recorder(fail={"clippy"}), needs)
         self.assertEqual(status, 1)
-        self.assertIn("skip bump-exports, volume-exports", out)
+        self.assertIn("skip clamp-export, bump-exports, volume-exports", out)
         self.assertIn("FAIL clippy", out)
         _, out = execute("test", Recorder(), needs, verbose=True)
-        self.assertIn("skip bump-exports, volume-exports: Blender is not on PATH", out)
+        self.assertIn("skip clamp-export, bump-exports, volume-exports: Blender is not on PATH", out)
         self.assertIn("ok   build", out)
 
     def test_names_limit_checks_but_not_builds(self):

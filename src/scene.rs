@@ -173,8 +173,20 @@ impl Light {
         }
     }
 }
+/// `hit_clamp D I uniform|tree`: also clamp each sampled point light as Cycles clamps one
+/// selected light sample, at selection probability times the limit. `Uniform` selects with
+/// 1/N (light tree off); `Tree` with normalized mean RGB power * max(0, cos) / d^2 before
+/// occlusion (light tree on, at most two lights).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PointClamp {
+    Uniform,
+    Tree,
+}
 #[derive(Default)]
 pub struct Scene {
+    pub hit_clamp: Option<[f64; 2]>,
+    /// Point light selection for hit_clamp; None when absent or both limits are 0.
+    pub point_clamp: Option<PointClamp>,
     pub eye: V,
     pub target: V,
     pub up: V,
@@ -713,6 +725,22 @@ impl Parser {
                 s.fov = f.number();
                 self.camera = true;
             }
+            "hit_clamp" if s.hit_clamp.is_none() => {
+                let limits: [f64; 2] = f.numbers();
+                if f.bad || limits.iter().any(|v| !(0.0..=1e12).contains(v)) {
+                    return Err(error("invalid hit clamp"));
+                }
+                s.hit_clamp = Some(limits);
+                let select = if f.flag("uniform") {
+                    Some(PointClamp::Uniform)
+                } else if f.flag("tree") {
+                    Some(PointClamp::Tree)
+                } else {
+                    None
+                };
+                // Explicit 0 0 keeps the unclamped path whatever the suffix.
+                s.point_clamp = select.filter(|_| limits != [0., 0.]);
+            }
             "world" => {
                 s.world = f.vec();
                 if self.gpu && s.world.smallest() < 0. {
@@ -1040,6 +1068,40 @@ impl Scene {
         }
         if s.lights.iter().any(|l| l.power.smallest() < 0.) {
             return Err("negative intensity".into());
+        }
+        if let Some(select) = s.point_clamp {
+            // Analytic selection only: one or more positive zero-radius points lighting opaque
+            // Lambert surfaces (smooth glass before them allowed) with nothing else emitting.
+            let points = s
+                .lights
+                .iter()
+                .all(|l| l.shape == Shape::Point && l.radius == 0. && l.power.largest() > 0.);
+            let emissive = s.emission.iter().any(Option::is_some)
+                || s.special
+                    .iter()
+                    .flatten()
+                    .any(|sp| matches!(sp.kind, Special::ImageEmission { .. }));
+            let mapped = s
+                .triangles
+                .iter()
+                .any(|t| t.normal_map.is_some() || t.bump.is_some());
+            if !points
+                || s.lights.is_empty()
+                || emissive
+                || mapped
+                || !s.media.is_empty()
+                || s.world != V::ZERO
+                || s.principled.iter().any(Option::is_some)
+                || select == PointClamp::Tree && s.lights.len() > 2
+            {
+                return Err(
+                    "hit_clamp uniform or tree needs one or more positive zero-radius \
+                            point lights (at most two for tree), Lambert surfaces without normal \
+                            maps or bump, no emission, media or principled materials and a black \
+                            world"
+                        .into(),
+                );
+            }
         }
         Ok(s)
     }

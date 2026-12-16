@@ -1,0 +1,344 @@
+{
+ "reference": {
+  "scene_sha256": "90ddb760b59e13a8c0c3aed37496f8300163600e1d000b82bc958dee7abbc7a6",
+  "frame": 1,
+  "camera": "ClampCam",
+  "width": 48,
+  "height": 36,
+  "depth": 8,
+  "color_space": "scene-linear"
+ },
+ "blender": "5.3.0",
+ "seeds": [101, 202],
+ "spp": 1024,
+ "cases": {
+  "refract133_off": {
+   "candidate_sha256": "1170011acf493a4069d24d429a78c91fdc7772045f81f920ed5201794661dc0e",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [9.655972, 5.983517, 2.989017, 0.005397]
+   }
+  },
+  "refract133": {
+   "candidate_sha256": "d3a455de44cb00ba4fe92fd46616f3139d8c6b027f3cd8b3e527913262155098",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [100.0, 2.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [3.215683, 2.119395, 1.378894, 0.00176]
+   }
+  },
+  "refract150_off": {
+   "candidate_sha256": "69d71037b3d391403807f6562a7884414871e6c451e30d4510d160828ee5252e",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [9.281454, 5.758801, 2.895381, 0.003238]
+   }
+  },
+  "refract150": {
+   "candidate_sha256": "b06f28cc751a377fe7a7b7af7e1828477681f4923826b59876fdd3da395bdb85",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [100.0, 2.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [3.093568, 2.046124, 1.348366, 0.001056]
+   }
+  },
+  "refract190_off": {
+   "candidate_sha256": "3f41b52c20737768d65aaf3d366e39db58ba4483e36c896e7eb2dbc2a484d710",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [8.312786, 5.177581, 2.653196, 0.004316]
+   }
+  },
+  "refract190": {
+   "candidate_sha256": "97c84b9465bc28815b9c025507799546749f5d7399e4880df2fea236d616da86",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [100.0, 2.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [2.777724, 1.856617, 1.269408, 0.001408]
+   }
+  },
+  "reflect150_off": {
+   "candidate_sha256": "771b30164ab2447bcb92a1660795d02d8ede17f601fde35723c147db204a4264",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [25, 17, 28, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [17.390888, 10.624556, 4.92282, 0.198598]
+   }
+  },
+  "reflect150": {
+   "candidate_sha256": "5eb930f3ef432b94fef7d9570094045a7d9a55e9784ef64664cf8ebff9aad918",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 2, indirect 100) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [25, 17, 28, 20]
+   },
+   "clamp": [2.0, 100.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [7.120557, 4.462317, 2.355124, 0.20653]
+   }
+  },
+  "reflect150_indirect": {
+   "candidate_sha256": "e27593cf0dbd0c5f06605cbd22fca8b3d24f76f146c479a24ae29b0ea25a4aef",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [25, 17, 28, 20]
+   },
+   "clamp": [100.0, 2.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [11.779835, 7.257918, 3.520014, 0.008258]
+   }
+  },
+  "world_off": {
+   "candidate_sha256": "9ee5e0a7c78535da93a4ca0d67f7f551b2e511f3bddd706ce5f82745eb6ccfd9",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [38, 17, 41, 20],
+    "beside": [5, 17, 8, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [8.0, 6.0, 4.0, 0.0],
+    "beside": [8.0, 6.0, 4.0, 0.0]
+   }
+  },
+  "world": {
+   "candidate_sha256": "88845cf6deeaee36d4ca79ce3867b84ee06580447530b4577c4840b05ef59252",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 3, indirect 1.5) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (the world emits light; the scene has no lights to select). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [38, 17, 41, 20],
+    "beside": [5, 17, 8, 20]
+   },
+   "clamp": [3.0, 1.5],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [2.089084, 1.566813, 1.044542, 0.000217],
+    "beside": [4.0, 3.0, 2.0, 0.0]
+   }
+  },
+  "roulette_on_off": {
+   "candidate_sha256": "95f038a8fe799dbb9c80d6b13dd08782558495c8e510564a3a4b21169b5d2610",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [2.174854, 1.314907, 0.573957, 0.101303]
+   }
+  },
+  "roulette_suppressed_off": {
+   "candidate_sha256": "95f038a8fe799dbb9c80d6b13dd08782558495c8e510564a3a4b21169b5d2610",
+   "export_warnings": [],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": false,
+   "mis": true,
+   "rois": {
+    "glass": [2.162721, 1.307553, 0.570682, 0.000936]
+   }
+  },
+  "roulette_on": {
+   "candidate_sha256": "afac7fc2e64e5d03a5ce7d601e0efc1af5fe88773850d8e0143ac25409e590c1",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 100, indirect 0.5) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [100.0, 0.5],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "glass": [0.063722, 0.048227, 0.046175, 0.002815]
+   }
+  },
+  "roulette_suppressed": {
+   "candidate_sha256": "afac7fc2e64e5d03a5ce7d601e0efc1af5fe88773850d8e0143ac25409e590c1",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 100, indirect 0.5) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "glass": [23, 17, 26, 20]
+   },
+   "clamp": [100.0, 0.5],
+   "roulette": false,
+   "mis": true,
+   "rois": {
+    "glass": [0.643457, 0.395992, 0.190869, 0.0001]
+   }
+  },
+  "mesh_mis_off": {
+   "candidate_sha256": "5700a499fc26337b2c2b998a952b5de0e699f7b6ce94048745df4e9dbbf51de5",
+   "export_warnings": [],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "wall": [0.967157, 0.580294, 0.241789, 7.9e-05]
+   }
+  },
+  "mesh_nomis_off": {
+   "candidate_sha256": "5700a499fc26337b2c2b998a952b5de0e699f7b6ce94048745df4e9dbbf51de5",
+   "export_warnings": [],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": false,
+   "rois": {
+    "wall": [0.959201, 0.575521, 0.2398, 0.026042]
+   }
+  },
+  "mesh_mis": {
+   "candidate_sha256": "1005f8b4c9e91885925c7dcdcedb8a6b4ebe9107f00b5eee252466981f890a13",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (material record m0_Lamp emits; the scene has no lights to select). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.3, 0.3],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "wall": [0.486646, 0.291989, 0.121662, 2e-06]
+   }
+  },
+  "mesh_nomis": {
+   "candidate_sha256": "1005f8b4c9e91885925c7dcdcedb8a6b4ebe9107f00b5eee252466981f890a13",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (material record m0_Lamp emits; the scene has no lights to select). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.3, 0.3],
+   "roulette": true,
+   "mis": false,
+   "rois": {
+    "wall": [0.005833, 0.0035, 0.001458, 0.000158]
+   }
+  },
+  "area_mis_off": {
+   "candidate_sha256": "bf262a3f46427e77c9b3ebd9dc18c3a2607dbbbd5b1906ec80d4e4d2095933f1",
+   "export_warnings": [],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "wall": [0.967189, 0.580313, 0.241797, 5.5e-05]
+   }
+  },
+  "area_nomis_off": {
+   "candidate_sha256": "bf262a3f46427e77c9b3ebd9dc18c3a2607dbbbd5b1906ec80d4e4d2095933f1",
+   "export_warnings": [],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.0, 0.0],
+   "roulette": true,
+   "mis": false,
+   "rois": {
+    "wall": [0.967188, 0.580313, 0.241797, 5.2e-05]
+   }
+  },
+  "area_mis": {
+   "candidate_sha256": "ab92977f6e66a74bbff2c5197bf0bce25855c7b4cc5fc6a67cbad3998e87d25e",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.3, 0.3],
+   "roulette": true,
+   "mis": true,
+   "rois": {
+    "wall": [0.486633, 0.291981, 0.121658, 3e-06]
+   }
+  },
+  "area_nomis": {
+   "candidate_sha256": "ab92977f6e66a74bbff2c5197bf0bce25855c7b4cc5fc6a67cbad3998e87d25e",
+   "export_warnings": [
+    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area). MIS and roulette can differ."
+   ],
+   "boxes": {
+    "wall": [34, 17, 37, 20]
+   },
+   "clamp": [0.3, 0.3],
+   "roulette": true,
+   "mis": false,
+   "rois": {
+    "wall": [0.486483, 0.291891, 0.121621, 0.0]
+   }
+  }
+ },
+ "exporter_sha256": "a962432679c79c77bf43370a60bd22151d84acab1c35cc47e94de6850be7ea8b"
+}
