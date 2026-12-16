@@ -512,6 +512,27 @@ static __device__ __noinline__ P3 glassLightHits(const V* lit, int nlight, const
   return sum;
 }
 
+// Light tree selection probabilities p0, p1 of at most two point lights at p with normal n
+// (hit_clamp tree, scene.rs PointClamp): mean RGB power * max(0, n.l) / d^2 before any shadow
+// test, so blocked lights keep their mass. One light is always picked; zero or non-finite total
+// importance picks none. Double precision keeps tiny and huge weights from under- or overflowing.
+static __device__ __noinline__ void treePmf(const V* lit, int nlight, P3 p, P3 n, float& p0, float& p1) {
+  p0 = p1 = 0.0f;
+  if (nlight == 1) { p0 = 1.0f; return; }
+  double w[2] = {0.0, 0.0};
+  for (int j = 0; j < 2 && j < nlight; ++j) {
+    const V* light = lit + 5 * j;
+    double vx = (double)light[0].x - p.x, vy = (double)light[0].y - p.y, vz = (double)light[0].z - p.z;
+    double r2 = vx * vx + vy * vy + vz * vz;
+    if (!(r2 > 0.0)) continue;
+    double power = ((double)light[1].x + light[1].y + light[1].z) / 3.0;
+    double cosine = (n.x * vx + n.y * vy + n.z * vz) / sqrt(r2);
+    w[j] = power * fmax(cosine, 0.0) / r2;
+  }
+  double total = w[0] + w[1];
+  if (total > 0.0 && isfinite(total)) { p0 = (float)(w[0] / total); p1 = (float)(w[1] / total); }
+}
+
 // Point light, spot or area light `light` seen from p for the grouped loop, the exhaustive
 // loop's body in shade up to its shadow ray; keep the two in step. The exhaustive loop keeps
 // its own copy because routing it through this helper changes NVVM's inlining and control flow
@@ -583,6 +604,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
   bool noMis = false;  // d left a portal: the next emitter hit keeps full weight, as a camera ray
   int limits = ClampHits ? __float_as_int(data[5].w) : 0;
+  // data[limits].z (gpu.rs): 0 hit clamp only, 1 uniform, 2 tree point clamp (br_render only).
+  int pointMode = limits && !Grouped ? int(data[limits].z) : 0;
   int portals = 0;
   int glassRay = 0;  // d left a glass reflection (1) or transmission (2): this segment alone hits lights
   int diffuseDepth = 0;  // sampled diffuse lobes so far (image emission strength)
@@ -785,6 +808,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 wo = d * -1.0f;
     unsigned dim = 129u + b;
     if constexpr (!Grouped) {
+      // Point clamp: each light's weighted contribution, throughput included, is clamped at
+      // p * limit, p its selection probability: the direct limit at the first scatter vertex,
+      // else the indirect one. A zero limit leaves that class unclamped; p = 0 adds nothing.
+      float pointCap = 0.0f, pmf0 = 0.0f, pmf1 = 0.0f;
+      if (pointMode) {
+        pointCap = b - portals == 0 ? data[limits].x : data[limits].y;
+        if (pointCap > 0.0f && pointMode == 2) treePmf(lit, job.nlight, p, n, pmf0, pmf1);
+      }
       for (int l = 0; l < job.nlight; ++l) {
         const V* light = lit + 5 * l;
         P3 tl = mk(light[0]) - p;
@@ -808,13 +839,21 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
+        float lightCap = 0.0f;
+        if (pointCap > 0.0f) {
+          float sel = pointMode == 1 ? 1.0f / job.nlight : l == 0 ? pmf0 : l == 1 ? pmf1 : 0.0f;
+          lightCap = sel * pointCap;
+          if (!(lightCap > 0.0f)) continue;  // never selected (or p * limit underflows): zero
+        }
         if (trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) >= 0) continue;
         // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
         // surface supplies f(wo, wl) without the cosine. Media attenuate the light over the full
         // distance. They scale an input, not the sum, so scenes without media keep their FMAs.
         P3 power = mk(light[1]);
         if (nm) power = attenuate(power, transmittance(media, nm, p, wl, dist));
-        if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (c / d2);
+        // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
+        if (lightCap > 0.0f) L = L + capHit(T * alb * power * (c * invPi / d2), lightCap);
+        else if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (c / d2);
         else L = L + T * alb * power * (c * invPi / d2);
       }
     } else {

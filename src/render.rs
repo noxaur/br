@@ -5,7 +5,8 @@ use crate::{
     texture,
 };
 use br::{
-    Emission, Light, Options, Result, Scene, Screen, Shape, Special, Triangle, Vec3 as V,
+    Emission, Light, Options, PointClamp, Result, Scene, Screen, Shape, Special, Triangle,
+    Vec3 as V,
     emitters::{self, Emitters, mis},
     medium,
 };
@@ -427,6 +428,44 @@ impl World<'_> {
         }))
     }
 
+    /// Light tree probabilities of at most two point lights at `o` with normal `n`:
+    /// mean RGB power * max(0, cos) / d^2, before occlusion, normalized without overflow.
+    /// A single light is always selected. A light at `o` itself has no importance, so the
+    /// other takes p = 1 if it has any; zero total importance selects none.
+    fn point_pmf(&self, o: V, n: V) -> [f64; 2] {
+        let lights = &self.scene.lights;
+        if lights.len() == 1 {
+            return [1., 0.];
+        }
+        let (mut g, mut r2) = ([0.; 2], [0.; 2]);
+        for ((gi, ri), l) in g.iter_mut().zip(&mut r2).zip(lights) {
+            let w = l.position - o;
+            *ri = w.dot(w);
+            if *ri > 0. {
+                // Mean RGB power, summed in thirds so finite powers cannot overflow.
+                let mean = l.power.0 / 3. + l.power.1 / 3. + l.power.2 / 3.;
+                *gi = mean * (n.dot(w) / ri.sqrt()).max(0.);
+            }
+        }
+        let live = |i: usize| g[i] > 0. && g[i].is_finite() && r2[i].is_finite();
+        match (live(0), live(1)) {
+            (true, false) => return [1., 0.],
+            (false, true) => return [0., 1.],
+            (false, false) => return [0.; 2],
+            (true, true) => {}
+        }
+        // g_i / r2_i normalized: scale the powers and cross-multiply by distances relative to
+        // the largest, so every factor stays in [0, 1].
+        let (gm, rm) = (g[0].max(g[1]), r2[0].max(r2[1]));
+        let x = [g[0] / gm * (r2[1] / rm), g[1] / gm * (r2[0] / rm)];
+        let total = x[0] + x[1];
+        if total > 0. {
+            [x[0] / total, x[1] / total]
+        } else {
+            [0.; 2]
+        }
+    }
+
     /// MEDIA is whether the scene has media; without them the loop compiles to its media-free form.
     fn radiance<const MEDIA: bool>(
         &self,
@@ -607,7 +646,18 @@ impl World<'_> {
             if bsdf.is_none() {
                 throughput = throughput * albedo;
             }
-            for l in &s.lights {
+            // Point clamp: the first scatter vertex takes the direct limit, later ones the
+            // indirect limit. Zero leaves the light loop unchanged.
+            let point_limit = s
+                .point_clamp
+                .and(s.hit_clamp)
+                .map_or(0., |v| v[usize::from(bounce - portals > 0)]);
+            let pmf = if point_limit > 0. && s.point_clamp == Some(PointClamp::Tree) {
+                self.point_pmf(o, n)
+            } else {
+                [0.; 2]
+            };
+            for (li, l) in s.lights.iter().enumerate() {
                 let mut w = l.position - o;
                 let mut intensity = l.power;
                 if l.shape != Shape::Point && l.shape != Shape::Spot {
@@ -647,6 +697,20 @@ impl World<'_> {
                 };
                 if MEDIA {
                     direct = direct * medium::transmittance(&s.media, o, dir, r);
+                }
+                if point_limit > 0. {
+                    // A selected sample weighs direct / p, so its clamp scales back by p.
+                    let p = if s.point_clamp == Some(PointClamp::Uniform) {
+                        (s.lights.len() as f64).recip()
+                    } else {
+                        pmf[li]
+                    };
+                    // An unselectable light, or a limit that underflows to 0, adds nothing.
+                    let cap = p * point_limit;
+                    if cap <= 0. {
+                        continue;
+                    }
+                    direct = cap_hit(direct, cap);
                 }
                 light = light + direct;
             }

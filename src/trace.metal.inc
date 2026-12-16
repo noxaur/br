@@ -1023,8 +1023,49 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 sum+=fk*(tot/qk);
             }
 #else
+            // Opt-in point light clamp (scene.rs PointClamp, render.rs): data[limits].z holds the mode as a
+            // number, 0 none, 1 uniform, 2 tree. Each light's weighted contribution is capped at p*cap, p its
+            // probability of being the one light Cycles would select: 1/N, or with the tree (at most two point
+            // lights) mean RGB power * max(0, cos) / d^2 normalized, before shadows. The first non-portal
+            // scatter takes the direct cap, later ones the indirect cap. Mode 0 leaves sum's arithmetic as is.
+            float pointCap=0, pointP[2]={0,0};
+            int pointMode=limits ? int(data[limits].z) : 0;
+            if(pointMode==1 || pointMode==2) pointCap=bounce-portals>0 ? data[limits].y : data[limits].x;
+            if(pointCap>0 && pointMode==2) {
+                if(j.nlight==1) pointP[0]=1;
+                else if(j.nlight==2) {
+                    // Weights a/r^2 compared without overflow: v scaled by its largest component (u=v/m,
+                    // |u|^2 in [1,3]), power and distance each normalized by the pair's larger one.
+                    float a[2],m[2],u2[2];
+                    for(int k=0;k<2;k++) {
+                        device const float4 *light=lights+5*k;
+                        float3 v=light[0].xyz-o;
+                        m[k]=max3(abs(v.x),abs(v.y),abs(v.z));
+                        a[k]=0; u2[k]=1;
+                        if(m[k]>0) {
+                            float3 u=v/m[k];
+                            u2[k]=dot(u,u);
+                            float3 pw=light[1].xyz;
+                            a[k]=(pw.x/3+pw.y/3+pw.z/3)*max(0.f,dot(n,u)/sqrt(u2[k]));
+                        }
+                    }
+                    float amax=max(a[0],a[1]), mmax=max(m[0],m[1]);
+                    if(amax>0 && mmax>0) {
+                        float m0=m[0]/mmax, m1=m[1]/mmax;
+                        // w0/w1 = (a0/(m0^2 u0)) / (a1/(m1^2 u1)), both sides multiplied by m0^2 m1^2 u0 u1.
+                        // A light exactly at o (m 0) weighs 0 and the other is normalized alone, as in CUDA.
+                        float w0=m[0]>0 ? a[0]/amax*(m[1]>0 ? (m1*m1)*u2[1] : 1.f) : 0.f;
+                        float w1=m[1]>0 ? a[1]/amax*(m[0]>0 ? (m0*m0)*u2[0] : 1.f) : 0.f;
+                        float tot=w0+w1;
+                        if(tot>0) { pointP[0]=w0/tot; pointP[1]=w1/tot; }
+                    }
+                }
+            }
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
+                // Light k's selection probability, read only with pointCap > 0. A light with p 0 still draws its
+                // Sobol dimensions below and adds nothing.
+                float pointK=pointCap>0 ? (pointMode==1 ? 1.f/float(j.nlight) : (k<2 ? pointP[k] : 0.f)) : 0.f;
                 float3 l=light[0].xyz-o;
                 bool spot=light[0].w==3, area=light[0].w && !spot;
                 if(area) {
@@ -1047,7 +1088,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
-                if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
+                if(pointCap>0) {
+                    if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0)) continue;
+                    // Point clamp: the Lambert contribution, capped at p*cap after the weight. The parser admits
+                    // it only for diffuse, media-free scenes. A p*cap that underflows binds to zero rather than
+                    // leaving the term unclamped.
+                    float3 c=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    float pc=pointK*pointCap;
+                    if(pc>0) sum+=capHit(c,pc);  // p 0, or p*cap underflowed: nothing
+                } else if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && HIT(o,l,r,true)<0) {
 #ifdef BR_MEDIA
                     // Media attenuate the light over its full distance. With T exactly 1 the expressions are
                     // those without media; otherwise T scales the factors exactly (no inf*0, no overflow
