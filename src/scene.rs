@@ -112,7 +112,23 @@ pub struct Light {
     pub cone: f64,
     /// Spot: 1 / ((1 - cone) * blend), capped at SPOT_HARD for a hard edge.
     pub smooth: f64,
+    /// False for a trailing `novolume`: the light lights surfaces but gives no in-scattering in media.
+    pub volume: bool,
 }
+/// A homogeneous participating medium filling a closed axis-aligned box (`medium` record).
+/// Coefficients are per unit length; overlapping media add them. The phase function is
+/// Draine(g, alpha), which is Henyey-Greenstein for alpha = 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Medium {
+    pub min: V,
+    pub max: V,
+    pub scatter: V,
+    pub absorb: V,
+    pub g: f64,
+    pub alpha: f64,
+}
+/// The most `medium` records a scene may hold; devices keep per-medium state in registers.
+pub const MAX_MEDIA: usize = 16;
 /// Smoothing factor for a zero blend. Stays finite in float after multiplying by a difference of cosines.
 pub const SPOT_HARD: f64 = 1e30;
 impl Light {
@@ -144,6 +160,8 @@ pub struct Scene {
     pub emission: Vec<Option<Emission>>,
     pub triangles: Vec<Triangle>,
     pub lights: Vec<Light>,
+    /// Homogeneous box media; empty for scenes without haze.
+    pub media: Vec<Medium>,
     pub pixels: Vec<[f32; 3]>,
     pub normals: Vec<[V; 3]>,
     pub mappings: Vec<Mapping>,
@@ -172,6 +190,15 @@ impl<'a> Fields<'a> {
         let (s, tail) = self.rest.split_at(n);
         self.rest = tail;
         s
+    }
+    /// Consumes an optional trailing `novolume` word and returns false for it.
+    fn volume(&mut self) -> bool {
+        let rest = self.rest;
+        if self.word() == "novolume" {
+            return false;
+        }
+        self.rest = rest;
+        true
     }
     fn number(&mut self) -> f64 {
         if self.bad {
@@ -732,6 +759,33 @@ impl Parser {
                     shape,
                     cone: 0.,
                     smooth: 0.,
+                    volume: f.volume(),
+                });
+            }
+            "medium" => {
+                let x: [f64; 14] = f.numbers();
+                let (min, max) = (V(x[0], x[1], x[2]), V(x[3], x[4], x[5]));
+                let (scatter, absorb) = (V(x[6], x[7], x[8]), V(x[9], x[10], x[11]));
+                let [g, alpha] = [x[12], x[13]];
+                if f.bad
+                    || (0..3).any(|k| x[k] >= x[k + 3])
+                    || x[..6].iter().any(|c| c.abs() > 1e30)
+                    || x[6..12].iter().any(|c| !(0. ..=1e12).contains(c))
+                    || g.abs() > 0.999
+                    || !(0. ..=1e6).contains(&alpha)
+                {
+                    return Err(error("invalid medium"));
+                }
+                if s.media.len() == MAX_MEDIA {
+                    return Err(error("too many media"));
+                }
+                s.media.push(Medium {
+                    min,
+                    max,
+                    scatter,
+                    absorb,
+                    g,
+                    alpha,
                 });
             }
             "spot" => {
@@ -762,6 +816,7 @@ impl Parser {
                     shape: Shape::Spot,
                     cone,
                     smooth,
+                    volume: f.volume(),
                 });
             }
             _ => return Err(format!("line {ln}: unknown record {kind}")),
@@ -965,6 +1020,73 @@ mod tests {
                 .as_deref(),
             Some("negative intensity")
         );
+    }
+
+    // The exporter's Liberty Prime Cold nave record, as written.
+    const NAVE: &str = "medium -13 0.489999771 -6.27999973 13 15.29 22.7200012 \
+        0.00470399992 0.008172 0.01056 0 0 0 0.310000002 0.610000014";
+
+    #[test]
+    fn parses_media_and_novolume() {
+        for gpu in [false, true] {
+            let s = load(
+                &format!(
+                    "{NAVE}\nmedium 0 0 0 1 1 1 0 0 0 0.5 0 0.25 -0.999 0\n\
+                 point 0 0 1 1 1 1 novolume\npoint 0 0 1 1 1 1\n\
+                 spot 0 0 0 1 0 0 0 1 0 0 0 -1 60 0.5 1 1 1 novolume\n\
+                 area 0 0 1 1 0 0 0 1 0 1 1 1 novolume\nellipse 0 0 1 1 0 0 0 1 0 1 1 1\n"
+                ),
+                gpu,
+            )
+            .unwrap();
+            assert_eq!(
+                s.lights.iter().map(|l| l.volume).collect::<Vec<_>>(),
+                [false, true, false, false, true]
+            );
+            assert_eq!(
+                s.media[0],
+                Medium {
+                    min: V(-13., 0.489999771, -6.27999973),
+                    max: V(13., 15.29, 22.7200012),
+                    scatter: V(0.00470399992, 0.008172, 0.01056),
+                    absorb: V::ZERO,
+                    g: 0.310000002,
+                    alpha: 0.610000014,
+                }
+            );
+            assert_eq!(s.media[1].absorb, V(0.5, 0., 0.25));
+        }
+        assert!(load(&format!("{NAVE}\n").repeat(MAX_MEDIA), false).is_ok());
+        assert_eq!(
+            load(&format!("{NAVE}\n").repeat(MAX_MEDIA + 1), false)
+                .err()
+                .as_deref(),
+            Some("line 18: too many media")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_media() {
+        for record in [
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 0",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 0 0 0",
+            "medium 1 0 0 1 1 1 1 1 1 0 0 0 0 0",
+            "medium 0 0 2 1 1 1 1 1 1 0 0 0 0 0",
+            "medium -2e30 0 0 1 1 1 1 1 1 0 0 0 0 0",
+            "medium 0 0 0 1 1 1 -1 1 1 0 0 0 0 0",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 2e12 0 0",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 1 0",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 -0.9991 0",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 0 -0.1",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 0 2e6",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 0 nan",
+            "medium 0 0 0 1 1 1 1 1 1 0 0 0 0 0 novolume",
+            "point 0 0 1 1 1 1 novolume novolume",
+            "point 0 0 1 1 1 1 volume",
+        ] {
+            assert!(load(record, false).is_err(), "{record}");
+            assert!(load(record, true).is_err(), "{record}");
+        }
     }
 
     fn emission(record: &str) -> Result<Option<Emission>> {

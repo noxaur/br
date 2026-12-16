@@ -113,6 +113,14 @@ The shared table changes which constant emitter each sample picks, so mask-on mi
 
 Limitations: CPU only. No CUDA build exists here because nvcc is not installed, and Metal was not measured. Liberty frames are 96×96 crops with few seeds. The mask's indirect light is too faint in that scene to show a visible gain. A separate light sample for masked emitters reduced that light's variance 38 times at 14% more frame time in a prototype, but it is not implemented. Commands: `python3 tests/masked_mesh_lights.py build/br`, and for Liberty `br SCENE OUT 96 96 64 1 SEED 16` on an export whose `camera` line frames the visor.
 
+## Homogeneous box media (CPU)
+
+Scenes without `medium` records render byte for byte as before. That held for 38 frames of this branch against origin/main 1f0b5b7: all 19 `.br` files under `scenes/` and `tests/` at depths 1 and 3, 48×36, 8 spp. Speed also holds. Both builds were made in one scratch target directory and run alternately on `scenes/room.br` and `tests/emission/reflect.br`, 320×240, 32 spp, depth 3, 8 threads, 16 paired runs each, at a load average of 4–7. The median paired ratios were 1.009 and 0.993, and both interquartile ranges include 1. The radiance loop is instantiated separately for scenes with and without media, so the media-free loop has no media checks.
+
+The haze case checked against Cycles is the Liberty Prime nave: a box from (−13, 0.49, −6.28) to (13, 15.29, 22.72) with scattering (0.004704, 0.008172, 0.01056), Draine g 0.31 and alpha 0.61, lit by a 100 W point light at (0, 8, 6). It was viewed along +Y from y = −10019 with a 0.011437° field, so the footprint at the nave is close to Cycles' 2 m orthographic one. At 16×16 and 4,096 spp, depth 1, the CPU mean differs from the numerically integrated single scattering by 1.1×10⁻⁴ and from Cycles 5.3 at Volume Bounces 0 by 8.8×10⁻⁵ in every channel (`~/.cache/br-haze-reference`, case `nave`).
+
+Haze costs one distance sample and one shadow ray per volume-scattering light on each segment that may still sample lights. On a tiny export with one medium box, a floor, two point lights, a spot and an area light (two of them `novolume`), 96×72 at 64 spp and depth 2 took 39 ms against 11 ms without the medium. The exporter wrote that scene's `medium` and `novolume` records from a synthetic `.blend`, and they loaded and rendered unchanged. Liberty Prime's exported Cold nave record is a loader test. No full Liberty frame with haze has been rendered yet, and CUDA and Metal are not covered here.
+
 ## Current release
 
 The sampler uses the requested sample count. Seeded images changed on all three backends. The current `tests/verify.py` run at 96×72, 128 spp, depth 4 and seed 37 measured the following relative L2 errors against the 512 spp Cycles CPU references. The limit is 0.085 on each scene.
