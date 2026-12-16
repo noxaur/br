@@ -167,24 +167,23 @@ BR_FN BR_VEC principledSampleVndf(float a2, BR_VEC n, BR_VEC tu, BR_VEC tv, BR_V
 // allows: reflections of wo about h and about n differ by a rotation of twice their angle, so h is at
 // least (angle(c, m) - beta)/2 from n, m the mirror direction, and D falls with that angle.
 BR_FN bool principledRectMis(float a2, BR_VEC n, BR_VEC wo, BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back) {
+    float co = dot(n,wo);
     BR_VEC nrm = cross(ax,ay);
-    float co = dot(n,wo), area = sqrt(dot(nrm,nrm));
+    float area = sqrt(dot(nrm,nrm));
     if (!(co > 0) || !(area > 0)) return false;
-    float dc = sqrt(dot(c,c)), rad = .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay)));
-    float d = dc - rad, dp = dot(back,c);
+    float d = sqrt(dot(c,c)) - .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay))), dp = dot(back,c);
     dp = dp < 0 ? 0 - dp : dp;
     d = d > dp ? d : dp;
-    float lam = co + sqrt(a2 + (1-a2)*co*co), inv = 6.28318530718f*a2*lam;  // 1/peak
-    if (dc > rad) {
-        float sb = rad/dc, ca = dot(c, n*(2*co) - wo)/dc, cb = 1 - sb*sb;
-        cb = sqrt(cb > 0 ? cb : 0.f);
-        if (ca < cb) {
-            float sa = 1 - ca*ca, s2 = .5f*(1 - (ca*cb + sqrt(sa > 0 ? sa : 0.f)*sb));
-            float k = a2 + (1-a2)*(s2 > 0 ? s2 < 1 ? s2 : 1.f : 0.f);
-            inv = 6.28318530718f*lam*k*k/a2;
-        }
-    }
-    return !(d > 0 && area <= d*d*inv);
+    // The global peak first, as b5b800b; the cone only where that keeps MIS, outside the sphere (dc > 0).
+    if (d > 0 && area <= d*d*(6.28318530718f*a2*(co + sqrt(a2 + (1-a2)*co*co)))) return false;
+    float dc = sqrt(dot(c,c)), rad = .5f*(sqrt(dot(ax,ax)) + sqrt(dot(ay,ay)));
+    if (!(d > 0) || !(dc > rad)) return true;
+    float sb = rad/dc, ca = dot(c, n*(2*co) - wo)/dc, cb = 1 - sb*sb;
+    cb = sqrt(cb > 0 ? cb : 0.f);
+    if (!(ca < cb)) return true;
+    float sa = 1 - ca*ca, s2 = .5f*(1 - (ca*cb + sqrt(sa > 0 ? sa : 0.f)*sb));
+    float k = a2 + (1-a2)*(s2 > 0 ? s2 < 1 ? s2 : 1.f : 0.f);
+    return !(area <= d*d*(6.28318530718f*(co + sqrt(a2 + (1-a2)*co*co))*k*k/a2));
 }
 // Distance along unit wi from the hit to the front of that rectangle, 0 for a miss.
 BR_FN float principledRectHit(BR_VEC c, BR_VEC ax, BR_VEC ay, BR_VEC back, BR_VEC wi) {
