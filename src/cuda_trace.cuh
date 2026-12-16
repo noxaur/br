@@ -855,12 +855,15 @@ static void ck(cudaError_t e, const char* what) {
 // Smaller BVH blocks improved full-process time on the desktop RTX 5060
 // for large, high-sample depth-4 renders. Keep the old shape elsewhere.
 static inline bool useSmallBvhBlocks(Job job) {
-  if (job.spp < 128 || job.depth != 4 || job.width * job.height < 512 * 384) return false;
+  if (job.spp < 128 || job.depth != 4 || job.ntri < 2048 ||
+      size_t(job.width) * job.height < 512 * 384) return false;
   int device;
   cudaDeviceProp props;
-  return cudaGetDevice(&device) == cudaSuccess &&
-         cudaGetDeviceProperties(&props, device) == cudaSuccess &&
-         std::strcmp(props.name, "NVIDIA GeForce RTX 5060") == 0;
+  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&props, device) != cudaSuccess) {
+    cudaGetLastError();  // Don't attribute a failed optional query to the next launch.
+    return false;
+  }
+  return std::strcmp(props.name, "NVIDIA GeForce RTX 5060") == 0;
 }
 
 // One launch per sample keeps kernels short. kernel takes (job, args..., sample, mask).
