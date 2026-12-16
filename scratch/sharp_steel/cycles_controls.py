@@ -134,7 +134,7 @@ def run(args, label, renderer, one):
                 frame = root / f"{stem}-{s}.pfm"
                 frame.unlink(missing_ok=True)
                 one(c, root / f"{stem}.br", frame, s)
-                per.append([[round(x, 7) for x in h] for h in P.half_profiles(D.read_pfm(frame))])
+                per.append([[float("%.9g" % x) for x in h] for h in P.half_profiles(D.read_pfm(frame))])
                 if not args.keep:
                     frame.unlink()
             meta = {k: c[k] for k in ("group", "depth", "rough", "floor", "metallic", "ms")}

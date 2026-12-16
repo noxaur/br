@@ -215,7 +215,7 @@ def cmd_render(args):
                                       timeout=args.timeout)
                 if proc.returncode or not frame.is_file():
                     raise SystemExit(f"{c['name']}: renderer exited {proc.returncode}: {proc.stderr.strip()[-400:]}")
-                per.append([[round(x, 7) for x in h] for h in half_profiles(D.read_pfm(frame))])
+                per.append([[float("%.9g" % x) for x in h] for h in half_profiles(D.read_pfm(frame))])
                 if not args.keep:
                     frame.unlink()
             meta = {k: v for k, v in c.items() if k not in ("text", "name")}

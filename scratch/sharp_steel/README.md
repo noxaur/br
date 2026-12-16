@@ -63,3 +63,46 @@ Mac (from a checkout of this commit):
     python3 -I $D/grouped_props.py additive out/g-br.json out/g-metal-grouped.json
 
 Selection options: `--only GROUP[,..]`, `--match REGEX`, `cycles_controls.py list`.
+
+## cand4: grouped extraction, Metal ellipse, f32 overflow (on top of the controls)
+
+- **Grouped (CUDA and Metal):** an eligible rectangle or ellipse on a principled hit uses the same per-hit
+  `principledRectMis` test as exhaustive rendering. It leaves the group's candidate set and gets the
+  exhaustive area+VNDF term once, from the same area pair (dim, +128) and bounce pair. It is never picked or
+  traced again. The remaining lights in the group are picked as before. The sample sequence and dispatch
+  are unchanged.
+- **Metal exhaustive:** ellipses (light.w 2) now get the area+VNDF term, with area pi/4 |u x v| and the
+  ellipse intersection test. One macro, `BR_RECT_TERM`, serves both the exhaustive and grouped loops.
+  Metal is not built or tested on pc4.
+- **f32 overflow:**
+  - Area and VNDF terms, and the exhaustive standard principled term, keep their old product for normal
+    inputs.
+  - CUDA: when that product reaches 2^115 or is non-finite (`hugeTerm`), the exact product of T*f, power,
+    geometry and media T is added to L instead.
+  - Metal: the same is decided by `hugeFactors` on the factors and added through `lightTermInto`.
+  - Terminal accumulation (the per-pixel sum and mean of samples) is untouched.
+- **Diagnostics:** profiles keep 9 significant digits instead of 7 decimals. `overflow_props.py` adds a
+  raw-pixel fixed-seed proportionality check: never NaN, finite within 1e-4 relative when x * pixel(power
+  1) fits in f32, +inf when it does not. Each case runs at spp 1 and spp 16, so a fault only at spp 16 is
+  classified as terminal accumulation.
+
+M4 replay (Metal; from a checkout of this commit):
+
+    make build/br build/br-metal && D=scratch/sharp_steel && mkdir -p out && S=20261217
+    # the reported M4 failure: exhaustive mirror ellipse (was E .0003 vs CPU 137.184)
+    for b in br br-metal; do python3 -I $D/vndf_props.py render out/ell-$b.json --renderer build/$b --label $b --match '^ellipse/ellipse/r0.(000|050|100)|^cycles/rect/r0.(000|001)' --spp 128 --seeds 4 --seed $S; done
+    python3 -I $D/vndf_props.py render out/ell-metal-grouped.json --renderer "build/br-metal --grouped-lights" --label metal-grouped --match '^ellipse/ellipse/r0.(000|050|100)|^cycles/rect/r0.(000|001)' --spp 128 --seeds 4 --seed $S
+    python3 -I $D/vndf_props.py compare out/ell-br.json out/ell-br-metal.json
+    python3 -I $D/vndf_props.py compare out/ell-br.json out/ell-metal-grouped.json
+    # overflow regression (raw pixels), exhaustive and grouped
+    for r in "build/br-metal" "build/br-metal --grouped-lights" "build/br"; do python3 -I $D/overflow_props.py render "out/ovf-$(echo $r | tr ' /' '__').json" --renderer "$r" --label "$r" --seed $S; done
+    for f in out/ovf-*.json; do python3 -I $D/overflow_props.py check $f; done
+    # mixed grouped lights vs exhaustive and the CPU additive reference
+    python3 -I $D/grouped_props.py render out/g-cpu.json --renderer build/br --label cpu --singles --match '^(mix/steel/r0.(001|100)|mix/tint37/r0.100|mix9/steel/r0.050|occl/steel/r0.001|huge)' --spp 128 --seed $S
+    for r in "build/br-metal" "build/br-metal --grouped-lights"; do python3 -I $D/grouped_props.py render "out/g-$(echo $r | tr ' /' '__').json" --renderer "$r" --label "$r" --spp 128 --seed $S; done
+    python3 -I $D/grouped_props.py check out/g-build_br-metal_--grouped-lights.json
+    python3 -I $D/vndf_props.py compare out/g-build_br-metal.json out/g-build_br-metal_--grouped-lights.json
+    python3 -I $D/grouped_props.py additive out/g-cpu.json out/g-build_br-metal_--grouped-lights.json
+
+Read the FLAG and FAIL lines, not exit codes; the scripts always exit 0. overflow `check` ends with a
+classification: clean, a light-term fault at spp 1, or terminal accumulation only.

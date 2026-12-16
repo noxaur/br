@@ -155,7 +155,7 @@ def cmd_render(args):
                         raise SystemExit(f"{name}: renderer exited {proc.returncode}: {proc.stderr.strip()[-400:]}")
                     px, nb = read_pfm_counting(frame)
                     bad += nb
-                    per.append([[round(x, 7) for x in h] for h in P.half_profiles(px)])
+                    per.append([[float("%.9g" % x) for x in h] for h in P.half_profiles(px)])
                     if not args.keep:
                         frame.unlink()
                 res["cases"][name] = dict(group=c["group"], rough=c["rough"], depth=c["depth"], key=key, nonfinite=bad,

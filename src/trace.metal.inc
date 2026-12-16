@@ -420,6 +420,51 @@ float3 lightTerm(device const float4 *media,int nm,float3 o,float3 w,float dist,
 #endif
     return f*b*c;
 }
+// SCRATCH: term += lightTerm(f,b,c) as before; when the factors may reach 2^115 the exact product of
+// weight*f, b, c and T goes straight to sum instead (weight folded in, so a term too large only before the
+// path weight stays finite), and a sealed light adds nothing.
+void lightTermInto(thread float3 &term,thread float3 &sum,float3 weight,device const float4 *media,int nm,
+                   float3 o,float3 w,float dist,float3 f,float3 b,float c) {
+    if(!hugeFactors(f,b,c)) { term+=lightTerm(media,nm,o,w,dist,f,b,c); return; }
+    float3 tr=1;
+#ifdef BR_MEDIA
+    if(nm) tr=transmittance(media,nm,o,w,dist);
+#endif
+    if(!sealed(tr)) sum+=exactProduct(weight*f,b,c,tr);
+}
+// SCRATCH: principled rectangle or ellipse (light[0].w 1 or 2) direct light as in render.rs rect_mis and
+// cuda_trace.cuh: area sample (l, already offset from o) plus one VNDF sample of the bounce pair, power-heuristic
+// weighted, accumulated into term. Shared by the exhaustive loop and the grouped loop, where an eligible light
+// leaves the pick. Terms whose factors may reach 2^115 (hugeFactors) go to sum as exact products (lightTermInto).
+#define BR_RECT_ELIGIBLE (principled && (light[0].w==1 || light[0].w==2) && \
+    principledRectMis(a2,dot(n,wo),light[0].xyz-o,light[2].xyz,light[3].xyz,light[4].xyz,light[0].w))
+#define BR_RECT_TERM(term) { \
+    float3 c=light[0].xyz-o,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz; \
+    float area=length(cross(ax,ay))*(light[0].w==2 ? .785398163f : 1.f),r=length(l); \
+    if(r>1e-5f) { \
+        float3 wl=l/r; \
+        float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl); \
+        if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl); \
+        float limit=r; \
+        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && HIT(o,wl,limit,true)<0) { \
+            float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl)); \
+            lightTermInto(term,sum,weight,media,nm,o,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f, \
+                          light[1].xyz,cosine/(r*r)*w); \
+        } \
+    } \
+    float bu,bv; \
+    strata(key,mask,uint(s),uint(1+bounce),bu,bv); \
+    float3 tu=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0))); \
+    float3 wb=principledSampleVndf(a2,n,tu,cross(n,tu),wo,bu,bv); \
+    float nb=dot(n,wb),pb=principledVndfPdf(a2,n,wo,wb),t=principledRectHit(c,ax,ay,back,wb,light[0].w); \
+    if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) { \
+        float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area; \
+        if(mapped) g*=bumpShadowing(ns,n,wb); \
+        float limit=t; \
+        if(g>0 && HIT(o,wb,limit,true)<0) \
+            lightTermInto(term,sum,weight,media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,light[1].xyz,g); \
+    } \
+}
 // expm1 and log1p, which Metal lacks: short series near 0, where exp(x)-1 and log(1+x) lose digits.
 float expm1Small(float x) {
     return abs(x)<.1f ? x*(1+x*(.5f+x*(1.f/6+x*(1.f/24+x*(1.f/120+x*(1.f/720)))))) : exp(x)-1;
@@ -954,6 +999,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         }
                         l+=light[2].xyz*offset.x+light[3].xyz*offset.y;
                     }
+                    if(BR_RECT_ELIGIBLE) {  // SCRATCH: exhaustive term once; never a pick candidate
+                        float3 term=0;
+                        BR_RECT_TERM(term)
+                        sum+=weight*term;
+                        continue;
+                    }
                     float r=length(l);
                     if(r<=1e-5f) continue;
                     l/=r;
@@ -1034,35 +1085,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // Rectangles on Principled hits (render.rs rect_mis): the area sample and one VNDF sample of the
                 // bounce pair (read, not advanced), power-heuristic weighted, added as one term. Both or neither:
                 // principledRectMis decides per hit and light. The grouped path keeps the area sample alone.
-                if(principled && light[0].w==1 &&
-                   principledRectMis(a2,dot(n,wo),light[0].xyz-o,light[2].xyz,light[3].xyz,light[4].xyz)) {
-                    float3 c=light[0].xyz-o,ax=light[2].xyz,ay=light[3].xyz,back=light[4].xyz,term=0;
-                    float area=length(cross(ax,ay)),r=length(l);
-                    if(r>1e-5f) {
-                        float3 wl=l/r;
-                        float cl=dot(back,wl),cosine=dot(n,wl)*max(0.f,cl);
-                        if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,wl);
-                        float limit=r;
-                        if(cosine>0 && (!(index || mapped) || dot(ng,wl)>0) && HIT(o,wl,limit,true)<0) {
-                            float w=misPower(r*r/(area*cl),principledVndfPdf(a2,n,wo,wl));
-                            term+=lightTerm(media,nm,o,wl,r,principledEval(albedo,metallic,a2,n,wo,wl,ms).f,
-                                            light[1].xyz,cosine/(r*r)*w);
-                        }
-                    }
-                    float bu,bv;
-                    strata(key,mask,uint(s),uint(1+bounce),bu,bv);
-                    float3 tu=normalize(cross(n,abs(n.x)>.8f?float3(0,1,0):float3(1,0,0)));
-                    float3 wb=principledSampleVndf(a2,n,tu,cross(n,tu),wo,bu,bv);
-                    float nb=dot(n,wb),pb=principledVndfPdf(a2,n,wo,wb),t=principledRectHit(c,ax,ay,back,wb);
-                    if(nb>0 && pb>0 && t>0 && (!(index || mapped) || dot(ng,wb)>0)) {
-                        // Radiance light[1]/area over the VNDF density, weighted against the area density.
-                        float g=nb/pb*misPower(pb,t*t/(area*dot(wb,back)))/area;
-                        if(mapped) g*=bumpShadowing(ns,n,wb);
-                        float limit=t;
-                        if(g>0 && HIT(o,wb,limit,true)<0)
-                            term+=lightTerm(media,nm,o,wb,t,principledEval(albedo,metallic,a2,n,wo,wb,ms).f,
-                                            light[1].xyz,g);
-                    }
+                // Rectangles and ellipses on Principled hits (render.rs rect_mis): BR_RECT_TERM. Both or neither:
+                // principledRectMis decides per hit and light.
+                if(BR_RECT_ELIGIBLE) {
+                    float3 term=0;
+                    BR_RECT_TERM(term)
                     sum+=weight*term;
                     continue;
                 }
@@ -1082,14 +1109,22 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // of a term only before attenuation).
                     float3 tr=transmittance(media,nm,o,l,r);
                     if(untouched(tr)) {
-                        if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                        if(principled) {  // SCRATCH: exact product when the factors may reach 2^115
+                        float3 a=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f;
+                        float geo=cosine/(r*r);
+                        sum+=hugeFactors(a,light[1].xyz,geo) ? exactProduct(a,light[1].xyz,geo,1) : a*light[1].xyz*geo;
+                    }
                         else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                     } else if(!sealed(tr)) {
                         float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
                         sum+=exactProduct(a,light[1].xyz,principled ? cosine/(r*r) : cosine/(M_PI_F*r*r),tr);
                     }
 #else
-                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                    if(principled) {  // SCRATCH: exact product when the factors may reach 2^115
+                        float3 a=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f;
+                        float geo=cosine/(r*r);
+                        sum+=hugeFactors(a,light[1].xyz,geo) ? exactProduct(a,light[1].xyz,geo,1) : a*light[1].xyz*geo;
+                    }
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
 #endif
                 }
