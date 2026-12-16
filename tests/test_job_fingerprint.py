@@ -221,6 +221,31 @@ class Keys(Base):
         self.assertNotEqual(base, self.key(env=dict(self.env, MAKEFLAGS="s -j8 -- PROFILE=dev")))
         self.assertNotEqual(base, self.key(env=dict(self.env, MAKEFLAGS="es")))
 
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib required")
+    def test_cargo_sccache_identity_and_overrides(self):
+        plain = self.key()
+        config = self.home / "config.toml"
+        config.write_text('[build]\nrustc-wrapper = "sccache"\n')
+        self.assertIsNone(self.key())  # version probe fails
+        for override in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"):
+            self.assertIsNotNone(self.key(env=dict(self.env, **{override: ""})))
+        self.probe.out[("sccache", "--version")] = "sccache 0.10"
+        first = self.key()
+        self.assertIsNotNone(first)
+        self.assertNotEqual(first, plain)
+        self.assertEqual(first, self.key())
+        self.probe.out[("sccache", "--version")] = "sccache 0.11"
+        second = self.key()
+        self.assertNotEqual(first, second)
+        self.tool("sccache", body="#!/bin/sh\nexit 0\n")
+        self.assertNotEqual(second, self.key())
+        config.write_text('build.rustc-wrapper = "sccache"\n')
+        self.assertIsNotNone(self.key())
+        (self.bin / "sccache").unlink()
+        self.assertIsNone(self.key())
+        config.unlink()
+        self.assertEqual(plain, self.key())
+
     def test_rustc_and_wrapper_overrides_are_probed(self):
         base = self.key()
         rustc = self.tool("rustc", self.tmp / "toolchain/bin")
@@ -391,7 +416,7 @@ class Bypass(Base):
                 self.assertIsNone(self.key("cuda", env=dict(self.env, **extra)))
 
     def test_unpinned_cargo_config_bypasses(self):
-        for text in ('[build]\nrustc = "/opt/rustc"\n', '[build]\nrustc-wrapper = "sccache"\n',
+        for text in ('[build]\nrustc = "/opt/rustc"\n', '[build]\nrustc-wrapper = "./sccache"\n',
                      "[target.x86_64-unknown-linux-gnu]\nlinker = 'clang'\n",
                      "[target.x86_64-unknown-linux-gnu]\nrustflags = ['-C', 'link-arg=-fuse-ld=mold']\n",
                      '[env]\nCC = "clang"\n', 'include = ["other.toml"]\n'):

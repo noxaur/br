@@ -65,7 +65,7 @@ PRIVATE = re.compile(r"CARGO_(REGISTRIES|REGISTRY|NET|HTTP|CREDENTIAL)_|TOKEN|SE
 # Overrides that name a tool the key does not probe.
 UNPINNED_FLAGS = re.compile(r"linker|fuse-ld|ld-path|ccbin")
 CONFIG_UNPINNED = re.compile(
-    r"^\s*(rustc|rustc-wrapper|rustc-workspace-wrapper|linker|include)\s*="
+    r"^\s*(rustc|rustc-workspace-wrapper|linker|include)\s*="
     r"|^\s*\[\s*env\s*\]|^\s*env\s*=|^\s*\[\s*env\.|linker=|fuse-ld|ld-path", re.M)
 WRAPPERS = {"ccache", "sccache"}
 NVCC_DIRS = ("/opt/cuda/bin", "/usr/local/cuda/bin")
@@ -169,9 +169,11 @@ def cargo_configs(root, env):
     home = Path(env.get("CARGO_HOME") or Path(env.get("HOME") or Path.home()) / ".cargo")
     home_real = os.path.realpath(home)
     found = []
+    configured_wrapper = None
     seen = set()
 
     def read(folder, label):
+        nonlocal configured_wrapper
         for name in ("config.toml", "config"):
             path = Path(folder) / name
             try:
@@ -185,6 +187,16 @@ def cargo_configs(root, env):
             text = "\n".join(l.split("#", 1)[0] for l in data.decode("utf-8", "replace").splitlines())
             if CONFIG_UNPINNED.search(text):
                 raise Uncertain("a Cargo config file sets rustc, a wrapper, a linker, [env] or include")
+            if "rustc-wrapper" in text:
+                # Only probe a known PATH command, never execute a path from the archive.
+                try:
+                    import tomllib
+                    build = tomllib.loads(data.decode("utf-8")).get("build", {})
+                except (ImportError, ValueError):
+                    raise Uncertain("cannot verify Cargo's rustc-wrapper")
+                if not isinstance(build, dict) or build.get("rustc-wrapper") != "sccache":
+                    raise Uncertain("unsupported Cargo rustc-wrapper")
+                configured_wrapper = "sccache"
             found.append([label, name, hashlib.sha256(data).hexdigest()])
 
     root = Path(os.path.realpath(root))
@@ -194,7 +206,7 @@ def cargo_configs(root, env):
             continue  # always read below as CARGO_HOME, so a job under $HOME keys like one in /tmp
         read(dot, "checkout" if depth == 0 else "ancestor")
     read(home, "cargo-home")
-    return found
+    return found, configured_wrapper
 
 
 def find_nvcc(triple, env):
@@ -296,15 +308,16 @@ def fingerprint(root, backend, source_digest, env=None, system=None, machine=Non
     rustc = env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc"
     tools = {"rustc": ([rustc], ["-vV"]), "cargo": (["cargo"], ["-vV"]),
              "ld": (["ld"], ["-v"] if darwin else ["--version"])}
+    data["configs"], configured_wrapper = cargo_configs(root, env)
     for key, fallback in (("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"),
                           ("RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")):
-        value = env.get(key, env.get(fallback, ""))
+        default = configured_wrapper if key == "RUSTC_WRAPPER" else None
+        value = env.get(key, env.get(fallback, default))
         if value:  # empty disables the wrapper
             tools[key.lower()] = (tool_command(value, key, wrappers=False), ["--version"])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         first = {k: pool.submit(identify, *v) for k, v in tools.items()}
-        first["configs"] = pool.submit(cargo_configs, root, env)
         if darwin:
             first["sdk"] = pool.submit(macos_sdk, env, probe)
             if backend == "metal":
