@@ -242,6 +242,21 @@ class JobCacheTest(unittest.TestCase):
                                 stdout=subprocess.PIPE, text=True)
         return proc, exe, started
 
+    def test_waiter_sees_publication_after_empty_scan(self):
+        exe = self.scratch / "waiter"
+        with job_cache._Cache() as waiter:
+            self.assertFalse(waiter.restore(KEY, exe))
+            self.assertEqual(self.run_once()[0], "miss")
+            # Model Btrfs retaining the empty listing on the original open directory.
+            listdir = os.listdir
+
+            def stale_listing(fd):
+                return [] if fd == waiter.objects else listdir(fd)
+
+            with mock.patch("os.listdir", side_effect=stale_listing):
+                self.assertTrue(waiter.restore(KEY, exe))
+            self.assertEqual(exe.read_bytes(), b"\x7fELF payload")
+
     def test_concurrent_processes_build_once(self):
         procs = [self.spawn(KEY, "exe%d" % i, 0.5) for i in range(6)]
         results = [proc.communicate(timeout=60)[0].strip() for proc, _, _ in procs]
