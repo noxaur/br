@@ -1,0 +1,10 @@
+{
+ "generator_sha256": "cbc4914d63aac41f97171d94475740845df65a7969299ce3834c5b92dd0f4bdb",
+ "cycles_seeds": [
+  506081943,
+  1043173946
+ ],
+ "base_commit": "e8cbde55c1af2c5196e6b47c5c0972c3bb2d7da5",
+ "spp": 4096,
+ "note": "Cycles reference seeds only. Renderer evaluation seeds are held privately and are not in this ref."
+}
