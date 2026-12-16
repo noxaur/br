@@ -157,11 +157,13 @@ Surface emission is exported from an Emission shader or a Principled BSDF connec
 
 **Smooth glass** supports a Glass BSDF or a fully transmissive, nonmetallic Principled BSDF connected directly to Surface. Use constant color and IOR, closed meshes with outward winding, and the default white Principled specular tint. The exporter warns when it approximates roughness up to 0.03 as smooth or omits dispersion, thin film or volume absorption. These omissions can change the color and location of highlights.
 
+Cycles direct and indirect sample clamping are unsupported. When exporting glass with either clamp enabled, the exporter warns that contributions remain unclamped throughout the scene. Bright highlights seen through multiple interfaces can substantially exceed a clamped Cycles reference. For a like-for-like lighting comparison, set both Cycles clamps to zero. The optional clamp control below compares one and two lights on either side of the second interface.
+
 A **Ray Portal BSDF** connected directly to Surface can translate the hit position. Connect Geometry Position and a constant offset to Vector Math Add, then connect the result to Position. Leave Direction unlinked at zero and use a constant Color. The ray continues in its incident direction from the translated point, tinted by Color. Each crossing uses one depth step. The jump itself traverses no medium. Unsupported portal graphs produce a warning.
 
 An **Emission** surface can use the square of an image color. Connect the same UV Image Texture Color to both inputs of Vector Math Multiply. The renderer squares the filtered linear channels. Strength can be constant or `max(floor, bias + scale × Diffuse Depth)` using Light Path and Math Multiply, Add and Maximum. The depth counts diffuse scattering events. Camera rays, specular bounces and portal crossings leave it unchanged. These emitters contribute on ray hits only, so a small emitter can need more samples than a constant mesh light.
 
-Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat or Extend extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, light radius and arbitrary node graphs are unsupported.
+Diffuse Color and Principled Base Color accept constants or a direct Image Texture Color link. The exporter embeds packed and external images once per image datablock. It uses the render UV layer by default and also handles UV Map and Texture Coordinate UV links. Flat projection, Repeat or Extend extension and Linear or Closest filtering are supported. Missing UV layers and unsupported links warn and use the socket default. Alpha is ignored. Camera shift, lens blur, finite spot radius and arbitrary node graphs are unsupported.
 
 Legacy MixRGB in Overlay mode can also drive either color socket. Connect Image Texture Color to Color1 and normalized 3D fBM Noise Factor to Color2. Use Texture Coordinate Object (self), a constant mix factor, integer detail 0–8, roughness 0–1, lacunarity 2 and zero distortion. The renderer evaluates noise at each hit and applies Overlay in scene-linear RGB after texture filtering and decoding.
 
@@ -191,10 +193,10 @@ tri name Ax Ay Az Bx By Bz Cx Cy Cz [n NAx NAy NAz NBx NBy NBz NCx NCy NCz] [uv 
     [normal id filter Au Av Bu Bv Cu Cv strength (Tx Ty Tz sign)×3 (Nx Ny Nz)×3 (Mx My Mz)×3
      | object_normal id filter Au Av Bu Bv Cu Cv strengthA strengthB strengthC (Nx Ny Nz)×3 (Mx My Mz)×3]
     [bump strength distance filterWidth detail roughness (Px Py Pz)×3 (Rx Ry Rz)×3]
-point X Y Z intensityR intensityG intensityB [novolume]
+point X Y Z intensityR intensityG intensityB [radius R] [noglossy] [notransmission] [novolume]
 spot X Y Z Ux Uy Uz Vx Vy Vz Dx Dy Dz angle blend intensityR intensityG intensityB [novolume]
-area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB [novolume]
-ellipse X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB [novolume]
+area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB [noglossy] [notransmission] [novolume]
+ellipse X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB [noglossy] [notransmission] [novolume]
 medium xmin ymin zmin xmax ymax zmax scatterR scatterG scatterB absorbR absorbG absorbB g alpha
 ```
 
@@ -222,7 +224,9 @@ The optional `principled` material suffix gives metallic and roughness in [0, 1]
 
 The optional `multiscatter` word after roughness turns on view-dependent energy compensation. Records without it, including older files, stay single-scatter, and legacy Lambertian materials are unchanged. Multiscatter principled materials switch to the height-correlated Smith visibility term and scale the metallic and dielectric Fresnel by a Kulla–Conty style factor C = 1 + (1 − E)/E · F_avg·E_avg/(1 − F_avg·(1 − E_avg)). E is the GGX directional albedo at the hit's roughness and view cosine, E_avg its cosine-weighted average, and E1 the same albedo weighted by Schlick's (1 − v·h)⁵. All three are read from a 17×17 table shared by the CPU and GPU renderers and integrated independently of the renderer's own sampling. F_avg is base + (1 − base)/21 for the metallic lobe and 0.04 + 0.96/21, the average of Schlick Fresnel with F0 = 0.04, for the dielectric lobe. As in Cycles, the diffuse lobe sits under the compensated dielectric layer: its 1 − F factor becomes clamp(1 − (0.04·E + 0.96·E1)·C_d, 0, 1), one value per hit, so a white dielectric reflects close to all incoming light. This approximates the energy that multiple microfacet bounces return. It does not trace those bounces explicitly.
 
-A standalone `glass` material uses the ratio of inside to outside IOR in [0.1, 10]. For example, a glass shell of IOR 1.5 enclosing an air bubble uses 1.5 on the outer mesh and 0.66666667 on the bubble. Each boundary uses its own ratio. Triangle winding determines entry and exit. Optional corner normals smooth the interface. At each hit the renderer samples reflection or Snell refraction using dielectric Fresnel, including total internal reflection. Each hit consumes one depth step, so crossing a slab takes two. Glass tints both events by RGB. With the `principled` flag, reflection stays white and transmission uses the square root of RGB at each crossing. At a glass boundary the renderer samples only the outgoing direction. That ray sees emissive geometry, the world and front-facing rectangle or ellipse lights before the next surface. Area lights add radiance without blocking the ray. Each contribution includes medium attenuation up to the light.
+A standalone `glass` material uses the ratio of inside to outside IOR in [0.1, 10]. For example, a glass shell of IOR 1.5 enclosing an air bubble uses 1.5 on the outer mesh and 0.66666667 on the bubble. Each boundary uses its own ratio. Triangle winding determines entry and exit. Optional corner normals smooth the interface. At each hit the renderer samples reflection or Snell refraction using dielectric Fresnel, including total internal reflection. Each hit consumes one depth step, so crossing a slab takes two. Glass tints both events by RGB. With the `principled` flag, reflection stays white and transmission uses the square root of RGB at each crossing. At a glass boundary the renderer samples only the outgoing direction. That ray sees emissive geometry, the world and analytic lights before the next surface. Each light adds radiance without blocking the ray. Each contribution includes medium attenuation up to the light.
+
+On the segment leaving glass, rectangle and ellipse lights emit from their front face. A point light with positive `radius` appears as a disk facing the ray origin, with radiance equal to its intensity divided by πR². A zero or omitted radius gives no visible disk. The flags `noglossy` and `notransmission` hide a light on reflected and transmitted glass rays respectively. These options leave ordinary direct lighting and volume sampling unchanged.
 
 The `portal` and `image_emission` forms are standalone materials. Use a zero translation to pass through in place with the specified tint. An image emitter needs a `uv` mapping on every triangle. On glass, portals and image emitters, `noshadow` preserves a Blender object's disabled shadow visibility for direct lighting, including single scattering in media. Camera and bounce rays still see the surface.
 
@@ -278,10 +282,11 @@ python3 tests/scene_parity.py build/br  # translated ray portals and equivalent 
 python3 tests/sky_parity.py build/br  # UV emission and Diffuse Depth
 python3 tests/portal_paths.py build/br  # filtering, visibility, media and invalid input
 python3 tests/glass_parity.py build/br  # slabs, smooth spheres and a nested air bubble
-python3 tests/glass_paths.py build/br  # critical angles, grazing reflection and tint
+python3 tests/glass_paths.py build/br  # critical angles, grazing reflection, tint and area lights
 # Optional reference regeneration with Blender and Cycles
 python3 tests/glass_parity/regenerate.py --rerender
 python3 tests/glass_paths/regenerate.py
+python3 tests/glass_paths/clamp.py build/br  # optional Cycles comparison with indirect clamping on and off
 python3 tests/scene_parity/regenerate.py
 python3 tests/sky_parity/regenerate.py
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings

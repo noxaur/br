@@ -638,21 +638,47 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float bsdfPdf=0;  // solid-angle pdf of the BSDF sample that produced d (bounce > 0)
         bool portaled=false;  // d left a portal or glass: no light sample matches it, so the next hit takes no MIS
         int diffuseDepth=0;  // sampled diffuse lobes so far (not portals, not specular lobes)
-        bool glassed=false;  // d left a glass event: the next segment sees area lights directly
+        // Glass event that produced d: 0 none, 1 reflection (glossy), 2 transmission. The next segment
+        // sees point and area lights directly, unless the light is hidden from that event.
+        int glassed=0;
         // A segment after glass is traced up to the full depth even where the black skip ends the loop at
-        // last: it can reach an area light.
+        // last: it can reach a light.
         for(int bounce=0;bounce<=last || (glassed && bounce<=j.depth);bounce++) {
-            bool afterGlass=glassed;
-            glassed=false;
+            int afterGlass=glassed;
+            glassed=0;
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
             if(afterGlass) {
-                // Rectangle and ellipse lights seen through glass: added where the ray meets the emitting side
-                // before the closest triangle, attenuated from the origin. They neither block nor end the path.
-                // light[1] is power/pi, so radiance is light[1]/area.
+                // Lights seen after glass: added where the ray meets them before the closest triangle,
+                // attenuated from the origin. They neither block nor end the path. light[3].w: 1 noglossy,
+                // 2 notransmission.
                 for(int k=0;k<j.nlight;k++) {
                     device const float4 *light=lights+5*k;
+                    if(int(light[3].w)&afterGlass) continue;
+                    if(light[0].w==0) {
+                        // Finite point (radius light[1].w, intensity light[1].xyz): a disk at the center facing
+                        // the segment origin, radiance intensity/(pi R^2).
+                        float radius=light[1].w;
+                        if(!(radius>0)) continue;
+                        float3 c=light[0].xyz-o;
+                        float r=length(c);
+                        if(!(r>0)) continue;
+                        float3 nrm=c/r;
+                        float facing=dot(d,nrm);
+                        if(!(facing>0)) continue;
+                        float t=r/facing;
+                        if(!(t>0 && (i<0 || t<dist))) continue;
+                        float3 off=d*t-c;
+                        if(!(dot(off,off)<=radius*radius)) continue;
+                        float3 le=light[1].xyz/(M_PI_F*radius*radius);
+#ifdef BR_MEDIA
+                        if(nm) le=attenuate(le,transmittance(media,nm,o,d,t));
+#endif
+                        sum+=weight*le;
+                        continue;
+                    }
+                    // Rectangle and ellipse: light[1] is power/pi, so radiance is light[1]/area.
                     bool ellipse=light[0].w==2;
                     if(light[0].w!=1 && !ellipse) continue;
                     float3 back=light[4].xyz;
@@ -768,7 +794,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     weight*=tint;
                     if(!(max3(weight.x,weight.y,weight.z)>0)) break;
                     portaled=true;
-                    glassed=true;
+                    glassed=mirror ? 1 : 2;
                     continue;
                 }
                 if(sp.w==2) {

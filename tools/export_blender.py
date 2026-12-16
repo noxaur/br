@@ -23,12 +23,15 @@ Format (whitespace separated, one record per line, '#' comments):
   object id                      (later triangles belong to object id >= 0 for local rays; -1 for none)
       (bump: world-space Blender Bump of 3D fBM Noise Fac; p = object corner * noise Scale, rows = Scale *
        inverse world 3x3 so dp = rows @ dP_world; distance is signed, negative when inverted)
-  point x y z Ir Ig Ib           (radiant intensity, W/sr)
+  point x y z Ir Ig Ib [radius R]  (radiant intensity, W/sr; radius is the Cycles light Radius, written only in
+       scenes with exported glass, where a light seen right after a glass event is hit as a disk of radius R)
   spot x y z ux uy uz vx vy vz dx dy dz angle_deg blend Ir Ig Ib  (point intensity masked by a cone
        around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
-      (point, spot, ellipse and area end with "novolume" when the light is hidden from volume scattering)
+      (point, ellipse and area then end with "noglossy" and "notransmission" when the light object is hidden
+       from glossy or transmission rays, written only in scenes with exported glass; point, spot, ellipse and
+       area end with "novolume" when the light is hidden from volume scattering)
   medium xmin ymin zmin xmax ymax zmax sr sg sb ar ag ab g alpha  (homogeneous medium filling a world-space
        axis-aligned box: scattering and absorption coefficients per Blender unit, Draine phase with anisotropy g
        and alpha, alpha 0 = Henyey-Greenstein; overlapping media add)
@@ -73,6 +76,9 @@ BLUE_LOST = "; its blue-channel Emission Strength is lost, so those faces do not
 
 # Isotropic radiant power is distributed over 4*pi steradians.
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
+
+# The loader accepts point light radii up to this value.
+RADIUS_MAX = 1e9
 
 # Cycles clamps Henyey-Greenstein and Draine anisotropy to this magnitude.
 PHASE_G_MAX = 1.0 - 1e-3
@@ -1188,6 +1194,8 @@ def collect(dg):
     """Collect materials, triangles and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
+    # Alternate light records with finite radii and visibility for glass rays.
+    glass_lights = {}
     objects = 0
     material_ids, images, mappings, normals, bumps, packed = {}, {}, {}, {}, {}, {}
     # Ray Portal and image emission materials by Blender material, and their legacy fallback record names.
@@ -1213,10 +1221,27 @@ def collect(dg):
         if ob.type == "LIGHT":
             # Cycles leaves a light out of volume scattering when its object is hidden from volume scatter rays.
             novolume = "" if getattr(ob, "visible_volume_scatter", True) else " novolume"
+            # Glass paths ignore a light for the reflection or transmission event before it when hidden there.
+            visibility = ("" if getattr(ob, "visible_glossy", True) else " noglossy") + \
+                ("" if getattr(ob, "visible_transmission", True) else " notransmission")
             if ob.data.type == "POINT":
                 c = ob.data.color
+                radius = ob.data.shadow_soft_size
+                if not math.isfinite(radius) or radius < 0:
+                    warn("point light %s has an invalid radius, exported with zero radius" % ob.name)
+                    radius = 0.0
+                elif radius > RADIUS_MAX:
+                    warn("point light %s radius clamped to %g" % (ob.name, RADIUS_MAX))
+                    radius = RADIUS_MAX
                 e = ob.data.energy * 2 ** getattr(ob.data, "exposure", 0) * POINT_W_TO_SR
                 lights.append("point " + f(*mw.translation, c[0] * e, c[1] * e, c[2] * e) + novolume)
+                # Keep the legacy intensity for scenes without glass. With glass, a visible disk
+                # and its direct lighting share the intensity implied by the Normalize setting.
+                if not getattr(ob.data, "normalize", True):
+                    e *= 4 * math.pi * radius * radius if radius > 0 else 4.0
+                disk = " radius " + f(radius) if radius > 0 else ""
+                glass_lights[len(lights) - 1] = ("point " + f(*mw.translation, *(v * e for v in c))
+                                                + disk + visibility + novolume)
             elif ob.data.type == "SPOT":
                 # Cycles masks a point light by a smoothstep cone in the light's unscaled local frame,
                 # so pass the scaled object axes. Spot Size and Blend do not change the intensity.
@@ -1253,7 +1278,9 @@ def collect(dg):
                 if light.spread < math.pi - 1e-6:
                     warn("area light %s approximated with 180 degree spread" % ob.name)
                 record = "ellipse " if ellipse else "area "
-                lights.append(record + f(*mw.translation, *u, *v, *(c * power for c in light.color)) + novolume)
+                record += f(*mw.translation, *u, *v, *(c * power for c in light.color))
+                glass_lights[len(lights)] = record + visibility + novolume
+                lights.append(record + novolume)
             else:
                 warn("light %s (%s) ignored" % (ob.name, ob.data.type))
             continue
@@ -1417,6 +1444,16 @@ def collect(dg):
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
+    # Unsupported open meshes can leave unused glass materials. Check the actual faces.
+    glass = {n for n, record in mats.items() if " glass " in record}
+    if glass and any(line.split(None, 2)[1] in glass for line in tris if line.startswith("tri ")):
+        cycles = dg.scene.cycles
+        if cycles.sample_clamp_direct or cycles.sample_clamp_indirect:
+            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
+                 "all contributions remain unclamped, including bright lights seen through glass"
+                 % (cycles.sample_clamp_direct, cycles.sample_clamp_indirect))
+        for i, record in glass_lights.items():
+            lights[i] = record
     return mats, tris, lights, list(images.values())
 
 

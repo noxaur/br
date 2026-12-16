@@ -451,18 +451,38 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   return exactQuotient(mk(m[2]), sum, transmittance(media, nm, o, d, t), pdf);
 }
 
-// Rectangle and ellipse lights hit directly by the segment o + t d, t in (0, tend), that follows a
-// glass event (shade): the sum of each light's radiance power / (pi area) (power already holds the
-// 1/pi) seen from its front (dot(d, back) > 0), times the media transmittance from o to the light.
-// Full-width axes u, v may be skewed, so the local coordinates are solved with cross products.
-// The lights neither block nor end the path; point and spot lights are never hit.
+// Lights hit directly by the segment o + t d, t in (0, tend), that follows a glass event (shade).
+// event is the light visibility bit (light[3].w, gpu.rs) that disables the event: 1 noglossy for a
+// reflection, 2 notransmission for a transmission. Each hit adds its radiance times the media
+// transmittance from o to the light. The lights neither block nor end the path; spots are never hit.
+// Rectangle and ellipse: power / (pi area) (power already holds the 1/pi) seen from the front
+// (dot(d, back) > 0). Full-width axes u, v may be skewed, so the local coordinates are solved with
+// cross products. Point with radius R = power.w > 0: a disk of radius R at the center facing o
+// (normal toward center - o), intensity / (pi R^2).
 static __device__ __noinline__ P3 glassLightHits(const V* lit, int nlight, const V* media, int nm, P3 o, P3 d,
-                                                 float tend) {
+                                                 float tend, int event) {
   P3 sum = mk(0, 0, 0);
   for (int j = 0; j < nlight; ++j) {
     const V* light = lit + 5 * j;
     float kind = light[0].w;
-    if (kind != 1.0f && kind != 2.0f) continue;
+    if (kind == 3.0f || (int(light[3].w) & event)) continue;
+    if (kind == 0.0f) {
+      float r = light[1].w;
+      if (!(r > 0.0f)) continue;
+      P3 c = mk(light[0]) - o;
+      float c2 = dot(c, c);
+      if (!(c2 > 0.0f)) continue;  // origin at the center: no disk orientation
+      float dist = sqrtf(c2), facing = dot(d, c) / dist;
+      if (!(facing > 0.0f)) continue;
+      float t = dist / facing;
+      if (!(t > 0.0f && t < tend)) continue;
+      P3 w = d * t - c;
+      if (!(dot(w, w) <= r * r)) continue;
+      P3 le = mk(light[1]) * (1.0f / (3.14159265359f * r * r));
+      if (nm) le = attenuate(le, transmittance(media, nm, o, d, t));
+      sum = sum + le;
+      continue;
+    }
     P3 back = mk(light[4]), u = mk(light[2]), v = mk(light[3]), nn = cross(u, v);
     float cd = dot(d, back), nn2 = dot(nn, nn);
     if (!(cd > 0.0f) || !(nn2 > 0.0f)) continue;
@@ -550,15 +570,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
   bool noMis = false;  // d left a portal: the next emitter hit keeps full weight, as a camera ray
-  bool glassRay = false;  // d left a glass event: this segment alone sees rectangle and ellipse lights
+  int glassRay = 0;  // d left a glass reflection (1) or transmission (2): this segment alone hits lights
   int diffuseDepth = 0;  // sampled diffuse lobes so far (image emission strength)
   for (int b = 0;; ++b) {
     float t;
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     if (glassRay) {
-      glassRay = false;
-      L = L + T * glassLightHits(lit, job.nlight, media, nm, o, d, h < 0 ? INFINITY : t);
+      L = L + T * glassLightHits(lit, job.nlight, media, nm, o, d, h < 0 ? INFINITY : t, glassRay);
+      glassRay = 0;
     }
     if (nm) {
       // The segment to the hit, or to infinity on escape: single scattering while surface NEE
@@ -631,7 +651,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         o = o + d * t + ng * (reflect ? 1e-4f : -1e-4f);
         d = wi;
         noMis = true;
-        glassRay = true;
+        glassRay = reflect ? 1 : 2;
         continue;
       }
       T = T * mk(tri[4 * h + 3]);

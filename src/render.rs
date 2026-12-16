@@ -205,13 +205,45 @@ impl World<'_> {
         }
         medium::transmittance(&s.media, o, d, sc.t) * m.scatter * sum * sc.pdf.recip()
     }
-    /// Radiance of the rectangle and ellipse lights whose front side the ray o + t d
-    /// meets for t in (0, tend), each attenuated by media up to the light. Lights
-    /// neither block nor end the path.
-    fn area_lights_seen<const MEDIA: bool>(&self, o: V, d: V, tend: f64) -> V {
+    /// Radiance of the lights the ray o + t d leaving a glass event meets for t in
+    /// (0, tend), each attenuated by media up to the light: rectangles and ellipses on
+    /// their front side, and points with a radius as a disk facing o. Lights disabled
+    /// for the event (`reflected` or transmitted) are skipped. Lights neither block
+    /// nor end the path.
+    fn lights_seen<const MEDIA: bool>(&self, o: V, d: V, tend: f64, reflected: bool) -> V {
         let s = self.scene;
         let mut sum = V::ZERO;
+        let attenuate = |le: V, t: f64| {
+            if MEDIA {
+                le * medium::transmittance(&s.media, o, d, t)
+            } else {
+                le
+            }
+        };
         for l in &s.lights {
+            if !(if reflected { l.glossy } else { l.transmission }) {
+                continue;
+            }
+            if l.shape == Shape::Point {
+                if l.radius <= 0. {
+                    continue;
+                }
+                let c = l.position - o;
+                let distance = c.length();
+                if !(distance > 0. && distance.is_finite()) {
+                    continue;
+                }
+                let facing = d.dot(c) / distance;
+                if facing <= 0. {
+                    continue;
+                }
+                let t = distance / facing;
+                let q = d * t - c;
+                if t > 0. && t < tend && q.dot(q) <= l.radius * l.radius {
+                    sum = sum + attenuate(l.power * (PI * l.radius * l.radius).recip(), t);
+                }
+                continue;
+            }
             if l.shape != Shape::Rectangle && l.shape != Shape::Ellipse {
                 continue;
             }
@@ -237,13 +269,7 @@ impl World<'_> {
             if !inside {
                 continue;
             }
-            let le = l.power * (PI * area).recip();
-            sum = sum
-                + if MEDIA {
-                    le * medium::transmittance(&s.media, o, d, t)
-                } else {
-                    le
-                };
+            sum = sum + attenuate(l.power * (PI * area).recip(), t);
         }
         sum
     }
@@ -384,13 +410,14 @@ impl World<'_> {
         let mut bsdf_pdf = None;
         // Diffuse lobes sampled so far; portals and specular lobes leave it unchanged.
         let mut diffuse_depth = 0u32;
-        // Whether this segment leaves a glass event: only such segments see area lights.
-        let mut after_glass = false;
+        // For a segment leaving a glass event, whether it reflected (else transmitted).
+        // Only such segments see lights; reset for every segment.
+        let mut after_glass: Option<bool> = None;
         for bounce in 0..=depth {
             let hit = self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true);
-            if std::mem::take(&mut after_glass) {
+            if let Some(reflected) = after_glass.take() {
                 let tend = hit.map_or(f64::INFINITY, |h| h.t);
-                light = light + throughput * self.area_lights_seen::<MEDIA>(o, d, tend);
+                light = light + throughput * self.lights_seen::<MEDIA>(o, d, tend, reflected);
             }
             if MEDIA {
                 // The segment to the hit, or to infinity on escape: single scattering
@@ -454,7 +481,7 @@ impl World<'_> {
                     o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
                     d = out;
                     bsdf_pdf = None;
-                    after_glass = true;
+                    after_glass = Some(reflected);
                     if throughput.largest() <= 0. {
                         break;
                     }

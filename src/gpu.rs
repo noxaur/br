@@ -235,7 +235,7 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     }
     for l in scene.lights {
         let mut center = frame(l.position);
-        let (mut power, mut u, v) = (frame(l.power), frame(l.u), frame(l.v));
+        let (mut power, mut u, mut v) = (frame(l.power), frame(l.u), frame(l.v));
         let mut back = [0.; 4];
         match l.shape {
             Shape::Point => {}
@@ -254,6 +254,15 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
         }
         // back.w = 1: novolume, no in-scattering from this light.
         back[3] = if l.volume { 0. } else { 1. };
+        if l.shape != Shape::Spot {
+            // Point, rectangle and ellipse: v.w = 1 noglossy + 2 notransmission, for the light
+            // hits of the segment after a glass reflection or transmission. A point's power.w is
+            // its radius (0: never hit).
+            v[3] = (!l.glossy as u8 + 2 * !l.transmission as u8) as f32;
+            if l.shape == Shape::Point {
+                power[3] = l.radius as f32;
+            }
+        }
         data.extend([center, power, u, v, back]);
     }
     data.extend(corners);

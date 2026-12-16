@@ -135,6 +135,12 @@ pub struct Light {
     pub smooth: f64,
     /// False for a trailing `novolume`: the light lights surfaces but gives no in-scattering in media.
     pub volume: bool,
+    /// Point: radius of the disk that rays leaving glass can hit; 0 is never hit.
+    pub radius: f64,
+    /// False for `noglossy`: rays reflected by glass do not see the light.
+    pub glossy: bool,
+    /// False for `notransmission`: rays transmitted by glass do not see the light.
+    pub transmission: bool,
 }
 /// A homogeneous participating medium filling a closed axis-aligned box (`medium` record).
 /// Coefficients are per unit length; overlapping media add them. The phase function is
@@ -216,12 +222,16 @@ impl<'a> Fields<'a> {
     }
     /// Consumes an optional trailing `novolume` word and returns false for it.
     fn volume(&mut self) -> bool {
+        !self.flag("novolume")
+    }
+    /// Consumes the next word if it is `name`, returning whether it was.
+    fn flag(&mut self, name: &str) -> bool {
         let rest = self.rest;
-        if self.word() == "novolume" {
-            return false;
+        if self.word() == name {
+            return true;
         }
         self.rest = rest;
-        true
+        false
     }
     fn number(&mut self) -> f64 {
         if self.bad {
@@ -870,6 +880,18 @@ impl Parser {
                 if shape != Shape::Point && (back.dot(back) == 0. || !back.dot(back).is_finite()) {
                     return Err("invalid area light".into());
                 }
+                // Fixed order: [radius R] (point only) [noglossy] [notransmission] [novolume].
+                let radius = if shape == Shape::Point && f.flag("radius") {
+                    let r = f.number();
+                    if f.bad || !(0. ..=1e9).contains(&r) {
+                        return Err(error("invalid point radius"));
+                    }
+                    r
+                } else {
+                    0.
+                };
+                let glossy = !f.flag("noglossy");
+                let transmission = !f.flag("notransmission");
                 s.lights.push(Light {
                     position,
                     power,
@@ -880,6 +902,9 @@ impl Parser {
                     cone: 0.,
                     smooth: 0.,
                     volume: f.volume(),
+                    radius,
+                    glossy,
+                    transmission,
                 });
             }
             "medium" => {
@@ -937,6 +962,9 @@ impl Parser {
                     cone,
                     smooth,
                     volume: f.volume(),
+                    radius: 0.,
+                    glossy: true,
+                    transmission: true,
                 });
             }
             _ => return Err(format!("line {ln}: unknown record {kind}")),
