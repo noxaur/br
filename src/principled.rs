@@ -1,14 +1,15 @@
-//! Single-scatter isotropic GGX with a metallic blend. Specular uses Schlick
-//! with F0 = mix(0.04, base, metallic). Diffuse uses the dielectric Fresnel
-//! F0 = 0.04, independent of metallic: (1 − m)·base·(1 − F_d)/π.
+//! Single-scatter isotropic GGX with a metallic blend. Specular Fresnel is
+//! m·Schlick(base) + (1 − m)·F_d, where F_d is the exact dielectric reflectance
+//! of the default IOR 1.5 (0.04 at normal incidence). Diffuse sits under that
+//! dielectric, independent of metallic: (1 − m)·base·(1 − F_d(v·h))/π.
 //! Shading cosines use the shading normal n. Smith G1 is folded into a
 //! visibility term, G/(4·|n·v|·|n·l|), whose denominators stay positive.
 //! Multiscatter switches to height-correlated Smith, matching the energy
 //! LUT, and scales each specular lobe's Fresnel by a Kulla–Conty style
 //! compensation C(F_avg) = 1 + (1 − E)/E · F_avg·E_avg/(1 − F_avg(1 − E_avg)).
 //! Like Cycles' layering, its diffuse lobe then sits under the compensated
-//! dielectric albedo: 1 − F_d becomes clamp(1 − (0.04·E + 0.96·E1)·C_d, 0, 1)
-//! per hit, with E1 the albedo weighted by Schlick's (1 − v·h)⁵.
+//! dielectric albedo: 1 − F_d becomes clamp(1 − E_D·C_d, 0, 1) per hit, with
+//! E_D the albedo weighted by F_d(v·h) and C_d using F_d's average.
 use br::Vec3 as V;
 use std::f64::consts::{FRAC_1_PI, PI, TAU};
 
@@ -27,10 +28,17 @@ fn compensation(e: f64, eavg: f64, favg: f64) -> f64 {
     let denom = (1. - favg * (1. - eavg)).max(1e-6);
     1. + (1. - e) / e * favg * eavg / denom
 }
-/// Cosine-weighted average of Schlick Fresnel with F0 = 0.04.
-const DIELECTRIC_FAVG: f64 = 0.04 + 0.96 / 21.;
+use br::ggx_energy::DIELECTRIC_FAVG;
 fn schlick(vh: f64) -> f64 {
     (1. - vh.clamp(0., 1.)).powi(5)
+}
+/// Exact unpolarized Fresnel reflectance of an IOR 1.5 dielectric seen from
+/// outside at cosine `c`: 0.04 at normal incidence, 1 at grazing.
+fn dielectric(c: f64) -> f64 {
+    let c = c.clamp(0., 1.);
+    let g = (1.25 + c * c).sqrt();
+    let (a, b) = ((g - c) / (g + c), (c * (g + c) - 1.) / (c * (g - c) + 1.));
+    0.5 * a * a * (1. + b * b)
 }
 fn lambda(a2: f64, c: f64) -> f64 {
     let c = c.max(0.);
@@ -47,12 +55,12 @@ impl Bsdf {
         }
     }
     /// Enables multiscatter with the GGX directional albedo `e` at the view
-    /// angle, the cosine-weighted average albedo `eavg` and `e1`, the
-    /// directional albedo weighted by (1 − v·h)⁵.
-    pub fn multiscatter(mut self, e: f64, eavg: f64, e1: f64) -> Self {
+    /// angle, the cosine-weighted average albedo `eavg` and `ed`, the
+    /// directional albedo weighted by the dielectric Fresnel F_d(v·h).
+    pub fn multiscatter(mut self, e: f64, eavg: f64, ed: f64) -> Self {
         let favg = self.base + (V::splat(1.) - self.base) * (1. / 21.);
         let cd = compensation(e, eavg, DIELECTRIC_FAVG);
-        let diffuse = (1. - (0.04 * e + 0.96 * e1) * cd).clamp(0., 1.);
+        let diffuse = (1. - ed * cd).clamp(0., 1.);
         self.ms = Some((favg.map(|f| compensation(e, eavg, f)), cd, diffuse));
         self
     }
@@ -75,15 +83,11 @@ impl Bsdf {
         let h = h * hl.sqrt().recip();
         let nv = n.dot(v).max(0.);
         let (nh, vh) = (n.dot(h), v.dot(h));
-        let fw = schlick(vh);
+        let metal = self.base + (V::splat(1.) - self.base) * schlick(vh);
+        let fd = dielectric(vh);
         let fresnel = match self.ms {
-            None => {
-                let f0 = V::splat(0.04) * (1. - self.metallic) + self.base * self.metallic;
-                f0 + (V::splat(1.) - f0) * fw
-            }
+            None => metal * self.metallic + V::splat(fd * (1. - self.metallic)),
             Some((cm, cd, _)) => {
-                let metal = self.base + (V::splat(1.) - self.base) * fw;
-                let fd = 0.04 + 0.96 * fw;
                 metal * cm * self.metallic + V::splat(fd * cd * (1. - self.metallic))
             }
         };
@@ -104,7 +108,7 @@ impl Bsdf {
             }
         };
         let rest = match self.ms {
-            None => 1. - (0.04 + 0.96 * fw),
+            None => 1. - fd,
             Some((_, _, rest)) => rest,
         };
         let diffuse = (1. - self.metallic) * rest * FRAC_1_PI;
@@ -218,16 +222,16 @@ mod tests {
         }
     }
     // A white dielectric loses no energy either: the diffuse remainder takes
-    // up exactly what the compensated dielectric lobe leaves. E and E1 come
-    // from the uncompensated white and black metal lobes (Schlick F = 1 and
-    // F = (1 − v·h)⁵) under the same quadrature.
+    // up exactly what the compensated dielectric lobe leaves. E and E_D come
+    // from the uncompensated white metal and black dielectric lobes (F = 1
+    // and F = F_d(v·h)) under the same quadrature.
     #[test]
     fn multiscatter_white_dielectric_furnace() {
         for (r, theta) in [(0.5, 0.3f64), (0.8, 1.0), (1., 0.6), (0.2, 1.2)] {
             let v = V(theta.sin(), 0., theta.cos());
-            let metal = |c| Bsdf::new(V::splat(c), 1., r).multiscatter(1., 0.7, 0.);
-            let (e, e1) = (albedo(&metal(1.), v).0, albedo(&metal(0.), v).0);
-            let b = Bsdf::new(V::splat(1.), 0., r).multiscatter(e, 0.7, e1);
+            let lobe = |c, m| Bsdf::new(V::splat(c), m, r).multiscatter(1., 0.7, 0.);
+            let (e, ed) = (albedo(&lobe(1., 1.), v).0, albedo(&lobe(0., 0.), v).0);
+            let b = Bsdf::new(V::splat(1.), 0., r).multiscatter(e, 0.7, ed);
             assert!(b.ms.unwrap().2 > 0., "r={r}: remainder clamped");
             for c in albedo(&b, v).array() {
                 assert!((c - 1.).abs() < 1e-3, "r={r}: {c}");
@@ -241,9 +245,9 @@ mod tests {
         for (r, j) in [(0.5, 12.), (1., 16.), (0.75, 8.), (0.25, 14.)] {
             let mu: f64 = (j / 16f64).powi(2);
             let v = V((1. - mu * mu).sqrt(), 0., mu);
-            let (e, eavg, e1) = br::ggx_energy::lookup(r, mu);
+            let (e, eavg, ed) = br::ggx_energy::lookup(r, mu);
             for m in [0., 1.] {
-                let b = Bsdf::new(V::splat(1.), m, r).multiscatter(e, eavg, e1);
+                let b = Bsdf::new(V::splat(1.), m, r).multiscatter(e, eavg, ed);
                 for c in albedo(&b, v).array() {
                     assert!((c - 1.).abs() < 0.01, "m={m} r={r} mu={mu}: {c}");
                 }
@@ -253,13 +257,13 @@ mod tests {
     #[test]
     fn multiscatter_colored_compensation() {
         let base = V(0.9, 0.5, 0.1);
-        let (e, eavg, e1) = (0.6, 0.7, 0.05);
-        let ms = Bsdf::new(base, 0.3, 0.7).multiscatter(e, eavg, e1);
+        let (e, eavg, ed) = (0.6, 0.7, 0.09);
+        let ms = Bsdf::new(base, 0.3, 0.7).multiscatter(e, eavg, ed);
         let (cm, cd, rest) = ms.ms.unwrap();
-        let fd = 0.04 + 0.96 / 21.;
+        let fd = DIELECTRIC_FAVG;
         let want = 1. + (1. - e) / e * fd * eavg / (1. - fd * (1. - eavg));
         assert!((cd - want).abs() < 1e-12);
-        assert!((rest - (1. - (0.04 * e + 0.96 * e1) * cd)).abs() < 1e-12);
+        assert!((rest - (1. - ed * cd)).abs() < 1e-12);
         for (c, b) in cm.array().into_iter().zip(base.array()) {
             let f = b + (1. - b) / 21.;
             let want = 1. + (1. - e) / e * f * eavg / (1. - f * (1. - eavg));
@@ -267,8 +271,8 @@ mod tests {
         }
         assert!(cm.0 > cm.1 && cm.1 > cm.2 && cm.2 > cd && cd > 1.);
         // E = 1 means no missing energy: the lobe is plain height-correlated.
-        let one = Bsdf::new(base, 0.3, 0.7).multiscatter(1., eavg, e1);
-        assert_eq!(one.ms, Some((V::splat(1.), 1., 1. - (0.04 + 0.96 * e1))));
+        let one = Bsdf::new(base, 0.3, 0.7).multiscatter(1., eavg, ed);
+        assert_eq!(one.ms, Some((V::splat(1.), 1., 1. - ed)));
         let (v, l) = (V(0.3, 0.1, 0.95).unit(), V(-0.5, 0.2, 0.84).unit());
         let (fs, ps) = Bsdf::new(base, 0.3, 0.7).eval(N, v, l);
         let (f1, p1) = one.eval(N, v, l);
