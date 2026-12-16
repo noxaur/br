@@ -20,8 +20,8 @@ static int render(Job job, Buffers buffers, bool grouped) {
   ck(cudaMalloc(&da, np * 3 * sizeof(float)), "malloc acc");
   ck(cudaMemcpy(dd, data, nd * sizeof(V), cudaMemcpyHostToDevice), "copy data");
   ck(cudaMemset(da, 0, np * 3 * sizeof(float)), "memset");
-  unsigned mask = 1;  // CPU V3: smallest 2^k - 1 >= spp - 1, at least 1
-  while (mask < (unsigned)job.spp - 1) mask = mask << 1 | 1;
+  unsigned mask = 1;  // CPU V3: smallest 2^k - 1 >= total spp - 1, at least 1
+  while (mask < (unsigned)job.sample_total - 1) mask = mask << 1 | 1;
   // Compile out hit clamping on unconfigured paths. Read the packed
   // offset as bits, since small offsets are subnormal floats.
   unsigned hitOffset;

@@ -161,6 +161,20 @@ On five CUDA GPUs, the penalty shrank as spp grew, and splitting paid off once a
 
 Each split costs about 3–8 s of fixed overhead for probing five hosts and moving frames. The first run of a new commit also builds once on each worker, which took 40–50 s.
 
+### Split along one sample sequence
+
+```sh
+./br run --split-sequence 5 --backend cuda scenes/room.br build/frame.pfm 1920 1080 4096 4 37
+```
+
+`--split-sequence N` is opt-in and cannot be combined with `--split`. It uses the same budgets spp_k, the same scheduling, retries, straggler copies and merge, but every part keeps the requested seed and renders a consecutive range of the unsplit render's sample indices: part k starts at start_k = spp_0 + … + spp_(k−1), so the ranges tile [0, spp) exactly once, uneven budgets included. A retry or straggler copy of a part renders the same range. Each part is sent as
+
+```text
+[--grouped-lights] --sample-range START TOTAL scene.br part.pfm width height COUNT depth SEED
+```
+
+with TOTAL the full spp and SEED the original seed. `--split-sequence 1` sends one part with `--sample-range 0 spp`. Every worker and renderer that takes a part must understand `--sample-range`. One that does not fails the part, which is retried elsewhere and fails the run as usual; the part is never sent as an ordinary render. A Mac worker needs a `tools/job_reverse.py connect` restarted from a snapshot with this support for this mode only; `--split` and unsplit runs need no restart.
+
 ### Windows workers (WSL2 CUDA over SSH)
 
 These steps set up one Windows PC with an NVIDIA GPU. They match render-pc1 through render-pc4, which run Windows 11 with the built-in OpenSSH server and Ubuntu 24.04 in WSL2.

@@ -24,8 +24,11 @@ tools/job_transport.py:
 args is [] for --check, ["--fixture", NAME] for a fixture job (NAME a simple
 identifier; no files travel), otherwise [input, output, width, height, spp,
 depth, seed] with Omarchy paths, optionally prefixed once by "--grouped-lights"
-to render with the grouped light path. A grouped prefix anywhere else, or on
---check or a fixture, is refused before anything is sent. run ships the commit archive and the input scene,
+to render with the grouped light path, and optionally carrying "--sample-range",
+START, TOTAL right before the input (after "--grouped-lights" when both are given)
+to render samples START .. START+spp-1 of a TOTAL-sample sequence, with
+START >= 0, TOTAL <= 1000000 and START + spp <= TOTAL. Either flag anywhere
+else, out of order, twice, or on --check or a fixture, is refused before anything is sent. run ships the commit archive and the input scene,
 the Mac builds that exact commit in isolated scratch and renders with Metal,
 and the frame appears at the output atomically, only once it fully arrived,
 and private to this user (mode 0600). Like the br CLI, run never overwrites:
@@ -53,13 +56,27 @@ one more step: Omarchy sends no payload until the Mac acknowledges the header.
   grouped -> {"op": "run", "v": 2, "grouped": true, ...same fields...}
           <- {"ok": true, "ready": true}  (or an error, and nothing more)
           -> N + M bytes  <- the run reply above
-v2 means exactly that and nothing else, and every other request stays v1 byte
-for byte. A Mac worker from before v2 answers any v but 1 with a version
+v2 means exactly that and nothing else, and every other request but a
+sample-range render (v3, below) stays v1 byte for byte. A Mac worker from before v2 answers any v but 1 with a version
 mismatch right after the header and closes without reading on; because nothing
 was sent yet, Omarchy always reads that answer, however large the job, and the
 grouped job fails loudly instead of rendering exhaustively. This worker refuses
 "grouped" on v1, v2 without "grouped": true, and v2 for a probe, --check or a
 fixture, all before the acknowledgement.
+
+A --sample-range render is a run request with "v": 3, "sample_range": [START,
+TOTAL] and "grouped": true or false, with the same acknowledgement before any
+payload:
+  range  -> {"op": "run", "v": 3, "grouped": bool, "sample_range": [S, T], ...same fields...}
+         <- {"ok": true, "ready": true}  (or an error, and nothing more)
+         -> N + M bytes  <- the run reply above
+Only sample-range renders use v3, so v1 and v2 requests are unchanged. A Mac
+worker from before v3 (v1 or v2) answers a version mismatch right after the
+header, so the job fails before its payload is sent and never runs as an
+ordinary render. This worker refuses "sample_range" on v1 and v2, v3 without a
+valid range or with a non-boolean "grouped", and v3 for a probe, --check or a
+fixture, all before the acknowledgement. The Mac passes both flags to its
+renderer literally, so a commit whose renderer predates --sample-range fails.
 """
 import argparse
 import json
@@ -85,6 +102,10 @@ VERSION = 1
 # Sent only for --grouped-lights renders; older workers reject it outright.
 GROUPED_VERSION = 2
 GROUPED = "--grouped-lights"
+# Sent only for --sample-range renders, grouped or not; v1 and v2 workers reject it outright.
+RANGE_VERSION = 3
+SAMPLE_RANGE = "--sample-range"
+MAX_SPP = 1_000_000
 HEADER_MAX = 64 * 1024
 ARCHIVE_MAX = 1 << 30
 INPUT_MAX = 1 << 30
@@ -301,20 +322,46 @@ def probe(host, timeout):
 
 
 def _job(args):
-    """Returns (numbers, fixture, grouped); numbers and fixture are both None for --check."""
+    """Returns (numbers, fixture, grouped, sample_range, render args).
+
+    numbers and fixture are both None for --check; sample_range is None or [START, TOTAL].
+    """
     if not isinstance(args, (list, tuple)):
         raise RuntimeError("args must be a list")
     args = list(args)
+    if not all(isinstance(a, str) for a in args):
+        raise RuntimeError("args must be a list of strings")
     grouped = args[:1] == [GROUPED]
     if grouped:
         args = args[1:]
-        if len(args) != 7:
-            raise RuntimeError(f"{GROUPED} applies to a render: "
-                               f"[{GROUPED}, input, output, width, height, spp, depth, seed]")
-    if GROUPED in args:
-        raise RuntimeError(f"{GROUPED} must come first, once, before the input")
+        if len(args) not in (7, 10):
+            raise RuntimeError(f"{GROUPED} applies to a render: [{GROUPED}, [{SAMPLE_RANGE}, START, "
+                               "TOTAL,] input, output, width, height, spp, depth, seed]")
+    sample_range = None
+    if args[:1] == [SAMPLE_RANGE]:
+        if len(args) != 10:
+            raise RuntimeError(f"{SAMPLE_RANGE} applies to a render: [{SAMPLE_RANGE}, START, TOTAL, "
+                               "input, output, width, height, spp, depth, seed]")
+        sample_range, args = args[1:3], args[3:]
+    if GROUPED in args or SAMPLE_RANGE in args:
+        raise RuntimeError(f"render flags must come first, once each, in the order {GROUPED}, "
+                           f"{SAMPLE_RANGE} START TOTAL, before the input")
     numbers, fixture = _plain_job(args)
-    return numbers, fixture, grouped
+    if sample_range is not None:
+        if not all(re.fullmatch(r"[0-9]+", v) for v in sample_range):
+            raise RuntimeError(f"{SAMPLE_RANGE} START and TOTAL must be non-negative integers: "
+                               f"{sample_range}")
+        sample_range = [int(v) for v in sample_range]
+        if not _range_ok(sample_range, numbers[2]):
+            raise RuntimeError(f"{SAMPLE_RANGE} out of range: START {sample_range[0]}, TOTAL "
+                               f"{sample_range[1]}, spp {numbers[2]}; need START + spp <= TOTAL "
+                               f"<= {MAX_SPP}")
+    return numbers, fixture, grouped, sample_range, args
+
+
+def _range_ok(sample_range, spp):
+    start, total = sample_range
+    return 0 <= start and 1 <= total <= MAX_SPP and start + spp <= total
 
 
 def _plain_job(args):
@@ -372,8 +419,7 @@ def run(host, sha, backend, args, timeout, *, cancel=None):
         raise RuntimeError(f"the Mac runs only the metal backend, not {backend!r}")
     if not isinstance(sha, str) or not SHA.match(sha):
         raise RuntimeError(f"commit must be a full 40-hex SHA, got {sha!r}")
-    numbers, fixture, grouped = _job(args)
-    render = list(args[1:] if grouped else args)
+    numbers, fixture, grouped, sample_range, render = _job(args)
     output = in_commit = None
     payload = b""
     if numbers is not None:
@@ -410,19 +456,22 @@ def run(host, sha, backend, args, timeout, *, cancel=None):
                   "numbers": numbers, "fixture": fixture, "in_commit": in_commit,
                   "timeout": server_timeout,
                   "archive": len(archive), "input": len(payload)}
-        if grouped:
+        flag = SAMPLE_RANGE if sample_range else GROUPED
+        if sample_range:
+            header = dict(header, v=RANGE_VERSION, grouped=grouped, sample_range=sample_range)
+        elif grouped:
             header = dict(header, v=GROUPED_VERSION, grouped=True)
         _send_header(sock, header, deadline)
-        if grouped:
+        if grouped or sample_range:
             ack = _recv_header(sock, deadline)
             if not ack.get("ok"):
                 if str(ack.get("error", "")).startswith("protocol version mismatch"):
-                    raise RuntimeError(f"Mac job: the Mac worker predates {GROUPED} and refused "
+                    raise RuntimeError(f"Mac job: the Mac worker predates {flag} and refused "
                                        f"the job ({ack.get('error')}); update the Mac checkout "
                                        "and restart its worker")
                 _raise_reply(ack, "Mac job")
             if ack.get("ready") is not True:
-                raise RuntimeError(f"Mac job: the Mac worker did not acknowledge the {GROUPED} "
+                raise RuntimeError(f"Mac job: the Mac worker did not acknowledge the {flag} "
                                    "job; update the Mac checkout and restart its worker")
         _send(sock, archive, deadline)
         _send(sock, payload, deadline)
@@ -555,18 +604,25 @@ class _Handler(socketserver.BaseRequestHandler):
         try:
             op, version = header.get("op"), header.get("v")
             # bool is an int subclass: True == 1 must not pass for v1.
-            if type(version) is not int or version not in (VERSION, GROUPED_VERSION):
+            if type(version) is not int or version not in (VERSION, GROUPED_VERSION, RANGE_VERSION):
                 self._reply({"ok": False, "error": f"protocol version mismatch: Omarchy "
                              f"{version!r}, Mac {VERSION}; update both checkouts"})
+            elif version != RANGE_VERSION and "sample_range" in header:
+                self._reply({"ok": False, "error": "bad request: sample_range needs protocol v3"})
             elif version == VERSION and "grouped" in header:
                 self._reply({"ok": False, "error": "bad request: grouped needs protocol v2"})
             elif version == GROUPED_VERSION and (op != "run" or header.get("grouped") is not True):
                 self._reply({"ok": False, "error": "bad request: protocol v2 is only for "
                              "grouped renders"})
+            elif version == RANGE_VERSION and (op != "run" or type(header.get("grouped")) is not bool
+                                               or header.get("sample_range") is None):
+                self._reply({"ok": False, "error": "bad request: protocol v3 is only for "
+                             "sample-range renders"})
             elif op == "probe":
                 self._probe()
             elif op == "run":
-                self._run(header, grouped=version == GROUPED_VERSION)
+                self._run(header, grouped=header.get("grouped") is True and version != VERSION,
+                          sample_range=header.get("sample_range") if version == RANGE_VERSION else None)
             else:
                 self._reply({"ok": False, "error": f"unknown op {op!r}"})
         except Exception as exc:  # noqa: BLE001 - report, never crash the worker
@@ -587,7 +643,7 @@ class _Handler(socketserver.BaseRequestHandler):
         info["backends"] = [b for b in info.get("backends", []) if b == "metal"]
         self._reply({"ok": True, "info": info})
 
-    def _run(self, header, grouped=False):
+    def _run(self, header, grouped=False, sample_range=None):
         server = self.server
         sha, backend, numbers = header.get("sha"), header.get("backend"), header.get("numbers")
         fixture, in_commit = header.get("fixture"), header.get("in_commit")
@@ -612,16 +668,21 @@ class _Handler(socketserver.BaseRequestHandler):
                 return self._reply({"ok": False, "error": "render job needs one scene"})
             if fixture is not None:
                 return self._reply({"ok": False, "error": "a render job is not a fixture"})
-        elif grouped:
-            return self._reply({"ok": False, "error": f"{GROUPED} applies to a render, "
-                                "not --check or a fixture"})
+            if sample_range is not None and not (
+                    isinstance(sample_range, list) and len(sample_range) == 2
+                    and all(type(n) is int for n in sample_range)
+                    and _range_ok(sample_range, numbers[2])):
+                return self._reply({"ok": False, "error": "bad sample range"})
+        elif grouped or sample_range is not None:
+            return self._reply({"ok": False, "error": f"{GROUPED if grouped else SAMPLE_RANGE} "
+                                "applies to a render, not --check or a fixture"})
         elif n_input or in_commit is not None:
             return self._reply({"ok": False, "error": "--check and fixtures take no scene"})
         elif fixture is not None and not (isinstance(fixture, str) and FIXTURE.match(fixture)):
             return self._reply({"ok": False, "error": "bad fixture name"})
         deadline = time.monotonic() + timeout
         receive_deadline = deadline + REPORT_MARGIN
-        if grouped:
+        if grouped or sample_range is not None:
             # Omarchy holds the payload until this arrives; see the module docstring.
             self._reply({"ok": True, "ready": True}, receive_deadline)
         archive = _recv_bytes(self.request, n_archive, receive_deadline)
@@ -635,9 +696,12 @@ class _Handler(socketserver.BaseRequestHandler):
                     with open(scene, "wb") as handle:
                         _recv_into(self.request, n_input, receive_deadline, handle.write)
                 args = [str(scene), str(frame), *(str(n) for n in numbers)]
+                if sample_range is not None:
+                    args = [SAMPLE_RANGE, *(str(n) for n in sample_range), *args]
                 if grouped:
                     args = [GROUPED, *args]
-            kind = ("grouped render" if grouped else "render") if numbers else \
+            kind = ("grouped " * grouped + "sample-range " * (sample_range is not None)
+                    + "render") if numbers else \
                 f"fixture {fixture}" if fixture else "check"
             server.log(f"job {sha[:12]} metal {kind}")
             started = time.monotonic()

@@ -801,9 +801,10 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
         .enumerate()
         .for_each(|(y, row)| {
             for (x, pixel) in row.iter_mut().enumerate() {
-                let st = Sampler::new(opts.seed, x, y, opts.spp, opts.depth);
+                let st = Sampler::new(opts.seed, x, y, opts.sample_total, opts.depth);
                 let mut color = V::ZERO;
-                for si in 0..opts.spp {
+                // Global sample indices of this range; the mean stays over its own spp samples.
+                for si in opts.sample_start..opts.sample_start + opts.spp {
                     let (jx, jy) = st.get(si, 0);
                     let px = (2. * (x as f64 + jx) / w - 1.) * tw;
                     let py = (1. - 2. * (y as f64 + jy) / h) * th;
@@ -852,6 +853,8 @@ mod tests {
                 seed,
                 threads: 1,
                 grouped_lights: false,
+                sample_start: 0,
+                sample_total: spp,
             };
             for p in render(&s, &bvh, &opts).unwrap() {
                 sum = sum + V::from(p) * (1. / (4. * 1024.));
@@ -888,6 +891,8 @@ mod tests {
             seed,
             threads: 1,
             grouped_lights: false,
+            sample_start: 0,
+            sample_total: spp,
         };
         render(&s, &bvh, &opts).unwrap()
     }

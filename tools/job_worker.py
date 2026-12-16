@@ -4,6 +4,7 @@
   python3 tools/job_worker.py probe
   python3 tools/job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]
   python3 tools/job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed
+  python3 tools/job_worker.py run BACKEND TIMEOUT [--grouped-lights] --sample-range START TOTAL scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT --fixture NAME
 
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
@@ -25,6 +26,10 @@ directory. A bad or missing name fails with a fix before anything is built.
 anything is built, on the cpu backend and on a commit whose renderer for the backend predates it:
 src/gpu.rs must call br_render_grouped and the backend's own source (src/cuda.cu or src/metal.mm) must
 define it, so a commit with only the CUDA grouped path cannot run a Metal grouped job.
+--sample-range START TOTAL renders samples START .. START+spp-1 of a TOTAL-sample sequence. It comes
+right before the scene (after --grouped-lights when both are given), needs START >= 0, TOTAL at most
+1000000 and START + spp <= TOTAL, and goes to the renderer literally, with no check of the commit's
+source: a renderer that predates it rejects the extra arguments and the render fails.
 macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
 check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
@@ -70,9 +75,12 @@ PY = sys.executable
 TAIL = 30
 EXES = {"cpu": "build/br", "cuda": "build/br-cuda", "metal": "build/br-metal"}
 GROUPED = "--grouped-lights"
+SAMPLE_RANGE = "--sample-range"
 USAGE = ("usage: job_worker.py probe\n"
          "       job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]\n"
          "       job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed\n"
+         "       job_worker.py run BACKEND TIMEOUT [--grouped-lights] --sample-range START TOTAL "
+         "scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run BACKEND TIMEOUT --fixture NAME")
 
 # Each check is (script, extra args). Missing scripts (older commits) are skipped.
@@ -296,6 +304,18 @@ def parse_render(args):
     if not frame.resolve().parent.is_dir():
         raise Failure("output directory does not exist: %s" % frame.resolve().parent, 2)
     return [str(scene.resolve()), str(frame.resolve()), *args[2:]]
+
+
+def check_sample_range(values, spp):
+    """[--sample-range, START, TOTAL] as given, or Failure(status 2) for a range spp cannot fit."""
+    start, total = values
+    for name, value, hi in (("START", start, 999999), ("TOTAL", total, 1000000)):
+        if not (value.isascii() and value.isdigit()) or int(value) > hi:
+            raise Failure("%s %s must be an integer from 0 to %d, not %r" % (SAMPLE_RANGE, name, hi, value), 2)
+    if int(start) + int(spp) > int(total):
+        raise Failure("%s %s %s with spp %s runs past sample %s; START + spp must be at most TOTAL"
+                      % (SAMPLE_RANGE, start, total, spp, total), 2)
+    return [SAMPLE_RANGE, start, total]
 
 
 # The source that must define br_render_grouped for each backend that renders --grouped-lights.
@@ -544,8 +564,10 @@ class Job:
 
     def render(self, args):
         exe = self.build()
-        self.step("render", self.resource, [exe, *args],
-                  "the renderer rejected the scene or arguments, or crashed; see its message above")
+        fix = "the renderer rejected the scene or arguments, or crashed; see its message above"
+        if SAMPLE_RANGE in args:
+            fix += "; a renderer that predates %s rejects it, so pick a newer --commit" % SAMPLE_RANGE
+        self.step("render", self.resource, [exe, *args], fix)
 
     def fixture(self, name):
         script, extra = fixture_script(name, self.backend)
@@ -589,6 +611,15 @@ def run(args):
             raise Failure("%s applies to a render: %s scene.br frame.pfm width height spp depth seed"
                           % (GROUPED, GROUPED), 2)
         check_grouped(backend)
+    sample_range = []
+    if rest[:1] == [SAMPLE_RANGE]:
+        sample_range, rest = rest[:3], rest[3:]
+        if len(sample_range) != 3 or not rest or rest[:1] == ["--fixture"]:
+            raise Failure("%s applies to a render: %s START TOTAL scene.br frame.pfm width height spp "
+                          "depth seed" % (SAMPLE_RANGE, SAMPLE_RANGE), 2)
+    if GROUPED in rest or SAMPLE_RANGE in rest:
+        raise Failure("render flags must come first, once each, in the order %s, %s START TOTAL, "
+                      "before the scene" % (GROUPED, SAMPLE_RANGE), 2)
     if rest[:1] == ["--fixture"]:
         if len(rest) != 2:
             raise Failure("--fixture takes one name, as in tests/NAME.py (for example %s)"
@@ -598,6 +629,8 @@ def run(args):
     check_backend(backend)
     if rest and not fixture:
         render_args = parse_render(rest)
+    if sample_range:
+        render_args = [*check_sample_range(sample_range[1:], render_args[4]), *render_args]
     if grouped:
         render_args = [GROUPED, *render_args]
     job = Job(backend, os.environ.get("BR_JOB_VERBOSE", "") not in ("", "0"))

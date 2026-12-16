@@ -1031,7 +1031,8 @@ template<bool Bvh = false, class Kernel, class... Args>
 static void launchSamples(Job job, unsigned mask, const char* what, Kernel kernel, Args... args) {
   const int side = Bvh && useSmallBvhBlocks(job) ? 8 : 16;
   dim3 bs(side, side), gs((job.width + side - 1) / side, (job.height + side - 1) / side);
-  for (int s = 0; s < job.spp; ++s) {
+  // Global sample indices sample_start.. of the sample_total sequence; job.spp stays the local count.
+  for (int s = job.sample_start; s < job.sample_start + job.spp; ++s) {
     kernel<<<gs, bs>>>(job, args..., s, mask);
     ck(cudaGetLastError(), what);
   }
