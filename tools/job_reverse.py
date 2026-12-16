@@ -362,8 +362,11 @@ def _scene(value):
     return str(rel), b""
 
 
-def run(host, sha, backend, args, timeout):
-    """Run one job on the Mac. Returns its cache result or None; raises RuntimeError or TimeoutError."""
+def run(host, sha, backend, args, timeout, *, cancel=None):
+    """Run one job on the Mac. Returns its cache result or None; raises RuntimeError or TimeoutError.
+
+    Setting the optional cancel event hangs up, which stops the Mac's job, and raises RuntimeError.
+    """
     deadline = time.monotonic() + max(0.0, float(timeout))
     if backend != "metal":
         raise RuntimeError(f"the Mac runs only the metal backend, not {backend!r}")
@@ -387,6 +390,19 @@ def run(host, sha, backend, args, timeout):
         raise RuntimeError(f"archive of {sha[:12]} is missing or too large to ship")
     _remaining(deadline)
     sock = _dial(host, deadline)
+    finished = threading.Event()
+
+    def hang_up():
+        while not finished.wait(0.1):
+            if cancel.is_set():
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)  # the Mac's hangup watcher stops the job
+                except OSError:
+                    pass
+                return
+
+    if cancel is not None:
+        threading.Thread(target=hang_up, daemon=True).start()
     try:
         left = _remaining(deadline)
         server_timeout = left - min(REPORT_MARGIN, left * 0.03)
@@ -428,10 +444,17 @@ def run(host, sha, backend, args, timeout):
         return status
     except TimeoutError:
         # TimeoutError is an OSError too. Preserve the worker’s phase and fix.
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("Mac job: cancelled") from None
         raise
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError, RuntimeError) as exc:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("Mac job: cancelled") from None
+        if isinstance(exc, RuntimeError):
+            raise
         raise _exchange_error(exc, "Mac job") from None
     finally:
+        finished.set()
         sock.close()
 
 
