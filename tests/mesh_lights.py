@@ -17,6 +17,10 @@ prints the executable, case, measurement and limit, then exits with status 1.
   corner  a small emitter between the floor and a leaning diffuse wall. Checks the depth limit on light
           that bounces: depths 1, 2 and 4 against Cycles at Max Bounces 0, 1 and 3.
 
+The first form also runs tests/mesh_light_endpoint.py on the same executables: a black cover 2e-5 of the
+shadow ray length in front of an emitter must hide it, and an emitter split into triangles must not shadow
+itself.
+
 small and shadow have only paths that reflect once, so depths 1 and 4 have the same expected value. For them
 every frame is compared with a closed form from the fixture's records. On the floor this is albedo / pi times
 the sum over emitters of radiance times the cosine-weighted solid angle of the emitter's visible part, which
@@ -517,6 +521,19 @@ def references(update, verbose):
     return failures
 
 
+def endpoint(exes, verbose):
+    """Run tests/mesh_light_endpoint.py on the same executables, so the fixture covers shadow-ray endpoints."""
+    script = REPO / "tests" / "mesh_light_endpoint.py"
+    result = subprocess.run([sys.executable, str(script)] + (["-v"] if verbose else []) + exes,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if verbose and result.stdout:
+        print(result.stdout, end="")
+    if result.returncode == 0:
+        return []
+    lines = [l.removeprefix("mesh_light_endpoint: FAIL ") for l in result.stderr.strip().splitlines()]
+    return ["endpoint " + l for l in lines] or ["endpoint exited with %d" % result.returncode]
+
+
 def main(argv):
     flags = {"-v", "--blender", "--update", "--compare"}
     args, options = [], {}
@@ -539,7 +556,7 @@ def main(argv):
     BUILD.mkdir(parents=True, exist_ok=True)
     if comparing:
         return compare(*exes, options.get("--seeds", 8), options.get("--spp", SPP))
-    failures = references(update, verbose) if blender else check(exes, verbose)
+    failures = references(update, verbose) if blender else check(exes, verbose) + endpoint(exes, verbose)
     if failures:
         print("\n".join("mesh_lights: FAIL " + f for f in failures), file=sys.stderr)
         print("mesh_lights: frames are in %s; rerun with -v for all measurements" % BUILD.relative_to(REPO),
