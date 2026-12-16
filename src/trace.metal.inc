@@ -885,7 +885,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             // legacy diffuse path. Read before the light loop, whose shadow rays clobber uv.
             float metallic=-1,a2=0;
             PrincipledMs ms;
-            ms.conductor=float3(0); ms.dielectric=0; ms.diffuse=0; ms.on=false;
+            ms.conductor=float3(0); ms.dielectric=0; ms.diffuse=0;
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
                 metallic=pr.x;
@@ -900,8 +900,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     rough=clamp(rough,0.f,1.f);
                     float alpha=max(.01f,rough*rough);
                     a2=alpha*alpha;
-                    // pr.w=1: multiscatter, with the energy LUT just before the frames.
-                    if(pr.w!=0) ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d));
+                    // The energy LUT sits just before the frames. pr.w=1: multiscatter compensation.
+                    ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d),pr.w!=0);
                 }
             }
             bool principled=metallic>=0;

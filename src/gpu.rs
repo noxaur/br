@@ -97,7 +97,6 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     // (−1 for legacy diffuse), roughness, one-based mr mapping index or 0,
     // and 1 for multiscatter or 0 for single scattering.
     let principled = scene.principled.iter().any(Option::is_some);
-    let multiscatter = scene.principled.iter().flatten().any(|p| p.multiscatter);
     let mut surfaces = Vec::new();
     // One frame per triangle when any material emits: radiance, or Emission Color
     // with a one-based Map Range index (negative without clamp) for the mr blue channel.
@@ -276,10 +275,8 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
         data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
     }
     if principled {
-        // Multiscatter reads the GGX energy LUT at data[0].w − 289.
-        if multiscatter {
-            data.extend(br::ggx_energy::ENERGY);
-        }
+        // Every principled material reads the GGX energy LUT at data[0].w − 289.
+        data.extend(br::ggx_energy::ENERGY);
         data[0][3] = bits(count(data.len())?);
         data.extend(surfaces);
     }
