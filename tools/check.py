@@ -71,6 +71,8 @@ CHECKS = [
           "fix the lints above; cargo clippy --fix --release --target-dir target applies the mechanical ones"),
     Check("inputs", [PY, "tests/inputs.py", "build/br"], [],
           "the CPU renderer or tools/obj.py changed scene parsing, CLI validation or shading; see the assertion"),
+    Check("properties", [PY, "tests/properties.py", "build/br"], [],
+          "use the printed replay command to reproduce the failing public renderer property"),
     Check("cpu-boundaries", [PY, "tests/cpu_boundaries.py", "build/br"], [],
           "the CPU renderer's thread count, size limits or seed range changed behavior; see the assertion"),
     Check("unit", [PY, "-m", "unittest", "discover", "-q", "-s", "tests", "-p", "test_*.py"], [],
