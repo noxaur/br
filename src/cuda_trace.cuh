@@ -451,6 +451,35 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   return exactQuotient(mk(m[2]), sum, transmittance(media, nm, o, d, t), pdf);
 }
 
+// Rectangle and ellipse lights hit directly by the segment o + t d, t in (0, tend), that follows a
+// glass event (shade): the sum of each light's radiance power / (pi area) (power already holds the
+// 1/pi) seen from its front (dot(d, back) > 0), times the media transmittance from o to the light.
+// Full-width axes u, v may be skewed, so the local coordinates are solved with cross products.
+// The lights neither block nor end the path; point and spot lights are never hit.
+static __device__ __noinline__ P3 glassLightHits(const V* lit, int nlight, const V* media, int nm, P3 o, P3 d,
+                                                 float tend) {
+  P3 sum = mk(0, 0, 0);
+  for (int j = 0; j < nlight; ++j) {
+    const V* light = lit + 5 * j;
+    float kind = light[0].w;
+    if (kind != 1.0f && kind != 2.0f) continue;
+    P3 back = mk(light[4]), u = mk(light[2]), v = mk(light[3]), nn = cross(u, v);
+    float cd = dot(d, back), nn2 = dot(nn, nn);
+    if (!(cd > 0.0f) || !(nn2 > 0.0f)) continue;
+    float t = dot(mk(light[0]) - o, back) / cd;
+    if (!(t > 0.0f && t < tend)) continue;
+    P3 q = o + d * t - mk(light[0]);
+    float x = dot(cross(q, v), nn) / nn2, y = dot(cross(u, q), nn) / nn2;
+    bool inside = kind == 2.0f ? x * x + y * y <= .25f : fabsf(x) <= .5f && fabsf(y) <= .5f;
+    if (!inside) continue;
+    float area = sqrtf(nn2) * (kind == 2.0f ? .785398163397f : 1.0f);
+    P3 le = mk(light[1]) * (1.0f / area);
+    if (nm) le = attenuate(le, transmittance(media, nm, o, d, t));
+    sum = sum + le;
+  }
+  return sum;
+}
+
 // Point light, spot or area light `light` seen from p for the grouped loop, the exhaustive
 // loop's body in shade up to its shadow ray; keep the two in step. The exhaustive loop keeps
 // its own copy because routing it through this helper changes NVVM's inlining and control flow
@@ -521,11 +550,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
   bool noMis = false;  // d left a portal: the next emitter hit keeps full weight, as a camera ray
+  bool glassRay = false;  // d left a glass event: this segment alone sees rectangle and ellipse lights
   int diffuseDepth = 0;  // sampled diffuse lobes so far (image emission strength)
   for (int b = 0;; ++b) {
     float t;
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
+    if (glassRay) {
+      glassRay = false;
+      L = L + T * glassLightHits(lit, job.nlight, media, nm, o, d, h < 0 ? INFINITY : t);
+    }
     if (nm) {
       // The segment to the hit, or to infinity on escape: single scattering while surface NEE
       // would still run, with the throughput before the segment, then its extinction.
@@ -539,6 +573,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     // read before any smooth-normal lookup. Image emission ends the path with rgb^2 times
     // max(floor, bias + scale * diffuse depth). A portal moves the hit by a constant offset with
     // the same direction, tints T and takes one bounce of depth, without scattering.
+    // Glass (sp.w = 3) reflects or refracts as a smooth dielectric, below.
     if (int sk = __float_as_int(tri[4 * h + 3].w); sk < 0) {
       V sp = corners[3 * (-sk - 1)];
       if (sp.w == 2.0f) {
@@ -549,6 +584,56 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       }
       if (b >= job.depth) break;
       rayDP += t * rayDD;
+      if (sp.w == 3.0f) {
+        // Smooth glass (sp = {ior, principled, 0, 3}): one depth step, no NEE, no diffuse depth.
+        // Winding decides entering (eta = 1/ior) or exiting (eta = ior). The unit smooth normal
+        // (e1.w) is aligned with the geometric normal facing d; if d or the outgoing direction
+        // lies in the wrong hemisphere, the same sample is redone with the geometric normal.
+        P3 gn = norm(cross(mk(tri[4 * h + 1]), mk(tri[4 * h + 2])));
+        bool enter = dot(d, gn) < 0.0f;
+        P3 ng = enter ? gn : gn * -1.0f;  // faces the incoming ray
+        float ior = sp.x, eta = enter ? 1.0f / ior : ior, r1, r2;
+        sobol2(key, mask, (unsigned)s, 1u + (unsigned)b, r1, r2);
+        P3 n = ng;
+        if (int gi = __float_as_int(tri[4 * h + 1].w); gi > 0) {
+          const V* gs = corners + 3 * (gi - 1);
+          P3 q = mk(gs[0]) * (1 - uv.x - uv.y) + mk(gs[1]) * uv.x + mk(gs[2]) * uv.y;
+          if (dot(q, q) > 1e-12f) {
+            n = norm(q);
+            if (dot(n, ng) < 0.0f) n = n * -1.0f;
+            if (!(dot(d, n) < 0.0f)) n = ng;
+          }
+        }
+        P3 wi = d;
+        bool reflect = false;
+        for (int pass = 0; pass < 2; ++pass) {
+          float ci = -dot(d, n);
+          if (ior == 1.0f) {  // index matched: exactly straight, grazing included
+            wi = d;
+            reflect = false;
+          } else {
+            float s2 = eta * eta * fmaxf(0.0f, 1.0f - ci * ci), F = 1.0f, ct = 0.0f;
+            if (s2 < 1.0f) {  // otherwise total internal reflection
+              ct = sqrtf(1.0f - s2);
+              float rs = (eta * ci - ct) / (eta * ci + ct), rp = (ci - eta * ct) / (ci + eta * ct);
+              F = .5f * (rs * rs + rp * rp);
+            }
+            reflect = !(r1 >= F);
+            wi = norm(reflect ? d + n * (2.0f * ci) : d * eta + n * (eta * ci - ct));
+          }
+          float side = dot(wi, ng);
+          if ((reflect ? side > 0.0f : side < 0.0f) || (n.x == ng.x && n.y == ng.y && n.z == ng.z)) break;
+          n = ng;
+        }
+        // Glass BSDF tints both lobes; Principled glass (sp.y = 1, sqrt(base) packed) reflects white.
+        if (!(reflect && sp.y != 0.0f)) T = T * mk(tri[4 * h + 3]);
+        if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+        o = o + d * t + ng * (reflect ? 1e-4f : -1e-4f);
+        d = wi;
+        noMis = true;
+        glassRay = true;
+        continue;
+      }
       T = T * mk(tri[4 * h + 3]);
       if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
       o = o + d * t + mk(sp);

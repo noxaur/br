@@ -107,9 +107,11 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
     // Light-sampled constant emitters: a header {count} then {cdf, triangle, area density} per
     // emitter in ascending triangle order. The device uniforms are multiples of 2^-24.
     let emitters = br::emitters::Emitters::new(&scene, 24);
-    // Portal and image-emission materials: color.w is the negated one-based triplet index of
-    // {portal offset, 1} or {scale, bias, floor, 2} (two padding frames), shared per material;
-    // e2.w = -1 marks noshadow. Ordinary smooth and bump indices are nonnegative.
+    // Portal, image-emission and glass materials: color.w is the negated one-based triplet index
+    // of {portal offset, 1}, {scale, bias, floor, 2} or {ior, principled, 0, 3} (two padding
+    // frames), shared per material; e2.w = -1 marks noshadow. Ordinary smooth and bump indices
+    // are nonnegative. Glass keeps its smooth normals in e1.w (one-based triplet index or 0) and
+    // its color in color.xyz, sqrt(base) for Principled glass.
     let mut specials = std::collections::HashMap::new();
     let image_emission = scene
         .special
@@ -129,6 +131,9 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
                     corners.push(match sp.kind {
                         Special::Portal(v) => [v.0 as f32, v.1 as f32, v.2 as f32, 1.],
                         Special::ImageEmission { scale, bias, floor } => [scale, bias, floor, 2.],
+                        Special::Glass { ior, principled } => {
+                            [ior, if principled { 1. } else { 0. }, 0., 3.]
+                        }
                     });
                     corners.extend([[0.; 4]; 2]);
                     specials.insert(t.material, id);
@@ -137,9 +142,20 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             };
             color[3] = bits(-id);
             e2[3] = bits(if sp.no_shadow { -1 } else { 0 });
+            if let Special::Glass { principled, .. } = sp.kind {
+                if principled {
+                    color[..3].iter_mut().for_each(|c| *c = c.sqrt());
+                }
+                if let Some(i) = t.smooth {
+                    e1[3] = bits(index(&corners)?);
+                    for n in scene.normals[i] {
+                        corners.push(unit(frame(n))?);
+                    }
+                }
+            }
         }
         // One-based triplet indices keep the four-vector traversal stride.
-        // Special materials ignore smooth normals: color.w holds their record.
+        // Other special materials ignore smooth normals: color.w holds their record.
         if let (Some(i), None) = (t.smooth, special) {
             color[3] = bits(index(&corners)?);
             for n in scene.normals[i] {

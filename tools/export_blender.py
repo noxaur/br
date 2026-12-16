@@ -43,6 +43,12 @@ Faces whose material is volume-only (Volume linked, Surface unlinked) are omitte
 axis-aligned box and its Volume is a constant Volume Scatter (Henyey-Greenstein or Draine), Volume Absorption or
 an Add Shader of those, it exports as a medium record; any other volume-only faces warn and render transparent.
 Volumes behind a Surface and world volumes warn and are dropped.
+A Glass BSDF Surface, or a Principled BSDF Surface with Transmission Weight 1, Metallic 0 and white default
+specular, exports as "mat name r g b glass ior [principled] [noshadow]": a smooth dielectric boundary with
+constant Color or Base Color in [0, 1] and IOR in [0.1, 10] (inside over outside). Roughness up to 0.03 is
+approximated as smooth with a warning; thin film, dispersion and Volume absorption are ignored with a warning.
+Glass needs the object's glass faces to form a closed, consistently wound mesh; mirrored instances keep their
+outward winding. Unsupported glass warns and keeps the legacy export; glass tris carry only optional n normals.
 """
 import math
 import os
@@ -79,6 +85,10 @@ BOX_AREA_TOL = 1e-4
 # The loader accepts at most this many medium records and Draine alpha up to ALPHA_MAX.
 MEDIA_MAX = 16
 ALPHA_MAX = 1e6
+
+# Glass: the loader's IOR range, and the largest roughness exported as a smooth approximation.
+GLASS_IOR = (0.1, 10.0)
+GLASS_ROUGHNESS_MAX = 0.03
 
 # The loader accepts portal offsets and image emission scale, bias and floor up to this magnitude.
 SPECIAL_MAX = 1e9
@@ -961,9 +971,78 @@ def image_emission_params(shader, images):
     return (scale + 0.0, bias + 0.0, floor + 0.0), (texture, mode, layer)
 
 
+def glass_constant(node, name):
+    """The constant value of an input that affects glass shading, or raise ValueError when it is linked."""
+    socket = node.inputs[name]
+    if socket.is_linked:
+        raise ValueError("%s is linked" % name)
+    v = socket.default_value
+    v = tuple(v[:3]) if hasattr(v, "__len__") else float(v)
+    if not all(math.isfinite(x) for x in (v if isinstance(v, tuple) else (v,))):
+        raise ValueError("%s is not finite" % name)
+    return v
+
+
+def glass_params(shader):
+    """Return (color, ior, principled, notes) of a supported smooth glass Surface shader, None when a Principled
+    BSDF does not transmit (Transmission Weight 0, which keeps the existing Principled export), or raise
+    ValueError(reason).
+
+    Glass BSDF: constant Color, IOR, Roughness, Anisotropy and Thin Film Thickness, unlinked Normal. Principled
+    BSDF: constant Transmission Weight 1, Metallic 0, Specular IOR Level 0.5, white Specular Tint, Alpha 1, no Coat,
+    Sheen, emission or Thin Wall, constant Base Color, IOR, Roughness and Anisotropic, unlinked Normal. Inputs that
+    have no effect at these values (subsurface, coat and sheen details, Weight) are not checked. notes lists
+    approximations: roughness up to GLASS_ROUGHNESS_MAX, thin film and dispersion."""
+    principled = shader.type == "BSDF_PRINCIPLED"
+    notes = []
+    if principled:
+        transmission = shader.inputs["Transmission Weight"]
+        if not transmission.is_linked and transmission.default_value == 0:
+            return None
+        if glass_constant(shader, "Transmission Weight") != 1:
+            raise ValueError("Transmission Weight is not 1")
+        for name, want in (("Metallic", 0.0), ("Specular IOR Level", 0.5), ("Alpha", 1.0), ("Coat Weight", 0.0),
+                           ("Sheen Weight", 0.0)):
+            if glass_constant(shader, name) != want:
+                raise ValueError("%s is not %g" % (name, want))
+        if glass_constant(shader, "Specular Tint") != (1.0, 1.0, 1.0):
+            raise ValueError("Specular Tint is not white")
+        if getattr(shader.inputs.get("Thin Wall"), "default_value", False) or \
+                getattr(shader.inputs.get("Thin Wall"), "is_linked", False):
+            raise ValueError("Thin Wall is enabled")
+        if emits(shader):
+            raise ValueError("glass emits")
+        if "Transmission Dispersion Scale" in shader.inputs and \
+                glass_constant(shader, "Transmission Dispersion Scale") > 0:
+            notes.append("dispersion is ignored")
+        color = glass_constant(shader, "Base Color")
+        anisotropy = "Anisotropic"
+    else:
+        color = glass_constant(shader, "Color")
+        anisotropy = "Anisotropy"
+    if shader.inputs["Normal"].is_linked:
+        raise ValueError("Normal is linked (normal maps and bump are not supported on glass)")
+    if not all(0 <= c <= 1 for c in color):
+        raise ValueError("color %s is outside [0, 1]" % f(*color))
+    ior = glass_constant(shader, "IOR")
+    if not GLASS_IOR[0] <= ior <= GLASS_IOR[1]:
+        raise ValueError("IOR %g is outside [%g, %g]" % (ior, *GLASS_IOR))
+    # Cycles clamps negative roughness to zero.
+    roughness = max(glass_constant(shader, "Roughness"), 0.0)
+    if roughness > GLASS_ROUGHNESS_MAX:
+        raise ValueError("Roughness %g is above %g; only smooth glass is supported" % (roughness, GLASS_ROUGHNESS_MAX))
+    if anisotropy in shader.inputs:
+        glass_constant(shader, anisotropy)
+    if roughness > 0:
+        notes.append("Roughness %g is approximated as smooth" % roughness)
+    if "Thin Film Thickness" in shader.inputs and glass_constant(shader, "Thin Film Thickness") > 0:
+        notes.append("thin film is ignored")
+    return tuple(c + 0.0 for c in color), ior, principled, notes
+
+
 def special_params(mat, images):
-    """Return ("portal", tint, offset), ("image_emission", (scale, bias, floor), (texture, mode, layer)), None or
-    False.
+    """Return ("portal", tint, offset), ("image_emission", (scale, bias, floor), (texture, mode, layer)),
+    ("glass", color, ior, principled), None or False.
 
     None and False mean the material keeps its legacy export; False means an unsupported Ray Portal graph or
     Emission Color link was warned about with the reason."""
@@ -983,8 +1062,16 @@ def special_params(mat, images):
         if (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and emits(shader)
                 and shader.inputs["Color"].links[0].from_node.type == "VECT_MATH"):
             return ("image_emission", *image_emission_params(shader, images))
+        if shader.type in {"BSDF_GLASS", "BSDF_PRINCIPLED"}:
+            glass = glass_params(shader)
+            if glass is None:
+                return None
+            color, ior, principled, notes = glass
+            for note in notes:
+                warn("material %s: glass %s" % (mat.name, note))
+            return "glass", color, ior, principled
     except ValueError as e:
-        kind = "Ray Portal" if shader.type == "BSDF_RAY_PORTAL" else "emission"
+        kind = {"BSDF_RAY_PORTAL": "Ray Portal", "EMISSION": "emission"}.get(shader.type, "glass")
         warn("material %s: unsupported %s graph (%s), using the legacy export%s"
              % (mat.name, kind, e, " without emission" if kind == "emission" else ""))
         return False
@@ -1254,6 +1341,8 @@ def collect(dg):
         invalid_noise, invalid_frames, invalid_bumps, invalid_mr = set(), set(), set(), set()
         omitted = Counter()
         reasons = medium_records(ob, me, names, co, lights)
+        glass_mesh(ob, me, mw, names, special_layers)
+        mirrored = mw.to_3x3().determinant() < 0
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers)
         if tagged:
@@ -1267,7 +1356,7 @@ def collect(dg):
                 continue
             if n in special_layers:
                 tris.append(special_tri(me, t, n, special_layers[n], special_fallback, co, corners,
-                                         normal_matrix, invalid_uv))
+                                         normal_matrix, invalid_uv, mirrored))
                 continue
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
             if t.use_smooth and normal_matrix is not None:
@@ -1341,14 +1430,22 @@ def special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, spec
     name = n + ("_noshadow" if noshadow else "")
     if name not in mats:
         if cycles_volume(mt):
-            warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
+            warn("material %s: its Volume is not exported because the material has a Surface%s"
+                 % (mt.name, " (glass absorption is ignored)" if spec[0] == "glass" else ""))
         if spec[0] == "portal":
             mats[name] = f(*spec[1]) + " portal " + f(*spec[2])
+        elif spec[0] == "glass":
+            mats[name] = f(*spec[1]) + " glass " + f(spec[2]) + (" principled" if spec[3] else "")
         else:
             mats[name] = f(0, 0, 0) + " image_emission " + f(*spec[1])
         mats[name] += " noshadow" if noshadow else ""
     if spec[0] == "portal":
         special_layers[name] = None
+        return name
+    if spec[0] == "glass":
+        # Checked per object instance in glass_mesh; faces of an unsupported mesh use the legacy record.
+        special_layers[name] = "glass"
+        special_fallback[name] = lambda: fallbacks.get(mt) or legacy_record(mt, n, images, mats, fallbacks)
         return name
     texture, mode, layer = spec[2]
     uv = me.uv_layers.get(layer) if layer else active
@@ -1369,16 +1466,22 @@ def legacy_record(mt, n, images, mats, fallbacks):
     return name
 
 
-def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix, invalid_uv):
-    """Return the tri record of a portal or image emission face: positions, optional smooth normals and, for image
-    emission, the regular uv block. Image emission faces without usable UVs use the legacy record instead."""
+def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix, invalid_uv, mirrored=False):
+    """Return the tri record of a portal, image emission or glass face: positions, optional smooth normals and, for
+    image emission, the regular uv block. Image emission faces without usable UVs, and glass faces of an
+    unsupported mesh (layer None), use the legacy record instead. Glass faces of a mirrored instance swap two
+    corners so the world winding stays outward, as Cycles keeps the authored facing under negative scale."""
+    order = (0, 2, 1) if layer == "glass" and mirrored else (0, 1, 2)
+    vertices, loops = [t.vertices[k] for k in order], [t.loops[k] for k in order]
     suffix = ""
     if t.use_smooth and normal_matrix is not None:
-        local = [corners[i].vector if corners else me.loops[i].normal for i in t.loops]
+        local = [corners[i].vector if corners else me.loops[i].normal for i in loops]
         ns = [(normal_matrix @ v).normalized() for v in local]
         if all(v.length_squared > 0 for v in ns):
             suffix += " n " + f(*(c for v in ns for c in v))
-    if n in fallback:
+    if layer == "glass":
+        pass
+    elif n in fallback:
         uv = None
         if layer:
             texture, mode, uv_layer = layer
@@ -1394,7 +1497,47 @@ def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix, invalid_u
             n = fallback[n]()
         else:
             suffix += " uv %s %s " % (texture, mode) + f(*uv)
-    return "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]])) + suffix
+    return "tri %s %s" % (n, f(*[c for i in vertices for c in co[i]])) + suffix
+
+
+def glass_mesh(ob, me, mw, names, special_layers):
+    """Check the glass faces of this object instance and return True when they can export as glass.
+
+    Faces of all glass slots together must form a closed mesh in which every edge (vertices welded by exact
+    position) is shared by exactly one oppositely wound face, so each face's winding tells inside from outside.
+    A closed mesh wound inward is exported as authored with a warning. Otherwise the glass slots of this
+    instance fall back to their legacy records with a warning."""
+    glass = {n for n in names if special_layers.get(n) == "glass"}
+    if not glass:
+        return True
+    key = [tuple(v.co) for v in me.vertices]
+    edges, volume, count = Counter(), 0.0, 0
+    for t in me.loop_triangles:
+        if names[min(t.material_index, len(names) - 1)] not in glass:
+            continue
+        a, b, c = (key[i] for i in t.vertices)
+        if a == b or b == c or c == a:
+            continue  # a degenerate face bounds nothing
+        count += 1
+        edges[(a, b)] += 1
+        edges[(b, c)] += 1
+        edges[(c, a)] += 1
+        volume += Vector(a).dot(Vector(b).cross(Vector(c)))
+    reason = None
+    if not count:
+        reason = "no faces"
+    elif any(k != 1 or edges.get((b, a)) != 1 for (a, b), k in edges.items()):
+        reason = "the glass faces are not a closed, consistently wound mesh"
+    elif not math.isfinite(volume) or volume == 0 or not math.isfinite(mw.determinant()) or not mw.determinant():
+        reason = "the glass mesh or its transform is degenerate"
+    if reason:
+        warn("object %s: %s, exporting its glass faces with the legacy material" % (ob.name, reason))
+        for n in glass:
+            special_layers[n] = None
+        return False
+    if volume < 0:
+        warn("object %s: glass faces are wound inward, so rays entering it are treated as exiting" % ob.name)
+    return True
 
 
 
