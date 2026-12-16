@@ -151,6 +151,16 @@ Parts land in a private directory next to the output. Each part is folded into o
 
 Use roughly one or two parts per worker, and spend the time saved on more samples.
 
+On five CUDA GPUs, the penalty shrank as spp grew, and splitting paid off once a frame took more than about 15 s on one GPU. The GPUs were two RTX 5080, two RTX 5070 Ti over WSL2 and one RTX 5060. The workload was the room at 960×540, depth 4, with three seeds each. It was scored against two independent 1M-spp references; the error between them was subtracted. Times are whole `br run` wall time, with probes, transfers and cached builds. The single GPU was the fastest one, pinned.
+
+| Single RTX 5080 | RMSE | `--split 5` at matched RMSE | `--split 10` at matched RMSE |
+|---|---|---|---|
+| 4096 spp, 5.8 s | 0.000448 | 1.16× spp, 7.4 s (0.79×) | 1.27× spp, 9.4 s (0.62×) |
+| 16384 spp, 14.7 s | 0.000221 | 1.10× spp, 13.1 s (1.13×) | 1.16× spp, 12.5 s (1.17×) |
+| 65536 spp, 50.8 s | 0.000110 | 1.02× spp, 34.1 s (1.49×) | 1.03× spp, 23.7 s (2.15×) |
+
+Each split costs about 3–8 s of fixed overhead for probing five hosts and moving frames. The first run of a new commit also builds once on each worker, which took 40–50 s.
+
 ### Windows workers (WSL2 CUDA over SSH)
 
 These steps set up one Windows PC with an NVIDIA GPU. They match render-pc1 through render-pc4, which run Windows 11 with the built-in OpenSSH server and Ubuntu 24.04 in WSL2.
