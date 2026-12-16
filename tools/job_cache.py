@@ -52,6 +52,17 @@ def _private_dir(name, dir_fd=None):
     return fd
 
 
+def _listdir(dir_fd):
+    # Btrfs can retain an old listing across scans of one open directory, even
+    # after rewind. Reopen relative to the verified directory so a waiter sees
+    # the previous builder's publication. dup() would share the same state.
+    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        return os.listdir(fd)
+    finally:
+        os.close(fd)
+
+
 def _unlink(dir_fd, name):
     try:
         os.unlink(name, dir_fd=dir_fd)
@@ -85,7 +96,7 @@ class _Cache:
     def restore(self, key, executable):
         """Copy a verified entry for key to executable; drop entries that fail verification."""
         try:
-            names = [n for n in os.listdir(self.objects) if n.startswith(key + ".")]
+            names = [n for n in _listdir(self.objects) if n.startswith(key + ".")]
         except OSError:
             return False
         for name in names:
@@ -144,7 +155,7 @@ class _Cache:
             name = "%s.%s" % (key, digest)
             os.rename(tmp, name, src_dir_fd=self.tmp, dst_dir_fd=self.objects)
             _sync_dir(self.objects)
-            for other in os.listdir(self.objects):
+            for other in _listdir(self.objects):
                 if other.startswith(key + ".") and other != name:
                     _unlink(self.objects, other)
             self.evict()
@@ -156,14 +167,14 @@ class _Cache:
     def evict(self):
         """Drop stale temporaries and keep the newest entries within MAX_ENTRIES and MAX_BYTES."""
         now = time.time()
-        for name in os.listdir(self.tmp):
+        for name in _listdir(self.tmp):
             try:
                 if now - os.stat(name, dir_fd=self.tmp, follow_symlinks=False).st_mtime > STALE_TMP:
                     _unlink(self.tmp, name)
             except OSError:
                 pass
         entries = []
-        for name in os.listdir(self.objects):
+        for name in _listdir(self.objects):
             try:
                 st = os.stat(name, dir_fd=self.objects, follow_symlinks=False)
             except OSError:
