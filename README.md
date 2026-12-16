@@ -435,10 +435,14 @@ python3 tests/clamp_paths.py build/br --all
 # Frozen sampled point light clamp (uniform/tree) suite: record grammar, the original 48 cases, held-out controls
 # and caps. No Blender. Silent on parity; exits 1 on any mismatch.
 python3 tests/clamp_selection.py build/br
-# Adds the diagnostic cases (light tree on, three lights, active cap), which are expected to fail: one line each.
+# Every case, one line each, plus the diagnostic cases (light tree on, three lights, active cap). Some diagnostics
+# may match; exits 1 on any mismatch.
 python3 tests/clamp_selection.py build/br --all
 python3 tests/clamp_selection.py build/br --case 'GLOB'  # only matching cases; --list shows names and groups
-python3 tests/clamp_selection/regenerate.py
+python3 tests/clamp_selection/regenerate.py  # --export keeps the Cycles values and redoes only the exports
+# Live exporter check, needs Blender: --sample-clamp records and fallback warnings for light tree, Light Threshold
+# and light count. Exits 1 on any failure.
+python3 tests/clamp_selection/export_check.py
 python3 tests/scene_parity/regenerate.py
 python3 tests/sky_parity/regenerate.py
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings
