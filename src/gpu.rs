@@ -1,7 +1,7 @@
 //! Host for the CUDA and Metal kernels. All ownership stays on the Rust side
 //! of the synchronous device call. Integer lanes are bit casts, not floats.
 mod gpu_bvh;
-use br::{Frame, Mapping, Options, Result, Scene, Shape, Special, Vec3};
+use br::{Frame, Mapping, Options, PointClamp, Result, Scene, Shape, Special, Vec3};
 use gpu_bvh::Tree;
 use std::{env, process, time::Instant};
 
@@ -321,6 +321,18 @@ fn pack(scene: Scene, job: &Job) -> Result<Vec<Frame>> {
             data.push([c as f32, bits(count(i)?), p as f32, 0.]);
         }
     }
+    // data[5].w points at the hit limits {direct, indirect, point mode, 0}. Keep the original
+    // layout when both are off. Point mode (scene.rs PointClamp): 0 hit clamp only, 1 uniform,
+    // 2 tree; br_render also clamps each sampled point light at selection probability * limit.
+    if let Some([direct, indirect]) = scene.hit_clamp.filter(|v| *v != [0., 0.]) {
+        data[5][3] = bits(count(data.len())?);
+        let mode = match scene.point_clamp {
+            None => 0.,
+            Some(PointClamp::Uniform) => 1.,
+            Some(PointClamp::Tree) => 2.,
+        };
+        data.push([direct as f32, indirect as f32, mode, 0.]);
+    }
     count(data.len())?;
     Ok(data)
 }
@@ -344,7 +356,14 @@ fn use_bvh(n: i32) -> Result<bool> {
 fn run() -> Result<()> {
     let start = Instant::now();
     let opts = Options::parse(false)?;
-    let scene = Scene::load(&opts.scene, true)?;
+    let mut scene = Scene::load(&opts.scene, true)?;
+    // The point clamp is br_render's alone: the grouped estimator keeps the hit clamp only.
+    if scene.point_clamp.is_some() && opts.grouped_lights {
+        eprintln!(
+            "warning: hit_clamp uniform/tree ignored with --grouped-lights; clamping hits only"
+        );
+        scene.point_clamp = None;
+    }
     let job = Job {
         width: opts.width as i32,
         height: opts.height as i32,

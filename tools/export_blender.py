@@ -1,10 +1,14 @@
 """Blender headless exporter -> .br scene (evaluated meshes, diffuse, point, spot and area lights).
 
-Usage: blender -b file.blend -P tools/export_blender.py -- out.br
+Usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp]
 
 Format (whitespace separated, one record per line, '#' comments):
   camera ex ey ez tx ty tz ux uy uz vfov_deg
   world r g b
+  hit_clamp direct indirect [uniform|tree]  (only with --sample-clamp and a nonzero Cycles Clamp Direct or Indirect;
+      without a suffix it limits ray hits and world escape only; uniform (Light Tree off) or tree (Light Tree on,
+      at most two lights) also limits each sampled point light at its selection probability times the limit. The
+      suffix is written only when sample_clamp_issues finds nothing; otherwise the plain record and a warning)
   mat name r g b [principled metallic roughness [multiscatter]] [emission Er Eg Eb [blue from_min from_max to_min
       to_max clamp]]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled BSDF
       distribution is Multiscatter GGX, absent for GGX; emission is two-sided radiance Color x Strength, or with
@@ -1243,6 +1247,9 @@ def collect(dg):
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
+    # What --sample-clamp needs to know about the Blender data behind the records; see sample_clamp_issues.
+    CLAMP_FACTS.clear()
+    CLAMP_FACTS.update(lights=[], surfaces={}, omitted=False)
     # Blender 5 lists a curve-family object twice: the object itself and a Mesh instance of its evaluated
     # geometry (same name). Both convert to the same triangles, so skip the companion Mesh entries. Older
     # versions list only the object, so nothing is skipped there. Instances are only valid while iterating,
@@ -1258,6 +1265,7 @@ def collect(dg):
             continue
         mw = inst.matrix_world
         if ob.type == "LIGHT":
+            CLAMP_FACTS["lights"].append(light_clamp_issue(ob))
             # Cycles leaves a light out of volume scattering when its object is hidden from volume scatter rays.
             novolume = "" if getattr(ob, "visible_volume_scatter", True) else " novolume"
             # Glass paths ignore a light for the reflection or transmission event before it when hidden there.
@@ -1352,8 +1360,13 @@ def collect(dg):
             if spec:
                 n = special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, special_fallback,
                                  fallbacks)
+                CLAMP_FACTS["surfaces"][n] = (
+                    "material %s has image emission" % mt.name if spec[0] not in {"glass", "portal"}
+                    else "material %s has a Volume" % mt.name if cycles_volume(mt) else None)
                 names.append(n)
                 continue
+            if n not in CLAMP_FACTS["surfaces"]:
+                CLAMP_FACTS["surfaces"][n] = surface_clamp_issue(mt)
             if n not in mats:
                 if cycles_volume(mt):
                     warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
@@ -1419,6 +1432,7 @@ def collect(dg):
             n = names[slot]
             if n is None:
                 omitted[ob.material_slots[slot].material.name] += 1
+                CLAMP_FACTS["omitted"] = True
                 continue
             if n in special_layers:
                 tris.append(special_tri(me, t, n, special_layers[n], special_fallback, co, corners,
@@ -1483,17 +1497,139 @@ def collect(dg):
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
-    # Unsupported open meshes can leave unused glass materials. Check the actual faces.
-    glass = {n for n, record in mats.items() if " glass " in record}
-    if glass and any(line.split(None, 2)[1] in glass for line in tris if line.startswith("tri ")):
-        cycles = dg.scene.cycles
-        if cycles.sample_clamp_direct or cycles.sample_clamp_indirect:
-            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
-                 "all contributions remain unclamped, including bright lights seen through glass"
-                 % (cycles.sample_clamp_direct, cycles.sample_clamp_indirect))
+    if glass_lights and has_glass(mats, tris):
         for i, record in glass_lights.items():
             lights[i] = record
     return mats, tris, lights, list(images.values())
+
+
+CLAMP_FACTS = {"lights": [], "surfaces": {}, "omitted": False}
+
+# Ray visibility a light must keep so that every path sees it as Cycles' light selection does.
+LIGHT_VISIBILITY = ("visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter",
+                    "visible_shadow")
+
+
+def default_light_nodes(tree):
+    """True when a light's node tree cannot change its emission: no tree, no Light Output, or a Light Output fed
+    by an Emission node with unlinked white Color and Strength 1."""
+    output = tree.get_output_node("CYCLES") if tree else None
+    if not output or not output.inputs["Surface"].is_linked:
+        return output is None
+    node = output.inputs["Surface"].links[0].from_node
+    color, strength = node.inputs.get("Color"), node.inputs.get("Strength")
+    return (node.type == "EMISSION" and not color.is_linked and not strength.is_linked
+            and tuple(color.default_value[:3]) == (1, 1, 1) and strength.default_value == 1)
+
+
+def light_clamp_issue(ob):
+    """Why --sample-clamp cannot clamp this light as a selected sample, or None for a positive zero-radius point
+    light that every ray sees, without nodes, temperature or light linking. Reads the Blender light itself, since
+    the point record omits the radius in scenes without glass."""
+    light = ob.data
+    if light.type != "POINT":
+        return "%s light %s" % (light.type.lower(), ob.name)
+    radius = light.shadow_soft_size
+    if not (math.isfinite(radius) and radius == 0):
+        return "point light %s has radius %g" % (ob.name, radius)
+    e = light.energy * 2 ** getattr(light, "exposure", 0)
+    if not (math.isfinite(e) and e > 0 and max(light.color) > 0):
+        return "point light %s has no positive power" % ob.name
+    if getattr(light, "use_nodes", False) and not default_light_nodes(light.node_tree):
+        return "point light %s uses nodes" % ob.name
+    if getattr(light, "use_temperature", False):
+        return "point light %s uses a color temperature" % ob.name
+    if not getattr(light, "use_shadow", True) or not all(getattr(ob, a, True) for a in LIGHT_VISIBILITY):
+        return "point light %s is hidden from some rays or casts no shadow" % ob.name
+    linking = getattr(ob, "light_linking", None)
+    if linking and (linking.receiver_collection or linking.blocker_collection):
+        return "point light %s uses light or shadow linking" % ob.name
+    return None
+
+
+def surface_clamp_issue(mt):
+    """Why --sample-clamp cannot clamp lighting on this material, or None for a Lambertian surface: no material,
+    no nodes, or a Diffuse BSDF of roughness 0 connected directly to Surface with Normal and Displacement unlinked
+    and no Volume. Glass and Ray Portal records are checked in special_slot."""
+    if mt is None:
+        return None
+    if cycles_volume(mt):
+        return "material %s has a Volume" % mt.name
+    if not (mt.use_nodes and mt.node_tree):
+        return None
+    output = mt.node_tree.get_output_node("CYCLES")
+    surface = output.inputs["Surface"] if output else None
+    try:
+        shader = active_link(surface).from_node if surface else None
+    except ValueError:
+        shader = None
+    if shader is None or shader.type != "BSDF_DIFFUSE":
+        return "material %s Surface is %s, not a Diffuse BSDF" % (
+            mt.name, shader.bl_label if shader else "not connected")
+    rough = shader.inputs["Roughness"]
+    if rough.is_linked or rough.default_value != 0:
+        return "material %s Diffuse BSDF has nonzero Roughness (Oren-Nayar)" % mt.name
+    if shader.inputs["Normal"].is_linked or output.inputs["Displacement"].is_linked:
+        return "material %s has a normal map, bump or displacement" % mt.name
+    return None
+
+
+def world_clamp_issue(scene, world):
+    """Why the world can light the scene, or None for a black world without a volume."""
+    if any(world):
+        return "the world emits light"
+    w = scene.world
+    if w and w.use_nodes and w.node_tree:
+        output = w.node_tree.get_output_node("CYCLES")
+        if output and output.inputs["Volume"].is_linked:
+            return "the world has a volume"
+        surface = output.inputs["Surface"] if output else None
+        if surface and surface.is_linked:
+            node = surface.links[0].from_node
+            if node.type != "BACKGROUND" or any(i.is_linked for i in node.inputs):
+                return "the world shader is linked"
+    return None
+
+
+def sample_clamp_issues(scene, world, mats, tris, lights):
+    """Return (suffix, issues): ' uniform' or ' tree' for the hit_clamp record and no issues when every sampled
+    light is a point light Cycles would select analytically, else None and the reasons, all of them."""
+    issues = []
+    for line in tris:
+        if line.startswith("tri ") and {"normal", "object_normal", "bump"} & set(line.split()[11:]):
+            issues.append("a triangle has a normal map or bump")
+            break
+    # Every record, used or not: the loader rejects the suffix if any material record emits or is Principled.
+    for name in sorted(mats):
+        words = mats[name].split()
+        special = {"glass", "portal"} & set(words)
+        if {"emission", "image_emission"} & set(words):
+            issues.append("material record %s emits" % name)
+        elif "principled" in words and not special:
+            issues.append("material record %s is Principled" % name)
+        elif CLAMP_FACTS["surfaces"].get(name):
+            issues.append(CLAMP_FACTS["surfaces"][name])
+        elif name.endswith("_legacy") and not special:
+            issues.append("material record %s is a legacy fallback" % name)
+    if CLAMP_FACTS["omitted"] or any(line.startswith("medium ") for line in lights):
+        issues.append("the scene has volumes")
+    issues += [issue for issue in CLAMP_FACTS["lights"] if issue]
+    issue = world_clamp_issue(scene, world)
+    if issue:
+        issues.append(issue)
+    count = len(CLAMP_FACTS["lights"])
+    tree = scene.cycles.use_light_tree
+    if not count:
+        issues.append("the scene has no lights to select")
+    if tree and count > 2:
+        issues.append("Light Tree is on with %d lights (at most two)" % count)
+    threshold = scene.cycles.light_sampling_threshold
+    limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
+    if not tree and any(0 < cap < threshold for cap in limits):
+        issues.append("Light Threshold %g exceeds an enabled clamp limit" % threshold)
+    if issues:
+        return None, issues
+    return (" tree" if tree else " uniform"), []
 
 
 def special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, special_fallback, fallbacks):
@@ -1710,11 +1846,35 @@ def collect_for_render(scene):
     return _CollectEngine.result
 
 
-def main(out):
+def has_glass(mats, tris):
+    # Unsupported open meshes can leave unused glass materials. Check the actual faces.
+    glass = {n for n, record in mats.items() if " glass " in record}
+    return bool(glass) and any(line.split(None, 2)[1] in glass for line in tris if line.startswith("tri "))
+
+
+def main(out, sample_clamp=False):
     scene = bpy.context.scene
     cam_line = camera_line(scene)
     mats, tris, lights, images = collect_for_render(scene)
-    lines = ["# exported by export_blender.py", cam_line, "world " + f(*world_rgb(scene))]
+    world = world_rgb(scene)
+    lines = ["# exported by export_blender.py", cam_line, "world " + f(*world)]
+    limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
+    if any(limits):
+        if sample_clamp:
+            suffix, issues = sample_clamp_issues(scene, world, mats, tris, lights)
+            lines.append("hit_clamp " + f(*limits) + (suffix or ""))
+            if suffix:
+                warn("Cycles clamp (direct %g, indirect %g) applies to ray hits, world escape and each sampled "
+                     "point light at its %s selection probability times the limit. Roulette can differ."
+                     % (*limits, suffix.strip()))
+            else:
+                # One line, so runners that accept only the clamp warning still accept the fallback.
+                warn("Partial Cycles clamp (direct %g, indirect %g) applies only to ray hits and world escape. "
+                     "Sampled lights and volume scattering remain unclamped (%s). MIS and roulette can differ."
+                     % (*limits, "; ".join(issues)))
+        elif has_glass(mats, tris):
+            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
+                 "all contributions remain unclamped, including bright lights seen through glass" % limits)
     lines += ["mat %s %s" % (n, c) for n, c in mats.items()]
     tmp = out + ".tmp"
     with open(tmp, "w") as fh:
@@ -1735,6 +1895,6 @@ def main(out):
 
 if __name__ == "__main__":
     a = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    if len(a) != 1:
-        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br")
-    main(a[0])
+    if not a or a[0].startswith("--") or a[1:] not in ([], ["--sample-clamp"]):
+        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp]")
+    main(a[0], sample_clamp=len(a) == 2)

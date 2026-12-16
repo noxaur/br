@@ -5,7 +5,8 @@ use crate::{
     texture,
 };
 use br::{
-    Emission, Light, Options, Result, Scene, Screen, Shape, Special, Triangle, Vec3 as V,
+    Emission, Light, Options, PointClamp, Result, Scene, Screen, Shape, Special, Triangle,
+    Vec3 as V,
     emitters::{self, Emitters, mis},
     medium,
 };
@@ -51,6 +52,27 @@ fn area_point(l: &Light, w: V, u: f64, v: f64) -> V {
     };
     w + l.u * x + l.v * y
 }
+
+/// Preserve chromaticity when limiting one throughput-weighted hit, before summation.
+fn cap_hit(rgb: V, limit: f64) -> V {
+    if limit <= 0. {
+        return rgb;
+    }
+    // Above three times the largest allowed limit, the clamp always binds.
+    // Normalize extreme values before summing to avoid overflow.
+    let peak = rgb.largest();
+    if peak > 3e12 {
+        let unit = rgb.map(|v| v / peak);
+        return unit * (3. * limit / (unit.0 + unit.1 + unit.2));
+    }
+    let mean = (rgb.0 + rgb.1 + rgb.2) / 3.;
+    if mean > limit {
+        rgb * (limit / mean)
+    } else {
+        rgb
+    }
+}
+
 fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     let axis = if n.0.abs() > 0.5 {
         V(0., 1., 0.)
@@ -312,15 +334,29 @@ impl World<'_> {
     /// (0, tend), each attenuated by media up to the light: rectangles and ellipses on
     /// their front side, and points with a radius as a disk facing o. Lights disabled
     /// for the event (`reflected` or transmitted) are skipped. Lights neither block
-    /// nor end the path.
-    fn lights_seen<const MEDIA: bool>(&self, o: V, d: V, tend: f64, reflected: bool) -> V {
+    /// nor end the path. With an active limit each light must be weighted before
+    /// clamping. Otherwise the caller weights the sum as usual.
+    fn lights_seen<const MEDIA: bool>(
+        &self,
+        o: V,
+        d: V,
+        tend: f64,
+        reflected: bool,
+        throughput: V,
+        limit: f64,
+    ) -> V {
         let s = self.scene;
         let mut sum = V::ZERO;
         let attenuate = |le: V, t: f64| {
-            if MEDIA {
+            let value = if MEDIA {
                 le * medium::transmittance(&s.media, o, d, t)
             } else {
                 le
+            };
+            if limit > 0. {
+                cap_hit(throughput * value, limit)
+            } else {
+                value
             }
         };
         for l in &s.lights {
@@ -495,6 +531,44 @@ impl World<'_> {
         }))
     }
 
+    /// Light tree probabilities of at most two point lights at `o` with normal `n`:
+    /// mean RGB power * max(0, cos) / d^2, before occlusion, normalized without overflow.
+    /// A single light is always selected. A light at `o` itself has no importance, so the
+    /// other takes p = 1 if it has any; zero total importance selects none.
+    fn point_pmf(&self, o: V, n: V) -> [f64; 2] {
+        let lights = &self.scene.lights;
+        if lights.len() == 1 {
+            return [1., 0.];
+        }
+        let (mut g, mut r2) = ([0.; 2], [0.; 2]);
+        for ((gi, ri), l) in g.iter_mut().zip(&mut r2).zip(lights) {
+            let w = l.position - o;
+            *ri = w.dot(w);
+            if *ri > 0. {
+                // Mean RGB power, summed in thirds so finite powers cannot overflow.
+                let mean = l.power.0 / 3. + l.power.1 / 3. + l.power.2 / 3.;
+                *gi = mean * (n.dot(w) / ri.sqrt()).max(0.);
+            }
+        }
+        let live = |i: usize| g[i] > 0. && g[i].is_finite() && r2[i].is_finite();
+        match (live(0), live(1)) {
+            (true, false) => return [1., 0.],
+            (false, true) => return [0., 1.],
+            (false, false) => return [0.; 2],
+            (true, true) => {}
+        }
+        // g_i / r2_i normalized: scale the powers and cross-multiply by distances relative to
+        // the largest, so every factor stays in [0, 1].
+        let (gm, rm) = (g[0].max(g[1]), r2[0].max(r2[1]));
+        let x = [g[0] / gm * (r2[1] / rm), g[1] / gm * (r2[0] / rm)];
+        let total = x[0] + x[1];
+        if total > 0. {
+            [x[0] / total, x[1] / total]
+        } else {
+            [0.; 2]
+        }
+    }
+
     /// MEDIA is whether the scene has media; without them the loop compiles to its media-free form.
     fn radiance<const MEDIA: bool>(
         &self,
@@ -513,10 +587,15 @@ impl World<'_> {
         let mut bsdf_pdf = None;
         // Diffuse lobes sampled so far; portals and specular lobes leave it unchanged.
         let mut diffuse_depth = 0u32;
+        // Portal translations use traversal depth without adding a scattering event.
+        let mut portals = 0;
         // For a segment leaving a glass event, whether it reflected (else transmitted).
         // Only such segments see lights; reset for every segment.
         let mut after_glass: Option<bool> = None;
         for bounce in 0..=depth {
+            let limit = s
+                .hit_clamp
+                .map_or(0., |v| v[usize::from(bounce - portals > 1)]);
             let hit = if bounce == 0 {
                 self.bvh.trace(&s.triangles, o, d, 1e300, false, |_| true)
             } else {
@@ -524,7 +603,8 @@ impl World<'_> {
             };
             if let Some(reflected) = after_glass.take() {
                 let tend = hit.map_or(f64::INFINITY, |h| h.t);
-                light = light + throughput * self.lights_seen::<MEDIA>(o, d, tend, reflected);
+                let sum = self.lights_seen::<MEDIA>(o, d, tend, reflected, throughput, limit);
+                light = light + if limit > 0. { sum } else { throughput * sum };
             }
             if MEDIA {
                 // The segment to the hit, or to infinity on escape: single scattering
@@ -536,7 +616,7 @@ impl World<'_> {
                 throughput = throughput * medium::transmittance(&s.media, o, d, tend);
             }
             let Some(h) = hit else {
-                return light + throughput * s.world;
+                return light + cap_hit(throughput * s.world, limit);
             };
             let tri = &s.triangles[h.index];
             // Camera rays and BSDF rays find every emitter. Emitters in the light
@@ -551,7 +631,7 @@ impl World<'_> {
                     let facing = tri.normal.dot(d).abs();
                     le = le * mis(pdf, density * h.t * h.t / facing);
                 }
-                light = light + throughput * le;
+                light = light + cap_hit(throughput * le, limit);
             }
             match s.special[tri.material].map(|sp| sp.kind) {
                 None => {}
@@ -561,7 +641,7 @@ impl World<'_> {
                         .map_or(V::ZERO, |i| texture::sample(&s.pixels, &s.mappings[i], h));
                     let strength =
                         (floor as f64).max(bias as f64 + scale as f64 * diffuse_depth as f64);
-                    return light + throughput * (rgb * rgb) * strength;
+                    return light + cap_hit(throughput * (rgb * rgb) * strength, limit);
                 }
                 Some(Special::Glass { ior, principled }) => {
                     if bounce == depth {
@@ -601,6 +681,7 @@ impl World<'_> {
                         break;
                     }
                     dp += h.t * spread;
+                    portals += 1;
                     o = o + d * h.t + offset;
                     throughput = throughput * s.materials[tri.material];
                     bsdf_pdf = None;
@@ -668,7 +749,18 @@ impl World<'_> {
             if bsdf.is_none() {
                 throughput = throughput * albedo;
             }
-            for l in &s.lights {
+            // Point clamp: the first scatter vertex takes the direct limit, later ones the
+            // indirect limit. Zero leaves the light loop unchanged.
+            let point_limit = s
+                .point_clamp
+                .and(s.hit_clamp)
+                .map_or(0., |v| v[usize::from(bounce - portals > 0)]);
+            let pmf = if point_limit > 0. && s.point_clamp == Some(PointClamp::Tree) {
+                self.point_pmf(o, n)
+            } else {
+                [0.; 2]
+            };
+            for (li, l) in s.lights.iter().enumerate() {
                 let mut w = l.position - o;
                 let mut intensity = l.power;
                 if l.shape != Shape::Point && l.shape != Shape::Spot {
@@ -725,6 +817,20 @@ impl World<'_> {
                 };
                 if MEDIA {
                     direct = direct * medium::transmittance(&s.media, o, dir, r);
+                }
+                if point_limit > 0. {
+                    // A selected sample weighs direct / p, so its clamp scales back by p.
+                    let p = if s.point_clamp == Some(PointClamp::Uniform) {
+                        (s.lights.len() as f64).recip()
+                    } else {
+                        pmf[li]
+                    };
+                    // An unselectable light, or a limit that underflows to 0, adds nothing.
+                    let cap = p * point_limit;
+                    if cap <= 0. {
+                        continue;
+                    }
+                    direct = cap_hit(direct, cap);
                 }
                 light = light + direct;
             }

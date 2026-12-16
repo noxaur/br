@@ -260,7 +260,36 @@ Surface emission is exported from an Emission shader or a Principled BSDF connec
 
 **Smooth glass** supports a Glass BSDF or a fully transmissive, nonmetallic Principled BSDF connected directly to Surface. Use constant color and IOR, closed meshes with outward winding, and the default white Principled specular tint. The exporter warns when it approximates roughness up to 0.03 as smooth or omits dispersion, thin film or volume absorption. These omissions can change the color and location of highlights.
 
-Cycles direct and indirect sample clamping are unsupported. When exporting glass with either clamp enabled, the exporter warns that contributions remain unclamped throughout the scene. Bright highlights seen through multiple interfaces can substantially exceed a clamped Cycles reference. For a like-for-like lighting comparison, set both Cycles clamps to zero. The optional clamp control below compares one and two lights on either side of the second interface.
+By default the exporter ignores Cycles sample clamps and warns when glass is present and either limit is active. The default export is unchanged. To clamp, explicitly append `--sample-clamp` after the output path.
+
+```sh
+blender -b input.blend --python-exit-code 1 -P tools/export_blender.py -- build/input.br --sample-clamp
+```
+
+This reads the scene's direct and indirect limits. When either is nonzero, the exporter writes one `hit_clamp` record, which limits ray hits on lights and emitters and world escape. For lighting sampled at a surface, it also adds a `uniform` or `tree` suffix, but only for the scenes listed below, where the light selection probability has a closed form. Cycles picks one light per shading point and clamps that sample after dividing by its selection probability p. That is the same as limiting the light's unweighted contribution to p × limit. The renderer evaluates every light at each vertex, so it applies p × limit to each one. Even with the suffix, results can still differ from Cycles because of the caveats below.
+
+- **`uniform`** is written when Light Tree is off. Then p is 1/N for N lights. Each enabled limit must be at least the Light Threshold (`light_sampling_threshold`). Otherwise, Cycles' threshold can change which samples count.
+- **`tree`** is written when Light Tree is on, with at most two lights. Then p is proportional to mean RGB power × max(0, cos) / distance², computed before any shadow test. A light that is blocked keeps its probability share.
+
+A scene is eligible only when it has at least one light and every light is a point light with Radius 0 and positive power. Lights must be visible to every ray type, cast shadows, and use no color temperature, light or shadow linking, or light nodes beyond the default (a Light Output fed by an Emission node with unlinked white Color and Strength 1). Every surface hit after the camera must be one of the following:
+
+- a Diffuse BSDF connected directly to Surface, with Roughness 0 and nothing linked to Normal or Displacement (no material also counts)
+- smooth glass
+- a Ray Portal
+
+Surfaces must have no emission, Principled shading, normal maps, bump or volumes. This applies to every exported material record, including unused ones, because the loader checks them all. The world must be black, without a volume.
+
+Base Color textures, Screen and Overlay color graphs and smooth shading normals are allowed. Lights are checked against the Blender data, not the exported records, because the point record omits Radius in scenes without glass.
+
+Any other scene gets the plain hit-only record. One warning names every reason and states that sampled lights and volume scattering stay unclamped. In that case, sampled mesh lights, area and spot lights, and ordinary direct lighting at a diffuse surface are not clamped. Opting in can then darken the frame while bright sampled lighting stays the same.
+
+These caveats apply to both forms:
+
+- **Roulette.** The renderer does not stop paths with Russian roulette as Cycles does, so a limit can be reached more or less often. Its multiple importance sampling (MIS) weights also differ from Cycles.
+- **Grouped lights.** With `--grouped-lights` on CUDA or Metal, the renderer warns, ignores the suffix and keeps only the hit clamp.
+- **Threshold.** The exporter does not model Light Threshold. Uniform export is refused when the threshold is above an enabled limit. Tree export assumes the threshold does not change selection.
+
+Set both Cycles limits to zero for an unclamped comparison.
 
 A **Ray Portal BSDF** connected directly to Surface can translate the hit position. Connect Geometry Position and a constant offset to Vector Math Add, then connect the result to Position. Leave Direction unlinked at zero and use a constant Color. The ray continues in its incident direction from the translated point, tinted by Color. Each crossing uses one depth step. The jump itself traverses no medium. Unsupported portal graphs produce a warning.
 
@@ -285,6 +314,7 @@ The text format uses whitespace, one record per line, and # for comments. Coordi
 ```text
 camera eyeX eyeY eyeZ targetX targetY targetZ upX upY upZ verticalFovDegrees
 world R G B
+hit_clamp direct indirect [uniform | tree]
 mat name R G B [principled metallic roughness [multiscatter]] [emission Er Eg Eb [blue fromMin fromMax toMin toMax clamp]]
 mat name R G B glass ior [principled] [noshadow]
 mat name R G B portal dx dy dz [noshadow]
@@ -302,6 +332,12 @@ area X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB [noglossy] [notransmission] [n
 ellipse X Y Z Ux Uy Uz Vx Vy Vz powerR powerG powerB [noglossy] [notransmission] [novolume]
 medium xmin ymin zmin xmax ymax zmax scatterR scatterG scatterB absorbR absorbG absorbB g alpha
 ```
+
+The optional `hit_clamp` record can appear once. Each limit is finite in [0, 10¹²], with zero disabling that class. Emission and world hits after zero or one scattering event use the direct limit. Later hits use the indirect limit. Each glass reflection or transmission counts once. Portal translations still use traversal depth but add no scattering event.
+
+For each hit, the renderer applies throughput, segment attenuation and any MIS weight first. If the mean of R, G and B exceeds the active limit, all three channels scale by the limit divided by that mean. This applies separately to surface emission, world escape and each finite point, rectangle or ellipse light seen immediately after glass. Multiple hits can therefore sum above the limit in one sample.
+
+The optional `uniform` or `tree` suffix also clamps every sampled point light at each shading vertex. The first scattering vertex uses the direct limit and later vertices the indirect limit. Portal crossings do not count. Each light's shadowed contribution is limited, by the same RGB mean rule, to p × limit. With `uniform`, p is 1/N. With `tree`, p is mean RGB power × max(0, cos) / distance², before occlusion, normalized over at most two lights. A single light has p = 1, and a light with p = 0 contributes nothing. The loader rejects the suffix unless every light is a positive point light with radius 0, the world is black and no material or triangle has emission, `image_emission`, `principled` (except glass), a normal map, `bump` or a medium. `tree` also requires at most two lights. Smooth normals, textured albedo, `screen` and portals are allowed. With both limits zero, the suffix changes nothing.
 
 An `area` record gives the center, two full edge vectors U and V, and nonnegative RGB power in watts. An `ellipse` record uses the same fields with U and V giving full diameters. A disk with nonuniform object scale can therefore become an ellipse. Emission faces along −(U × V), matching Blender’s local −Z for ordinary transforms. Uniform sampling cancels the area term in the radiance, leaving power × emitter cosine × receiver cosine / (π² × distance²) before albedo and visibility. The light itself is invisible to camera rays.
 
@@ -393,7 +429,24 @@ python3 tests/glass_points.py build/br  # point-light radius and visibility thro
 python3 tests/glass_parity/regenerate.py --rerender
 python3 tests/glass_paths/regenerate.py
 python3 tests/glass_points/regenerate.py
-python3 tests/glass_paths/clamp.py build/br  # optional Cycles comparison with indirect clamping on and off
+python3 tests/glass_paths/clamp.py build/br  # live Cycles comparison of default and opt-in exports
+python3 tests/hit_clamp.py build/br  # frozen colored hit, transmission and portal controls
+python3 tests/hit_clamp/regenerate.py
+python3 tests/clamp_paths.py build/br  # held-out Fresnel, world and transmission cases plus unclamped controls
+python3 tests/clamp_paths/regenerate.py
+# Include cases with Russian roulette or sampled lighting. Exits 1 on mismatches.
+python3 tests/clamp_paths.py build/br --all
+# Frozen sampled point light clamp (uniform/tree) suite: record grammar, the original 48 cases, held-out controls
+# and caps. No Blender. Silent on parity; exits 1 on any mismatch.
+python3 tests/clamp_selection.py build/br
+# Every case, one line each, plus the diagnostic cases (light tree on, three lights, active cap). Some diagnostics
+# may match; exits 1 on any mismatch.
+python3 tests/clamp_selection.py build/br --all
+python3 tests/clamp_selection.py build/br --case 'GLOB'  # only matching cases; --list shows names and groups
+python3 tests/clamp_selection/regenerate.py  # --export keeps the Cycles values and redoes only the exports
+# Live exporter check, needs Blender: --sample-clamp records and fallback warnings for light tree, Light Threshold
+# and light count. Exits 1 on any failure.
+python3 tests/clamp_selection/export_check.py
 python3 tests/scene_parity/regenerate.py
 python3 tests/sky_parity/regenerate.py
 python3 tests/bump_exports.py  # Bump record layout, guards and warnings

@@ -6,10 +6,11 @@
 
 // The media callee (cuda_trace.cuh inScatter) would otherwise lift the whole kernel to ~200
 // registers, slowing scenes without media by ~2%. 168 covers the 162-164 it used before media.
+template<bool ClampHits>
 __global__ void __maxnreg__(168) sample_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, int s, unsigned mask) {
-  shade<TreeView, true>(tree, job, data, acc, s, mask);
+  shade<TreeView, true, ClampHits>(tree, job, data, acc, s, mask);
 }
 
-void launch_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, unsigned mask) {
-  launchSamples<true>(job, mask, "launch bvh grouped", sample_bvh_grouped, data, tree, acc);
+void launch_bvh_grouped(Job job, const V* data, TreeView tree, float* acc, unsigned mask, bool clampHits) {
+  launchSamples<true>(job, mask, "launch bvh grouped", clampHits ? sample_bvh_grouped<true> : sample_bvh_grouped<false>, data, tree, acc);
 }
