@@ -340,6 +340,15 @@ fn strand(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> R
         }
         points.push((p, r));
     }
+    let strand_u = if f.flag("strand_u") {
+        let value = f.number();
+        if f.bad || !(0. ..=1.).contains(&value) {
+            return Err("invalid strand U coordinate".into());
+        }
+        Some(value as f32)
+    } else {
+        None
+    };
     let mut axis = V::ZERO;
     let mut prev = Vec::new();
     for (i, &(p, r)) in points.iter().enumerate() {
@@ -366,7 +375,7 @@ fn strand(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> R
                     p + n * r,
                     n,
                     [
-                        j as f32 / sides as f32,
+                        strand_u.unwrap_or(j as f32 / sides as f32),
                         i as f32 / (points.len() - 1) as f32,
                     ],
                 )

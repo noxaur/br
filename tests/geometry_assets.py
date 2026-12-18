@@ -90,6 +90,12 @@ bind m emission_color p
         near(sum(c[0] for c in frame)/len(frame), 2/3 if d else 0, .002)
     strand = image("strand", "strand m 12 3 0 -2 0 .12 0 0 0 .12 0 2 0 .12", 64)
     near(sum(p[0] for p in strand)/len(strand), .12, .004)
+    # A constant strand U must survive tessellation without changing V.
+    strand_graph = "node m uv0 uv\nnode m f x uv0\nnode m tint combine f f f\nbind m emission_color tint\n"
+    value = rng.uniform(.15, .85)
+    shaded = image("strand-u", strand_graph + f"strand m 12 3 0 -2 0 .12 0 0 0 .12 0 2 0 .12 strand_u {value}", 64)
+    for before, after in zip(strand, shaded):
+        near(after[0], before[0] * value)
     # Orthogonal rotation and nonuniform scale of a local unit box.
     # The transformed slab is 1.5 units thick in world space.
     medium = "medium -.5 -.5 -.5 .5 .5 .5 0 0 0 1 .25 0 0 0 transform "
@@ -111,6 +117,7 @@ bind m emission_color p
             "asset empty\nendasset", "asset nested\nasset child", "endasset",
             "asset open\n" + CARD, ASSET + "asset card", "instance missing " + IDENTITY,
             ASSET + "instance card 1 0 0 0", ASSET + "instance card " + IDENTITY + " motion nan",
+            "strand m 8 2 0 1 0 1 0 2 0 1 strand_u -1", "strand m 8 2 0 1 0 1 0 2 0 1 strand_u nan",
             "strand m 1 2 0 1 0 1 0 2 0 1", "strand m 8 2 0 1 0 -1 0 2 0 1",
             CARD.replace("m 2 ", "m 100 "), CARD + " displace 1 1 1 inf", medium + "0 " * 12,
             hull + "0", hull + "257", hull + "1 0 0 0 1", hull + "1 1 1 1 nan"]):
@@ -226,6 +233,8 @@ def create(folder, seed):
     settings.child_type, settings.rendered_child_count = "SIMPLE", 4
     settings.use_parent_particles = False
     reference("children")
+    tree.links.new(info.outputs["Random"], tree.nodes["Emission"].inputs["Color"])
+    reference("hair-random")
     emitter.modifiers[-1].show_render = False
     reference("disabled")
     bpy.data.objects.remove(emitter, do_unlink=True)
@@ -312,7 +321,7 @@ def live(args, folder, render):
     if result.returncode:
         raise AssertionError(result.stdout[-800:] + result.stderr[-800:])
     counts = {}
-    for name in ("linked", "animated", "volume", "particles", "taper", "children", "ribbon", "disabled",
+    for name in ("linked", "animated", "volume", "particles", "taper", "children", "hair-random", "ribbon", "disabled",
                  "tangent", "height", "slope", "near", "far", "off", "full"):
         scene = folder / (name + ".br")
         code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
@@ -330,9 +339,9 @@ def live(args, folder, render):
             assert sum(l.startswith("tri ") for l in lines) == (2 if name == "tangent" else 128)
         elif name == "ribbon":
             assert sum(l.startswith("tri ") for l in lines) == 32
-        elif name in ("particles", "taper", "children", "disabled"):
+        elif name in ("particles", "taper", "children", "hair-random", "disabled"):
             assert not any(l.startswith("tri ") for l in lines), "hidden emitter exported"
-            assert sum(l.startswith("strand ") for l in lines) == {"children": 4, "disabled": 0}.get(name, 1)
+            assert sum(l.startswith("strand ") for l in lines) == {"children": 4, "hair-random": 4, "disabled": 0}.get(name, 1)
         elif name == "volume":
             assert any(" hull 80 " in l for l in lines)
         else:
@@ -349,6 +358,8 @@ def live(args, folder, render):
             assert max(p[0] for p in ref) - min(p[0] for p in ref) > .1
         elif name == "tangent":
             assert sum((i % N - N/2)*p[1] for i, p in enumerate(ref)) > 100
+        elif name == "hair-random":
+            assert max(p[0] for p in ref) > .1 and max(p[0] for p in pixels) > .1
         elif name == "disabled":
             assert not any(max(p) for p in ref + list(pixels)), "hidden particle system emitted light"
         elif name == "volume":

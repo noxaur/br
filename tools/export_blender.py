@@ -302,6 +302,8 @@ class ShaderGraph:
         self.per_instance = False
         self.random = None
         self.particle_path = False
+        self.particle_index = 0
+        self.strand_random = False
         self.render_mesh = None
         self.displaced_normal = None
         self.uv_layer = None
@@ -1320,6 +1322,12 @@ class ShaderGraph:
                 return self.uv("")
             if socket.identifier == "Generated" or (socket.identifier == "Object" and not node.object):
                 return self.local_position(socket.identifier == "Generated")
+        if kind == "PARTICLE_INFO" and socket.identifier in {"Index", "Random"}:
+            self.per_instance = True
+            return self.constant(self.particle_index if socket.identifier == "Index" else index_random(self.particle_index))
+        if kind == "HAIR_INFO" and self.particle_path and socket.identifier == "Random":
+            self.strand_random = True
+            return self.emit("x", self.emit("uv"))
         if kind == "HAIR_INFO" and self.particle_path and socket.identifier == "Intercept":
             # Strand geometry reserves V for the normalized path parameter.
             return self.emit("y", self.emit("uv"))
@@ -1582,6 +1590,10 @@ def object_random(inst):
     key = 0
     for byte in inst.object.name.encode():
         key = (37*key + byte) & 0xffffffff
+    return index_random(key)
+
+
+def index_random(key):
     seed = 0xdeadbeef + 21
     words = [(seed+key) & 0xffffffff, seed, seed]
     for i, shift in enumerate((14, 11, 25, 16, 4, 14, 24)):
@@ -3834,6 +3846,7 @@ def subdivide_hair(points, radii, divisions):
 def particle_hair(inst, dg, mw, mats, tris, images, graphs):
     ob = inst.object
     render = dg.mode == "RENDER"
+    curve_index = 0
     for mod in ob.modifiers:
         if mod.type != "PARTICLE_SYSTEM" or not (mod.show_render if render else mod.show_viewport):
             continue
@@ -3891,6 +3904,8 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
                 radii[-1] = 0.
             if not max(radii):
                 continue
+            u0, u1 = (index_random(curve_index),) * 2 if graph.strand_random else (0., 1.)
+            curve_index += 1
             if divisions > 1:
                 points, radii = subdivide_hair(points, radii, divisions)
             if ribbon:
@@ -3905,14 +3920,15 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
                         v0, v1 = (j-1) / (len(points)-1), j / (len(points)-1)
                         if a != b:
                             tris.append("tri %s " % name + f(*a, *b, *left) +
-                                        " graph_uv " + f(0, v0, 1, v0, 0, v1))
+                                        " graph_uv " + f(u0, v0, u1, v0, u0, v1))
                         if left != right:
                             tris.append("tri %s " % name + f(*left, *b, *right) +
-                                        " graph_uv " + f(0, v1, 1, v0, 1, v1))
+                                        " graph_uv " + f(u0, v1, u1, v0, u1, v1))
                     previous = left, right
             else:
                 values = (x for p, r in zip(points, radii) for x in (*p, r))
-                tris.append("strand %s %d %d " % (name, sides, len(points)) + f(*values))
+                tris.append("strand %s %d %d " % (name, sides, len(points)) + f(*values)
+                            + (" strand_u " + f(u0) if graph.strand_random else ""))
         if len(tris) == start:
             warn("hair %s: no renderable particle paths" % ob.name)
 
@@ -4260,6 +4276,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     graphs[n] = ShaderGraph(images, ob, mw, mt, motion_keys.camera() if motion_keys else None)
                     graphs[n].random = object_random(inst)
                     graphs[n].render_mesh = me
+                if inst.is_instance and inst.particle_system:
+                    graphs[n].particle_index = inst.persistent_id[0]
                 graphs[n].depsgraph = dg
                 color, mappings[n], normals[n], bumps[n], principled, emission = material_params(
                     mt, images, special_warned=mt is not None and specials.get(mt) is False, graph=graphs[n])
