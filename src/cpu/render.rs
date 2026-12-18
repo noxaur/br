@@ -3281,6 +3281,7 @@ mod tests {
                 fp64_accum: false,
                 sample_start: 0,
                 sample_total: spp,
+                scene_id: None,
             };
             for p in render(&s, &bvh, &opts).unwrap() {
                 sum = sum + V::from(p) * (1. / (4. * 1024.));
@@ -3321,6 +3322,7 @@ mod tests {
             fp64_accum: false,
             sample_start: 0,
             sample_total: spp,
+            scene_id: None,
         };
         render(&s, &bvh, &opts).unwrap()
     }
