@@ -111,8 +111,10 @@ def proven(family, name, budget):
         catalog.check_path(name)
     except catalog.CatalogError as exc:
         raise Stay(str(exc)) from None
-    pin = catalog.families()[family].get("blobs", {}).get(name)
-    if not pin:
+    source = catalog.families()[family]
+    pin = source.get("blobs", {}).get(name)
+    attachment = source.get("attachments", {}).get(name)
+    if not pin and not attachment:
         raise Stay(f"unlisted dependency: {name}")
     if re.search(r"[\x00-\x1f\\:]", name) or len(name) > 400:
         raise Stay(f"{name!r} cannot be sent under its own name")
@@ -121,6 +123,10 @@ def proven(family, name, budget):
         raise Stay(f"offline cache miss: {name}")
     data = read_regular(body, budget)
     out = [(f"corpus-inputs/cache/{family}/{name}", data)]
+    if attachment:
+        if len(data) != attachment["size"] or sha256(data) != attachment["sha256"]:
+            raise Stay(f"{name}: the cached bytes do not match the pinned attachment")
+        return out
     text = read_regular(pointer, 1 << 20)[:1024] if os.path.lexists(pointer) else b""
     match = catalog.LFS.fullmatch(text)
     if match:  # an LFS object: the pinned Git blob is its pointer, which names the bytes

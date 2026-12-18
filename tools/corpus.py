@@ -32,7 +32,7 @@ import time
 
 import check
 import corpus_host as host
-from corpus_catalog import CatalogError, catalog, fetch, verified_dependency
+from corpus_catalog import CatalogError, catalog, families, fetch, verified_dependency
 from corpus_images import compare, publish
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -233,8 +233,11 @@ def prepare(args, item, folder, mutation):
         if args.ingest:
             row["stage"] = "ingestion"
             package = folder / "package"
+            # A worker may use a native Blender for exact replay and keep its
+            # existing Cycles installation for the reference and export.
+            evaluator = os.environ.get("BR_INGEST_BLENDER") or blender
             status, detail = execute([sys.executable, ROOT / "tools/ingest.py", "capture", path, package,
-                                      "--root", root, "--blender", blender, "--timeout", args.timeout],
+                                      "--root", root, "--blender", evaluator, "--timeout", args.timeout],
                                      folder, "ingestion.log", args.timeout)
             measured(row, "ingestion")
             if status != "ok":
@@ -249,6 +252,11 @@ def prepare(args, item, folder, mutation):
             replay = manifest["snapshot"]["replay_match"]
             row["ingestion"] = dict(package_id=manifest["package_id"], replay=replay,
                                     source_sha256=row["input_sha256"], rendering="not claimed")
+            row["ingestion"]["blender"] = manifest["blender"]
+            if evaluator != blender:
+                build = manifest["blender"]["build_hash"]
+                if not re.fullmatch(r"[0-9a-f]{12,40}", build) or not families()["blender"]["revision"].startswith(build):
+                    return dict(row, status="error", detail="ingestion Blender differs from the pinned build")
             if manifest.get("serialized"):
                 row["ingestion"]["serialized"] = manifest["serialized"]
             row["provenance"]["stages"]["ingestion"] = here()

@@ -2,6 +2,14 @@
   "families": {
     "blender": {
       "media_branch": "blender-v5.3-release",
+      "attachments": {
+        "reports/Render result File 002.PNG": {
+          "issue": "https://projects.blender.org/blender/blender/issues/50452",
+          "url": "https://archive.blender.org/developer/F434707/Render_result_File_002.PNG",
+          "sha256": "558c5d277a03f732aeaddf6b719c0e6d816a0d11f17faaa301d5533b0fb52353",
+          "size": 14294
+        }
+      },
       "blobs": {
         "attributes/attribute_default_color.blend": "150ba89431fddf392b47c904de67755bc6967382",
         "attributes/attribute_pointcloud_color.blend": "23dd980346882bb447a05a157a45220dd28fc92d",
@@ -5823,7 +5831,10 @@
           "category": "reports",
           "kind": "blend",
           "path": "reports/big_quad_50452.blend",
-          "reference": "reports/cycles_renders/big_quad_50452.png"
+          "reference": "reports/cycles_renders/big_quad_50452.png",
+          "sidecars": [
+            "reports/Render result File 002.PNG"
+          ]
         },
         "blender/reports/big_triangles_50164": {
           "category": "reports",

@@ -196,6 +196,7 @@ def main():
                 else:
                     proof = row["ingestion"]
                     assert proof["replay"] == "exact" and proof["rendering"] == "not claimed"
+                    assert proof["blender"]["build_hash"] and proof["blender"]["build_platform"]
                     assert proof["source_sha256"] == hashlib.sha256(scene.read_bytes()).hexdigest()
                     assert (case / "package/source/bsdf/diffuse.blend").read_bytes() == scene.read_bytes()
                     assert "package/source/bsdf/diffuse.blend" in (case / "blender.log").read_text()

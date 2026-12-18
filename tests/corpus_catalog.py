@@ -101,6 +101,25 @@ def main():
         target.write_bytes(b"bad")
         report = json.loads(run(cli, *batch, code=1))
         assert report["ready"] == 0 and all("Git blob mismatch" in report["unavailable"][k] for k in (key, other))
+        # An archived report attachment has an independent size and SHA-256.
+        # It can never replace a pinned scene or a repository sidecar.
+        name = "reports/Render result File 002.PNG"
+        family["scenes"][key]["sidecars"] = [name]
+        asset = family["attachments"][name]
+        asset.update(size=4, sha256=hashlib.sha256(b"test").hexdigest())
+        lock.write_text(json.dumps(data))
+        attachment = cache / "cache/blender" / name
+        attachment.parent.mkdir(exist_ok=True)
+        run(cli, *args, "--dependencies", error="offline cache miss")
+        attachment.write_bytes(b"test")
+        assert Path(run(cli, *args, "--dependencies")) == body.resolve()
+        attachment.write_bytes(b"lost")
+        run(cli, *args, "--dependencies", error="SHA256 mismatch")
+        family["attachments"]["shader/blackbody.blend"] = asset
+        lock.write_text(json.dumps(data))
+        run(cli, *args, error="shadows a repository asset")
+        del family["attachments"]["shader/blackbody.blend"]
+        lock.write_text(json.dumps(data))
         body.write_bytes(b"corrupted")
         run(cli, *args, error="SHA256 mismatch")
         pointer.write_bytes(pointer.read_bytes().replace(b"size 9", b"size 8"))
