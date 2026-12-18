@@ -1,6 +1,7 @@
 """Run every local and distributed br test, then the public scene suite."""
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,8 @@ def say(line):
 
 def local_backends(args, failures):
     if check.role() == "controller":
-        say("Omarchy controller: dispatching only, no local builds or renders")
+        if args.verbose or args.plan:
+            say("Omarchy controller: dispatching only, no local builds or renders")
         return []
     if args.plan:
         return [args.backend] if args.backend else list(test_workers.BACKENDS)
@@ -39,8 +41,9 @@ def local_backends(args, failures):
     return ["cpu", *gpus]
 
 
-def run_local(backend, args, built, results):
-    say(f"Local {backend}")
+def run_local(backend, args, built, results, folder):
+    if args.plan or args.verbose:
+        say(f"Local {backend}")
     if args.plan:
         _, builds, checks = check.backend_plan(backend)
         for step in builds + checks:
@@ -51,8 +54,11 @@ def run_local(backend, args, built, results):
     _, builds, checks = check.backend_plan(backend)
     results[backend] = {step.name: "not run" for step in builds + checks}
 
+    logs = folder / backend
+    logs.mkdir()
+
     def run(step, env):
-        error = check.run(step, env)
+        error = check.run(step, env, log_dir=logs, verbose=args.verbose)
         results[backend][step.name] = "fail" if error else "pass"
         if not error and (step is check.BUILD or step is check.GPU_BUILDS.get(backend)):
             built.append(backend)
@@ -62,7 +68,21 @@ def run_local(backend, args, built, results):
     # starving their deadlines when the machine reports many logical cores.
     env = os.environ.copy()
     env.setdefault("BR_CHECK_JOBS", "2")
-    return check.execute("test", backend=backend, strict=args.strict, verbose=True, runner=run, env=env)
+
+    def counts():
+        return Counter(results[backend].values())
+
+    with check.progress(lambda: f"Local {backend}: {counts()['pass']} passed, {counts()['fail']} failed"):
+        status = check.execute("test", backend=backend, strict=args.strict, verbose=args.verbose, runner=run, env=env)
+    totals = counts()
+    summary = f"{totals['pass']} passed, {totals['fail']} failed"
+    if status and not totals["fail"]:
+        summary = "setup failed"
+    if totals["not run"]:
+        pending = "not run" if status else "skipped"
+        summary += f", {totals['not run']} {pending}"
+    say(check.label(f"Local {backend}", 11) + "  " + summary)
+    return status
 
 
 def run(args):
@@ -75,6 +95,7 @@ def run(args):
         workers.append("--verbose")
     # Start workers and local checks together. A unique report directory
     # prevents overlapping runs from reading each other's hardware results.
+    folder = None
     remote, local_results, evidence = set(), {}, {}
     if not args.plan:
         runs = ROOT / "build/test-runs"
@@ -83,12 +104,16 @@ def run(args):
         runs.mkdir(parents=True, exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
         report = folder / "workers.json"
-        say(f"Test reports: {folder}")
+        if args.verbose:
+            say(f"Test reports: {folder}")
         workers.extend(["--report", str(report)])
-    with subprocess.Popen(workers, cwd=ROOT) as proc:
+    # The JSON report supplies the totals. Keep the worker transcript on disk
+    # and let errors and long-running progress through immediately on stderr.
+    transcript = nullcontext() if args.plan or args.verbose else (folder / "workers.log").open("w")
+    with transcript as log, subprocess.Popen(workers, cwd=ROOT, stdout=log) as proc:
         try:
             for backend in local_backends(args, failures):
-                if run_local(backend, args, built, local_results):
+                if run_local(backend, args, built, local_results, folder):
                     failures.append(f"local {backend}")
             if proc.wait():
                 failures.append("worker fixtures")
@@ -123,23 +148,35 @@ def run(args):
         (folder / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
 
     save("pending")
-    say("Public scenes " + (env["BR_TEST_BACKENDS"] or "(no available renderer)"))
+    if args.verbose:
+        flags.append("--verbose")
     if subprocess.call([sys.executable, "tools/scene_tests.py", *flags], cwd=ROOT, env=env):
         failures.append("public scenes")
     save("fail" if "public scenes" in failures else "pass")
+    if args.plan and not failures:
+        return 0
     if failures:
-        say("FAIL br test: " + ", ".join(failures))
-        return 1
-    if not args.plan:
-        say("br test passed on " + env["BR_TEST_BACKENDS"])
-    return 0
+        status = check.label("FAIL") + " br test: " + ", ".join(failures)
+    else:
+        status = check.label("PASS " + ", ".join(sorted(available)), 0 if args.verbose else 11)
+    if not args.verbose and not args.plan:
+        counts = Counter(row["status"] for row in evidence.get("results", []))
+        details = []
+        if counts:
+            workers = ", ".join(f"{counts[key]} {label}" for key, label in
+                                (("pass", "passed"), ("fail", "failed"), ("not run", "skipped")) if counts[key])
+            details.append(f"Workers: {workers}")
+        details.append(os.path.relpath(folder))
+        status += ("  ·  " if failures else "  ") + "  ·  ".join(details)
+    say(status)
+    return int(bool(failures))
 
 
 def main():
     parser = argparse.ArgumentParser(prog="br test", description=__doc__)
     parser.add_argument("--backend", choices=test_workers.BACKENDS, help="restrict all stages to one backend")
     parser.add_argument("--plan", "--list", action="store_true", help="list potential checks without probing or rendering")
-    parser.add_argument("-v", "--verbose", action="store_true", help="include detailed worker diagnostics")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show individual checks, worker diagnostics and scene batches")
     parser.add_argument("--strict", action="store_true", help="fail on missing local test prerequisites")
     args = parser.parse_args()
     try:

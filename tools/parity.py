@@ -5,6 +5,7 @@ python3 tools/parity.py --feature geometry --feature camera-film --offline
 Worker-only CUDA evidence is recorded by tools/test_workers.py --report FILE.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", action="append", choices=["cpu", "metal", "cuda"])
     parser.add_argument("--feature", action="append", choices=manifest["features"])
+    parser.add_argument("-v", "--verbose", action="store_true", help="show every gate result")
     parser.add_argument("--offline", action="store_true", help="run only Blender-free controls")
     parser.add_argument("--output", type=Path, default=ROOT / "build/parity")
     args = parser.parse_args()
@@ -46,6 +48,7 @@ def main():
     check.blender_path(env)
     print("Evidence", folder, flush=True)
     for backend in dict.fromkeys(args.backend or ["cpu"]):
+        counts = Counter()
         exe = "build/br" + ("" if backend == "cpu" else "-" + backend)
         subprocess.run(["make", exe], check=True)
         report["renderers"][backend] = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
@@ -81,8 +84,16 @@ def main():
                             row["status"] = "fail" if code else "pass"
                         except subprocess.TimeoutExpired:
                             row["status"] = "timeout"
-                print(backend, name, row["status"], flush=True)
+                counts[row["status"]] += 1
+                if args.verbose:
+                    print(backend, name, row["status"], flush=True)
+                elif row["status"] in ("fail", "timeout") and counts["fail"] + counts["timeout"] <= 3:
+                    print(backend, name, row["status"])
+                    for line in check.excerpt(log.read_text(errors="replace")):
+                        print(" ", line)
+                    print(f"  $ {shlex.join(cmd)}\n  log: {log}", flush=True)
                 (folder / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"{backend}: " + ", ".join(f"{n} {status}" for status, n in counts.items()), flush=True)
     return int(any(r["status"] not in ("pass", "skipped") for r in report["results"]))
 
 

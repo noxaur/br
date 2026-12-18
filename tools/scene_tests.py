@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -68,21 +69,33 @@ def index(key):
         return dict(error=str(exc))
 
 
-def batch(keys, devices, flags, ingest):
+def batch(keys, devices, flags, ingest, log, verbose):
     cmd = [sys.executable, "tools/corpus.py", "run", *keys, "--compact", "--timeout", "900", *flags]
     if ingest:
         cmd.append("--ingest")
     for backend in devices:
         cmd.extend(["--backend", backend])
-    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, text=True) as proc:
+    # Always retain individual results on disk, even in a quiet matrix run.
+    cmd.append("--verbose")
+    print("$", shlex.join(cmd), file=log, flush=True)
+    offset = log.tell()
+    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=None if verbose else log,
+                          text=True, errors="replace") as proc:
         first = proc.stdout.readline().strip()
-        print(first, flush=True)
+        print(first, file=log, flush=True)
+        if verbose:
+            print(first, flush=True)
         for line in proc.stdout:
-            print(line, end="", flush=True)
+            print(line, file=log, end="", flush=True)
+            if verbose:
+                print(line, end="", flush=True)
     folder = Path(first)
     if (proc.returncode not in (0, 1) or folder.parent != RUNS or not folder.name.startswith("run-")
             or folder.resolve() != folder):
-        raise ValueError(f"corpus runner failed ({proc.returncode})")
+        with open(log.name, "rb") as stream:
+            stream.seek(max(offset, log.tell() - 8192))
+            cause = check.excerpt(stream.read().decode(errors="replace"))
+        raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(cause)}")
     part = json.loads((folder / "report.json").read_text())
     rows = part["results"]
     expected = {(key, b) for key in keys for b in devices}
@@ -120,8 +133,9 @@ def run(args):
     groups = list(routes(backends))
     if not backends or {b for devices, _ in groups for b in devices} != set(backends):
         raise ValueError("no route to one or more requested backends")
-    print(f"Public scenes: {len(ids)} inputs × {', '.join(backends)} "
-          f"({len(core.intersection(ids))} original, {len(set(ids)-core)} additional)", flush=True)
+    if args.plan or args.verbose:
+        print(f"Public scenes: {len(ids)} inputs × {', '.join(backends)} "
+              f"({len(core.intersection(ids))} original, {len(set(ids)-core)} additional)", flush=True)
     if args.plan:
         print("Verify pinned public files, index every Blender file, run the original score and replay additional packages")
         return 0
@@ -129,7 +143,8 @@ def run(args):
         raise ValueError("unsafe scene report directory")
     RUNS.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="matrix-", dir=RUNS))
-    print("Scene dashboard:", out / "index.html", flush=True)
+    if args.verbose:
+        print("Scene dashboard:", out / "index.html", flush=True)
     if os.environ.get("BR_TEST_REPORT_DIR"):
         parent = Path(os.environ["BR_TEST_REPORT_DIR"])
         if parent.resolve() != parent or parent.parent != ROOT / "build/test-runs":
@@ -140,23 +155,36 @@ def run(args):
                   reference="fresh Cycles / linear RGB", criterion="RMSE <= 0.02 + 0.20 * reference RMS",
                   settings=dict(spp=32, seed=237, depth=9, size=64, reference_spp=32, reference_seed=237,
                                 backend=backends), problems=[])
-    problems = report["problems"]
     strict = os.getenv("BR_TEST_STRICT") == "1"
     report["required"] = sorted(required.intersection(ids))
     report["strict"] = strict
+    blends = [k for k in ids if catalog.catalog()[k]["kind"] == "blend"]
+
+    def describe():
+        return (f"Scenes: {len(report['sources'])}/{len(blends)} indexed, "
+                f"{len(report['results'])}/{report['planned']} results, {len(report['problems'])} problems")
+
+    with (out / "batches.log").open("a") as log, check.progress(describe):
+        return matrix(args, ids, groups, core, out, report, blends, log)
+
+
+def matrix(args, ids, groups, core, out, report, blends, log):
+    required, strict = set(report["required"]), report["strict"]
+    backends = report["settings"]["backend"]
+    problems = report["problems"]
     unavailable = catalog.prepare(ids, offline=args.offline)
     report["unavailable"] = unavailable
     for key, why in unavailable.items():
         problems.append(f"{key}: {why}")
-    blends = [k for k in ids if catalog.catalog()[k]["kind"] == "blend"]
     with ThreadPoolExecutor(max_workers=4) as pool:
         for key, info in zip(blends, pool.map(index, blends)):
             report["sources"][key] = info
             if "error" in info:
                 problems.append(f"{key}: {info['error']}")
     valid = [v for v in report["sources"].values() if "error" not in v]
-    print(f"Indexed {len(valid)}/{len(blends)} Blender sources, "
-          f"{sum(v['covered_bytes'] for v in valid)} decoded bytes", flush=True)
+    if args.verbose:
+        print(f"Indexed {len(valid)}/{len(blends)} Blender sources, "
+              f"{sum(v['covered_bytes'] for v in valid)} decoded bytes", flush=True)
     report["coverage"] = {name: sum(v[name] for v in valid)
                           for name in ("size", "decoded_bytes", "covered_bytes", "typed_blocks",
                                        "opaque_blocks", "unknown_blocks")}
@@ -164,8 +192,10 @@ def run(args):
     corpus_images.publish(out, report)
     if not check.blender_cli() and not any(flags for _, flags in groups) and not args.ids:
         report["skipped"] = "No local Blender or eligible remote renderer for live scene comparisons"
-        print("SKIP", report["skipped"])
+        if args.verbose:
+            print("SKIP", report["skipped"])
         corpus_images.publish(out, report)
+        summarize(out, report, args.verbose)
         return int(strict or bool(problems))
     for ingest in (False, True):
         selection = [key for key in ids if (key not in core) == ingest]
@@ -173,10 +203,10 @@ def run(args):
             keys = selection[offset:offset+BATCH]
             for devices, flags in groups:
                 try:
-                    name, rows = batch(keys, devices, flags, ingest)
+                    name, rows = batch(keys, devices, flags, ingest, log, args.verbose)
                 except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                     problems.append(f"{keys[0]} batch on {devices}: {exc}")
-                    print("FAIL", problems[-1], flush=True)
+                    print("FAIL", problems[-1], file=log, flush=True)
                     continue
                 report["runs"].append(name)
                 for row in rows:
@@ -204,24 +234,77 @@ def run(args):
                 corpus_images.publish(out, report)
     if len(report["results"]) != report["planned"]:
         problems.append("incomplete backend matrix")
-    for label, subset in (("Original", core), ("Additional", set(ids)-core)):
-        for backend in backends:
-            counts = Counter(r["status"] for r in report["results"] if r["backend"] == backend and r["id"] in subset)
-            if counts:
-                print(f"{label} {backend}: {dict(counts)}")
+    if args.verbose:
+        for label, subset in (("Original", core), ("Additional", set(ids)-core)):
+            for backend in backends:
+                counts = Counter(r["status"] for r in report["results"] if r["backend"] == backend and r["id"] in subset)
+                if counts:
+                    print(f"{label} {backend}: {dict(counts)}")
     for backend in backends:
         if not any(r.get("metrics") for r in report["results"] if r["backend"] == backend):
             problems.append(f"no image comparisons completed on {backend}")
     corpus_images.publish(out, report)
-    print(f"Scene report: {out / 'report.json'} ({len(problems)} blocking problems)")
-    for problem in problems[:10]:
-        print("FAIL", problem)
+    summarize(out, report, args.verbose)
     return int(bool(problems))
+
+
+def summarize(out, report, verbose):
+    problems = report["problems"]
+    if verbose:
+        print(f"Scene report: {out / 'report.json'} ({len(problems)} blocking problems)")
+        if problems:
+            print("Batch log:", out / "batches.log")
+        for problem in problems:
+            print("FAIL", problem)
+        return
+
+    counts = Counter(row["status"] for row in report["results"])
+    labels = {"pass": "passed", "fail": "failed", "skipped": "skipped", "unsupported": "unsupported"}
+    parts = []
+    for key in ("pass", "fail", "error", "timeout", "omission", "unsupported", "skipped"):
+        n = counts[key]
+        if n:
+            parts.append(f"{n} {labels.get(key, key if n == 1 else key + 's')}")
+    summary = ", ".join(parts) or "no results"
+    if report.get("skipped"):
+        summary = "SKIP (no Blender or remote renderer)"
+    if not problems:
+        location = "" if os.environ.get("BR_TEST_REPORT_DIR") else "  ·  " + os.path.relpath(out / "report.json")
+        print(check.label("Scenes", 11) + "  " + summary + location)
+        return
+    # Group identical reasons across IDs, retaining one concrete example.
+    groups = {}
+    for problem in problems:
+        reason = problem.partition(" ")[2] or problem
+        if "offline cache miss:" in reason:
+            reason = "offline cache miss"
+        groups.setdefault(reason, []).append(problem)
+    rows = {f"{row['id']} {row['backend']}": row for row in report["results"]}
+    rows.update({row["id"]: row for row in report["results"]})
+    examples = max(groups.values(), key=len)
+    problem = examples[0]
+    row = rows.get(problem.partition(":")[0], {})
+    replay = row.get("replay")
+    if "offline cache miss:" in problem:
+        problem = "offline cache miss"
+        if row:
+            replay = shlex.join(["python3", "tools/scene_tests.py", "--offline",
+                                 "--backend", row["backend"], row["id"]])
+    elif row.get("status") == "fail":
+        score = row["metrics"]["combined"]
+        problem += f" RMSE {score['rmse']:.5g} exceeds {score['limit']:.5g}"
+    if not replay:
+        replay = (shlex.join(["python3", "tools/scene_tests.py", *sys.argv[1:]])
+                  if len(sys.argv) < 10 else "see batch commands in batches.log")
+    print(check.label("FAIL", 6), f"Scenes: {summary}  ·  {check.compact(problem, 150)}")
+    print(check.label("log", 6), os.path.relpath(out / "batches.log"))
+    print(check.label("replay"), replay)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=BACKENDS)
+    parser.add_argument("-v", "--verbose", action="store_true", help="stream batch and scene details")
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--offline", action="store_true", help="verify only cached inputs")
     parser.add_argument("ids", nargs="*")
