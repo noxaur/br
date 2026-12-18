@@ -1,14 +1,30 @@
 # Fast CPU-only regression checks. Blender exporter checks are skipped here because runners lack Blender 5.3;
 # run make check locally for those and the Cycles comparisons. No job needs CUDA or a GPU.
+# make test includes the public black-box smoke tests (tests/blackbox.py and tests/camera_shift.py on build/br)
+# and the Sun, Sun visibility and water gates; without Blender, Sun runs its frozen Cycles controls, Sun
+# visibility its renderer properties, and water is skipped, each listed by --verbose. Seeds are fixed, so
+# every failure replays from its log line; only the extended cases draw a seed, which the log prints.
+# Run this workflow by hand with "extended" to add the longer generated and fuzz cases for one seed.
 name: check
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Also run make blackbox-extended
+        type: boolean
+        default: false
+      seed:
+        description: Seed for the extended black-box cases (empty draws one; the log prints it)
+        type: string
+        default: ""
 permissions:
   contents: read
 concurrency:
-  group: check-${{ github.ref }}
+  # A manual extended run must not cancel, or be cancelled by, the push and pull request checks of its ref.
+  group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   test:
@@ -30,4 +46,38 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       # --verbose lists the skipped Blender checks so the log shows what CI did not cover.
+      # Runners have no GPU; say so instead of probing for one.
       - run: make test CHECK_FLAGS=--verbose
+        env:
+          BR_TEST_GPU: none
+      # Smoke and extended failures both land in build/blackbox-failures/FAMILY-NAME-SEED-INDEX-RANDOM/failure.json;
+      # replay one locally with make blackbox-replay REPLAY=PATH/failure.json on the same revision.
+      # The seed input is untrusted: accept only digits, then pass it to make through the environment.
+      - name: Validate extended seed
+        id: seed
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
+        env:
+          SEED_INPUT: ${{ inputs.seed }}
+        run: |
+          if [ -z "$SEED_INPUT" ]; then
+            seed=$(date +%s)
+          elif printf '%s' "$SEED_INPUT" | grep -Eqx '[0-9]{1,18}'; then
+            seed=$SEED_INPUT
+          else
+            echo "::error::seed must be 1 to 18 decimal digits"
+            exit 1
+          fi
+          echo "extended black-box seed $seed"
+          echo "value=$seed" >> "$GITHUB_OUTPUT"
+      - name: Extended black-box cases
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
+        env:
+          SEED: ${{ steps.seed.outputs.value }}
+        run: make blackbox-extended ARTIFACTS=build/blackbox-failures
+      - name: Upload black-box failures
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackbox-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/blackbox-failures
+          if-no-files-found: ignore

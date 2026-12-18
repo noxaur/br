@@ -1,0 +1,198 @@
+//! Primary ray generation and compact differentials. Device equivalent in camera.inc.
+use crate::sampling::Sampler;
+use br::{Options, Result, Scene, Special, Vec3 as V};
+use std::f64::consts::PI;
+
+#[derive(Clone, Copy)]
+pub struct PrimaryRay {
+    pub window: V,
+    pub origin: V,
+    pub direction: V,
+    pub dp: f64,
+    pub dd: f64,
+    /// Distance from the lens to the origin, skipped by Clip Start.
+    pub clip: f64,
+}
+
+pub struct Camera<'a> {
+    s: &'a Scene,
+    fw: V,
+    right: V,
+    up: V,
+    w: f64,
+    h: f64,
+    tw: f64,
+    th: f64,
+    sx: f64,
+    sy: f64,
+    has_bumps: bool,
+}
+
+impl<'a> Camera<'a> {
+    pub fn new(s: &'a Scene, opts: &Options) -> Result<Self> {
+        let fw = (s.target - s.eye).unit();
+        let right = fw.cross(s.up).unit();
+        if right.dot(right) == 0. {
+            return Err("camera up is parallel to view direction".into());
+        }
+        let up = right.cross(fw);
+        let right = if s.mirror_x { -right } else { right };
+        let (w, h) = (opts.width as f64, opts.height as f64);
+        let th = s
+            .ortho_height
+            .map_or_else(|| (s.fov * PI / 360.).tan(), |h| h * 0.5);
+        let tw = th * w / h * s.pixel_aspect.unwrap_or(1.);
+        // Lens shift moves the image center by whole frames: 2 * shift in screen units [-1, 1].
+        let [sx, sy] = s.shift.map(|v| 2. * v);
+        let center = fw + right * (sx * tw) + up * (sy * th);
+        if !center.array().into_iter().all(f64::is_finite) {
+            return Err("camera shift out of range".into());
+        }
+        let has_bumps = s.shaders.iter().any(Option::is_some)
+            || !s.bumps.is_empty()
+            || s.special.iter().flatten().any(|sp| {
+                matches!(
+                    sp.kind,
+                    Special::Glass {
+                        bumps: [Some(_), _],
+                        ..
+                    }
+                )
+            });
+
+        Ok(Self {
+            s,
+            fw,
+            right,
+            up,
+            w,
+            h,
+            tw,
+            th,
+            sx,
+            sy,
+            has_bumps,
+        })
+    }
+
+    pub fn sample(&self, st: &Sampler, si: u32, x: usize, y: usize) -> PrimaryRay {
+        let Self {
+            s,
+            fw,
+            right,
+            up,
+            w,
+            h,
+            tw,
+            th,
+            sx,
+            sy,
+            has_bumps,
+        } = *self;
+        let (jx, jy) = if let Some(guided) = s.pixel_jitter {
+            let [u, v] = br::pixel_offset(si, guided);
+            // CPU rows count down from the top, raster offsets count up.
+            (u as f64, 1. - v as f64)
+        } else {
+            st.get(si, 0)
+        };
+        let mut px = (2. * (x as f64 + jx) / w - 1.) * tw;
+        let mut py = (1. - 2. * (y as f64 + jy) / h) * th;
+        // Zero shift skips the adds so unshifted renders keep their exact bits.
+        if sx != 0. {
+            px += sx * tw;
+        }
+        if sy != 0. {
+            py += sy * th;
+        }
+
+        let mut eye = s.eye;
+        let mut dir = if let Some([l, r, b, t]) = s.panorama {
+            let u = (x as f64 + jx) / w + sx * 0.5;
+            let v = 1. - (y as f64 + jy) / h + sy * 0.5;
+            let yaw = l + (r - l) * u;
+            let pitch = b + (t - b) * v;
+            let horizontal = fw * yaw.cos() + right * yaw.sin();
+            match s.projection {
+                3 => {
+                    let (x, y) = (2. * u - 1., 2. * v - 1.);
+                    let radius = x.hypot(y);
+                    let a = radius * l * 0.5;
+                    if radius > 1. {
+                        V::ZERO
+                    } else if radius == 0. {
+                        fw
+                    } else {
+                        fw * a.cos() + (right * x + up * y) * (a.sin() / radius)
+                    }
+                }
+                4 => fw + right * ((u - 0.5) * PI / 2.).tan() + up * ((v - 0.5) * PI / 2.).tan(),
+                5 => horizontal + up * pitch,
+                _ => horizontal * pitch.cos() + up * pitch.sin(),
+            }
+        } else if s.ortho_height.is_some() {
+            eye = eye + (right * px + up * py);
+            fw
+        } else {
+            fw + right * px + up * py
+        };
+        if let Some([radius, focus]) = s.lens {
+            let (u, v) = st.light(si, 0x5300_0000);
+            let [blades, rotation, ratio] = s.aperture.unwrap_or([0., 0., 1.]);
+            let (dx, dy) = if blades >= 3. {
+                let sector = (u * blades).floor();
+                let t = u * blades - sector;
+                let a = rotation + 2. * PI * sector / blades;
+                let b = a + 2. * PI / blades;
+                (
+                    (1. - t) * a.cos() + t * b.cos(),
+                    (1. - t) * a.sin() + t * b.sin(),
+                )
+            } else {
+                let a = 2. * PI * u;
+                (a.cos(), a.sin())
+            };
+            let disk = (right * (dx / ratio) + up * dy) * (radius * v.sqrt());
+            eye = eye + disk;
+            dir = dir - disk * focus.recip();
+        }
+        let n = dir.unit();
+        let step = |e| ((dir + e).unit() - n).length();
+        let dd = if !has_bumps || s.ortho_height.is_some() {
+            0.
+        } else if s.projection != 0 {
+            0.5 * (step(right * (2. / w)) + step(up * (2. / h)))
+        } else if let Some([l, r, b, t]) = s.panorama {
+            0.5 * ((r - l) * (t - (t - b) * (y as f64 + jy) / h).cos() / w + (t - b) / h)
+        } else {
+            0.5 * (step(right * (2. * tw / w)) + step(up * (2. * th / h)))
+        };
+
+        let dp = if has_bumps && s.ortho_height.is_some() {
+            tw / w + th / h
+        } else {
+            0.
+        };
+        // Cycles starts camera rays on the near plane, or on a sphere for panoramas.
+        let clip = if s.clip_start > 0. && n != V::ZERO {
+            if s.panorama.is_some() {
+                s.clip_start
+            } else {
+                s.clip_start / n.dot(fw).max(1e-6)
+            }
+        } else {
+            0.
+        };
+        if clip > 0. {
+            eye = eye + n * clip;
+        }
+        PrimaryRay {
+            clip,
+            window: V((x as f64 + jx) / w, 1. - (y as f64 + jy) / h, 0.),
+            origin: eye,
+            direction: n,
+            dp,
+            dd,
+        }
+    }
+}

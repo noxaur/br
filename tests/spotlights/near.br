@@ -1,6 +1,7 @@
 # exported by export_blender.py
 camera 0 0 8 0 0 7 0 1 0 39.5977541
 world 0 0 0
+surface_bounces 4 4 12
 mat m0_floor 0.800000012 0.800000012 0.800000012
 tri m0_floor -30 -30 0 30 -30 0 30 30 0
 tri m0_floor -30 -30 0 30 30 0 -30 30 0

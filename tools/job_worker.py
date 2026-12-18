@@ -7,6 +7,7 @@
   python3 tools/job_worker.py run BACKEND TIMEOUT [--grouped-lights] --sample-range START TOTAL scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run cuda TIMEOUT [--grouped-lights] --fp64-accum [--sample-range START TOTAL] scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT --fixture NAME
+  python3 tools/job_worker.py run cpu|cuda TIMEOUT --corpus OUTPUT.tar.gz SPEC
 
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
 queue slot, and current load as fractions of capacity, for example
@@ -21,11 +22,13 @@ runs the backend's regression checks instead (--check), using the commit's own t
 with the built renderer path, for example inputs, spotlights, principled, principled_spot or
 emission. NAME is ASCII letters, digits and underscores, starts with a letter or underscore and is at
 most 64 characters. dense is special: tests/metal_dense.py (Metal; --cpu on CPU) or
-tests/cuda_dense.py (CUDA). The script must be a regular file, not a symlink, in a real tests
-directory. A bad or missing name fails with a fix before anything is built.
+tests/cuda_dense.py (CUDA). sun_frozen runs tests/sun.py EXE --frozen and sun_visibility_frozen runs
+tests/sun_visibility.py EXE --blender none. The portal, ellipse_light_parity, rectangle_light_parity
+noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent and pixel_jitter fixtures also run with --blender none. The script must be a regular file, not a
+symlink, in a real tests directory. A bad or missing name fails with a fix before anything is built.
 --grouped-lights renders with build/br-cuda or build/br-metal --grouped-lights. It is refused, before
 anything is built, on the cpu backend and on a commit whose renderer for the backend predates it:
-src/gpu.rs must call br_render_grouped and the backend's own source (src/cuda.cu or src/metal.mm) must
+The GPU host must call br_render_grouped and the selected backend must
 define it, so a commit with only the CUDA grouped path cannot run a Metal grouped job.
 --sample-range START TOTAL renders samples START .. START+spp-1 of a TOTAL-sample sequence. It comes
 right before the scene (after --grouped-lights when both are given), needs START >= 0, TOTAL at most
@@ -35,8 +38,11 @@ source: a renderer that predates it rejects the extra arguments and the render f
 --grouped-lights and before --sample-range, is refused before anything is built on other backends,
 and goes to the renderer literally, with no check of the commit's source: a renderer that predates it
 rejects the extra argument and the render fails.
-macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. No
-check needs Blender, NumPy or the standalone Metal compiler. TIMEOUT counts queue waits, builds and
+macOS workers run Metal only; Linux workers run CPU and, with nvcc and an NVIDIA GPU, CUDA. --check
+runs the black-box and camera shift tests on GPU backends and the Sun, Sun visibility and water gates on
+every backend. No check needs NumPy or the standalone Metal compiler. Without Blender on PATH the Sun gate
+runs only its frozen Cycles comparison and the water gate is skipped; Sun visibility always runs with
+--blender none. TIMEOUT counts queue waits, builds and
 renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
 Success prints nothing. A failure prints the step, a build diagnostic or output tail, and a fix.
 Set BR_JOB_VERBOSE=1 to list each step and skipped check on stderr; tools/job_transport.py never passes
@@ -50,6 +56,16 @@ In such a job the transport also sets BR_JOB_CACHE_REPORT to a private file outs
 worker writes exactly one word there after the build, hit, miss or bypass, and the transport hands
 only that validated word back to the caller.
 
+--corpus runs this commit's tools/corpus.py on pinned public scenes, only as a verified job of
+tools/job_transport.py. SPEC is the compact JSON tools/corpus_host.py spec() accepts: scene IDs, the cpu
+and cuda backends to render and the run settings. The scenes' input files arrive beside this worker in
+corpus-inputs/ and are moved to build/corpus of the job's private checkout, where tools/corpus_catalog.py
+verifies every one against the commit's corpus/sources.json before Blender opens it. The job needs
+Blender 5.3 (tools/corpus_host.py finds it; inside WSL2 the Windows install is used) and refuses any other
+version. It builds each backend, runs the scenes through the cpu queue, and writes the run folder's
+reports, logs, images and exported scenes to OUTPUT as one gzip tar with host.json naming this machine.
+A scene that fails is a row in that report, not a failed job.
+
 Exit status: 0 success, 1 build/render/check failure, 2 usage or unsupported backend,
 124 timeout, 129/143 hangup/terminate, 130 cancelled.
 """
@@ -59,16 +75,23 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+SUPPLIED = ROOT  # where job_transport placed this worker and a corpus job's inputs
 sys.path.insert(0, str(ROOT))
 from tools import compute_queue, contention  # noqa: E402
+try:
+    from tools import corpus_host  # noqa: E402
+except ImportError:  # a controller that predates corpus jobs
+    corpus_host = None
 # Read once and removed, so no build, renderer or test script inherits them.
 SCRATCH = os.environ.pop("BR_JOB_SCRATCH", None) == "1"
 SOURCE_DIGEST = os.environ.pop("BR_JOB_SOURCE_DIGEST", None)
@@ -82,6 +105,11 @@ EXES = {"cpu": "build/br", "cuda": "build/br-cuda", "metal": "build/br-metal"}
 GROUPED = "--grouped-lights"
 FP64 = "--fp64-accum"
 SAMPLE_RANGE = "--sample-range"
+CORPUS = "--corpus"
+# What a corpus job may return from a case folder; everything else stays on the worker and is deleted.
+CORPUS_RETURN = re.compile(r"(?:metadata\.json|compatibility\.json|scene\.br|[a-z-]{1,40}\.(?:log|pfm|png)|"
+                           r"[a-z]{1,8}\.error\.png)\Z")
+CORPUS_CASE = re.compile(r"[0-9]{4}-(?:none|shift|exposure|both)\Z")
 USAGE = ("usage: job_worker.py probe\n"
          "       job_worker.py run BACKEND TIMEOUT [scene.br frame.pfm width height spp depth seed]\n"
          "       job_worker.py run cuda|metal TIMEOUT --grouped-lights scene.br frame.pfm width height spp depth seed\n"
@@ -89,15 +117,49 @@ USAGE = ("usage: job_worker.py probe\n"
          "scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run cuda TIMEOUT [--grouped-lights] --fp64-accum [--sample-range START TOTAL] "
          "scene.br frame.pfm width height spp depth seed\n"
-         "       job_worker.py run BACKEND TIMEOUT --fixture NAME")
+         "       job_worker.py run BACKEND TIMEOUT --fixture NAME\n"
+         "       job_worker.py run cpu|cuda TIMEOUT --corpus OUTPUT.tar.gz SPEC")
 
 # Each check is (script, extra args). Missing scripts (older commits) are skipped.
 # tests/verify.py is left out: it needs Cycles references, which need Blender.
+# make test already runs the black-box smoke tests on the CPU renderer, so --check adds them on GPUs only.
+BLACKBOX = [("tests/blackbox.py", []), ("tests/camera_shift.py", [])]
+# Sun visibility runs only its renderer properties here; its live Cycles part runs in make test.
+PUBLIC = [("tests/sun.py", []), ("tests/sun_visibility.py", ["--blender", "none"]), ("tests/water_paths.py", []),
+          ("tests/water.py", [])]
 CHECKS = {
-    "cpu": [("tests/inputs.py", []), ("tests/cpu_boundaries.py", []), ("tests/metal_dense.py", ["--cpu"])],
-    "cuda": [("tests/inputs.py", []), ("tests/cuda_dense.py", [])],
-    "metal": [("tests/inputs.py", []), ("tests/slices.py", []), ("tests/metal_dense.py", [])],
+    "cpu": [("tests/inputs.py", []), ("tests/cpu_boundaries.py", []), ("tests/metal_dense.py", ["--cpu"])] + PUBLIC,
+    "cuda": [("tests/inputs.py", []), ("tests/cuda_dense.py", [])] + BLACKBOX + PUBLIC,
+    "metal": [("tests/inputs.py", []), ("tests/slices.py", []), ("tests/metal_dense.py", [])] + BLACKBOX + PUBLIC,
 }
+# These run Blender as `blender`. Without it the Sun gate keeps its frozen Cycles comparison
+# (tests/sun.py EXE --frozen) and the water gate, which builds its references in Blender, is skipped.
+NEEDS_BLENDER = {"tests/sun.py", "tests/water.py"}
+# --fixture NAME aliases for Blender-free parts of public gates: (script, extra args).
+ALIASES = {"sun_frozen": ("tests/sun.py", ["--frozen"]),
+           "sun_visibility_frozen": ("tests/sun_visibility.py", ["--blender", "none"]),
+           "medium_fields": ("tests/medium_fields.py", ["--blender", "none"]),
+           "surface_optics": ("tests/surface_optics.py", ["--blender", "none"]),
+           "shutter": ("tests/shutter.py", ["--blender", "none"]),
+           "production_film": ("tests/production_film.py", ["--blender", "none"]),
+           "mixed_parity": ("tests/mixed_parity.py", ["--blender", "none"]),
+           "camera_film": ("tests/camera_film.py", ["--blender", "none"]),
+           "geometry_assets": ("tests/geometry_assets.py", ["--blender", "none"]),
+           "transport": ("tests/transport.py", ["--blender", "none"]),
+           "shader_layers": ("tests/shader_layers.py", ["--blender", "none"]),
+           "shader_context": ("tests/shader_context.py", ["--blender", "none"]),
+           "shader_bump": ("tests/shader_bump.py", ["--blender", "none"]),
+           "shader_procedural": ("tests/shader_procedural.py", ["--blender", "none"]),
+           "shader_closures": ("tests/shader_closures.py", ["--blender", "none"]),
+           "transparent": ("tests/transparent.py", ["--blender", "none"]),
+           "noise_ramp": ("tests/noise_ramp.py", ["--blender", "none"]),
+           "noise_density": ("tests/noise_density.py", ["--blender", "none"]),
+           "pixel_jitter": ("tests/pixel_jitter.py", ["--blender", "none"]),
+           "ellipse_light_parity": ("tests/ellipse_light_parity.py", ["--blender", "none"]),
+           "rectangle_light_parity": ("tests/rectangle_light_parity.py", ["--blender", "none"]),
+           "portal_mirror": ("tests/portal_mirror.py", ["--blender", "none"]),
+           "portal_mix": ("tests/portal_mix.py", ["--blender", "none"]),
+           "portal_emission": ("tests/portal_emission.py", ["--blender", "none"])}
 DENSE = {"cpu": ("tests/metal_dense.py", ["--cpu"]), "cuda": ("tests/cuda_dense.py", []),
          "metal": ("tests/metal_dense.py", [])}
 # --fixture NAME runs tests/NAME.py; these are only the names hints suggest.
@@ -111,6 +173,12 @@ FIXES = {
     "tests/slices.py": "check Metal sample weighting, repeatability and BR_SLICES=1 agreement",
     "tests/spotlights.py": "spot light export or shading changed; see the assertion",
     "tests/principled.py": "Principled BSDF export or shading changed; see the assertion",
+    "tests/blackbox.py": "a public renderer property or fuzz case failed; run the printed replay command",
+    "tests/camera_shift.py": "camera shift or sensor fit no longer matches the frozen Cycles references",
+    "tests/sun.py": "the Sun lighting contract no longer matches the frozen Cycles controls",
+    "tests/sun_visibility.py": "a Sun disk or shadow visibility property failed; replay with its printed seed",
+    "tests/water.py": "glass, volume or glass-with-volume shading diverged from Blender's Cycles render",
+    "tests/water_paths.py": "a water light path property failed; see the assertion",
 }
 
 
@@ -120,6 +188,8 @@ def fixture_script(name, backend):
         raise Failure("bad fixture name %r: use ASCII letters, digits and underscores, starting with a letter "
                       "or underscore, at most 64 characters, naming tests/NAME.py (for example %s)"
                       % (name, ", ".join(FIXTURES)), 2)
+    if name in ALIASES:
+        return ALIASES[name]
     return DENSE[backend] if name == "dense" else ("tests/%s.py" % name, [])
 
 
@@ -132,6 +202,7 @@ def available_fixtures():
             if (path.suffix == ".py" and FIXTURE_NAME.match(path.stem) and not path.is_symlink()
                     and path.is_file()):
                 names.add(path.stem)
+        names.update(alias for alias, (script, _) in ALIASES.items() if (ROOT / script).stem in names)
     return sorted(names)
 
 
@@ -290,6 +361,11 @@ def probe():
               "load": {"cpu": clamp(cpu_load()), "gpu": clamp(gpu_load())}}
     if missing:
         report["missing"] = missing
+    if corpus_host is not None:
+        try:
+            report["host"] = corpus_host.facts()
+        except Exception:  # noqa: BLE001 - facts are optional; a probe never fails over them
+            pass
     print(json.dumps(report, sort_keys=True))
     return 0
 
@@ -344,9 +420,13 @@ def check_grouped(backend, root=None):
         except OSError:
             return False
 
-    # The host must call it and this backend must export it: a CUDA-only commit calls it from
-    # src/gpu.rs too, but its Metal build would not link.
-    if not (has("src/gpu.rs") and has(source)):
+    # Workers may check out older revisions with a flat source tree.
+    host = "src/gpu/main.rs"
+    if (root / host).is_file():
+        source = f"src/gpu/{backend}/{Path(source).name}"
+    else:
+        host = "src/gpu.rs"
+    if not (has(host) and has(source)):
         raise Failure("this commit's %s renderer predates %s, so it cannot honor it; pick a newer --commit "
                       "or render without %s" % (name, GROUPED, GROUPED), 2)
 
@@ -422,11 +502,27 @@ def build_diagnostic(output):
 
     Cargo's final summary and make's status can be many pages after the real
     error. Never forward the raw tail, source excerpts or process command lines.
+    A located compiler error (nvcc's file(line): error, cc's file:line:col: error, nvcc fatal) wins over
+    wrappers such as build.rs's "CUDA build failed: ... its errors are above", which name no cause.
     """
-    reason = summary = location = process = recipe = storage = None
+    reason = summary = location = process = recipe = storage = located = None
     lines = re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines()
     for i, raw in enumerate(lines):
         line = raw.strip()
+        if not located:
+            # cc-rs may forward compiler output as cargo warnings; the prefix is not part of the error.
+            bare = re.sub(r"^(?:cargo::?warning=|warning: [\w.-]+@[\w.+-]+:\s*)", "", line)
+            match = re.match(r"(\S+?)(\(\d+\): (?:fatal )?error\b.*|:\d+:\d+: (?:fatal )?error\b.*)", bare) \
+                or re.match(r"()(nvcc fatal\s*:.*)", bare)
+            if match:
+                path = match[1]
+                if path.startswith("/"):
+                    # Keep the checkout-relative part; an absolute path outside it says only where the job ran.
+                    root = str(ROOT) + "/"
+                    path = (path[len(root):] if path.startswith(root) else
+                            "src/" + path.rpartition("/src/")[2] if "/src/" in path else path.rpartition("/")[2])
+                located = path + match[2]
+                continue
         # Disk errors may appear only in a nested Cargo cause or a linker note.
         # Keep the error itself, never a path or a command from that line.
         if not storage:
@@ -472,8 +568,8 @@ def build_diagnostic(output):
 
     if storage:
         return "; ".join(part for part in (storage, process, recipe) if part)
-    text = reason or summary or "no compiler diagnostic reported"
-    if location:
+    text = located or reason or summary or "no compiler diagnostic reported"
+    if location and not located:
         text += " at " + location
     text = text.replace(str(ROOT) + "/", "")
     # Drop suspect diagnostics as a unit, including command prefixes.
@@ -529,13 +625,31 @@ class Job:
         find_tools()
         if self.backend == "cuda" and (ROOT / "tools/cuda_preflight.py").is_file():
             try:
-                self.step("cuda-preflight", "cpu", [PY, "tools/cuda_preflight.py"],
-                          "fix each FAIL line above; python3 tools/cuda_preflight.py --verbose shows every check")
+                probe = self.step("cuda-preflight", "cpu", [PY, "tools/cuda_preflight.py", "--verbose"],
+                                  "fix each FAIL line above; python3 tools/cuda_preflight.py --verbose shows every check")
             except Failure as e:
                 fails = [l.strip() for l in str(e).splitlines() if l.strip().startswith("FAIL ")][1:]
                 if fails and "Traceback" not in str(e):
                     raise Failure("\n".join(fails)) from None
                 raise
+            # A cold driver may have to compile an entire module inside the
+            # renderer deadline. Build for the probed device when supported.
+            # Keep explicit toolchain choices and set the target before the
+            # worker fingerprints NVCCFLAGS for its binary cache.
+            device = re.search(r"^ok +gpu +.*\((sm_[0-9]+), [0-9]+ visible\)", probe, re.M)
+            if device and not any(os.environ.get(k) for k in
+                                  ("NVCCFLAGS", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")):
+                nvcc, _ = find_nvcc()
+                if nvcc:
+                    try:
+                        codes = subprocess.run([nvcc, "--list-gpu-code"], capture_output=True,
+                                               text=True, timeout=10, check=True).stdout.split()
+                    except (OSError, subprocess.SubprocessError):
+                        codes = []
+                    if device[1] in codes:
+                        os.environ["NVCCFLAGS"] = "-arch=" + device[1]
+                        if self.verbose:
+                            say("CUDA worker target " + device[1])
         exe = EXES[self.backend]
 
         def compile():
@@ -584,9 +698,90 @@ class Job:
         self.run_script(script, extra, exe)
 
     def run_script(self, script, extra, exe):
+        replay = shlex.join(["python3", script, str(exe), *extra])
         self.step(script, self.resource, [PY, script, exe, *extra],
-                  FIXES.get(script, "see the assertion above") + "; rerun python3 %s %s" % (script, exe),
+                  FIXES.get(script, "see the assertion above") + "; rerun " + replay,
                   env={"PYTHONDONTWRITEBYTECODE": "1"})
+
+    def corpus(self, output, text):
+        """Run the commit's corpus tool on the scenes of SPEC and pack its run folder into output."""
+        if corpus_host is None or not SCRATCH or not SOURCE_DIGEST:
+            raise Failure("a corpus job runs only as a verified job of tools/job_transport.py", 2)
+        try:
+            spec = corpus_host.spec(text)
+        except ValueError as e:
+            raise Failure(str(e), 2) from None
+        for script in ("tools/corpus.py", "tools/corpus_catalog.py", "tools/blender/corpus.py",
+                       "corpus/sources.json"):
+            path = ROOT / script
+            if path.is_symlink() or not path.is_file():
+                raise Failure("this commit has no regular %s, so it cannot run a corpus job" % script, 2)
+        self.phase = "looking for Blender"
+        found = corpus_host.blender()
+        if not found:
+            other = corpus_host.other_blenders()
+            raise Failure("corpus capability: no Blender %s on this worker%s; its scenes run elsewhere"
+                          % (corpus_host.SERIES, " (found %s)" % ", ".join(other) if other else ""), 2)
+        scratch = Path(os.environ.get("TMPDIR") or SUPPLIED)
+        if found["kind"] == "windows":
+            os.environ["PATH"] = "%s%s%s" % (corpus_host.shim(scratch, found), os.pathsep, os.environ["PATH"])
+        version = (contention._run(["blender", "--version"]) or "").replace("\r", "").strip().splitlines()
+        version = version[0] if version else "no version reported"
+        if not re.match(r"Blender %s(\.\d+)?( |$)" % re.escape(corpus_host.SERIES), version):
+            raise Failure("corpus capability: this worker's Blender is %r, and the references need Blender %s"
+                          % (version[:60], corpus_host.SERIES), 2)
+        for backend in spec["backends"]:
+            check_backend(backend)
+        for backend in spec["backends"]:
+            Job(backend, self.verbose).build()
+        self.phase = "placing the verified inputs"
+        inputs, local = SUPPLIED / "corpus-inputs", ROOT / "build" / "corpus"
+        if os.path.lexists(local) or (ROOT / "build").is_symlink():
+            raise Failure("build/corpus already exists in the job's checkout")
+        local.mkdir(parents=True)
+        for name in ("cache", "pointers"):
+            if (inputs / name).is_dir() and not (inputs / name).is_symlink():
+                (inputs / name).rename(local / name)
+        cmd = [PY, "tools/corpus.py", "run", *spec["ids"]]
+        for backend in spec["backends"]:
+            cmd += ["--backend", backend]
+        for flag in ("size", "spp", "depth", "seed", "timeout", "max_mib", "mutation", "disk_reserve_mib"):
+            cmd += ["--" + flag.replace("_", "-"), str(spec[flag])]
+        if spec["memory_mib"]:
+            cmd += ["--memory-mib", str(spec["memory_mib"])]
+        cmd += ["--" + flag for flag in ("aux", "baseline") if spec[flag]]
+        self.phase = "waiting in the cpu queue for the corpus scenes"
+
+        def started():
+            self.phase = "running corpus scenes"
+
+        result, seconds = compute_queue.run_job(
+            "cpu", cmd, interactive=True, on_start=started, cwd=ROOT,
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = result.stdout.decode(errors="replace")
+        first = out.splitlines()[0].strip() if out.strip() else ""
+        folder = Path(first) if first.startswith("/") else None
+        runs = (local / "runs").resolve()
+        if (result.returncode not in (0, 1) or folder is None or folder.parent != runs
+                or not (folder / "report.json").is_file()):
+            lines = out.rstrip().splitlines()[-TAIL:]
+            raise Failure("\n".join(["FAIL corpus (exit status %d, %.1f s)" % (result.returncode, seconds),
+                                     *("  " + l for l in lines),
+                                     "  fix: rerun the same scenes with python3 tools/corpus.py run on one machine"]))
+        self.phase = "packing the results"
+        facts = dict(corpus_host.facts(deep=True), blender_version=version, seconds=round(seconds, 1),
+                     source_digest=SOURCE_DIGEST)
+        (folder / "host.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
+        with tarfile.open(output, "w:gz", compresslevel=1) as tar:
+            for name in ("report.json", "host.json"):
+                tar.add(folder / name, arcname=name, recursive=False)
+            for case in sorted(folder.iterdir()):
+                if not CORPUS_CASE.match(case.name) or case.is_symlink() or not case.is_dir():
+                    continue
+                for path in sorted(case.iterdir()):
+                    if CORPUS_RETURN.match(path.name) and path.is_file() and not path.is_symlink():
+                        tar.add(path, arcname="%s/%s" % (case.name, path.name), recursive=False)
 
     def check(self):
         exe = self.build()
@@ -597,7 +792,17 @@ class Job:
         if not todo:
             raise Failure("this commit has none of %s, so --check has nothing to run for %s"
                           % (", ".join(s for s, _ in CHECKS[self.backend]), self.backend))
+        blender = shutil.which("blender")
         for script, extra in todo:
+            if script in NEEDS_BLENDER and not blender:
+                # A Sun gate without --frozen (an older commit) has no Blender-free part.
+                if script == "tests/sun.py" and "--frozen" in (ROOT / script).read_text(errors="replace"):
+                    if self.verbose:
+                        say("skip tests/sun.py live exporter part: Blender is not on PATH")
+                    self.run_script(script, ["--frozen"], exe)
+                elif self.verbose:
+                    say("skip %s: Blender is not on PATH" % script)
+                continue
             self.run_script(script, extra, exe)
 
 
@@ -612,6 +817,14 @@ def run(args):
     if not (math.isfinite(timeout) and timeout > 0):
         raise Failure("TIMEOUT must be a positive number of seconds, not %r" % raw, 2)
     rest, fixture, render_args = args[2:], None, None
+    corpus = None
+    if rest[:1] == [CORPUS]:
+        if len(rest) != 3 or backend not in ("cpu", "cuda"):
+            raise Failure("%s takes OUTPUT.tar.gz SPEC on the cpu or cuda backend" % CORPUS, 2)
+        output = Path(rest[1])
+        if not output.is_absolute() or os.path.lexists(output) or not output.parent.is_dir():
+            raise Failure("%s OUTPUT must be a new absolute path in an existing directory" % CORPUS, 2)
+        corpus, rest = (output, rest[2]), []
     grouped = rest[:1] == [GROUPED]
     if grouped:
         rest = rest[1:]
@@ -665,7 +878,9 @@ def run(args):
     signal.signal(signal.SIGHUP, hangup)
     signal.setitimer(signal.ITIMER_REAL, timeout)
     try:
-        if fixture:
+        if corpus:
+            job.corpus(*corpus)
+        elif fixture:
             job.fixture(fixture)
         elif render_args:
             job.render(render_args)

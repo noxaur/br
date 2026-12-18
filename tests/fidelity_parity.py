@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent validator for Blender/Cycles <-> br parity data. Reuses nothing from tests/fidelity*.py,
-tools/export_blender.py or src/scene.rs: PFM/EXR readers, metrics, regions, .br parser, camera model and
+tools/export_blender.py or src/scene/mod.rs: PFM/EXR readers, metrics, regions, .br parser, camera model and
 rasterizer are all re-implemented here. Python 3.8+, numpy, OpenEXR (python) for raw EXR.
 
   audit-refs  raw EXR vs PFM (orientation, bit equality), finiteness, alpha, ref A/B noise and bias,
@@ -316,6 +316,7 @@ def parse_br(path, strict=True):
     """Re-implementation of the CPU scene grammar. Returns Br with numpy arrays and a list of problems."""
     b = Br()
     b.path, b.problems = str(path), []
+    b.surface_bounces = None
     b.cam, b.world, b.mats, b.mat_order, b.lights = None, None, {}, [], []
     tri_m, tri_v = [], []
     counts = {}
@@ -340,6 +341,12 @@ def parse_br(path, strict=True):
                     bad("camera needs 10 numbers, has %d" % len(v))
                     continue
                 b.cam = v
+            elif k == "surface_bounces":
+                if counts[k] > 1 or len(rest) != 3 or not all(
+                        n.isascii() and n.isdecimal() and int(n) <= 1024 for n in rest):
+                    bad("invalid surface bounce limits")
+                else:
+                    b.surface_bounces = list(map(int, rest))
             elif k == "world":
                 v = list(map(float, rest))
                 if len(v) != 3:
@@ -413,7 +420,7 @@ def br_stats(b):
     out = {"tris": int(len(b.tri)), "mats": len(b.mats), "lights": int(len(b.lights)), "counts": b.counts,
            "degenerate_tris": int((area <= 0).sum()), "tiny_tris(<1e-9)": int((area < 1e-9).sum()),
            "mats_unused": [n for i, n in enumerate(b.mat_order) if not np.any(b.tri_mat == i)],
-           "world": b.world, "camera": b.cam, "problems": b.problems}
+           "world": b.world, "camera": b.cam, "surface_bounces": b.surface_bounces, "problems": b.problems}
     if len(b.tri):
         out["bbox_lo"], out["bbox_hi"] = b.tri.reshape(-1, 3).min(0).tolist(), b.tri.reshape(-1, 3).max(0).tolist()
         out["total_area"] = float(area.sum())
@@ -451,9 +458,10 @@ def br_diff(x, y):
     d["world_max_abs_delta"] = float(np.max(np.abs(np.array(x.world or [0] * 3) - np.array(y.world or [0] * 3))))
     lx = np.round(x.lights, 6)[np.lexsort(np.round(x.lights, 6).T)] if len(x.lights) else x.lights
     ly = np.round(y.lights, 6)[np.lexsort(np.round(y.lights, 6).T)] if len(y.lights) else y.lights
+    d["surface_bounces_equal"] = x.surface_bounces == y.surface_bounces
     d["lights_equal"] = bool(lx.shape == ly.shape and np.allclose(lx, ly, atol=1e-6))
     d["bytes_identical"] = sha(x.path) == sha(y.path)
-    d["equivalent"] = bool(d["only_a"] == 0 and d["only_b"] == 0 and (d["camera_max_abs_delta"] or 0) < 1e-5 and d["world_max_abs_delta"] < 1e-6 and d["lights_equal"])
+    d["equivalent"] = bool(d["only_a"] == 0 and d["only_b"] == 0 and (d["camera_max_abs_delta"] or 0) < 1e-5 and d["world_max_abs_delta"] < 1e-6 and d["lights_equal"] and d["surface_bounces_equal"])
     return d
 
 

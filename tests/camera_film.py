@@ -1,0 +1,238 @@
+"""Observable camera, shutter, film and EXR contracts. Live mode renders public synthetic Cycles controls."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SIZE = 24
+SCENE = """camera 0 0 5 0 0 0 0 1 0 53.13010235
+world .1 .2 .3
+mat p 0 0 0 emission 1 .5 .25
+tri p -1 -1 0 1 -1 0 1 1 0
+tri p -1 -1 0 1 1 0 -1 1 0
+"""
+
+
+def create(folder, seed):
+    import bpy
+    scene = bpy.context.scene
+    scene.world = None
+    for ob in list(scene.objects):
+        if ob != scene.camera:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    cam = scene.camera
+    cam.location, cam.rotation_euler = (0, 0, 5), (0, 0, 0)
+    cam.data.lens = cam.data.sensor_width = 36
+    r = scene.render
+    r.engine = "CYCLES"
+    r.resolution_x = r.resolution_y = SIZE
+    r.resolution_percentage = 100
+    r.image_settings.file_format, r.image_settings.color_depth = "OPEN_EXR", "32"
+    r.film_transparent = True
+    c = scene.cycles
+    c.use_adaptive_sampling = c.use_denoising = False
+    c.pixel_filter_type = "BOX"
+    c.seed, c.samples = seed, 256
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(.45, .25, 0))
+    mat = bpy.data.materials.new("panel")
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.links.new(tree.nodes.new("ShaderNodeEmission").outputs[0], tree.nodes["Material Output"].inputs[0])
+    bpy.context.object.data.materials.append(mat)
+    for name, projection in (("ortho", "ORTHO"), ("wide", "ORTHO"), ("exposure", "ORTHO"), ("panorama", "PANO"), ("lens", "PERSP"), ("blades", "PERSP"), ("moving", "PERSP")):
+        c.film_exposure = 1.75 if name == "exposure" else 1.
+        r.pixel_aspect_x = 1.5 if name == "wide" else 1.
+        cam.data.type = projection
+        cam.data.ortho_scale = 4
+        cam.data.panorama_type = "EQUIRECTANGULAR"
+        cam.data.dof.use_dof = name in ("lens", "blades")
+        cam.data.dof.aperture_blades = 5 if name == "blades" else 0
+        cam.data.dof.aperture_ratio = 2. if name == "blades" else 1.
+        cam.data.dof.aperture_rotation = .4
+        cam.data.dof.aperture_fstop = .25
+        cam.data.dof.focus_distance = .7
+        if name == "moving":
+            r.use_motion_blur = True
+            r.motion_blur_shutter = 1.
+            for frame, x in ((1, -1.), (3, 1.)):
+                cam.location.x = x
+                cam.keyframe_insert("location", frame=frame)
+            scene.frame_set(2)
+        r.filepath = str(folder / (name + ".exr"))
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / (name + ".blend")))
+        bpy.ops.render.render(write_still=True)
+        image = bpy.data.images.load(r.filepath, check_existing=False)
+        (folder / (name + ".json")).write_text(json.dumps(image.pixels[:][::4]))
+
+
+def read_exr(raw):
+    """Read public OpenEXR scanline offsets and planar float samples, including row order."""
+    assert struct.unpack_from("<II", raw) == (20000630, 2)
+    pos, attrs = 8, {}
+    while raw[pos]:
+        name, kind, _ = raw[pos:].split(b"\0", 2)
+        pos += len(name) + len(kind) + 2
+        size, = struct.unpack_from("<I", raw, pos)
+        attrs[name] = raw[pos+4:pos+4+size]
+        pos += 4 + size
+    assert attrs[b"compression"] == bytes(1)
+    assert struct.unpack("<4i", attrs[b"dataWindow"]) == (0, 0, SIZE-1, SIZE-1)
+    channels, description = {}, attrs[b"channels"]
+    while description != bytes(1):
+        name, rest = description.split(b"\0", 1)
+        assert struct.unpack_from("<4i", rest) == (2, 0, 1, 1)
+        channels[name.decode()] = []
+        description = rest[16:]
+    offsets = struct.unpack_from(f"<{SIZE}Q", raw, pos+1)
+    for y, start in enumerate(offsets):
+        assert struct.unpack_from("<ii", raw, start) == (y, len(channels)*4*SIZE)
+        for i, plane in enumerate(channels.values()):
+            plane.extend(struct.unpack_from(f"<{SIZE}f", raw, start+8+i*4*SIZE))
+    return channels
+
+
+def check(args, folder):
+    def run(cmd, invalid=False):
+        cmd = list(map(str, cmd))
+        with (folder / "commands.txt").open("a") as f:
+            print(shlex.join(cmd), file=f)
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        if invalid:
+            assert p.returncode > 0 and p.stderr, (cmd, p.stderr)
+        elif p.returncode:
+            raise AssertionError((cmd, p.stdout[-2000:], p.stderr[-2000:]))
+
+    def render(extra="", *flags, spp=32, invalid=False, scene=None, exr=False):
+        if scene is None:
+            scene = folder / "test.br"
+            scene.write_text(SCENE + extra + "\n")
+        out = folder / ("result.exr" if exr else "result.pfm")
+        out.unlink(missing_ok=True)
+        run([args.exe, *flags, scene, out, SIZE, SIZE, spp, 2, args.seed], invalid)
+        if invalid:
+            assert not out.exists()
+            return
+        if exr:
+            return out.read_bytes()
+        magic, shape, scale, body = out.read_bytes().split(b"\n", 3)
+        assert (magic, shape, scale) == (b"PF", b"24 24", b"-1.0")
+        pixels = struct.unpack("<1728f", body)
+        assert all(map(math.isfinite, pixels))
+        return pixels
+
+    ortho = "orthographic 4"
+    mask = [float(6 <= x < 18 and 6 <= y < 18) for y in range(SIZE) for x in range(SIZE)]
+    for name, rgb in (("alpha", (1, 1, 1)), ("normal", (0, 0, 1)), ("depth", (5, 5, 5)),
+                      ("combined", (1, .5, .25))):
+        pixels = render(ortho, "--pass", name, "--transparent")
+        assert max(abs(v - mask[i//3]*rgb[i%3]) for i, v in enumerate(pixels)) < 1e-5, name
+    assert render(ortho, "--denoise", "--view", "srgb", "--exposure", "1")[0] > .48
+    raw = render(ortho, "--multilayer", "--transparent", exr=True)
+    channels = read_exr(raw)
+    for channel, value in (("Combined.A", 1), ("Combined.R", 1), ("Combined.G", .5), ("Combined.B", .25),
+                           ("Normal.X", 0), ("Normal.Y", 0), ("Normal.Z", 1), ("Depth.Z", 5)):
+        assert max(abs(x-y*value) for x,y in zip(channels["ViewLayer."+channel], mask)) < 1e-5
+    shifted = folder / "shifted.br"
+    shifted.write_text(SCENE.replace("53.13010235", "53.13010235 shift 0 .25") + ortho + "\n")
+    rgba = read_exr(render("", "--transparent", scene=shifted, exr=True))
+    assert rgba["A"] == [float(6 <= x < 18 and 12 <= y < 24) for y in range(SIZE) for x in range(SIZE)]
+    assert rgba["R"] == rgba["A"]
+    tinted = folder / "tinted.br"
+    tinted.write_text(SCENE.replace(" emission 1 .5 .25", "\nnode p c color .25 .5 .75\nbind p transparent_weight c")
+                      + ortho + "\n")
+    trans = render("", "--pass", "alpha", scene=tinted)
+    assert max(abs(x-y*.5) for x,y in zip(trans[::3], mask)) < 1e-5
+    # A faint, noisy silhouette should smooth, while flat areas stay fixed.
+    noisy = folder / "noisy.br"
+    noisy.write_text(SCENE.replace("1 .5 .25", ".15 .25 .35"))
+    raw = render(scene=noisy, spp=2)
+    clean = render("", "--denoise", scene=noisy, spp=2)
+    assert raw != clean and abs(clean[0]-raw[0]) < 1e-6
+    assert render("lens .5 5") == render()
+    assert render("lens .5 2") != render()
+    pano = render("panorama -180 180 -90 90", "--pass", "alpha", spp=128)[::3]
+    assert 3 < sum(pano) < 6 and max(pano) > .6, sum(pano)
+    # Project the centered square analytically. In a fisheye its edges
+    # curve inward, so bound the projected area by its edge extrema.
+    for projection, area in (("fisheye 180", (8, 10)), ("equiangular", (35, 38)),
+                             ("cylindrical -90 90 -1 1", (13, 16))):
+        frame = render(projection, "--pass", "alpha", spp=128)[::3]
+        assert area[0] < sum(frame) < area[1], (projection, sum(frame))
+        assert frame[0] == 0 and frame[12*SIZE+12] == 1
+    for sign in (-1, 1):
+        path = folder / f"mirror-{sign}.br"
+        path.write_text(SCENE.replace("0 0 5 0 0 0", "1 0 5 1 0 0") + ortho
+                        + ("\nmirror_x" if sign < 0 else "") + "\n")
+        frame = render("", "--pass", "alpha", scene=path)[::3]
+        assert all(x == float(6 <= i//SIZE < 18 and (i%SIZE < 12) == (sign > 0))
+                   for i, x in enumerate(frame))
+    motion = ortho + "\ncamera_motion -1 0 5 0 0 -1 0 1 0 1 0 5 0 0 -1 0 1 0"
+    frame = render(motion, "--pass", "alpha", spp=32)
+    a, b = (render(motion, "--sample-range", str(i), "32", "--pass", "alpha", spp=n)
+            for i, n in ((0, 11), (11, 21)))
+    assert any(.2 < x < .8 for x in frame)
+    view = render(motion, "--transparent", "--view", "srgb", spp=32)
+    assert max(abs(x-y) for x,y in zip(view[::3], frame[::3])) < 1e-5
+    rgba = read_exr(render(motion, "--transparent", "--view", "srgb", spp=32, exr=True))
+    green = 1.055 * .5**(1/2.4) - .055
+    assert max(abs(g-green*a) for g,a in zip(rgba["G"], rgba["A"])) < 1e-5
+    assert max(abs(x-(11*y+21*z)/32) for x, y, z in zip(frame, a, b)) < 1e-5
+    rng = random.Random(args.seed)
+    for _ in range(4):
+        height = rng.uniform(2.2, 6.)
+        p = render(f"orthographic {height}", "--pass", "alpha", spp=128)
+        assert abs(sum(p[::3])/SIZE**2 - (2/height)**2) < .005
+    for bad in ("film_exposure -1", "pixel_aspect 0", "pixel_aspect inf", "lens .1 2 aperture 1 1 1", "lens .1 2 aperture 3 0 0", "lens 0 4", "lens nan 1", "panorama -170 160 -95 60", "orthographic -1",
+                "fisheye 0", "fisheye 361", "cylindrical 0 0 -1 1", "cylindrical -90 90 1 -1",
+                "equiangular\nfisheye 180", "mirror_x\nmirror_x", "camera_motion 0 0 1", "orthographic 2\npanorama -180 180 -90 90", "lens 1 2\nlens 1 2"):
+        render(bad, invalid=True)
+    render("", "--pass", "unknown", invalid=True)
+    render("", "--multilayer", invalid=True)
+    if args.blender == "none":
+        return
+    cmd = [args.blender, "-b", "-Y", "--factory-startup", "-t", "4", "--python-exit-code", "1"]
+    run([*cmd, "-P", __file__, "--", folder, args.seed])
+    for name, token in (("ortho", "orthographic"), ("wide", "pixel_aspect"), ("exposure", "film_exposure"), ("panorama", "panorama"),
+                        ("lens", "lens"), ("blades", "lens"), ("moving", "camera_motion")):
+        scene = folder / (name + ".br")
+        run([*cmd, scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene])
+        assert "\n" + token + " " in scene.read_text() and "\nfilm_transparent\n" in scene.read_text()
+        ref = json.loads(scene.with_suffix(".json").read_text())
+        got = render(scene=scene, spp=256)[::3]
+        rmse = math.sqrt(sum((a-b)**2 for a, b in zip(got, ref, strict=True))/len(got))
+        print(f"{name} seed={args.seed} linear RMSE={rmse:.6f}", flush=True)
+        assert sum(ref) > 2 and rmse < .025 and abs(sum(got)/sum(ref)-1) < .08, (name, sum(got), sum(ref))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("exe")
+    p.add_argument("--seed", type=int, default=6203)
+    p.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
+    p.add_argument("--artifacts", default=os.environ.get("ARTIFACTS") or "build/blackbox-failures")
+    args = p.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            check(args, Path(tmp))
+        except Exception:
+            Path(args.artifacts).mkdir(parents=True, exist_ok=True)
+            dst = tempfile.mkdtemp(prefix=f"camera-film-{args.seed}-", dir=args.artifacts)
+            shutil.copytree(tmp, dst, dirs_exist_ok=True)
+            print("Replay", shlex.join([sys.executable, *sys.argv, "--seed", str(args.seed)]), "saved", dst)
+            raise
+
+
+if __name__ == "__main__":
+    if "--" in sys.argv:
+        create(Path(sys.argv[-2]), int(sys.argv[-1]))
+    else:
+        main()

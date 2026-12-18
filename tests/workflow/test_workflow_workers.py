@@ -1,0 +1,488 @@
+"""Black-box workflow tests for python3 tools/test_workers.py, the remote half of make test.
+
+  python3 tests/workflow/test_workflow_workers.py [-v] [-k PATTERN], or with the unit check of make test
+
+Each case builds a throwaway repository with this checkout's tools, small public test scripts and
+a fake tools/check.py, then runs the real tools/test_workers.py as a process. Remote machines are
+simulated only at their public boundary: a fake ssh on PATH runs the requested remote command on
+this machine as that host (its own HOME, queue and platform), and fake make, cargo, nvcc and
+nvidia-smi stand in for the toolchain, so a "build" writes a stub renderer. Everything observed
+is what a user sees: exit status, output, which host ran which test on which backend, what the
+test scripts found in the shipped tree, and that the checkout is unchanged. The fake Omarchy
+controller is the same interpreter with platform.system() and platform.node() reporting Linux on
+a host named omarchy, which is all br run's own detection reads.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+PY = sys.executable
+
+FAKE_SSH = r'''#!PYTHON
+import os, sys, subprocess
+from pathlib import Path
+argv = sys.argv[1:]
+host, remote = argv[argv.index("--") + 1].rpartition("@")[2], argv[argv.index("--") + 2]
+hosts = Path(os.environ["FAKE_HOSTS"])
+box = hosts / host
+with open(hosts / "ssh.log", "a") as log:
+    log.write(host + "\n")
+if not box.is_dir() or (box / "down").exists():
+    sys.stderr.write("ssh: connect to host %s port 22: Connection refused\n" % host)
+    sys.exit(255)
+fd = os.open(box / "calls", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+n = os.fstat(fd).st_size  # one byte per earlier connection; appends never race
+os.write(fd, b"x")
+os.close(fd)
+drop = box / "drop_after"
+if drop.exists() and n >= int(drop.read_text()):
+    sys.stdin.buffer.read(1)
+    sys.stderr.write("Connection reset by peer\n")
+    sys.exit(255)
+env = {k: v for k, v in os.environ.items() if k not in ("FAKE_NODE", "BR_WORKERS", "BR_MAC_HOST", "TMPDIR")}
+env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host,
+           FAKE_PLATFORM=(box / "platform").read_text().strip(), BR_JOB_CACHE="0")
+for d in (box / "home", box / "queue"):
+    d.mkdir(mode=0o700, exist_ok=True)
+remote = remote.replace("/usr/bin/python3", sys.executable)
+sys.exit(subprocess.call(["/bin/sh", "-c", remote], env=env))
+'''
+
+FAKE_MAKE = r'''#!PYTHON
+import os, sys
+target = sys.argv[-1]
+os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+with open(target, "w") as f:
+    f.write("#!/bin/sh\necho stub renderer\n")
+os.chmod(target, 0o755)
+'''
+
+SITE = r'''
+import os, sys
+if os.environ.get("FAKE_PLATFORM"):
+    sys.platform = os.environ["FAKE_PLATFORM"]
+if os.environ.get("FAKE_NODE"):
+    import platform
+    platform.system = lambda: "Linux"
+    platform.node = lambda: os.environ["FAKE_NODE"]
+    platform.release = lambda: "6.0-generic"
+'''
+
+# Every public test script in the throwaway repo: record who ran it and what it saw, fail on request.
+FIXTURE = r'''import json, os, sys
+from pathlib import Path
+exe = Path(sys.argv[1])
+assert os.access(exe, os.X_OK), "no renderer at %s" % exe
+name = Path(__file__).stem + "".join("+" + a for a in sys.argv[2:])
+root = Path.cwd()
+seen = {p: (root / p).exists() for p in ("tests/marker.txt", "tests/camera_shift.py", "tests/camera_shift/case.br",
+                                         "tests/liberty_prime.py", "notes.txt", "scenes/private.blend",
+                                         "tests/symlinked.py", "docs/private.md", "results/private.csv",
+                                         "assets/private.png", "scenes/room.br", "README.md", "tests/odd\tname.py",
+                                         "build/corpus/cache/example.png", "build/corpus/runs/scene.br",
+                                         "build/corpus/runs/report.json", "tests/sub/inner.py")}
+marker = (root / "tests/marker.txt").read_text().strip() if seen["tests/marker.txt"] else None
+backend = {"br": "cpu", "br-cuda": "cuda", "br-metal": "metal"}[exe.name]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps({"host": os.environ.get("FAKE_HOST", "LOCAL"), "backend": backend, "test": name,
+                          "marker": marker, "seen": seen}) + "\n")
+if marker and ("broken:" + name) in marker.split():
+    print("AssertionError: %s found the renderer broken" % name)
+    sys.exit(1)
+'''
+
+CHECK = r'''from typing import NamedTuple
+import sys
+PY = sys.executable
+
+class Check(NamedTuple):
+    name: str
+    cmd: list
+    needs: list
+    fix: str
+    timeout: int = 900
+
+CHECKS = [
+    Check("inputs", [PY, "tests/inputs.py", "build/br"], [], "fix"),
+    Check("properties", [PY, "tests/properties.py", "build/br"], [], "fix"),
+    Check("exporter", [PY, "tests/exporter.py"], ["blender"], "fix"),
+    Check("needs-blender", [PY, "tests/needs_blender.py", "build/br"], ["blender"], "fix"),
+    Check("unit", [PY, "-m", "unittest", "discover", "-s", "tests"], [], "fix"),
+]
+'''
+
+FIXTURES = ("inputs", "properties", "metal_dense", "cuda_dense", "slices", "split_sequence", "cuda_fp64",
+            "blackbox", "needs_blender", "sun", "sun_visibility", "water_paths")
+# What each fixture's script logs: dense runs metal_dense --cpu on cpu, the Sun gates their Blender-free parts.
+GATES = {"sun+--frozen", "sun_visibility+--blender+none", "water_paths"}
+CPU = {"inputs", "properties", "metal_dense+--cpu", "blackbox", "camera_shift"} | GATES
+CUDA = {"inputs", "cuda_dense", "cuda_fp64", "split_sequence", "blackbox", "camera_shift"} | GATES
+# The same suites as fixture names, as --plan prints them.
+SEL_GATES = {"sun_frozen", "sun_visibility_frozen", "water_paths"}
+SEL_CPU = {"inputs", "properties", "dense", "blackbox", "camera_shift"} | SEL_GATES
+SEL_CUDA = {"inputs", "dense", "cuda_fp64", "split_sequence", "blackbox", "camera_shift"} | SEL_GATES
+SEL_METAL = {"inputs", "slices", "dense", "split_sequence", "blackbox", "camera_shift"} | SEL_GATES
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def executable(path, text):
+    path.write_text(text.replace("#!PYTHON", "#!" + PY))
+    path.chmod(0o755)
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="br-workflow-workers-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        repo = self.repo = self.tmp / "repo"
+        (repo / "tools").mkdir(parents=True)
+        # No CUDA preflight, as in commits that predate it: the fake toolchain cannot pass a real one.
+        for path in (ROOT / "tools").glob("*.py"):
+            if path.name not in ("check.py", "cuda_preflight.py", "test_workers.py"):
+                shutil.copy(path, repo / "tools" / path.name)
+        (repo / "tools" / "check.py").write_text(CHECK)
+        (repo / "tests").mkdir()
+        for name in FIXTURES:
+            (repo / "tests" / f"{name}.py").write_text(FIXTURE)
+        (repo / "tests" / "blackbox.py").write_text("import blackbox_fuzz\n" + FIXTURE)
+        (repo / "tests" / "blackbox_fuzz.py").write_text("CASES = 1\n")
+        (repo / "tests" / "marker.txt").write_text("committed\n")
+        (repo / "src").mkdir()
+        for name in ("main.rs", "cuda.cu", "metal.mm", "gpu.rs"):
+            (repo / "src" / name).write_text("// %s\n" % name)
+        (repo / ".gitignore").write_text("/build/\n__pycache__/\n*.blend\n")
+        # Tracked files outside the snapshot allowlist, as results/, assets/ and README.md are here.
+        for rel in ("results/private.csv", "assets/private.png", "README.md", "scenes/room.br"):
+            (repo / rel).parent.mkdir(exist_ok=True)
+            (repo / rel).write_text("tracked %s\n" % rel)
+        (repo / "Makefile").write_text("all:\n")
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        # camera_shift.py is a public test that is not committed yet, with its data directory.
+        (repo / "tests" / "camera_shift.py").write_text(FIXTURE)
+        (repo / "tests" / "camera_shift").mkdir()
+        (repo / "tests" / "camera_shift" / "case.br").write_text("camera 0 0 0\n")
+        # test_workers.py itself is this checkout's, untracked in the throwaway repo like here.
+        shutil.copy(ROOT / "tools" / "test_workers.py", repo / "tools" / "test_workers.py")
+
+        fake = self.tmp / "bin"
+        fake.mkdir()
+        executable(fake / "ssh", FAKE_SSH)
+        for tool in ("make",):
+            executable(fake / tool, FAKE_MAKE)
+        executable(fake / "cargo", "#!/bin/sh\nexit 0\n")
+        executable(fake / "rustc", "#!/bin/sh\nexit 1\n")
+        executable(fake / "nvcc", "#!/bin/sh\necho 'Cuda compilation tools, release 12.0'\n")
+        executable(fake / "nvidia-smi", "#!/bin/sh\necho 'GPU 0: Fake (UUID: GPU-0)'\n")
+        site = self.tmp / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(SITE)
+        self.hosts = self.tmp / "hosts"
+        self.hosts.mkdir()
+        self.log = self.tmp / "tests.log"
+        self.workers_file = self.tmp / "workers"
+        self.workers_file.write_text("")
+        self.workers_file.chmod(0o600)
+        home = self.tmp / "home"
+        home.mkdir()
+        extra = [p for p in ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin") if os.path.isdir(p)]
+        self.env = {"PATH": os.pathsep.join([str(fake), *extra, os.environ.get("PATH", "/usr/bin:/bin")]),
+                    "HOME": str(home), "PYTHONPATH": str(site), "PYTHONDONTWRITEBYTECODE": "1",
+                    "FAKE_HOSTS": str(self.hosts), "FAKE_LOG": str(self.log), "BR_WORKERS": str(self.workers_file),
+                    "LANG": "C.UTF-8"}
+        self.before = self.state()
+
+    def tearDown(self):
+        self.assertEqual(self.state(), self.before, "the run changed the checkout, its index or its refs")
+
+    def state(self):
+        repo = self.repo
+        return (git(repo, "status", "--porcelain", "--untracked-files=all"), git(repo, "rev-parse", "HEAD"),
+                git(repo, "for-each-ref"), git(repo, "ls-files", "-s"), git(repo, "stash", "list"))
+
+    def host(self, name, platform="linux", **flags):
+        box = self.hosts / name
+        box.mkdir()
+        (box / "platform").write_text(platform)
+        for flag, value in flags.items():
+            (box / flag).write_text(str(value))
+        with self.workers_file.open("a") as f:
+            f.write(f"{name} me@{name}\n")
+        return box
+
+    def run_tool(self, *args, controller=False, env=None):
+        full = dict(self.env, **(env or {}))
+        if controller:
+            full["FAKE_NODE"] = "omarchy"
+        proc = subprocess.run([PY, str(self.repo / "tools" / "test_workers.py"), *args], cwd=self.repo,
+                              env=full, capture_output=True, text=True, timeout=600)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def runs(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def ssh_hosts(self):
+        log = self.hosts / "ssh.log"
+        return set(log.read_text().split()) if log.exists() else set()
+
+    def edit(self, rel, text):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.before = self.state()
+
+    # ------------------------------------------------------------ snapshot
+
+    def test_uncommitted_edits_and_public_untracked_tests_reach_workers(self):
+        self.host("w1")
+        self.edit("tests/marker.txt", "uncommitted\n")
+        self.edit("src/cuda.cu", "// edited\n")
+        status, out = self.run_tool()
+        self.assertEqual(status, 0, out)
+        self.assertNotIn("dirty", out.lower())
+        runs = self.runs()
+        self.assertEqual({r["test"] for r in runs if r["backend"] == "cuda"}, CUDA, out)
+        self.assertTrue(all(r["marker"] == "uncommitted" for r in runs), runs)
+        self.assertTrue(all(r["seen"]["tests/camera_shift.py"] and r["seen"]["tests/camera_shift/case.br"]
+                            for r in runs), runs)
+        self.assertEqual({r["host"] for r in runs}, {"w1"})
+
+    def test_private_and_unlisted_files_stay_local(self):
+        self.host("w1")
+        repo = self.repo
+        # Tracked in HEAD but unsafe to ship later: a name with a tab, and a directory that becomes a symlink.
+        (repo / "tests" / "odd\tname.py").write_text("tracked\n")
+        (repo / "tests" / "sub").mkdir()
+        (repo / "tests" / "sub" / "inner.py").write_text("tracked\n")
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "odd paths")
+        (repo / "tests" / "odd\tname.py").write_text("edited\n")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "inner.py").write_text("outside secret\n")
+        shutil.rmtree(repo / "tests" / "sub")
+        (repo / "tests" / "sub").symlink_to(outside)
+        self.edit("src/main.rs", "// edited\n")
+        self.edit("tests/liberty_prime.py", "SCENES = 'private'\n")
+        for name in ("cache/example.png", "runs/scene.br", "runs/report.json"):
+            self.edit("build/corpus/" + name, "synthetic local-only data")
+        self.edit("notes.txt", "secret\n")
+        self.edit("scenes/private.blend", "blend")
+        self.edit("docs/private.md", "unlisted\n")
+        self.edit("results/private.csv", "edited private\n")
+        (repo / "tests" / "symlinked.py").symlink_to(outside / "inner.py")
+        self.before = self.state()
+        status, out = self.run_tool("--all", "--verbose")
+        self.assertEqual(status, 0, out)
+        runs = self.runs()
+        self.assertTrue(runs)
+        for r in runs:
+            for path in ("tests/liberty_prime.py", "notes.txt", "scenes/private.blend", "docs/private.md",
+                         "tests/symlinked.py", "results/private.csv", "assets/private.png", "README.md",
+                         "build/corpus/cache/example.png", "build/corpus/runs/scene.br",
+                         "build/corpus/runs/report.json", "tests/odd\tname.py", "tests/sub/inner.py"):
+                self.assertFalse(r["seen"][path], (path, r))
+            self.assertTrue(r["seen"]["scenes/room.br"], r)  # public scenes the tests read still ship
+        for path in ("tests/liberty_prime.py", "notes.txt", "docs/private.md", "tests/symlinked.py",
+                     "results/private.csv", "tests/sub/inner.py"):
+            self.assertIn(path, out)
+        self.assertNotIn("scenes/private.blend", out)  # ignored files are never even considered
+
+    def test_clean_tree_still_ships_only_the_allowlist(self):
+        self.host("w1")
+        git(self.repo, "add", "-A")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "public tests")
+        self.before = self.state()
+        status, out = self.run_tool("--all")
+        self.assertEqual(status, 0, out)
+        runs = self.runs()
+        self.assertTrue(runs)
+        for r in runs:
+            self.assertFalse(r["seen"]["results/private.csv"] or r["seen"]["assets/private.png"]
+                             or r["seen"]["README.md"], r)
+            self.assertTrue(r["seen"]["tests/camera_shift.py"], r)
+
+    # ------------------------------------------------------------ selection
+
+    def test_selection_follows_changes(self):
+        self.host("w1")
+        git(self.repo, "add", "-A")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "public tests")
+        self.before = self.state()
+        cpu, cuda, metal = SEL_CPU, SEL_CUDA, SEL_METAL
+        cases = [
+            ("src/gpu/cuda/cuda.cu", {"cuda": cuda}),
+            ("src/gpu/metal/metal.mm", {"metal": metal}),
+            ("src/gpu/shared/shader.inc", {"cuda": cuda, "metal": metal}),
+            ("src/gpu/main.rs", {"cuda": cuda, "metal": metal}),
+            ("src/film/film_bridge.py", {"cuda": cuda, "metal": metal}),
+            ("src/cuda.cu", {"cuda": cuda}),
+            ("src/metal.mm", {"metal": metal}),
+            ("src/main.rs", {"cuda": cuda, "metal": metal}),  # cpu ran locally
+            ("tools/job_worker.py", {"cuda": cuda, "metal": metal}),
+            ("tests/blackbox_fuzz.py", {"cuda": {"blackbox"}, "metal": {"blackbox"}}),  # imported by blackbox.py
+            ("tests/camera_shift/case.br", {"cuda": {"camera_shift"}, "metal": {"camera_shift"}}),
+            ("tests/inputs.py", {"cuda": {"inputs"}, "metal": {"inputs"}}),
+            ("tests/sun_visibility.py", {"cuda": {"sun_visibility_frozen"}, "metal": {"sun_visibility_frozen"}}),
+            ("docs/readme.md", {}),
+            ("README.md", {}),  # tracked, left out of the snapshot, and no reason to test
+            ("results/private.csv", {}),
+        ]
+        for path, expected in cases:
+            with self.subTest(path=path):
+                target = self.repo / path
+                old = target.read_text() if target.exists() else None
+                self.edit(path, (old or "") + "# changed\n")
+                status, out = self.run_tool("--plan")
+                self.assertEqual(status, 0, out)
+                got = {line.split()[1].rstrip(":"): set(line.split(":", 1)[1].split())
+                       for line in out.splitlines() if line.startswith("selected ")}
+                self.assertEqual(got, expected, out)
+                if not expected:
+                    self.assertIn("no remote tests selected", out)
+                if old is None:
+                    target.unlink()
+                else:
+                    target.write_text(old)
+                self.before = self.state()
+        # The controller always takes the whole cpu suite, since nothing ran on it.
+        status, out = self.run_tool("--plan", controller=True)
+        self.assertIn("selected cpu: ", out)
+        self.assertEqual(set(next(l for l in out.splitlines() if l.startswith("selected cpu:")).split()[2:]), cpu)
+        self.assertEqual(self.ssh_hosts(), set(), "--plan must not contact workers")
+
+    # ------------------------------------------------------------ distribution and failures
+
+    def test_load_spreads_over_every_suitable_worker(self):
+        self.host("w1")
+        self.host("w2")
+        status, out = self.run_tool("--all")
+        self.assertEqual(status, 0, out)
+        runs = self.runs()
+        cpu = [r for r in runs if r["backend"] == "cpu"]
+        self.assertEqual(sorted(r["test"] for r in cpu), sorted(CPU), out)
+        self.assertEqual({r["host"] for r in cpu}, {"w1", "w2"}, out)
+        cuda = [r for r in runs if r["backend"] == "cuda"]
+        self.assertEqual(sorted(r["test"] for r in cuda), sorted(CUDA), out)
+        self.assertNotIn("LOCAL", {r["host"] for r in runs})
+        self.assertIn("skip cpu needs-blender on workers: needs blender", out)
+
+    def test_lost_worker_moves_its_test_elsewhere(self):
+        self.host("w1")
+        self.host("w2", drop_after=1)  # answers the probe, then drops every job
+        status, out = self.run_tool("--all")
+        self.assertEqual(status, 0, out)
+        self.assertIn("WORKER LOST w2", out)
+        runs = self.runs()
+        self.assertEqual(sorted(r["test"] for r in runs if r["backend"] == "cpu"), sorted(CPU), out)
+        self.assertEqual({r["host"] for r in runs}, {"w1"})
+
+    def test_losing_every_worker_fails_with_tests_not_run(self):
+        self.host("w1", drop_after=1)
+        status, out = self.run_tool("--all")
+        self.assertEqual(status, 1, out)
+        self.assertIn("no cpu worker is left", out)
+        self.assertRegex(out, r"FAIL cpu \w+: not run, every cpu worker was lost")
+
+    def test_failing_test_is_reported_and_the_rest_still_run(self):
+        self.host("w1")
+        self.edit("tests/marker.txt", "broken:properties\n")  # a tracked file, edited and not committed
+        status, out = self.run_tool("--all", "--verbose")
+        self.assertEqual(status, 1, out)
+        self.assertRegex(out, r"FAIL cpu properties on w1")
+        self.assertIn("found the renderer broken", out)
+        self.assertEqual(sorted(r["test"] for r in self.runs() if r["backend"] == "cpu"), sorted(CPU))
+
+    def test_unreachable_backend_is_skipped_clearly_off_the_controller(self):
+        self.host("w1", down=1)
+        self.edit("src/cuda.cu", "// edited\n")
+        status, out = self.run_tool()
+        self.assertEqual(status, 0, out)
+        self.assertIn("worker unreachable: w1", out)
+        self.assertIn("SKIP cuda tests", out)
+
+    def test_no_worker_off_the_controller_skips(self):
+        self.edit("src/cuda.cu", "// edited\n")
+        status, out = self.run_tool()
+        self.assertEqual(status, 0, out)
+        self.assertIn("SKIP remote tests", out)
+
+    def test_checkout_workers_file_is_the_default_and_explicit_settings_win(self):
+        self.host("w1")
+        self.host("w2")
+        local = self.repo / "build" / "test-workers"
+        local.parent.mkdir()
+        local.write_text("w2 me@w2\n")
+        local.chmod(0o600)
+        self.before = self.state()
+        unset = dict(self.env)
+        unset.pop("BR_WORKERS")
+        self.env = unset
+        status, out = self.run_tool("--all")
+        self.assertEqual(status, 0, out)
+        self.assertEqual({r["host"] for r in self.runs()}, {"w2"}, out)
+        self.log.unlink()
+        status, out = self.run_tool("--all", env={"BR_WORKERS": str(self.workers_file)})
+        self.assertEqual(status, 0, out)
+        self.assertEqual({r["host"] for r in self.runs()}, {"w1", "w2"}, out)
+        self.log.unlink()
+        status, out = self.run_tool("--all", env={"BR_WORKERS": ""})  # empty turns every workers file off
+        self.assertEqual(status, 0, out)
+        self.assertIn("SKIP remote tests", out)
+        self.assertFalse(self.log.exists())
+        local.chmod(0o660)  # refused like any workers file others could change
+        status, out = self.run_tool("--all")
+        self.assertEqual(status, 2, out)
+        self.assertIn("test-workers", out)
+
+    # ------------------------------------------------------------ controller
+
+    def test_controller_without_workers_fails_with_a_fix(self):
+        status, out = self.run_tool(controller=True)
+        self.assertEqual(status, 1, out)
+        self.assertIn("Omarchy is the controller", out)
+        self.assertIn("workers file", out)
+        self.assertEqual(self.runs(), [])
+
+    def test_controller_with_only_unreachable_workers_fails(self):
+        self.host("w1", down=1)
+        status, out = self.run_tool(controller=True)
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL cpu tests", out)
+
+    def test_controller_runs_the_cpu_suite_remotely_and_never_on_omarchy(self):
+        self.host("w1")
+        self.host("omarchybox")
+        status, out = self.run_tool(controller=True, env={"BR_OMARCHY_HOST": "me@omarchybox"})
+        self.assertEqual(status, 0, out)
+        runs = self.runs()
+        self.assertEqual(sorted(r["test"] for r in runs if r["backend"] == "cpu"), sorted(CPU), out)
+        self.assertEqual({r["host"] for r in runs}, {"w1"})
+        self.assertNotIn("omarchybox", self.ssh_hosts())
+
+    @unittest.skipIf(sys.platform == "darwin", "this Mac is the metal device itself; BR_MAC_HOST is unused here")
+    def test_metal_changes_go_to_the_mac(self):
+        self.host("macbox", platform="darwin")
+        self.edit("src/metal.mm", "// edited\n")
+        status, out = self.run_tool(env={"BR_MAC_HOST": "me@macbox"})
+        self.assertEqual(status, 0, out)
+        self.assertEqual({(r["host"], r["backend"]) for r in self.runs()}, {("macbox", "metal")})
+
+
+if __name__ == "__main__":
+    unittest.main()

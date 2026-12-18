@@ -108,9 +108,14 @@ class _Cache:
 
     def lock(self, key):
         """Hold key's lock slot, or return None if the cache is unusable or the wait runs out."""
+        name = "%02x.lock" % (int(key[:8], 16) % LOCK_SLOTS)
         try:
-            fd = os.open("%02x.lock" % (int(key[:8], 16) % LOCK_SLOTS), os.O_RDWR | os.O_CREAT | NOFOLLOW,
-                         0o600, dir_fd=self.locks)
+            try:
+                fd = os.open(name, os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600, dir_fd=self.locks)
+            except FileNotFoundError:
+                # On macOS a racing O_CREAT can report ENOENT while another
+                # process creates the slot. Open the winner's file if present.
+                fd = os.open(name, os.O_RDWR | NOFOLLOW, dir_fd=self.locks)
         except OSError:
             return None
         try:

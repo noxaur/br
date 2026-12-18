@@ -681,8 +681,12 @@ def do_stage(a):
             refs[k]["files"][s] = rel
             refs[k]["exr_sha256"][s] = sha256_file(src / f"ref/{k}/{s}_{k}.exr")
             refs[k]["blend_sha256"][s] = sha256_file(src / f"ref/{k}/{s}_{k}.blend")
-    for s in ["Makefile"] + [f"src/{x.name}" for x in sorted((src / "inputs/src").iterdir())]:
-        put(s, "source", f"inputs/{s}")
+    put("Makefile", "source", "inputs/Makefile")
+    inputs = src / "inputs"
+    for path in sorted((inputs / "src").rglob("*")):
+        if not path.is_symlink() and path.is_file():
+            rel = path.relative_to(inputs).as_posix()
+            put(rel, "source", f"inputs/{rel}")
     # frames
     rows = {}
     for be in ("cpu", "cuda"):

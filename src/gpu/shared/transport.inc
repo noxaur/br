@@ -1,0 +1,94 @@
+// Shared CUDA / Metal path transitions. The closure evaluator, emitter and
+// integrator use the same ShaderPath. A null crossing leaves its event intact.
+BR_SHADER(
+// Direct-light masks share the conditional lobe probabilities of world
+// visibility. A Lambert closure has no specular share.
+BR_FN int excludedLights(BR_FRAME data,int triangle) {
+    return (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-triangle].x)<<4 : 0;
+}
+BR_FN int shadowGroup(BR_FRAME lamp) {
+    int n=(int(lamp[3].w)>>20)&7;
+    return n ? 1<<(n-1) : 0;
+}
+BR_FN int unblocked(BR_FRAME data,int i) {
+    return i>=0 && (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-i].y) : 0;
+}
+BR_FN int emitterGroup(BR_FRAME data,int i) {
+    return i>=0 && (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-i].z) : 0;
+}
+// Ray kinds: 1 camera, 2 diffuse or 4 glossy, plus 8 after transmission. Cycles shows an
+// object to a transmitted ray when either its scatter type or transmission is visible.
+BR_FN bool rayHidden(BR_FRAME data,int i,int kind) {
+    if(!(i>=0 && (int(data[5].z)&4096))) return false;
+    int flags=int(data[BR_BITS(data[3].w)-1-i].w);
+    return (flags&kind&7)!=0 && (!(kind&8) || (flags&8));
+}
+BR_FN bool cameraHidden(BR_FRAME data,int i) {
+    return rayHidden(data,i,1);
+}
+BR_FN float lampVisibility(int hidden, bool principled, BR_VEC base, float metallic, float a2,
+                           BR_VEC n, BR_VEC wo, BR_VEC wi, PrincipledMs ms) {
+    if (!principled || (hidden&5)==0 || (hidden&5)==5) return hidden&4 ? 0.f : 1.f;
+    return principledWorldVisibility((hidden&4 ? 32 : 0)|(hidden&1 ? 64 : 0),base,metallic,a2,n,wo,wi,ms);
+}
+// Area proposal transformed to solid angle. A BSDF hit uses its
+// complementary power weight. Delta and visibility-masked lamps use NEE.
+BR_FN float localLightWeight(BR_FRAME light, float projection, BR_VEC wi, float dist, float pdf) {
+    if (!finiteLight(light) || (int(light[3].w)&5)) return 1;
+    float projected;
+    if (light[0].w==0 || light[0].w==3) {
+        projected=3.14159265359f*diskRadius(light)*diskRadius(light)*projection;
+    } else {
+        BR_VEC normal=cross(BR_GET(light[2]),BR_GET(light[3]));
+        projected=sqrt(dot(normal,normal))*dot(BR_GET(light[4]),wi)*(light[0].w==2 ? .785398163397f : 1.f);
+    }
+    float r=pdf*projected/(dist*dist);
+    return 1.f/(1.f+r*r);
+}
+BR_FN bool scatterAllowed(ShaderPath p, int d, int g, int t) {
+    return p.diffuse<=d && p.glossy<=g && p.transmission<=t;
+}
+BR_FN ShaderPath advancePath(ShaderPath p, bool diffuse, bool reflected) {
+    ++p.depth;
+    p.singular=false;
+    p.fromDiffuse=diffuse;
+    p.transmitted=!diffuse && !reflected;
+    if(diffuse) ++p.diffuse;
+    else if(reflected) ++p.glossy;
+    else ++p.transmission;
+    return p;
+}
+// Like Cycles, sampled light evaluation and shadow traversal see the
+// next depth while retaining the parent event counters.
+BR_FN ShaderPath lightPath(ShaderPath p, int crossings, float distance, bool shadow) {
+    ++p.depth;
+    p.transparent=crossings;
+    p.distance=distance;
+    p.shadow=shadow;
+    p.sampled=!shadow;
+    return p;
+}
+BR_FN ShaderPath filterPath(ShaderPath p,int crossings,float distance,bool phase) {
+    p=lightPath(p,crossings,distance,true);
+    if(phase) {
+        p.shadow=false;
+        p.volume=true;
+        p.singular=false;
+    }
+    return p;
+}
+BR_FN unsigned crossBoundary(unsigned mask, float slot, bool enter) {
+    if(slot<=0) return mask;
+    unsigned bit=1u<<(int(slot)-1);
+    return enter ? mask|bit : mask&~bit;
+}
+BR_FN bool mediumActive(BR_FRAME m, unsigned mask) {
+    // Density grids and affine boxes are always global.
+    if(m[4].w!=0 || m[4].x==0) return true;
+    return (mask & (1u<<(int(m[4].x)-1)))!=0;
+}
+BR_FN float continuation(BR_VEC w) {
+    float m=higher(w.x,higher(w.y,w.z));
+    return sqrt(lower(1.f,higher(m,0.f)));
+}
+)

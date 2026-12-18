@@ -1,0 +1,16 @@
+{
+  "name": "br-tui",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit --strict --skipLibCheck --moduleResolution bundler --module preserve --target esnext *.ts"
+  },
+  "dependencies": {
+    "@opentui/core": "0.9.18"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "5"
+  }
+}

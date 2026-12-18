@@ -11,7 +11,7 @@ mod cuda_errors {
         std::process::exit(1);
     }
 
-    /// Work out why cc could not compile `src/{name}.cu`. Runs only after a failure,
+    /// Work out why cc could not compile `src/gpu/cuda/{name}.cu`. Runs only after a failure,
     /// so successful builds pay nothing: one `nvcc --version` and one preprocess of
     /// `cuda_runtime.h` with the exact command cc used, ccbin and NVCCFLAGS included.
     pub fn cuda_diagnosis(build: &cc::Build, name: &str, cc_error: &str) -> String {
@@ -60,7 +60,7 @@ mod cuda_errors {
         });
         let Ok(output) = output else {
             return format!(
-                "nvcc could not compile src/{name}.cu ({cc_error}); see its output above"
+                "nvcc could not compile src/gpu/cuda/{name}.cu ({cc_error}); see its output above"
             );
         };
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -106,12 +106,12 @@ mod cuda_errors {
             )
         } else if let Some(flags) = flags {
             format!(
-                "nvcc failed on src/{name}.cu with NVCCFLAGS=\"{flags}\"; its errors are above. \
+                "nvcc failed on src/gpu/cuda/{name}.cu with NVCCFLAGS=\"{flags}\"; its errors are above. \
                  Check that the flags suit this nvcc (nvcc --list-gpu-arch), or unset NVCCFLAGS"
             )
         } else {
             format!(
-                "nvcc failed on src/{name}.cu although the toolkit and host compiler work; its \
+                "nvcc failed on src/gpu/cuda/{name}.cu although the toolkit and host compiler work; its \
                  errors are above"
             )
         }
@@ -164,7 +164,118 @@ mod cuda_errors {
     }
 }
 
+#[path = "src/shader/blackbody.rs"]
+mod blackbody;
+
+// Emit the same fitted intervals for Metal and CUDA as the CPU interpreter.
+fn device_blackbody() -> String {
+    let mut code = String::from(
+        "BR_SHADER(BR_FN BR_VEC blackbody(float k) {
+            if (k<800) return {5.4132943f,0,0};
+            float t=k/1000.0f;\n",
+    );
+    for (end, coefficients) in blackbody::BANDS {
+        let [a, b, c, d, e, f, g, h, i, j] = coefficients.map(|x| format!("{x:?}f"));
+        code.push_str(&format!(
+            "if (k<{end}) return {{{a}/t + {b} + {c}*t, {d}/t + {e} + {f}*t,
+             higher(0,{g} + t*({h} + t*({i} + t*{j})))}};\n"
+        ));
+    }
+    code.push_str("return {0.8262955f,0.994508f,1.5663077f};})");
+    code
+}
+
+// Scalar instruction set. Expressions use the common subset of Rust, CUDA and
+// Metal. Register zero supplies unused operands. Opcode zero loads a literal.
+fn shader_ops() {
+    let ops = [
+        ("Add", "a + b"),
+        ("Sub", "a - b"),
+        ("Mul", "a * b"),
+        ("Div", "safe_div(a, b)"),
+        ("Min", "lower(a, b)"),
+        ("Max", "higher(a, b)"),
+        ("Mix", "b + a * (c - b)"),
+        ("Clamp", "lower(higher(a, b), c)"),
+        ("Floor", "floor(a)"),
+        ("Ceil", "ceil(a)"),
+        ("Fract", "a - floor(a)"),
+        ("Sqrt", "sqrt(higher(a, 0.0))"),
+        ("Sin", "sin(a)"),
+        ("Cos", "cos(a)"),
+        ("Mod", "safe_mod(a, b)"),
+        ("FloorMod", "safe_floor_mod(a, b)"),
+        ("Pow", "safe_pow(a, b)"),
+        ("Fresnel", "shader_fresnel(a, b)"),
+        ("Facing", "shader_facing(a, b)"),
+        ("Atan2", "atan2(a, b)"),
+        ("Asin", "safe_asin(a)"),
+    ];
+    let integer_ops = [
+        ("add", 2),
+        ("subtract", 2),
+        ("multiply", 2),
+        ("multiply_add", 3),
+        ("divide", 2),
+        ("divide_floor", 2),
+        ("divide_ceil", 2),
+        ("divide_round", 2),
+        ("modulo", 2),
+        ("floored_modulo", 2),
+        ("power", 2),
+        ("minimum", 2),
+        ("maximum", 2),
+        ("absolute", 1),
+        ("negate", 1),
+        ("sign", 1),
+        ("gcd", 2),
+        ("lcm", 2),
+    ];
+    let mut integer_parser = String::new();
+    let mut variants = String::new();
+    let mut rust = String::new();
+    let mut device = String::new();
+    for (i, (name, expr)) in ops.iter().enumerate() {
+        let code = i + 1;
+        variants.push_str(&format!("{name} = {code},"));
+        rust.push_str(&format!("{code} => {expr},"));
+        device.push_str(&format!("case {code}: return {expr};\n"));
+    }
+    for (i, (name, arity)) in integer_ops.iter().enumerate() {
+        let code = ops.len() + 1 + i;
+        variants.push_str(&format!("Int{i} = {code},"));
+        integer_parser.push_str(&format!("(\"int_{name}\",{arity}) => Some(Op::Int{i}),"));
+        rust.push_str(&format!("{code} => integer_math({i},a,b,c),"));
+        device.push_str(&format!("case {code}: return integer_math({i},a,b,c);\n"));
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(
+        out.join("shader_ops.rs"),
+        format!(
+            "#[derive(Clone, Copy)] enum Op {{ {variants} }}
+        fn integer_op(name: &str, arity: usize) -> Option<Op> {{
+            match (name,arity) {{ {integer_parser} _ => None }}
+        }}
+        fn apply(op: u8, a: f32, b: f32, c: f32) -> f32 {{
+            match op {{ {rust} _ => unreachable!() }}
+        }}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        out.join("shader_ops.inc"),
+        format!(
+            "BR_SHADER(BR_FN float shaderApply(int op, float a, float b, float c) {{
+            switch(op) {{ {device} default: return 0; }}
+        }})\n{}",
+            device_blackbody()
+        ),
+    )
+    .unwrap();
+}
+
 fn main() {
+    shader_ops();
     #[cfg(any(feature = "cuda", feature = "metal"))]
     {
         println!("cargo::rerun-if-changed=src");
@@ -175,7 +286,12 @@ fn main() {
             // linear path skips BVH code, br_render skips the grouped kernels.
             for name in ["cuda", "cuda_bvh", "cuda_grouped", "cuda_bvh_grouped"] {
                 let mut build = cc::Build::new();
-                build.cuda(true).std("c++17").file(format!("src/{name}.cu"));
+                build
+                    .include("src/gpu/shared")
+                    .include(std::env::var_os("OUT_DIR").unwrap())
+                    .cuda(true)
+                    .std("c++17")
+                    .file(format!("src/gpu/cuda/{name}.cu"));
                 if std::env::var_os("NVCCFLAGS").is_some()
                     && let Err(e) = build.try_flags_from_environment("NVCCFLAGS")
                 {
@@ -196,10 +312,12 @@ fn main() {
         #[cfg(feature = "metal")]
         {
             cc::Build::new()
+                .include("src/gpu/shared")
+                .include(std::env::var_os("OUT_DIR").unwrap())
                 .cpp(true)
                 .std("c++17")
                 .flag("-fobjc-arc")
-                .file("src/metal.mm")
+                .file("src/gpu/metal/metal.mm")
                 .compile("metal");
             println!("cargo::rustc-link-lib=objc");
             println!("cargo::rustc-link-lib=framework=Metal");

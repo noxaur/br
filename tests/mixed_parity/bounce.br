@@ -1,0 +1,12 @@
+# exported by export_blender.py
+camera 0 0 3 0 0 2 0 1 0 2.57787522
+world 0 0 0
+transparent_bounces 8
+surface_bounces 4 4 12
+filter_glossy 1
+volume_bounces 1
+mat m0_BsdfDiffuse 1 0.5 0.125
+tri m0_BsdfDiffuse 0.600000083 -2 -2 0.599999964 -2 2 0.599999964 2 2
+tri m0_BsdfDiffuse 0.600000083 -2 -2 0.599999964 2 2 0.600000083 2 -2
+medium -0.5 -0.5 -0.200000003 0.5 0.5 0.200000003 1 1 1 0 0 0 0 0
+sun -1 0 -4.37113883e-08 0 3.14159274 3.14159274 3.14159274 nocamera novolume

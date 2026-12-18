@@ -7,7 +7,7 @@ render(scene, width, height, spp, depth, seed) -> flat list of RGB tuples in PFM
 AssertionError with measured evidence.
 
   box-absorption    A camera looks straight down at an emitter plane of radiance 1 under a black world through one
-                    or two axis-aligned medium boxes that cover the whole view. With no analytic light nothing
+                    or two axis-aligned medium boxes that cover the whole view. With a novolume lamp nothing
                     scatters in, so every pixel is the pixel average of exp(-sum sigma_t x clipped length) up to the
                     emitter: between camera and emitter, enclosing the camera, straddling the emitter (only the part
                     in front counts) or behind the camera (no effect). Zero coefficients must give exactly 1.
@@ -114,7 +114,7 @@ def abs_check(c, render):
     eye = (0.0, 0.0, ABS_EYE)
     lines = ["# box-absorption %s" % _fmt([c[k] for k in ABS_KEYS]),
              "camera %s 0 0 0 0 1 0 %.9g" % (_f(*eye), ABS_FOV), "world 0 0 0",
-             "mat lamp 0 0 0 emission 1 1 1"]
+             "mat lamp 0 0 0 emission 1 1 1 novolume"]
     lines += _quad("lamp", (-100, -100, 0), (200, 0, 0), (0, 200, 0))
     lines += [_medium(lo, hi, ss, sa) for lo, hi, ss, sa in boxes]
     img = render("\n".join(lines) + "\n", ABS_W, ABS_H, ABS_SPP, 1, 7)

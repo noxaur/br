@@ -383,9 +383,9 @@ The [2,688 timing records](rtx/timing_runs.json) cover two scenes, two kernel va
 | Corrected RMSE | 0.01559 | 0.02133 |
 | Corrected bias | +0.000002 | +0.000017 |
 
-**The depth fix changes the image and does less work.** [The kernel](../src/cuda.cu) still adds world light on a miss. On a hit at the depth limit it now stops before shading, avoiding an extra round of direct lighting and shadow rays. The timing difference cannot establish an equal-quality speedup.
+**The depth fix changes the image and does less work.** [The kernel](../src/gpu/cuda/cuda.cu) still adds world light on a miss. On a hit at the depth limit it now stops before shading, avoiding an extra round of direct lighting and shadow rays. The timing difference cannot establish an equal-quality speedup.
 
-The operator reported about 82 ms for PTX compilation, separate from driver JIT time in the log. Reported device memory was 6 MiB and register use fell from 72 to 64 per thread. All 16 block shapes produced bit-identical images for each variant and seed. No alternative beat 16×16 on both workloads, so [the launch configuration](../src/cuda.cu#L98) stays at 16×16.
+The operator reported about 82 ms for PTX compilation, separate from driver JIT time in the log. Reported device memory was 6 MiB and register use fell from 72 to 64 per thread. All 16 block shapes produced bit-identical images for each variant and seed. No alternative beat 16×16 on both workloads, so [the launch configuration](../src/gpu/cuda/cuda.cu#L98) stays at 16×16.
 
 The depth 0 and 2 checks (`rtx/depths.log`) used one CPU reference each. On the held-out scene at depth 2, corrected RMSE was 0.00033 higher. The depth 1 error improvement does not extend to every case.
 

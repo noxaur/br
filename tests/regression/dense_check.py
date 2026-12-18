@@ -103,6 +103,7 @@ def parse_scene(path, min_tris, allow_degenerate):
     records = nondeg = lights = 0
     degenerate = []
     cam = False
+    seen_limits = False
     for ln, raw in enumerate(text.splitlines(), 1):
         tok = raw.split("#", 1)[0].split()
         if not tok:
@@ -128,6 +129,11 @@ def parse_scene(path, min_tris, allow_degenerate):
             v = nums(1, 10)
             if v and not (0 < v[9] < 180):
                 prob.append(f"line {ln}: fov {v[9]} outside (0,180)")
+        elif k == "surface_bounces":
+            if seen_limits or len(tok) != 4 or not all(
+                    re.fullmatch(r"0*[0-9]{1,4}", n) and int(n[-4:]) <= 1024 for n in tok[1:]):
+                prob.append(f"line {ln}: invalid surface bounce limits")
+            seen_limits = True
         elif k == "world":
             v = nums(1, 3)
             if v and min(v) < 0:

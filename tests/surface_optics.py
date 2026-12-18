@@ -1,0 +1,262 @@
+"""Black-box random-walk, thin-film, dispersion and linked material checks."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+N = 12
+CASES = ("shell", "curved", "film", "film-glass", "uv-layers", "abbe", "glass-axis")
+
+
+def public(render, folder, seed):
+    from shader_layers import BASE, CAM, PLANE, WORLD, compare, mean
+    from water_paths import box, plane
+
+    def run(name, op, *, geometry=PLANE, cam=CAM, lights=WORLD, nodes="", samples=512):
+        path = folder / f"{name}.br"
+        path.write_text(cam+lights+BASE+nodes+"node m root closure_"+op+"\nbind m surface root\n"+geometry)
+        return mean(render.file(path, 8, 8, samples, 6, seed))
+
+    rng = random.Random(seed)
+    # A light on the other side of a closed slab cannot reach the entry
+    # normal. The zero-collision contribution has a Beer lower bound.
+    back = "sun 0 0 -1 0 3.14159265 3.14159265 3.14159265\n"
+    walk = "subsurface base r white walk zero"
+    previous = (1.,)*3
+    for i, thickness in enumerate((rng.uniform(.005, .015), rng.uniform(.12, .24), 1.2)):
+        geometry = "object 7\n"+"\n".join(box("m", (-5, -5, -thickness), (5, 5, 0)))+"\n"
+        result = run(f"slab-{i}", walk, geometry=geometry, lights=back)
+        if not all(0 < x < y for x, y in zip(result, previous)):
+            raise AssertionError(f"backlit slab thickness {thickness}, got {result} after {previous}")
+        if i == 0:
+            if min(result) < .90:
+                raise AssertionError(f"missing transmission through thin slab {result}")
+            # An unrelated interior sheet must never become an exit point.
+            other = "object 8\nmat block 0 0 0 noshadow\n"+"\n".join(plane("block", -thickness/2))+"\n"
+            compare("object-local walk", run("embedded", walk, geometry=geometry+other, lights=back), result, .001)
+        previous = result
+    if not previous[0] < previous[1] < previous[2]:
+        raise AssertionError(f"loss of wavelength-dependent absorption {previous}")
+    forward = run("forward", "subsurface base r white walk a", geometry=geometry, lights=back)
+    if forward[0] <= previous[0]+.1:
+        raise AssertionError(f"missing forward scattering {forward} versus {previous}")
+    # A quarter-wave antireflection layer of n=sqrt(substrate) minimizes
+    # green around 545 nm. Compare reflection and complementary transmission.
+    nodes = "node m dark color 0 0 0\nnode m nf value 1.20415946\nnode m nm value 113.149\n"
+    op = "principled dark zero zero film nm nf eta"
+    film = run("film", op, nodes=nodes)
+    if not (film[1] < .001 and film[0] > film[1] and film[2] > film[0]):
+        raise AssertionError(f"missing wavelength-selective interference {film}")
+    backdrop = "mat light 0 0 0 emission 1 1 1\n"+"\n".join(plane("light", -1))+"\n"
+    glass = "glass white eta zero optics nm nf zero zero zero x"
+    through = run("through", glass, nodes=nodes, geometry=PLANE+backdrop, lights="")
+    compare("film complement", through, tuple(1-f for f in film), .0015)
+    # Refraction moves a step behind an oblique interface by Snell's law.
+    # At the chosen edge red and blue land on opposite sides.
+    edge = "mat light 0 0 0 emission 1 1 1\n"+"\n".join(plane("light", -1, .485, 4))+"\n"
+    cam = "camera -2 0 2 0 0 0 0 1 0 .1\n"
+    band = run("dispersion", "glass white eta zero optics zero eta r zero zero x",
+               geometry=PLANE+edge, cam=cam, lights="")
+    if not (band[0] > .7 and band[2] < .02):
+        raise AssertionError(f"missing spectral separation {band}")
+    neutral = run("neutral", "glass white eta zero optics zero eta zero zero zero x",
+                  geometry=PLANE+edge, cam=cam, lights="")
+    compare("dispersion disabled", neutral, [neutral[0]]*3, .0001)
+    # The signed standalone anisotropy and the opposite quarter-turn
+    # must interchange the axes in both the NDF and the masking function.
+    values = []
+    for name, amount, rot in (("across", "r", "zero"), ("along", "r", "rot"), ("negative", "minus", "zero")):
+        values.append(run(name, f"glass white eta r optics zero eta zero {amount} {rot} x",
+                          lights="sun .6 0 .8 0 1 1 1\n", nodes="node m minus value -.45\n"))
+    if not values[1][0] > values[0][0]*4 > 0:
+        raise AssertionError(f"missing dielectric anisotropy {values}")
+    compare("signed anisotropy", values[1], values[2], .0001)
+    for i, op in enumerate(("subsurface base r white walk white", "glass white eta r optics zero eta r zero zero",
+                            "principled white zero r film eta white zero")):
+        text = CAM+BASE+"node m fail closure_"+op+"\nbind m surface fail\n"+PLANE
+        (folder / f"reject-{i}.br").write_text(text)
+        render.reject(text, 1, 1, 1, 1, seed)
+    print(f"surface optics seed {seed} passed {render.calls} public CLI checks", flush=True)
+
+
+def create(folder, seed):
+    import bpy
+    for name in CASES:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc = bpy.context.scene
+        sc.render.engine = "CYCLES"
+        sc.render.resolution_x = sc.render.resolution_y = N
+        sc.render.resolution_percentage = 100
+        sc.render.image_settings.file_format = "OPEN_EXR"
+        sc.render.image_settings.color_depth = "32"
+        sc.cycles.use_adaptive_sampling = sc.cycles.use_denoising = False
+        sc.cycles.samples, sc.cycles.seed = 1024, seed ^ 111
+        sc.cycles.sample_clamp_direct = sc.cycles.sample_clamp_indirect = 0
+        sc.cycles.pixel_filter_type = "BOX"
+        sc.cycles.blur_glossy = 0
+        sc.world = bpy.data.worlds.new("World")
+        sc.world.use_nodes = True
+        sky = 1 if name in {"film", "film-glass", "uv-layers"} else 0
+        sc.world.node_tree.nodes["Background"].inputs["Color"].default_value = (sky, sky, sky, 1)
+        bpy.ops.object.camera_add(location=(0, 0, 3))
+        sc.camera = bpy.context.object
+        sc.camera.data.lens = 100
+        if name == "curved":
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
+            bpy.context.object.scale = (.72, .72, .055)
+        elif name in {"film", "film-glass", "glass-axis", "abbe"}:
+            bpy.ops.mesh.primitive_plane_add(size=10)
+        else:
+            bpy.ops.mesh.primitive_cube_add()
+            bpy.context.object.scale = (1.1, 1.1, .065)
+        obj = bpy.context.object
+        mat = bpy.data.materials.new("Optics")
+        mat.use_nodes = True
+        obj.data.materials.append(mat)
+        tree = mat.node_tree
+        new, link = tree.nodes.new, tree.links.new
+        bsdf = tree.nodes.get("Principled BSDF")
+        s = bsdf.inputs
+        s["Base Color"].default_value = (.65, .48, .3, 1)
+        s["Roughness"].default_value = .3
+        if name in {"shell", "curved"}:
+            s["Subsurface Weight"].default_value = 1
+            s["Subsurface Radius"].default_value = (.3, .26, .19)
+            s["Subsurface Scale"].default_value = 1
+            s["Subsurface Anisotropy"].default_value = .25
+            bpy.ops.object.light_add(type="SUN", location=(0, 0, -3))
+            sun = bpy.context.object
+            sun.rotation_euler = (math.pi, 0, 0)
+            sun.data.angle = 0
+            sun.data.energy = math.pi
+        if name in {"film", "film-glass"}:
+            if name == "film-glass":
+                s = new("ShaderNodeBsdfGlass")
+                link(s.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+                s = s.inputs
+                s["Color"].default_value = (1, 1, 1, 1)
+                # Absorb transmitted rays, so only reflection reaches the sky.
+                bpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, -1))
+                dark = bpy.data.materials.new("Dark")
+                dark.use_nodes = True
+                dark.node_tree.links.new(dark.node_tree.nodes.new("ShaderNodeEmission").outputs[0],
+                                         dark.node_tree.nodes["Material Output"].inputs["Surface"])
+                dark.node_tree.nodes.get("Emission").inputs["Color"].default_value = (0, 0, 0, 1)
+                bpy.context.object.data.materials.append(dark)
+            else:
+                s["Base Color"].default_value = (0, 0, 0, 1)
+            s["Roughness"].default_value = 0
+            s["IOR"].default_value = 1.5
+            s["Thin Film IOR"].default_value = 1.32
+            value = new("ShaderNodeValue")
+            value.outputs[0].default_value = 380
+            link(value.outputs[0], s["Thin Film Thickness"])
+        if name == "uv-layers":
+            image = bpy.data.images.new("Color", width=2, height=2, float_buffer=True)
+            image.pixels[:] = ([.2, .5, .75, 1, .85, .68, .3, 1]*2)
+            image.pack()
+            tex = new("ShaderNodeTexImage")
+            tex.image = image
+            link(tex.outputs["Color"], s["Transmission Weight"])
+            link(tex.outputs["Color"], s["Coat Tint"])
+            s["Coat Weight"].default_value = .35
+            s["Coat Roughness"].default_value = .28
+        if name == "abbe":
+            sc.camera.location = (-3, 0, 3)
+            sc.camera.rotation_euler = (0, -math.pi/4, 0)
+            sc.camera.data.lens = 250
+            s["Base Color"].default_value = (1, 1, 1, 1)
+            s["Roughness"].default_value = 0
+            s["Transmission Weight"].default_value = 1
+            s["Transmission Dispersion Scale"].default_value = 1
+            s["Transmission Dispersion Abbe Number"].default_value = 8
+            bpy.ops.mesh.primitive_plane_add(size=10, location=(5.53, 0, -1))
+            emit = bpy.data.materials.new("White")
+            emit.use_nodes = True
+            emit.node_tree.links.new(emit.node_tree.nodes.new("ShaderNodeEmission").outputs[0],
+                                     emit.node_tree.nodes["Material Output"].inputs["Surface"])
+            bpy.context.object.data.materials.append(emit)
+        if name == "glass-axis":
+            glass = new("ShaderNodeBsdfGlass")
+            glass.distribution = "GGX"
+            glass.inputs["Roughness"].default_value = .5
+            glass.inputs["Anisotropy"].default_value = -.5
+            link(glass.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+            bpy.ops.object.light_add(type="SUN", location=(0, 0, 3))
+            sun = bpy.context.object
+            sun.rotation_euler = (0, .4, 0)
+            sun.data.angle = 0
+            sun.data.energy = 3
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / f"{name}.blend"))
+        sc.render.filepath = str(folder / f"{name}.exr")
+        bpy.ops.render.render(write_still=True)
+        px = list(bpy.data.images.load(sc.render.filepath, check_existing=False).pixels)
+        (folder / f"{name}.json").write_text(json.dumps([px[i:i+3] for i in range(0, len(px), 4)]))
+
+
+def live(render, folder, args):
+    from portal_mirror import export
+    from shader_layers import mean
+    cmd = [args.blender, "-b", "--factory-startup", "-t", "4", "--python-exit-code", "1",
+           "-P", __file__, "--", folder, str(args.seed)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    (folder / "cycles.log").write_text(proc.stdout+proc.stderr)
+    if proc.returncode:
+        raise AssertionError(proc.stdout[-1000:]+proc.stderr[-1000:])
+    failures = []
+    for name in CASES:
+        path = folder / f"{name}.br"
+        code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py", folder / f"{name}.blend", path)
+        (folder / f"{name}.log").write_text(log)
+        if code or warnings or " surface " not in path.read_text():
+            failures.append(f"{name} failed export {warnings or log[-500:]}")
+            continue
+        ref = json.loads((folder / f"{name}.json").read_text())
+        got = render.file(path, N, N, 2048, 10, args.seed)
+        delta = max(abs(a-b) for a, b in zip(mean(got), mean(ref)))
+        rmse = math.sqrt(sum((x-y)**2 for a, b in zip(got, ref, strict=True)
+                             for x, y in zip(a, b, strict=True)) / (N*N*3))
+        print(f"{name} Cycles max channel mean error {delta:.6f}, linear RGB RMSE {rmse:.6f}", flush=True)
+        if min(mean(ref)) <= 0 or delta > .015 or rmse > .035:
+            failures.append(f"{name} got {mean(got)} vs Cycles {mean(ref)}")
+    if failures:
+        raise AssertionError("\n".join(failures))
+
+
+def main():
+    from cycles_parity import Render
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe")
+    parser.add_argument("--seed", type=int, default=4703)
+    parser.add_argument("--blender", default=os.getenv("BLENDER", "blender"))
+    parser.add_argument("--artifacts", type=Path, default=Path(os.getenv("ARTIFACTS") or "build/blackbox-failures"))
+    args = parser.parse_args()
+    with Render(args.exe) as render, tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        try:
+            public(render, folder, args.seed)
+            if args.blender != "none":
+                live(render, folder, args)
+        except Exception as error:
+            args.artifacts.mkdir(parents=True, exist_ok=True)
+            dst = tempfile.mkdtemp(prefix=f"surface-optics-{args.seed}-", dir=args.artifacts)
+            replay = shlex.join([sys.executable, __file__, args.exe, "--seed", str(args.seed), "--blender",
+                                 args.blender])
+            (folder / "replay.txt").write_text(f"{replay}\n{error}\n")
+            shutil.copytree(folder, dst, dirs_exist_ok=True)
+            raise SystemExit(f"surface_optics: {error}\nSaved {dst}\nReplay: {replay}") from error
+
+
+if __name__ == "__main__":
+    if "bpy" in sys.modules:
+        create(Path(sys.argv[-2]), int(sys.argv[-1]))
+    else:
+        main()

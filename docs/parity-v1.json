@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "reference": "Blender 5.3 Cycles",
+  "features": {
+    "camera-film": {
+      "scope": "Perspective shift and pixel jitter, orthographic and equirectangular rays, thin lens, shutter sampling, coverage, guided OIDN, AgX, adaptive sampling, data passes and float EXR",
+      "gates": ["camera-film", "production-film", "camera-shift", "pixel-jitter"],
+      "limits": "No fisheye or rolling shutter. AgX and OIDN require optional external libraries. Adaptive batches use a distinct convergence rule"
+    },
+    "geometry": {
+      "scope": "Linked geometry, attributes, evaluated shutter deformation, animated optics, affine motion, subdivision, displacement, strand and volume controls",
+      "gates": ["geometry-assets", "shutter"],
+      "limits": "Tessellated surfaces and discrete shutter quadrature with bounded motion keys"
+    },
+    "transport": {
+      "scope": "Surface and transparent paths, path depth and roulette, closed boundaries, nested constant IOR, mirror and translated portal paths",
+      "gates": ["transport", "transparent", "water-paths", "portal-mirror", "portal-mix", "portal-emission"],
+      "limits": "Coverage of event budgets and nested absorption does not establish unrestricted bidirectional or caustic transport"
+    },
+    "lighting": {
+      "scope": "Area emitters, Sun visibility, receiver collections, finite spotlights, constant lamp graphs, environment maps and world escape",
+      "gates": ["sun", "sun-visibility", "rectangle-light-parity", "ellipse-light-parity", "environment"],
+      "limits": "Receiver collections on analytic lights only. No blocker collections or arbitrary textured lamps"
+    },
+    "media": {
+      "scope": "World, analytic and mesh illumination of volumes, one indirect diffuse connection, emission, nonconvex shells, sparse FloatGrid density and dielectric interiors",
+      "gates": ["medium-fields", "volume-emission", "world-volume", "noise-density", "water"],
+      "limits": "Static single-channel VDB fog, approximate overlap integration and bounded scattering without arbitrary alternating surface paths"
+    },
+    "materials": {
+      "scope": "Composed closures, dielectric and Principled layers, linked coat and transmission, thin film, dispersion, anisotropic glass, subsurface random walks and linked node groups",
+      "gates": ["surface-optics", "shader-layers", "shader-closures", "shader-exports", "shader-groups", "coat", "coat-blender", "transmission", "transmission-blender"],
+      "limits": "RGB optics and object-local walks capped at 256 collisions on closed surfaces"
+    },
+    "textures": {
+      "scope": "Procedural color and scalar graphs, coordinates, transforms, texture evaluation and bump normals",
+      "gates": ["shader-context", "shader-bump", "shader-procedural", "shader-patterns", "shader-transforms", "noise-ramp"],
+      "limits": "Finite node, projection and derivative subsets"
+    },
+    "mixed": {
+      "scope": "Shutter deformation through absorption, coated geometry behind nonconvex fog, backlit curved subsurface with a disk emitter and indirect phase-to-surface lighting",
+      "gates": ["mixed-parity"],
+      "limits": "Small public linear reference frames, with scene-specific RMSE limits and exporter diagnostics"
+    },
+    "cli": {
+      "scope": "Seeded scene, parser and rendered-image properties, generated invalid inputs and failure reduction",
+      "gates": ["blackbox"],
+      "limits": "A passing seed covers only the sampled cases"
+    }
+  }
+}

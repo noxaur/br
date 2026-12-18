@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """br - render and benchmark linear RGB frames.
 
+  br tui [scene.br] [-o frame.pfm] [--backend cpu|metal|cuda] [--size WxH] [--spp N]
   br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
   br run [--device auto|local|omarchy|mac|NAME] [--backend auto|cpu|cuda|metal]
          [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
          [--fp64-accum] [--split N | --split-sequence N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
-  br [cpu|cuda|metal] scene.br frame.pfm width height spp depth seed
+  br [cpu|cuda|metal] [--sample-range START TOTAL] [--pass combined|alpha|depth|normal|albedo|shading-normal|samples]
+         [--transparent] [--multilayer] [--denoise|--oidn] [--adaptive ERROR] [--exposure STOPS] [--view linear|srgb|agx]
+         scene.br frame.pfm|frame.exr width height spp depth seed
   br (cuda|metal) --grouped-lights scene.br frame.pfm width height spp depth seed
   br cuda [--grouped-lights] --fp64-accum scene.br frame.pfm width height spp depth seed
   br queue [cancel ID]
-  br export scene.blend scene.br
+  br export scene.blend scene.br [--report PATH] [--sample-clamp]
   br obj model.obj scene.br
   br preview frame.pfm frame.png [exposure]
 
@@ -400,16 +403,19 @@ def main(args):
     command = args[0]
     if command == "queue":
         return queue_command(args[1:])
+    if command == "tui":
+        from tui.cli import launch
+        return launch(args[1:], ROOT, BACKENDS)
     if command == "bench":
         return bench(args[1:])
     if command == "run":
         from tools.dispatch import run_command
         return run_command(args[1:])
     if command == "export":
-        if len(args) != 3:
-            sys.exit("usage: br export scene.blend scene.br")
+        if len(args) < 3:
+            sys.exit("usage: br export scene.blend scene.br [--report PATH] [--sample-clamp]")
         os.execvp("blender", ["blender", "-b", args[1], "--python-exit-code", "1",
-                              "-P", str(ROOT / "tools/export_blender.py"), "--", args[2]])
+                              "-P", str(ROOT / "tools/export_blender.py"), "--", *args[2:]])
     if command in ("obj", "preview"):
         if command == "preview" and len(args) not in (3, 4):
             sys.exit("usage: br preview frame.pfm frame.png [exposure]")
@@ -431,8 +437,18 @@ def main(args):
               f"br: --fp64-accum needs the CUDA renderer: br cuda --fp64-accum scene.br ... (the {name} "
               f"renderer does not support it)", file=sys.stderr)
         sys.exit(2)
-    result, _ = run_job("cpu" if name == "cpu" else "gpu",
-                        [BACKENDS[name], *args], interactive=True)
+    resource = "cpu" if name == "cpu" else "gpu"
+    cmd = [BACKENDS[name], *args]
+    if os.getenv("BR_TUI_STATS") == "1":
+        # Measure the renderer itself, excluding this launcher and queue wait.
+        result, _, usage = run_job(resource, cmd, interactive=True, rusage=True,
+                                   stderr=subprocess.PIPE)
+        sys.stderr.buffer.write(result.stderr)
+        if result.returncode == 0:
+            rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+            print(f"peak_rss={rss} cpu_seconds={usage.ru_utime + usage.ru_stime:.6f}", file=sys.stderr)
+    else:
+        result, _ = run_job(resource, cmd, interactive=True)
     sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
 
 

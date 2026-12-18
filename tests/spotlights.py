@@ -170,6 +170,8 @@ def model(path):
         elif words[0] == "spot":
             assert spot is None, "one spot light per fixture"
             spot = list(map(float, words[1:]))
+        elif words == "surface_bounces 4 4 12".split():
+            continue
         elif words[0] != "world":
             raise ValueError("%s: unexpected record %s" % (path, words[0]))
     eye, fwd = camera[:3], unit(sub(camera[3:6], camera[:3]))
@@ -290,7 +292,7 @@ def export(name):
     if result.returncode:
         found.append("export failed: " + (result.stderr + result.stdout).strip()[-800:])
     found += [line for line in result.stderr.splitlines() if "export_blender: warning" in line]
-    if not found and ", 1 lights ->" not in result.stdout:
+    if not found and ", 1 lights, 0 media ->" not in result.stdout:
         found.append("export did not produce exactly one light")
     return out, found
 

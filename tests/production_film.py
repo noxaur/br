@@ -1,0 +1,176 @@
+"""Public film and lamp checks. --external requires Blender's OCIO config and OIDN 2."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+N = 24
+CAM = "camera 0 0 2 0 0 0 0 1 0 53.13010235\n"
+GUIDE = CAM + """world 1 1 1
+mat m .25 .5 .75
+tri m -4 -4 0 4 -4 0 0 4 0 n 0 .6 .8 0 .6 .8 0 .6 .8
+"""
+EDGE = CAM + """mat a 0 0 0 emission .5 1 4
+tri a -5 -5 0 .031 -5 0 .031 5 0
+tri a -5 -5 0 .031 5 0 -5 5 0
+"""
+
+
+def generate(folder, seed):
+    import bpy
+    s = bpy.context.scene
+    for ob in list(s.objects):
+        if ob != s.camera:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    s.camera.location, s.camera.rotation_euler = (0, 0, 2), (0, 0, 0)
+    s.camera.data.lens = 36
+    r = s.render
+    r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage = "CYCLES", N, N, 100
+    cy = s.cycles
+    cy.use_adaptive_sampling = cy.use_denoising = False
+    cy.pixel_filter_type = "BOX"
+    cy.samples, cy.seed, cy.max_bounces = 256, seed, 3
+    cy.sample_clamp_indirect = 0
+    s.world = None
+    bpy.ops.mesh.primitive_plane_add(size=5)
+    mat = bpy.data.materials.new("matte")
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    tree.links.new(tree.nodes.new("ShaderNodeBsdfDiffuse").outputs[0],
+                   tree.nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+    bpy.context.object.data.materials.append(mat)
+    bpy.ops.object.light_add(type="POINT", location=(.25, .3, 1))
+    lamp = bpy.context.object.data
+    lamp.energy, lamp.shadow_soft_size = 28, 0
+    lamp.use_temperature, lamp.temperature = True, 3500
+    tree = lamp.node_tree
+    emit = tree.nodes.get("Emission")
+    color = tree.nodes.new("ShaderNodeRGB")
+    color.outputs[0].default_value = (.3, .65, .9, 1)
+    tree.links.new(color.outputs[0], emit.inputs["Color"])
+    mult = tree.nodes.new("ShaderNodeMath")
+    mult.operation = "MULTIPLY"
+    mult.inputs[0].default_value, mult.inputs[1].default_value = .75, 2
+    tree.links.new(mult.outputs[0], emit.inputs["Strength"])
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "lamp.blend"))
+    r.image_settings.file_format, r.image_settings.color_depth = "OPEN_EXR", "32"
+    r.filepath = str(folder / "lamp.exr")
+    bpy.ops.render.render(write_still=True)
+    pixels = bpy.data.images.load(r.filepath, check_existing=False).pixels[:]
+    (folder / "lamp.json").write_text(json.dumps([pixels[i:i+3] for i in range(0,len(pixels),4)]))
+    noise = tree.nodes.new("ShaderNodeTexNoise")
+    tree.links.new(noise.outputs["Color"], emit.inputs["Color"])
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "unsupported.blend"))
+    # Blender applies its OCIO display transform on save. Reload as data
+    # to compare actual display code values independently of PyOpenColorIO.
+    image = bpy.data.images.new("exposure", width=4, height=1, float_buffer=True)
+    image.pixels[:] = [.5, 1., 4., 1.] * 4
+    s.view_settings.view_transform = "AgX"
+    r.image_settings.file_format, r.image_settings.color_depth = "PNG", "16"
+    r.dither_intensity = 0
+    image.save_render(str(folder / "agx.png"), scene=s)
+    data = bpy.data.images.load(str(folder / "agx.png"))
+    data.colorspace_settings.name = "Non-Color"
+    (folder / "agx.json").write_text(json.dumps(data.pixels[:3]))
+
+
+def check(args, folder):
+    from cycles_parity import read_pfm
+    from camera_film import read_exr
+
+    def run(cmd, env=None, reject=False):
+        cmd = list(map(str, cmd))
+        with (folder / "commands.txt").open("a") as f:
+            print(shlex.join(cmd), file=f)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+        assert (p.returncode > 0 and p.stderr if reject else p.returncode == 0), (cmd, p.stdout[-900:], p.stderr[-1200:])
+        return p.stderr
+
+    def render(body, *flags, spp=32, exr=False, env=None, reject=False):
+        scene = folder / "input.br"
+        scene.write_text(body)
+        out = folder / ("frame.exr" if exr else "frame.pfm")
+        out.unlink(missing_ok=True)
+        log = run([args.exe, *flags, scene, out, N, N, spp, 3, args.seed], env, reject)
+        if reject:
+            assert not out.exists()
+            return log
+        return read_exr(out.read_bytes()) if exr else read_pfm(out, N, N)
+
+    def rmse(a, b):
+        return math.sqrt(sum((u-v)**2 for p,q in zip(a,b) for u,v in zip(p,q))/(N*N*3))
+
+    for name, expected in (("albedo", (.25,.5,.75)), ("shading-normal", (0,.6,.8)), ("normal", (0,0,1))):
+        assert rmse(render(GUIDE, "--pass", name), [expected]*(N*N)) < .0001
+    channels = render(GUIDE, "--multilayer", exr=True)
+    for channel, expected in (("Denoising Albedo.G", .5), ("Denoising Normal.Y", .6), ("Sample Count.X", 32)):
+        assert max(abs(v-expected) for v in channels["ViewLayer."+channel]) < .0001
+    counts = render(EDGE, "--pass", "samples", "--adaptive", ".001")
+    for i, (c, _, _) in enumerate(counts):
+        assert c == (32 if i % N == N//2 else 16), (i,c)
+    assert rmse(render(EDGE, "--adaptive", ".001"), render(EDGE)) < 1e-5
+    for flags in (("--adaptive", "nan"), ("--adaptive","0"), ("--denoise","--oidn"),
+                  ("--sample-range","0","64","--adaptive",".01"), ("--view","agx","--pass","depth")):
+        render(GUIDE, *flags, reject=True)
+    for flag, mode in ((("--oidn",),"oidn"), (("--view","agx"),"agx")):
+        assert mode in render(GUIDE, *flag, env=dict(os.environ, BR_FILM_PYTHON=str(folder/"missing")), reject=True)
+    if args.blender == "none":
+        return
+    blender = [args.blender, "-b", "--factory-startup", "-t", "4", "--python-exit-code", "1"]
+    run([*blender, "-P", __file__, "--", folder, args.seed])
+    for name in ("lamp", "unsupported"):
+        report, scene = folder / "report.json", folder / "lamp.br"
+        log = run([*blender, folder / (name+".blend"), "-P", ROOT/"tools/export_blender.py", "--", scene, "--report", report])
+        info = json.loads(report.read_text())
+        if name == "unsupported":
+            assert any("unsupported light graph" in w and w in log for w in info["warnings"])
+        else:
+            assert not info["warnings"], info
+            ref = json.loads((folder/"lamp.json").read_text())
+            delta = rmse(render(scene.read_text(), spp=256), ref)
+            print(f"temperature and linked lamp Cycles RMSE {delta:.7f}")
+            assert delta < .004
+    if args.external:
+        display = json.loads((folder/"agx.json").read_text())
+        rgba = render(EDGE, "--multilayer", "--transparent", "--view", "agx", exr=True)
+        for i, alpha in enumerate(rgba["ViewLayer.Combined.A"]):
+            for channel, expected in zip("RGB", display):
+                assert abs(rgba["ViewLayer.Combined."+channel][i]-expected*alpha) < .001
+        noisy = (ROOT / "tests/mixed_parity/ring.br").read_text()
+        ref = render(noisy, spp=256)
+        raw, clean = rmse(render(noisy, spp=2),ref), rmse(render(noisy,"--oidn",spp=2),ref)
+        print(f"guided OIDN linear RMSE {raw:.6f} -> {clean:.6f}")
+        assert clean < raw
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe")
+    parser.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
+    parser.add_argument("--external", action="store_true")
+    parser.add_argument("--seed", type=int, default=4787)
+    args = parser.parse_args()
+    folder = Path(tempfile.mkdtemp(prefix="production-film-"))
+    try:
+        check(args, folder)
+    except Exception:
+        (folder/"replay.txt").write_text(shlex.join([sys.executable, *sys.argv])+"\n")
+        print("Saved film replay",folder)
+        raise
+    shutil.rmtree(folder)
+    print("Production film passed", args.seed)
+
+
+if __name__ == "__main__":
+    if "bpy" in sys.modules:
+        generate(Path(sys.argv[-2]), int(sys.argv[-1]))
+    else:
+        main()

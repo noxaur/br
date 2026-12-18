@@ -11,8 +11,8 @@ checked through main(). A Metallic 0 Principled BSDF keeps its dielectric specul
 checked here, since tests/shading_parity.py scores those materials as rendered radiance against Cycles.
 When build/br exists, a rendered check exports one lit plane per material and renders it with build/br: a
 Principled BSDF whose dielectric layer is off (Specular IOR Level 0 or IOR 1), which Cycles renders as plain
-Lambertian, and one with an unsupported layer (Transmission or Coat) must render as the same color's Diffuse
-BSDF, while the default Principled BSDF must not.
+Lambertian, must render as the same color's Diffuse BSDF. Transmission, Sheen and the default
+Principled BSDF should all change the lit result.
 The Liberty Prime file is checked only when given as the argument or in BR_LIBERTY_PRIME: only the Weathered
 steel graph and its authored distribution are extracted (no pixels are read, nothing is exported or saved). Set BLENDER to choose Blender.
 """
@@ -44,7 +44,7 @@ def image(name, colorspace="Non-Color"):
 
 
 def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, base=False, normal=False,
-             mix=False, layer="UVMap", distribution="GGX", inputs=None):
+             mix=False, extension="EXTEND", layer="UVMap", distribution="GGX", inputs=None, coat_link=None):
     """packed: None, "yx" (Metallic <- Y, Roughness <- X), "color", "swapped", "srgb", "metal_only", "math".
     inputs: other Principled socket default values by name."""
     import bpy
@@ -67,6 +67,13 @@ def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, 
     shader.distribution = distribution
     for key, value in (inputs or {}).items():
         shader.inputs[key].default_value = value
+    if coat_link:
+        # Keep explicit fallback checks for a link the graph cannot represent.
+        source = tree.nodes.new("ShaderNodeLightPath")
+        unsupported = tree.nodes.new("ShaderNodeMath")
+        unsupported.operation = "SINH"
+        tree.links.new(source.outputs["Is Singular Ray"], unsupported.inputs[0])
+        tree.links.new(unsupported.outputs[0], shader.inputs[coat_link])
     if mix:
         m = tree.nodes.new("ShaderNodeMixShader")
         tree.links.new(shader.outputs[0], m.inputs[1])
@@ -79,7 +86,7 @@ def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, 
     if packed:
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = image(name + "_mr", "sRGB" if packed == "srgb" else "Non-Color")
-        tex.interpolation, tex.extension = "Linear", "EXTEND"
+        tex.interpolation, tex.extension = "Linear", extension
         tree.links.new(uv.outputs["UV"], tex.inputs["Vector"])
         if packed == "color":
             sep = tree.nodes.new("ShaderNodeSeparateColor")
@@ -124,26 +131,38 @@ CASES = {
     "clamped": (dict(metallic=2.0, roughness=-1.0), (1.0, 0.0), False, None),
     "packed": (dict(packed="yx", base=True, normal=True), (0.0, .5), True, None),
     "packed_color": (dict(packed="color", metallic=.25), (.25, .5), True, None),
-    "swapped": (dict(packed="swapped"), UNCHECKED, False, "must read green and red of one texture"),
-    "srgb": (dict(packed="srgb"), UNCHECKED, False, "Metallic: unsupported link (not a Non-Color Image Texture)"),
-    "metal_only": (dict(packed="metal_only", metallic=.4), (.4, .5), False, "must both be linked"),
-    "math": (dict(packed="math"), UNCHECKED, False, "Metallic: unsupported link, using default value"),
-    "mixed": (dict(metallic=.5, mix=True), None, False, "not the Surface shader"),
+    # Nonstandard pairs lower to graph bindings. Retain the unsupported
+    # channel diagnostics using the still unsupported Clip extension.
+    "graph_swapped": (dict(packed="swapped"), UNCHECKED, False, None),
+    "graph_srgb": (dict(packed="srgb"), UNCHECKED, False, None),
+    "graph_single": (dict(packed="metal_only", metallic=.4), (.4, .5), False, None),
+    "graph_math": (dict(packed="math"), UNCHECKED, False, None),
+    "swapped": (dict(packed="swapped", extension="CLIP"), UNCHECKED, False, "must read green and red of one texture"),
+    "srgb": (dict(packed="srgb", extension="CLIP"), UNCHECKED, False,
+             "Metallic: unsupported link (not a Non-Color Image Texture)"),
+    "metal_only": (dict(packed="metal_only", extension="CLIP", metallic=.4), (.4, .5), False, "must both be linked"),
+    "math": (dict(packed="math", extension="CLIP"), UNCHECKED, False, "Metallic: unsupported link, using default value"),
+    "mixed": (dict(metallic=.5, mix=True), None, False, None),
     "no_uv": (dict(packed="yx", layer="Missing"), (0.0, .5), False, "missing Metallic/Roughness UV layer"),
     # Multiscatter GGX appends the flag only to materials that already opt into principled.
     "metal_ms": (dict(metallic=.7, roughness=.3, distribution="MULTI_GGX"), (.7, .3), False, None),
     "packed_ms": (dict(packed="yx", distribution="MULTI_GGX"), (0.0, .5), True, None),
     "legacy_ms": (dict(distribution="MULTI_GGX"), UNCHECKED, False, None),
     "diffuse_ms": (dict(roughness=.2, distribution="MULTI_GGX"), UNCHECKED, False, None),
-    # The dielectric layer is modelled at IOR 1.5, Specular IOR Level .5 and white Specular Tint only.
-    "ior": (dict(inputs={"IOR": 1.45}), UNCHECKED, False, "IOR 1.45 not modelled"),
-    "level": (dict(metallic=.5, inputs={"Specular IOR Level": .8}), (.5, .5), False,
-              "Specular IOR Level 0.8 not modelled"),
-    "tint": (dict(inputs={"Specular Tint": (1, .5, .5, 1)}), UNCHECKED, False, "Specular Tint color not modelled"),
-    "pure_metal": (dict(metallic=1.0, inputs={"IOR": 1.45}), (1.0, .5), False, None),
-    # A disabled layer is silent. Rough glass warns before falling back to diffuse.
+    # Non-default dielectric inputs compile to a specular layer.
+    "ior": (dict(inputs={"IOR": 1.45}), UNCHECKED, False, None),
+    "level": (dict(metallic=.5, inputs={"Specular IOR Level": .8}), UNCHECKED, False, None),
+    "tint": (dict(inputs={"Specular Tint": (1, .5, .5, 1)}), UNCHECKED, False, None),
+    "pure_metal": (dict(metallic=1.0, inputs={"IOR": 1.45}), UNCHECKED, False, None),
+    # Disabled layers are silent. Rough transmission uses a closure program.
     "level_off": (dict(inputs={"Specular IOR Level": 0.0}), UNCHECKED, False, None),
-    "glass": (dict(inputs={"Transmission Weight": 1.0}), UNCHECKED, False, "only smooth glass is supported"),
+    "steel_coat": (dict(packed="yx", distribution="MULTI_GGX", inputs={
+        "Coat Weight": .75, "Coat Roughness": .25, "Coat IOR": 2., "Coat Tint": (.5, .25, 1., 1.)
+    }), UNCHECKED, True, None),
+    **{"linked_" + socket.split()[1]: (dict(inputs={"Coat Weight": .8}, coat_link=socket),
+                                       None, False, socket + " link")
+       for socket in ("Coat Weight", "Coat Roughness", "Coat Tint", "Coat IOR", "Coat Normal")},
+    "glass": (dict(inputs={"Transmission Weight": 1.0}), UNCHECKED, False, None),
 }
 
 
@@ -183,11 +202,55 @@ def synthetic():
             ok = ok and (len(rec) == 3 or rec[3] == "principled")
             ok = ok and (got is None) == (want is None) and (not want_ms or rec[6] == "multiscatter")
             ok = ok and (want is None or all(abs(a - b) < 1e-6 for a, b in zip(got, want)))
-        ok = ok and all(abs(float(a) - b) < 1e-6 for a, b in zip(rec[:3], (.2, .5, .7)))
+        if name == "mixed":
+            # The surface program owns both colors and retains the authored GGX inputs.
+            nodes = {r[2]: r[3:] for r in map(str.split, lines) if r[:2] == ["node", mid]}
+            root, = [r[3] for r in map(str.split, lines) if r[:3] == ["bind", mid, "surface"]]
+            op, factor, a, b = nodes[root]
+            kind, color, metallic, roughness = nodes[a]
+            ok = ok and rec == ["0", "0", "0"] and op == "closure_mix" and kind == "closure_principled"
+            ok = ok and all(nodes[x] == ["value", "0.5"] for x in (factor, metallic, roughness))
+            ok = ok and nodes[b][0] == "closure_diffuse" and nodes[color][0] == "color"
+            ok = ok and all(abs(float(x)-.8) < 1e-6 for x in nodes[nodes[b][1]][1:])
+            base = nodes[color][1:]
+        elif name in {"ior", "level", "tint", "pure_metal"}:
+            nodes = {r[2]: r[3:] for r in map(str.split, lines) if r[:2] == ["node", mid]}
+            root, = [r[3] for r in map(str.split, lines) if r[:3] == ["bind", mid, "surface"]]
+            if "metallic" in kwargs:
+                mix, factor, root, conductor = nodes[root]
+                ok = ok and mix == "closure_mix" and float(nodes[factor][1]) == kwargs["metallic"]
+                ok = ok and nodes[conductor][0] == "closure_principled"
+            op, child, tint, strength, roughness, eta = nodes[root]
+            ok = ok and op == "closure_specular" and nodes[child][0] == "closure_diffuse"
+            ok = ok and nodes[strength] == ["value", "1"] and nodes[roughness] == ["value", "0.5"]
+            ok = ok and nodes[eta][0] == "div"
+            ok = ok and list(map(float, nodes[tint][1:])) == ([1, .5, .5] if name == "tint" else [1, 1, 1])
+            base = nodes[nodes[child][1]][1:]
+        elif name == "glass":
+            nodes = {r[2]: r[3:] for r in map(str.split, lines) if r[:2] == ["node", mid]}
+            root, = [r[3] for r in map(str.split, lines) if r[:3] == ["bind", mid, "surface"]]
+            op, factor, _, transmitted = nodes[root]
+            kind, color, ior, rough = nodes[transmitted]
+            ok = ok and op == "closure_mix" and kind == "closure_transmission"
+            ok = ok and [nodes[k] for k in (factor, ior, rough)] == [
+                ["value", "1"], ["value", "1.5"], ["value", "0.5"]]
+            base = nodes[color][1:]
+        else:
+            base = rec[:3]
+        ok = ok and len(base) == 3 and all(abs(float(a) - b) < 1e-6 for a, b in zip(base, (.2, .5, .7)))
+        if name == "steel_coat":
+            ok = ok and rec[3:8] == ["principled", "0", "0.5", "multiscatter", "coat"]
+            ok = ok and list(map(float, rec[8:])) == [.75, .25, 2., .5, .25, 1.]
+        if name.startswith("linked_"):
+            ok = ok and "coat" not in rec
         mine = [t for t in tris if t[1] == mid]
         ok = ok and len(mine) == 2
         mr = ["mr" in t for t in mine]
         ok = ok and all(m == want_mr for m in mr)
+        if name.startswith("graph_"):
+            bindings = {line.split()[2] for line in lines if line.startswith("bind " + mid + " ")}
+            expected = {"metallic"} if name == "graph_single" else {"metallic", "roughness"}
+            ok = ok and bindings == expected and all("graph_uv" in t for t in mine)
         if want_mr:
             for t in mine:
                 k = t.index("mr")
@@ -220,8 +283,10 @@ def synthetic():
 RENDERED = {
     "level_off": (dict(inputs={"Specular IOR Level": 0.0}), True),
     "ior_one": (dict(inputs={"IOR": 1.0}), True),
-    "glass": (dict(inputs={"Transmission Weight": 1.0}), True),
-    "coat": (dict(inputs={"Coat Weight": .5}), True),
+    "glass": (dict(inputs={"Transmission Weight": 1.0}), False),
+    "linked_coat": (dict(inputs={"Coat Weight": .5}, coat_link="Coat Tint"), True),
+    "sheen": (dict(inputs={"Sheen Weight": .5}), False),
+    "coat": (dict(inputs={"Coat Weight": .5}), False),
     "default": (dict(), False),  # control: the dielectric layer adds a highlight
 }
 
@@ -288,7 +353,7 @@ def liberty():
     with contextlib.redirect_stderr(err):
         color, mapping, normal, bump, principled, _ = ex.material_params(mat, images)
     assert principled, err.getvalue()
-    (metallic, roughness), mr, multiscatter = principled
+    (metallic, roughness), mr, multiscatter, _ = principled
     shader = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
     assert multiscatter == (shader.distribution == "MULTI_GGX"), (shader.distribution, multiscatter)
     texture, mode, layer = mr
@@ -317,6 +382,8 @@ if __name__ == "__main__":
     else:
         run("synthetic")
         run("rendered")
+        if sys.argv[1:] == ["--synthetic"]:
+            sys.exit(0)
         given = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("BR_LIBERTY_PRIME")
         if not given:
             print("skipping Liberty Prime: pass its .blend path or set BR_LIBERTY_PRIME")

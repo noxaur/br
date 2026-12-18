@@ -183,12 +183,13 @@ def check_bumps(command, scene, tex, tri, base, normal, obj):
     """Bump ends the triangle: strength, distance, filter width, detail, roughness, then six rows."""
     bump = lambda head='.8 .25 .1 2 .5', rows=' 1 0 0 0 1 0 0 0 1' * 2: ' bump ' + head + rows
     smooth = ' n' + ' 0 0 1' * 3
-    good = [bump(), smooth + bump(), base + bump(), normal() + bump(), obj() + bump(), base + obj() + bump()]
+    good = [bump(), bump('.8 .25 .1 1.5 .5'), smooth + bump(), base + bump(), normal() + bump(),
+            obj() + bump(), base + obj() + bump()]
     bad = [
         ' bump', bump()[:-2], bump(rows=' 1 0 0 0 1 0 0 0 1' * 2 + ' 0'), bump() + ' x', bump() + bump(),
         bump() + normal(), bump() + obj(), bump() + base, bump() + smooth,
         *[bump(head) for head in ('0 .25 .1 2 .5', '1e13 .25 .1 2 .5', '.8 -2e12 .1 2 .5', '.8 .25 0 2 .5',
-                                  '.8 .25 inf 2 .5', '.8 .25 .1 1.5 .5', '.8 .25 .1 9 .5', '.8 .25 .1 -1 .5',
+                                  '.8 .25 inf 2 .5', '.8 .25 .1 8.1 .5', '.8 .25 .1 9 .5', '.8 .25 .1 -1 .5',
                                   '.8 .25 .1 2 1.5', 'nan .25 .1 2 .5', '.8 nan .1 2 .5')],
         bump(rows=' 1 0 0 0 1 0 0 0 1 1 0 0 0 1 0 0 0 nan'), bump(rows=' 1 0 0 0 1 0 0 0 1 1 0 0 0 1 0 0 0 2e30'),
     ]

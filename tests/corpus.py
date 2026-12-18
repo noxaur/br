@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: MIT
+"""Public offline comparison, error handling and local report contracts."""
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(cli, *args, code=0):
+    result = subprocess.run([sys.executable, cli, *args], capture_output=True, text=True, timeout=20)
+    assert result.returncode == code and "Traceback" not in result.stderr, result
+    return result.stdout
+
+
+def check_provenance(root):
+    blender = shutil.which("blender")
+    if not blender:
+        print("skipping live dependency checks (Blender unavailable)")
+        return
+    base = [blender, "-b", "--factory-startup", "-Y", "--offline-mode", "--python-exit-code", "1"]
+    assets = root / "assets"
+    assets.mkdir()
+    fixture = root / "paths.py"
+    fixture.write_text("""
+import bpy
+from pathlib import Path
+root = Path(__file__).parent
+library = str(root / "copybuffer.blend")
+mat = bpy.data.materials.new("Appended")
+bpy.data.libraries.write(library, {mat})
+bpy.data.materials.remove(mat)
+def save(name):
+    bpy.ops.wm.save_as_mainfile(filepath=str(root / "assets" / (name + ".blend")), relative_remap=False)
+image = bpy.data.images.new("External", 1, 1)
+image.source, image.filepath, image.use_fake_user = "FILE", library, True
+save("image")
+with bpy.data.libraries.load(library, link=False) as (src, dst):
+    dst.materials = ["Appended"]
+bpy.data.objects["Cube"].data.materials.append(dst.materials[0])
+save("both")
+bpy.data.images.remove(image)
+save("embedded")
+""")
+    subprocess.run([*base, "-P", fixture], check=True, stdout=subprocess.DEVNULL, timeout=60)
+    (root / "copybuffer.blend").unlink()
+    for name in ("embedded", "both", "image"):
+        out = root / name
+        subprocess.run([*base, "-P", ROOT / "tools/blender/corpus.py", "--",
+                        assets / (name + ".blend"), out, "--root", assets, "--preflight"],
+                       check=True, stdout=subprocess.DEVNULL, timeout=60)
+        meta = json.loads((out / "metadata.json").read_text())
+        if name == "embedded":
+            assert meta["status"] == "ok" and "copybuffer.blend" in meta["provenance"], meta
+        else:
+            assert meta["status"] == "unsupported" and "escapes" in meta["detail"], meta
+
+
+def main():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        check_provenance(root)
+        cli = ROOT / "tools/corpus.py"
+        a, b = root / "a.pfm", root / "b.pfm"
+
+        def write(path, value):
+            path.write_bytes(b"PF\n2 1\n-1.0\n" + struct.pack("<6f", *([value] * 6)))
+
+        write(a, 1)
+        for value, code in ((1, 0), (1.21, 0), (1.23, 1), (0, 1), (-1, 1)):
+            write(b, value)
+            data = json.loads(run(cli, "compare", a, b, code=code))
+            assert abs(data["rmse"] - abs(1-value)) < 1e-6 and data["within_limit"] == (code == 0)
+            assert abs(data["bias"] - (value-1)) < 1e-6
+        for invalid in (math.nan, math.inf, -math.inf):
+            write(b, invalid)
+            run(cli, "compare", a, b, code=2)
+        for body in (a.read_bytes()[:-1], a.read_bytes() + b"x", b"PF\n999999 999999\n-1.0\n",
+                     a.read_bytes().replace(b"2 1", b"1 2")):
+            b.write_bytes(body)
+            run(cli, "compare", a, b, code=2)
+        run(cli, "run", "unknown", code=2)
+        run(cli, "run", "--pilot", "--size", "1025", code=2)
+        run(cli, "run", "--pilot", "--expanded", code=2)
+
+        # An isolated checkout has no upstream assets. Seed one harmless config,
+        # then request an uncached scene to exercise the no-network contract.
+        cli = root / "tools/corpus.py"
+        cli.parent.mkdir()
+        for script in (ROOT / "tools").glob("*.py"):
+            shutil.copyfile(script, cli.parent / script.name)
+        (cli.parent / "blender").mkdir()
+        for script in (ROOT / "tools/blender").glob("*.py"):
+            shutil.copyfile(script, cli.parent / "blender" / script.name)
+        lock = root / "corpus/sources.json"
+        lock.parent.mkdir()
+        data = json.loads((ROOT / "corpus/sources.json").read_text())
+        name = "scenes/3-spheres/render.cfg"
+        cfg = root / "build/corpus/cache/luxcore" / name
+        cfg.parent.mkdir(parents=True)
+        cfg.write_bytes(b"renderengine.type = <script>unsafe()</script>\nscene.file = scene.scn\n")
+        blob = b"blob %d\0" % cfg.stat().st_size + cfg.read_bytes()
+        data["families"]["luxcore"]["blobs"][name] = hashlib.sha1(blob).hexdigest()
+        lock.write_text(json.dumps(data))
+        shutil.copyfile(ROOT / "corpus/expanded.txt", lock.parent / "expanded.txt")
+        out = run(cli, "preflight", "--expanded", code=1)
+        expanded = json.loads((Path(out.splitlines()[0]) / "report.json").read_text())
+        assert len({r["id"] for r in expanded["results"]}) == expanded["planned"] >= 100
+        out = run(cli, "run", "luxcore/3-spheres/render.cfg", "blender/shader/blackbody",
+                  "--backend", "cpu", "--backend", "cuda", code=1)
+        folder = Path(out.splitlines()[0])
+        assert folder.is_relative_to(root / "build/corpus/runs")
+        report = json.loads((folder / "report.json").read_text())
+        assert report["schema"] == 1 and report["planned"] == 4
+        assert [r["status"] for r in report["results"]] == ["unsupported"]*2 + ["skipped"]*2
+        assert all("metrics" not in r and r["replay"] for r in report["results"])
+        html = (folder / "index.html").read_text()
+        assert "&lt;script&gt;unsafe()" in html and "<script>unsafe()" not in html
+    print("corpus CLI, metrics and dashboard passed")
+
+
+if __name__ == "__main__":
+    main()

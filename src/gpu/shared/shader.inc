@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT AND BSD-3-Clause AND Apache-2.0
+// Integer Math adapted for br from Cycles integer_math.h, copyright 2026 Blender Authors.
+// Fresnel fit from Cycles bsdf_util.h, adapted from Open Shading Language.
+// Copyright (c) 2009-2010 Sony Pictures Imageworks Inc., et al. All Rights Reserved.
+// Copyright (c) 2011-2022 Blender Foundation. See licenses/BSD-3-Clause.txt.
+// Shared CUDA and Metal interpreter for shader.rs. Literals occupy the
+// operand lane directly and must never be converted to register indices.
+BR_SHADER(
+BR_FN float safe_div(float a, float b) { return b == 0 ? 0 : a / b; }
+BR_FN float safe_asin(float x) { return asin(x < -1.f ? -1.f : x > 1.f ? 1.f : x); }
+BR_FN float safe_mod(float a, float b) { return b == 0 ? 0 : fmod(a, b); }
+BR_FN float safe_floor_mod(float a, float b) { return b == 0 ? 0 : a - floor(a / b) * b; }
+BR_FN float safe_pow(float a, float b) {
+    if (b == 0) return 1;
+    if (a == 0 || (a < 0 && b != floor(b))) return 0;
+    // Metal pow requires a nonnegative base. Determine parity without an integer cast.
+    float magnitude = pow(fabs(a), b);
+    return a < 0 && fmod(b, 2.0f) != 0 ? -magnitude : magnitude;
+}
+BR_FN float lower(float a, float b) { return a < b ? a : b; }
+BR_FN float higher(float a, float b) { return a > b ? a : b; }
+BR_FN int shaderInt(float x) {
+    if (x>=2147483648.f) return 2147483647;
+    return int(higher(x,-2147483648.f));
+}
+BR_FN unsigned shaderMagnitude(int x) { return x<0 ? 0u-unsigned(x) : unsigned(x); }
+BR_FN float integer_math(int op,float av,float bv,float cv) {
+    int a=shaderInt(av), b=shaderInt(bv);
+    unsigned x=unsigned(a), y=unsigned(b);
+    if (op==0) return float(int(x+y));
+    if (op==1) return float(int(x-y));
+    if (op==2) return float(int(x*y));
+    if (op==3) return float(int(x*y+unsigned(shaderInt(cv))));
+    if (op<=9) {
+        if (!b) return 0;
+        if (x==0x80000000u && b==-1) return op>=8 ? 0 : float(a);
+        int q=a/b, r=a%b;
+        bool opposite=(a<0)!=(b<0);
+        if (op==5 && opposite && r) return float(q-1);
+        if (op==6 && !opposite && r) return float(q+1);
+        if (op==7 && 2u*shaderMagnitude(r)>=shaderMagnitude(b)) return float(q+(opposite?-1:1));
+        if (op==8) return float(r);
+        if (op==9) return float(opposite && r ? r+b : r);
+        return float(q);
+    }
+    if (op==10) {
+        if (b<0 && shaderMagnitude(a)!=1) return 0;
+        unsigned power=1;
+        while (y) {
+            if (y&1u) power*=x;
+            x*=x;
+            y>>=1;
+        }
+        return float(int(power));
+    }
+    if (op==11) return float(a<b?a:b);
+    if (op==12) return float(a>b?a:b);
+    if (op==13) return float(int(shaderMagnitude(a)));
+    if (op==14) return float(int(0u-x));
+    if (op==15) return float(int(a>0)-int(a<0));
+    x=shaderMagnitude(a);
+    y=shaderMagnitude(b);
+    while (y) {
+        unsigned rem=x%y;
+        x=y;
+        y=rem;
+    }
+    if (op==17 && x) x=(shaderMagnitude(a)/x)*shaderMagnitude(b);
+    return float(int(x));
+}
+BR_FN float shaderUnit(float x) { return lower(higher(x, 0), 1); }
+BR_FN float shaderBase(float x, bool diffuseWeight) {
+    return diffuseWeight ? higher(x, 0) : shaderUnit(x);
+}
+)
+#include "context.inc"
+#include "shader_ops.inc"
+BR_SHADER(
+BR_FN float shaderFinite(float v) {
+    // Check exponent bits even when the device compiler assumes finite math.
+    return (BR_BITS(v) & 0x7f800000) == 0x7f800000 ? 0 : v;
+}
+BR_FN float2 mappedUV(BR_FRAME m, float2 hit) {
+    float2 uv = {
+        m[0].x + (m[1].x-m[0].x)*hit.x + (m[2].x-m[0].x)*hit.y,
+        m[0].y + (m[1].y-m[0].y)*hit.x + (m[2].y-m[0].y)*hit.y
+    };
+    return uv;
+}
+BR_FN float shaderCoord(float x) {
+    return lower(higher(x, -1e30f), 1e30f);
+}
+// Match noise::distorted's Cycles random_float3_offset seeds 0..2.
+BR_FN float shaderNoise(BR_VEC p, float detail, float rough, float distortion) {
+    if (distortion != 0) {
+        BR_VEC offset = {
+            perlin3(p.x+186.03128f, p.y+114.955956f, p.z+154.44751f),
+            perlin3(p.x+199.84f, p.y+162.2926f, p.z+154.04823f),
+            perlin3(p.x+111.63384f, p.y+157.36938f, p.z+199.0881f)
+        };
+        p = p + offset * shaderCoord(distortion);
+    }
+    return noiseFactor(p, lower(higher(detail, 0), 15), shaderUnit(rough));
+}
+)
+#include "procedural.inc"
+BR_SHADER(
+BR_FN float diffusionDensity(float radius, float distance, bool localOnly) {
+    if (localOnly) return radius==0 ? 1.f : 0.f;
+    return radius>0 ? exp(-distance/higher(radius,1e-20f))/higher(radius,1e-20f) : 0.f;
+}
+BR_FN BR_VEC diffusionWeight(BR_VEC radii, float distance, float radius) {
+    BR_VEC pdf={diffusionDensity(radii.x,distance,radius==0),
+                diffusionDensity(radii.y,distance,radius==0),
+                diffusionDensity(radii.z,distance,radius==0)};
+    return pdf*(3.f/(pdf.x+pdf.y+pdf.z));
+}
+// Single-scatter albedo from diffuse reflectance (d'Eon, Eq. 53.7).
+BR_FN float walkAlbedo(float color, float g) {
+    float s = 4.20863f*color - sqrt(9.59217f + 41.6808f*color + 17.7126f*color*color) + 4.09712f;
+    return shaderUnit((1-s*s)/(1-g*s*s));
+}
+struct Walk {
+    BR_VEC weight, alpha, dir;
+    float radius;
+    bool balance;
+};
+BR_FN float walkDistance(Walk walk, BR_VEC radii, float u) {
+    float r=walk.radius;
+    if(walk.balance) {
+        BR_VEC w=walk.weight;
+        float x=u*(w.x+w.y+w.z);
+        if(x<w.x) {r=radii.x; u=x/w.x;}
+        else if(x<w.x+w.y) {r=radii.y; u=(x-w.x)/w.y;}
+        else {r=radii.z; u=(x-w.x-w.y)/higher(w.z,1e-30f);}
+    }
+    return -r*log(lower(1,higher(1-u,1e-12f)));
+}
+BR_FN BR_VEC walkBalance(BR_VEC w, BR_VEC r, float t, bool escaped) {
+    BR_VEC sigma={1/r.x,1/r.y,1/r.z};
+    BR_VEC pdf={exp(-t*sigma.x),exp(-t*sigma.y),exp(-t*sigma.z)};
+    if(!escaped) pdf=pdf*sigma;
+    return w*pdf*((w.x+w.y+w.z)/higher(dot(w,pdf),1e-30f));
+}
+BR_FN Walk walkStart(BR_VEC n, BR_VEC color, BR_VEC radii, float g, float u, float az) {
+    Walk walk = {};
+    walk.weight = BR_VEC{1,1,1};
+    int c = int(3*u);
+    bool point=radii.x==0 || radii.y==0 || radii.z==0;
+    walk.balance=!point && (radii.x!=radii.y || radii.x!=radii.z);
+    if (point)
+        walk.weight = BR_VEC{c==0 ? 3.f:0.f, c==1 ? 3.f:0.f, c==2 ? 3.f:0.f};
+    walk.radius = c==0 ? radii.x : c==1 ? radii.y : radii.z;
+    if (walk.radius==0) walk.weight = walk.weight*color;
+    walk.alpha = BR_VEC{walkAlbedo(color.x,g),walkAlbedo(color.y,g),walkAlbedo(color.z,g)};
+    walk.dir = directionAbout(n*(-1.f),sqrt(3*u-floor(3*u)),az);
+    return walk;
+}
+BR_FN float walkCosine(float g, float u) {
+    if (fabs(g) < 1e-3f) return 2*u-1;
+    float q = (1-g*g)/(1-g+2*g*u);
+    return lower(1,higher(-1,(1+g*g-q*q)/(2*g)));
+}
+struct ShaderSurface {
+    BR_VEC base;
+    float metallic, roughness;
+    BR_VEC emission, transparent;
+    float ior, multi, weight;
+    bool crossing;
+    BR_VEC normal;
+    BR_VEC attenuation, tangent, radius, film;
+    float invAbbe;
+    float aspect, coatIor, sheen, walkG, walkIor, walkRough;
+    bool walk;
+    int glassFlags;
+    float boundary;
+    bool translucent, toon;
+    float size, refraction;
+};
+BR_FN float toonWeight(ShaderSurface lobe, float c) {
+    if (!lobe.toon) return 1;
+    float limit=lower(1.f,lobe.size+lobe.roughness)*1.57079632679f;
+    float theta=acos(lower(1.f,higher(c,0.f)));
+    if (theta>=limit || c<=0) return 0;
+    float falloff=lobe.roughness>0 ? lower(1.f,(lobe.size+lobe.roughness-theta*0.63661977237f)/lobe.roughness) : 1.f;
+    return falloff/(2*(1-cos(limit))*c);
+}
+BR_FN float beckmannMask(float c, float alpha) {
+    float a=c/higher(alpha*sqrt(higher(1-c*c,0.f)),1e-12f);
+    return a>=1.6f ? 1.f : (3.535f*a+2.181f*a*a)/(1+2.276f*a+2.577f*a*a);
+}
+BR_FN BR_VEC walkEntry(ShaderSurface lobe, BR_VEC n, BR_VEC d, float u, float az) {
+    float alpha=lobe.walkRough*lobe.walkRough;
+    BR_VEC view=BR_NORM(d*(-alpha)+n*((alpha-1)*dot(n,d)));
+    float z=1-az*(1+dot(view,n));
+    BR_VEC w=directionAbout(n,z,3*u-floor(3*u))+view;
+    BR_VEC h=BR_NORM(w*alpha+n*((1-alpha)*dot(w,n)));
+    float eta=1/lower(3.8f,higher(1.01f,lobe.walkIor)), vh=-dot(d,h);
+    return BR_NORM(d*eta+h*(eta*vh-sqrt(1-eta*eta*(1-vh*vh))));
+}
+BR_FN BR_VEC shaderTriple(float packed, BR_LOCAL const float *r) {
+    int ref = int(packed);
+    BR_VEC n = {r[ref & 255], r[(ref >> 8) & 255], r[ref >> 16]};
+    return n;
+}
+BR_FN BR_VEC shaderNormal(float packed, BR_LOCAL const float *r) {
+    BR_VEC n = shaderTriple(packed,r);
+    return dot(n,n)>1e-30f ? BR_NORM(n) : BR_VEC{};
+}
+BR_FN int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
+                       ShaderContext ctx, BR_LOCAL float *r, int begin, int end, bool shifted) {
+    const int first = 7;
+    for (int i = begin; i < end; ++i) {
+        auto inst = program[4 + i];
+        if (inst.x == -20) {
+            if (!shifted) return i;
+            // Normal layers from earlier bumps were copied from the center.
+            i += 2;
+            continue;
+        }
+        if (inst.x == -41) {
+            auto arg = program[4+i+1];
+            float s = higher(r[int(arg.x)],0);
+            float x = 2*r[int(inst.y)]-1, y = 2*r[int(inst.z)]-1, z = 2*r[int(inst.w)]-1;
+            BR_VEC base = shaderTriple(arg.w,r);
+            BR_VEC v = shaderTriple(arg.y,r)*(x*s) + shaderTriple(arg.z,r)*(y*s)
+                     + base*(1+(z-1)*lower(s,1));
+            BR_VEC n = dot(v,v)>1e-30f && s>0 ? BR_NORM(v)*(dot(base,ctx.geometric)<0 ? -1.f : 1.f) : ctx.normal;
+            r[first+i] = shaderFinite(n.x);
+            r[first+i+1] = shaderFinite(n.y);
+            r[first+i+2] = shaderFinite(n.z);
+            i += 2;
+            continue;
+        }
+        if (inst.x == -3) {
+            auto b = program[4+i+1];
+            auto c = program[4+i+2];
+            float pairs[9] = {inst.w,b.x,b.y,b.z,b.w,c.x,c.y,c.z,c.w};
+            float args[18];
+            for (int j=0; j<9; ++j) {
+                int pair = int(pairs[j]);
+                args[2*j] = r[pair & 255];
+                args[2*j+1] = r[pair >> 8];
+            }
+            BR_VEC rgb = shaderTexture(int(inst.y),int(inst.z),args);
+            r[first+i] = shaderFinite(rgb.x);
+            r[first+i+1] = shaderFinite(rgb.y);
+            r[first+i+2] = shaderFinite(rgb.z);
+            i+=2;
+            continue;
+        }
+        if (inst.x == -21) {
+            r[first+i] = shaderFinite(shaderContextValue(ctx, int(inst.y), int(inst.z), corners, uvIndex));
+            continue;
+        }
+        if (inst.x == -2) {
+            auto args = program[4 + i + 1];
+            float scale = r[int(args.x)];
+            BR_VEC p = {shaderCoord(r[int(inst.y)] * scale), shaderCoord(r[int(inst.z)] * scale),
+                        shaderCoord(r[int(inst.w)] * scale)};
+            r[first + i] = shaderNoise(p, r[int(args.y)], r[int(args.z)], r[int(args.w)]);
+            ++i;
+            continue;
+        }
+        if (inst.x == -1) {
+            auto mapping = program + 4 + int(program[0].x) + 3 * int(program[3].w) + 3 * int(inst.w);
+            float2 coord = {r[int(inst.y)], r[int(inst.z)]};
+            BR_VEC rgb = sampleImage(pixels, mapping, coord);
+            r[first + i] = shaderFinite(rgb.x);
+            r[first + i + 1] = shaderFinite(rgb.y);
+            r[first + i + 2] = shaderFinite(rgb.z);
+            i += 2;
+            continue;
+        }
+        float v = inst.x == 0 ? inst.y : shaderApply(int(inst.x), r[int(inst.y)], r[int(inst.z)], r[int(inst.w)]);
+        r[first + i] = shaderFinite(v);
+    }
+    return end;
+}
+// Interpolate the same Cycles directional and mean glass albedos
+// that the CPU slices per roughness and relative index of refraction.
+BR_FN BR_VEC graphGlassEnergy(BR_FRAME table, BR_VEC tint, float rough, float eta, float mu, bool refract) {
+    float x = rough*31, y = sqrt(mu)*31, z = sqrt(fabs(eta-1)/(eta+1))*31;
+    int i = int(lower(x,30)), j = int(lower(y,30)), k = int(lower(z,30));
+    x-=i; y-=j; z-=k;
+    float e=0, avg=0;
+    for (int n=0;n<8;n++) {
+        float w = ((n&1)?x:1-x)*((n&2)?y:1-y)*((n&4)?z:1-z);
+        auto a = table[1024*(k+(n>>2))+32*(j+((n>>1)&1))+i+(n&1)];
+        e += w*(eta<1 ? a.y : a.x);
+        avg += w*(eta<1 ? a.w : a.z);
+    }
+    float missing = (1-e)/higher(e,1e-6f);
+    float f=1;
+    if (!refract) {
+        // Cycles hemispherical Fresnel fit, matching GlassEnergy.
+        float f0=(eta-1)/(eta+1);
+        float mean=eta<1 ? .997118f+eta*(.1014f-eta*(.965241f+eta*.130607f))
+                         : (eta-1)/(4.08567f+1.00071f*eta);
+        f=lower(higher(mean,f0*f0),1);
+    }
+    return BR_VEC{glassChannel(tint.x,f,avg,missing),glassChannel(tint.y,f,avg,missing),
+                  glassChannel(tint.z,f,avg,missing)};
+}
+BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
+                                 int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
+                                 float metallic, float roughness, BR_VEC emission,
+                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true) {
+    const int first = 7;
+    float r[first + 3 * 64];
+    r[0] = 0;
+    r[1] = position.x;
+    r[2] = position.y;
+    r[3] = position.z;
+    r[4] = r[5] = r[6] = 0;
+    if (uvIndex) {
+        float2 uv = mappedUV(corners + 3 * (uvIndex - 1), hit);
+        r[4] = uv.x;
+        r[5] = uv.y;
+    }
+    // Stop at each Bump, replay its height prefix on both footprint axes,
+    // then resume the center stream with the resulting normal in registers.
+    int end = int(program[0].x);
+    for (int begin = 0; begin < end;) {
+        int i = shaderValues(program, pixels, corners, uvIndex, ctx, r, begin, end, false);
+        if (i == end) break;
+        auto inst = program[4+i];
+        auto args = program[4+i+1];
+        float width = higher(r[int(args.w)],0);
+        BR_VEC v = {r[int(inst.y)],r[int(inst.z)],r[int(inst.w)]};
+        BR_VEC n = dot(v,v)>1e-30f ? BR_NORM(v) : ctx.normal;
+        float height[2];
+        for (int axis = 0; axis < 2; ++axis) {
+            ShaderContext shifted = ctx;
+            float2 db = axis ? ctx.dbdy : ctx.dbdx;
+            shifted.bary.x += db.x*width;
+            shifted.bary.y += db.y*width;
+            float scratch[first + 3 * 64];
+            for (int k=0; k<first+i; ++k) scratch[k]=r[k];
+            BR_VEC p = position + (axis ? ctx.dpdy : ctx.dpdx)*width;
+            scratch[1]=p.x; scratch[2]=p.y; scratch[3]=p.z;
+            float2 duv = axis ? ctx.duvdy : ctx.duvdx;
+            scratch[4]+=duv.x*width; scratch[5]+=duv.y*width;
+            shaderValues(program, pixels, corners, uvIndex, shifted, scratch, 0, i, true);
+            height[axis] = scratch[int(args.x)];
+        }
+        BR_VEC q = applyBump(n,ctx.dpdx,ctx.dpdy,higher(r[int(args.y)],0),r[int(args.z)],width,
+                             r[int(args.x)],height[0],height[1]);
+        r[first+i]=shaderFinite(q.x); r[first+i+1]=shaderFinite(q.y); r[first+i+2]=shaderFinite(q.z);
+        begin = i+3;
+    }
+    int count = int(program[3].w);
+    if (count > 0) {
+        // Child references are topologically sorted. Propagating RGB
+        // weights allows a coat to tint shared BSDFs as well as emission.
+        auto nodes = program + 4 + int(program[0].x);
+        BR_VEC weights[64] = {};
+        BR_VEC white = {1,1,1};
+        weights[count - 1] = white;
+        BR_VEC diffuse = {}, tint = {}, le = {};
+        float total = 0;
+        for (int i = count - 1; i >= 0; --i) {
+            BR_VEC w = weights[i];
+            float magnitude = higher(w.x,higher(w.y,w.z));
+            if (magnitude == 0) continue;
+            auto leaf = nodes[3*i];
+            auto arg = nodes[3*i+1];
+            int kind = int(leaf.x);
+            if (kind == 6 || kind == 7) {
+                float f = kind == 7 ? shaderUnit(r[int(arg.z)]) : 1;
+                weights[int(arg.x)] = weights[int(arg.x)] + w*(kind == 7 ? 1-f : 1.f);
+                weights[int(arg.y)] = weights[int(arg.y)] + w*f;
+            } else if (kind == 8 || kind == 9) {
+                BR_VEC n = shaderNormal(arg.w,r);
+                if (dot(n,n)==0) n = ctx.normal;
+                float nv = shaderUnit(dot(n,ctx.incoming));
+                float amount = shaderUnit(r[int(arg.z)]);
+                float x = 1-nv;
+                float f = .08f*shaderUnit(r[int(arg.y)])+.8f*x*x*x;
+                BR_VEC tr = white;
+                if (kind == 8) {
+                    float eta = lower(higher(r[int(nodes[3*i+2].x)],1),1000);
+                    f = coatFresnel(nv,eta);
+                    float depth = eta/sqrt(higher(eta*eta-1+nv*nv,1e-12f));
+                    tr = BR_VEC{pow(shaderUnit(r[int(leaf.y)]),depth),pow(shaderUnit(r[int(leaf.z)]),depth),
+                                pow(shaderUnit(r[int(leaf.w)]),depth)};
+                }
+                BR_VEC spec=white;
+                if(kind==8 && nodes[3*i+2].y!=0) {
+                    spec=BR_VEC{shaderUnit(r[int(leaf.y)]),shaderUnit(r[int(leaf.z)]),shaderUnit(r[int(leaf.w)])};
+                    tr=white;
+                }
+                weights[int(arg.x)] = weights[int(arg.x)] + w*(white*(1-amount)+tr*(amount*(1-f)));
+                weights[i] = w*spec*amount;
+                if (scatter) total += higher(weights[i].x,higher(weights[i].y,weights[i].z));
+            } else if (kind >= 4 || (kind == 1 && arg.w != 0)) {
+                if (scatter) total += magnitude;
+            } else {
+                BR_VEC rgb = {higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
+                if (kind == 1 && scatter) {
+                    BR_VEC bounded = {shaderUnit(rgb.x),shaderUnit(rgb.y),shaderUnit(rgb.z)};
+                    diffuse = diffuse + bounded*w;
+                }
+                if (kind == 2) tint = tint + rgb*w;
+                if (kind == 3) {
+                    if (arg.y!=0) le=le+BR_VEC{r[int(leaf.y)],r[int(leaf.z)],r[int(leaf.w)]}*w;
+                    else le=le+rgb*w*higher(r[int(arg.x)],0);
+                }
+            }
+        }
+        ShaderSurface result = {};
+        result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
+                           lower(higher(le.z,-1e12f),1e12f)};
+        result.transparent = tint;
+        result.metallic = -1;
+        result.attenuation = white;
+        float d = higher(diffuse.x,higher(diffuse.y,diffuse.z));
+        float t = allowPass ? higher(tint.x,higher(tint.y,tint.z)) : 0;
+        float sum = total+d+t, choice = pick*sum;
+        if (t>0 && (choice<t || (d==0 && total==0))) {
+            result.crossing = true;
+            result.base = tint;
+            result.weight = sum/t;
+        } else if (total==0 || choice<t+d) {
+            result.base = diffuse;
+            result.weight = d==0 ? 0 : sum/d;
+        } else {
+            float end = t+d;
+            int selected = -1;
+            for (int i=count-1; i>=0; --i) {
+                auto leaf = nodes[3*i];
+                auto arg = nodes[3*i+1];
+                BR_VEC w = weights[i];
+                float magnitude = higher(w.x,higher(w.y,w.z));
+                if (magnitude==0 || (leaf.x!=4 && leaf.x!=5 && leaf.x<8 && !(leaf.x==1 && arg.w!=0))) continue;
+                selected = i;
+                result.attenuation = w*(1/magnitude);
+                end += magnitude;
+                if (choice<end) break;
+            }
+            if (selected>=0) {
+                auto leaf = nodes[3*selected];
+                auto arg = nodes[3*selected+1];
+                auto extra = nodes[3*selected+2];
+                result.normal = shaderNormal(arg.w,r);
+                result.base = {shaderUnit(r[int(leaf.y)]),shaderUnit(r[int(leaf.z)]),shaderUnit(r[int(leaf.w)])};
+                result.roughness = shaderUnit(r[int(arg.y)]);
+                result.weight = sum;
+                int kind = int(leaf.x);
+                if (kind==12) result.translucent=true;
+                else if (kind==13) {
+                    result.toon=true;
+                    result.size=shaderUnit(r[int(arg.x)]);
+                } else if (kind==14) result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
+                else if (kind == 5) {
+                    result.ior = lower(higher(r[int(arg.x)],1e-5f),1e5f);
+                    result.glassFlags = int(arg.z)&255;
+                    if(extra.z!=0) {
+                        result.film=shaderTriple(extra.z,r);
+                        result.invAbbe=shaderUnit(result.film.z);
+                        result.film.z=0;
+                    }
+                    if (result.glassFlags&2) result.boundary = extra.y;
+                    if (result.glassFlags&4) {
+                        result.base = BR_VEC{sqrt(result.base.x),sqrt(result.base.y),sqrt(result.base.z)};
+                    }
+                    if ((result.glassFlags&1) && !principledSingular(result.roughness)) {
+                        BR_VEC n = dot(result.normal,result.normal)>0 ? result.normal : ctx.normal;
+                        float eta = ctx.backfacing ? 1/result.ior : result.ior;
+                        result.base = graphGlassEnergy(nodes+3*selected-BR_BITS(extra.x),result.base,
+                                                      result.roughness,eta,shaderUnit(dot(n,ctx.incoming)),refract);
+                    }
+                } else if (kind==4 || kind==11) {
+                    result.metallic = shaderUnit(r[int(arg.x)]);
+                    result.multi = arg.z;
+                    if(extra.w!=0) {
+                        result.film=shaderTriple(extra.w,r);
+                        result.film.z=lower(higher(result.film.z,1e-5f),1e5f);
+                    }
+                } else if (kind==8 || kind==9) {
+                    result.metallic = 0;
+                    if (kind==8) {
+                        result.coatIor = lower(higher(r[int(extra.x)],1),1000);
+                        result.base = BR_VEC{};
+                    } else result.sheen = higher(result.roughness,.05f);
+                } else if (kind==10) {
+                    result.walk = extra.y!=0;
+                    if (result.walk) {
+                        BR_VEC params=shaderTriple(extra.y,r);
+                        result.walkG=lower(.99f,higher(-.99f,params.x));
+                        result.walkIor=params.y;
+                        result.walkRough=shaderUnit(params.z);
+                    }
+                    BR_VEC radius = shaderTriple(extra.x,r)*r[int(arg.x)];
+                    result.radius = BR_VEC{lower(higher(radius.x,0),1e6f),lower(higher(radius.y,0),1e6f),
+                                           lower(higher(radius.z,0),1e6f)};
+                }
+                if (kind==11 || (kind==5 && extra.z!=0)) {
+                        BR_VEC n = dot(result.normal,result.normal)>0 ? result.normal : ctx.normal;
+                        BR_VEC axis = shaderNormal(kind==11 ? extra.z : extra.w,r);
+                        if (dot(axis,axis)==0) axis=ctx.tangent;
+                        axis = axis-n*dot(n,axis);
+                        if (dot(axis,axis)>1e-12f) {
+                            axis = BR_NORM(axis);
+                            float phi = r[kind==11 ? int(extra.y) : int(arg.z)>>16]*6.28318530718f;
+                            result.tangent = axis*cos(phi)+cross(n,axis)*sin(phi);
+                            float amount = r[kind==11 ? int(extra.x) : (int(arg.z)>>8)&255];
+                            if(kind==5 && !(result.glassFlags&4)) {
+                                amount=lower(.99f,higher(-.99f,amount));
+                                result.aspect = amount<0 ? 1+amount : 1/(1-amount);
+                            } else result.aspect = sqrt(1-.9f*shaderUnit(amount));
+                        }
+                }
+            }
+        }
+        return result;
+    }
+    if (program[0].y != 0) {
+        bool diffuseWeight = program[1].z != 0;
+        base.x = shaderBase(r[int(program[0].y)], diffuseWeight);
+        base.y = shaderBase(r[int(program[0].z)], diffuseWeight);
+        base.z = shaderBase(r[int(program[0].w)], diffuseWeight);
+    }
+    if (program[1].x != 0) metallic = shaderUnit(r[int(program[1].x)]);
+    if (program[1].y != 0) roughness = shaderUnit(r[int(program[1].y)]);
+    auto outRGB = program[2];
+    if (outRGB.x != 0) {
+        emission.x = r[int(outRGB.x)];
+        emission.y = r[int(outRGB.y)];
+        emission.z = r[int(outRGB.z)];
+    }
+    float strength = outRGB.w != 0 ? higher(r[int(outRGB.w)], 0) : 1;
+    emission.x = lower(higher(emission.x, 0) * strength, 1e12f);
+    emission.y = lower(higher(emission.y, 0) * strength, 1e12f);
+    emission.z = lower(higher(emission.z, 0) * strength, 1e12f);
+    auto pass = program[3];
+    BR_VEC tint = {higher(r[int(pass.x)], 0), higher(r[int(pass.y)], 0), higher(r[int(pass.z)], 0)};
+    ShaderSurface result = {base, metallic, roughness, emission, tint, 0, 0, 1, false, shaderNormal(program[1].w,r)};
+    return result;
+}
+// Evaluate at the actual triangle sample for both path hits and mesh light samples.
+BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv, BR_VEC fallback,
+                                BR_VEC d, ShaderPath path, float dp) {
+    auto entry = data[BR_BITS(data[0].w) + ntri + h];
+    if (entry.z == 0) return fallback;
+    auto tri = data + 6 + 4 * h;
+    BR_VEC a = BR_GET(tri[0]);
+    BR_VEC position = a + (BR_GET(tri[1]) - a) * uv.x + (BR_GET(tri[2]) - a) * uv.y;
+    return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
+                         BR_BITS(entry.y), uv, position,
+                         shaderContext(tri, corners, BR_BITS(entry.y), uv, d, dp, path),
+                         fallback, 0, 0, fallback).emission;
+}
+)
+
+#undef BR_LOCAL

@@ -31,8 +31,11 @@ parts and at least a second, preferring the fastest idle worker (at most two cop
 the same worker); the first copy to
 finish is used and the other is cancelled, so a straggler cannot hold the frame and no part ever
 counts twice. A part whose worker fails goes back to the queue for another worker. A worker that
-fails twice in a row is dropped. The render fails when the same part fails on three workers
-(the job itself is broken), when every worker is dropped, or at the deadline.
+fails twice in a row is dropped. The render fails when the same part fails on three workers that
+ran it (the job itself is broken), when every worker is dropped, when no remaining worker may take
+a part, or at the deadline. A worker that could not be reached or dropped the connection (attempt
+raises WorkerLost) says nothing about the part: it never runs that part again and counts towards
+its own drop, but not towards the part's three.
 """
 import array
 import collections
@@ -52,6 +55,10 @@ COPIES = 2
 # A part is a straggler once it has run this much longer than the median finished part.
 STRAGGLER = 1.5
 MIN_STRAGGLER = 1.0
+
+
+class WorkerLost(RuntimeError):
+    """attempt() could not reach the worker, or lost it mid-part; the part itself may be fine."""
 
 
 class SplitError(Exception):
@@ -192,6 +199,7 @@ class Scheduler:
         self.running = collections.defaultdict(list)  # part -> [(worker, event, start)]
         self.done = {}  # part -> (path, worker)
         self.failed = collections.defaultdict(set)  # part -> workers it failed on
+        self.broken = collections.defaultdict(set)  # part -> workers that ran it and failed
         self.streak = collections.Counter()
         self.dropped = set()
         self.fatal = None
@@ -296,7 +304,9 @@ class Scheduler:
                     if self.streak[worker] >= WORKER_FAILURES:
                         self.dropped.add(worker)
                         self.log(f"dropped {worker} after {WORKER_FAILURES} failures in a row")
-                    if len(self.failed[part]) >= PART_FAILURES:
+                    if not isinstance(error, WorkerLost):
+                        self.broken[part].add(worker)
+                    if len(self.broken[part]) >= PART_FAILURES:
                         self.fatal = self.fatal or error
                     if (part not in self.done and not self.running[part]
                             and part not in self.pending):

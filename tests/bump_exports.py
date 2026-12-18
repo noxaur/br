@@ -114,7 +114,7 @@ def plane(name, mat, location, rotation=(.3, -.2, .5), scale=(1.5, .7, 1.2), cut
 def check_record(line, ob, me, t, scale, strength, distance, width, detail, rough):
     v = bump_values(line)
     assert all(math.isclose(a, b, rel_tol=1e-6) for a, b in zip(v[:5], (strength, distance, width, detail, rough))), line
-    assert float(v[3]).is_integer()
+    assert float(v[3]).is_integer() == float(detail).is_integer()
     expected = [scale * c for i in t.vertices for c in me.vertices[i].co]
     assert all(math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6) for a, b in zip(v[5:14], expected)), (v[5:14], expected)
     rows = ob.matrix_world.to_3x3().inverted()
@@ -149,7 +149,8 @@ def synthetic():
     cases["huge"] = bump_material("huge", strength=1e20, distance=-1e20)
     cases["inner"] = bump_material("inner", layered=True, inner=True)
     cases["ramp"] = bump_material("ramp", layered=True)
-    cases["detail"] = bump_material("detail", layered=True, detail=3.2)
+    cases["detail"] = bump_material("detail", layered=True, detail=9)
+    cases["fractional"] = bump_material("fractional", layered=True, detail=3.2)
     cases["linked"] = bump_material("linked", layered=True)
     cases["uv"] = bump_material("uv", layered=True)
     cases["width"] = bump_material("width", layered=True, width=0)
@@ -209,6 +210,7 @@ def synthetic():
     verify("layered", objects["layered"], 148, .33, .0015, .1, 2, .65)
     # Bump follows the preserved object-space map, which matches the same map without Bump.
     assert all(line.index(" object_normal ") < line.index(" bump ") for line in lines["layered"])
+    verify("fractional", objects["fractional"], 7, .6, .05, .1, 3.2, .4)
     verify("invert", objects["invert"], 7, .6, -.2, .3, 3, .4)
     verify("huge", objects["huge"], 7, 1e12, -1e12, .1, 3, .4)
     # Outer Bump kept over an inner Bump that is dropped.
@@ -239,7 +241,7 @@ def synthetic():
     for line in tris:
         if " bump " in line:
             v = bump_values(line)
-            assert 0 < v[0] <= 1e12 and abs(v[1]) <= 1e12 and v[2] > 0 and v[3] in range(9) and 0 <= v[4] <= 1
+            assert 0 < v[0] <= 1e12 and abs(v[1]) <= 1e12 and v[2] > 0 and 0 <= v[3] <= 8 and 0 <= v[4] <= 1
             assert all(math.isfinite(c) and abs(c) <= 1e30 for c in v[5:])
     print("synthetic bump export checks passed", flush=True)
 
@@ -266,8 +268,10 @@ def liberty():
     layered = [line for line in mapped if " object_normal " in line]
     assert layered and all(line.index(" object_normal ") < line.index(" bump ") for line in layered)
     assert "Weathered steel: Bevel effect omitted, following its Normal input" in err, err
-    # Basalt's Bump reads a non-integer Detail Noise: its effect is omitted with a warning.
-    assert "Basalt" in err and "Bump: unsupported Bump height parameters, effect omitted" in err, err
+    # Basalt's Bump reads a non-integer Detail Noise and retains its fractional octave.
+    basalt = [line for line in tris if "Basalt" in line.split()[1]]
+    assert basalt and all(" bump " in line and not bump_values(line)[3].is_integer() for line in basalt)
+    assert not any("Basalt" in line and "unsupported Bump height parameters" in line for line in err.splitlines())
     print("Liberty Prime: %d Weathered steel triangles with bump, %d over object normals" % (len(mapped), len(layered)))
     print("liberty prime bump export checks passed", flush=True)
 

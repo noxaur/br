@@ -1,6 +1,8 @@
 """Public CLI and linear RGB I/O for generated scenes and standalone parity fixtures."""
 import hashlib
 import math
+import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -101,7 +103,10 @@ class Render:
         try:
             proc = subprocess.run([self.exe, Path(scene).resolve(), frame, *map(str, args)],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  errors="replace", timeout=120)
-        except subprocess.TimeoutExpired:
-            raise AssertionError("renderer did not finish within 120 s") from None
+                                  errors="replace", timeout=120,
+                                  env=dict(os.environ, BR_CUDA_DIAGNOSTICS="1"))
+        except subprocess.TimeoutExpired as exc:
+            stages = re.findall(rb"cuda stage=([a-z-]+)", exc.stderr or b"")
+            stage = stages[-1].decode() if stages else "no device stage reported"
+            raise AssertionError(f"{scene.name} did not finish within 120 s ({stage})") from None
         return frame, proc

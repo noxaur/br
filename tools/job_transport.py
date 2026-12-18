@@ -4,8 +4,10 @@ Public API. Failures raise RuntimeError; a passed deadline, ours or the worker's
 (exit status 124), raises TimeoutError instead:
 
     probe(host, timeout, *, shell=None) -> {'backends': [...], 'queue': {'cpu': int, 'gpu': int},
-                                          'load': {'cpu': float, 'gpu': float}[, 'missing': str]}
-    run(host, sha, backend, args, timeout, *, cancel=None, shell=None) -> 'hit' | 'miss' | 'bypass' | None
+                                          'load': {'cpu': float, 'gpu': float}[, 'missing': str]
+                                          [, 'host': {...}]}
+    run(host, sha, backend, args, timeout, *, cancel=None, shell=None, files=None)
+        -> 'hit' | 'miss' | 'bypass' | None
     local_probe(timeout) -> dict
     local_run(archive, sha, backend, args, timeout, *, cancel=None) -> 'hit' | 'miss' | 'bypass' | None
     archive_commit(sha) -> bytes
@@ -20,7 +22,14 @@ terminal and its last line goes into the error. Setting run's cancel event stops
 host and raises RuntimeError. A probe reports 'missing' and no backends when the worker lacks make
 or cargo.
 
-args is [] (--check), ['--fixture', NAME], or the seven strings
+A corpus job is args ['--corpus', OUTPUT, SPEC] on an SSH host: the worker runs the commit's
+tools/corpus.py on the scenes SPEC names (compact JSON, see corpus_spec) and returns its run folder
+as one gzip tar at OUTPUT. Only such a job may carry files: (name, bytes) pairs whose names start
+with corpus-inputs/, placed beside the supplied worker and never over the commit. The caller alone
+decides which bytes those are; tools/corpus_farm.py sends only inputs proven against their pins.
+A probe's optional 'host' carries tools/corpus_host.py facts (memory, disk, Blender), type-checked.
+
+args is otherwise [] (--check), ['--fixture', NAME], or the seven strings
 input output width height spp depth seed, which a cuda or metal job may prefix with '--grouped-lights'
 (the worker refuses it on other backends and on commits whose renderer predates it). A render may
 also carry '--sample-range', START, TOTAL right before the input (after '--grouped-lights' when both
@@ -85,7 +94,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "tools/job_worker.py"
 WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py", "tools/job_cache.py",
-                "tools/job_fingerprint.py")
+                "tools/job_fingerprint.py", "tools/corpus_host.py")
 BACKENDS = ("cpu", "cuda", "metal")
 SSH_OPTIONS = (
     "-T", "-e", "none",
@@ -107,6 +116,10 @@ CACHE_STATUSES = ("hit", "miss", "bypass")
 SAMPLE_RANGE = "--sample-range"
 FP64 = "--fp64-accum"
 MAX_SPP = 1_000_000
+CORPUS = "--corpus"
+CORPUS_FILES = "corpus-inputs/"
+MAX_CORPUS_FILES = 512
+MAX_CORPUS_BYTES = 1 << 30
 
 BOOTSTRAP = r'''
 import errno, fcntl, hashlib, json, os, pwd, shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time
@@ -301,6 +314,8 @@ def sweep(base):
 
 
 def inside(root, name):
+    # Both sides canonical: root itself may sit under a symlink (macOS /var is /private/var).
+    root = os.path.realpath(root)
     target = os.path.realpath(os.path.join(root, name))
     return target == root or target.startswith(root + os.sep)
 
@@ -458,7 +473,10 @@ def main():
                 raise Timeout("the deadline passed before the worker could start")
             args = list(header["args"])
             if header.get("artifact"):
-                args[len(args) - 6] = os.path.join(out, header["artifact"])
+                at = header.get("artifact_index", len(args) - 6)
+                if type(at) is not int or not 0 <= at < len(args):
+                    raise Failure("bad artifact position in the job header")
+                args[at] = os.path.join(out, header["artifact"])
             argv += [header["backend"], str(seconds)] + args
         # The worker's own messages travel only in the error reply, never on a side channel.
         probing = header["mode"] == "probe"
@@ -636,6 +654,41 @@ def _archive_has(archive):
     return has
 
 
+def corpus_spec(text):
+    """The dict a corpus SPEC encodes (tools/corpus_host.py spec), or RuntimeError."""
+    try:
+        from . import corpus_host
+    except ImportError:
+        try:
+            import corpus_host
+        except ImportError:
+            _fail("tools/corpus_host.py is missing; it defines corpus jobs")
+    try:
+        return corpus_host.spec(text)
+    except ValueError as e:
+        _fail(str(e))
+
+
+def _corpus_files(files):
+    """[(name, bytes)] checked for a corpus job: only corpus-inputs/ names that cannot leave their folder."""
+    files = list(files or ())
+    total, seen = 0, set()
+    for entry in files:
+        if not (isinstance(entry, (tuple, list)) and len(entry) == 2 and isinstance(entry[0], str)
+                and isinstance(entry[1], (bytes, bytearray))):
+            _fail("job files must be (name, bytes) pairs")
+        name = entry[0]
+        parts = name.split("/")
+        if (not name.startswith(CORPUS_FILES) or len(parts) < 3 or name in seen or len(name) > 512
+                or any(p in ("", ".", "..") for p in parts) or re.search(r"[\x00-\x1f\\:]", name)):
+            _fail(f"unsafe job file name: {name!r}")
+        seen.add(name)
+        total += len(entry[1])
+    if len(files) > MAX_CORPUS_FILES or total > MAX_CORPUS_BYTES:
+        _fail(f"a corpus job carries at most {MAX_CORPUS_FILES} files and {MAX_CORPUS_BYTES >> 20} MiB")
+    return [(name, bytes(data)) for name, data in files]
+
+
 def _job(sha, backend, args, backends, local, in_commit):
     """Validate and return (header fields, output path or None)."""
     if backend not in backends:
@@ -645,6 +698,19 @@ def _job(sha, backend, args, backends, local, in_commit):
     args = list(args)
     if not args:
         return {"args": []}, None
+    if args[0] == CORPUS:
+        if local or backend not in ("cpu", "cuda") or len(args) != 3:
+            _fail("a corpus job is ['--corpus', OUTPUT, SPEC] on an SSH worker's cpu or cuda backend")
+        corpus_spec(args[2])
+        for tool in ("tools/corpus.py", "tools/corpus_catalog.py", "corpus/sources.json"):
+            if not in_commit(tool):
+                _fail(f"commit {sha[:12]} has no {tool}, so it cannot run a corpus job")
+        output = Path(os.path.abspath(args[1]))
+        if os.path.lexists(output):
+            _fail(f"output {output} already exists; jobs never overwrite")
+        if not output.parent.is_dir():
+            _fail(f"output directory {output.parent} does not exist")
+        return {"args": [CORPUS, "output.tar.gz", args[2]], "artifact": "output.tar.gz", "artifact_index": 1}, output
     flags = []
     if args[:1] == ["--grouped-lights"]:
         if backend not in ("cuda", "metal"):
@@ -738,14 +804,14 @@ def _stop(proc):
             pass
 
 
-def _exchange(command, where, header, archive, timeout, output=None, cancel=None, preamble=b""):
+def _exchange(command, where, header, archive, timeout, output=None, cancel=None, preamble=b"", extra=()):
     """Feed one job to BOOTSTRAP via command; return the reply, writing any artifact to output.
 
     archive is None or an iterable of byte chunks; it is framed so stdin can stay open after it
     as the liveness signal the bootstrap watches. Setting cancel (a threading.Event) stops
     the job as if the deadline had passed, but raises "cancelled".
     """
-    files = _worker_files()
+    files = _worker_files() + list(extra)
     header = dict(header, timeout=timeout, worker=WORKER, files=[[n, len(d)] for n, d in files])
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, start_new_session=True)
@@ -910,11 +976,31 @@ def _probe_result(data, where):
         _fail(f"{where}: malformed probe {data!r}")
     if isinstance(data.get("missing"), str):  # why a worker offers no backend
         result["missing"] = data["missing"][:200]
+    if isinstance(data.get("host"), dict):  # tools/corpus_host.py facts; anything unexpected is dropped
+        result["host"] = _host_facts(data["host"])
     if (not all(b in BACKENDS for b in result["backends"])
             or not all(type(v) is int and v >= 0 for v in result["queue"].values())
             or not all(0.0 <= v <= 1.0 for v in result["load"].values())):
         _fail(f"{where}: malformed probe {data!r}")
     return result
+
+
+def _host_facts(data):
+    """Only the known scalar facts of a probe's host report, each bounded."""
+    out = {}
+    for key in ("cpus", "memory_mib", "available_mib", "disk_mib"):
+        if type(data.get(key)) is int and 0 <= data[key] <= 1 << 40:
+            out[key] = data[key]
+    for key in ("platform", "machine", "python", "blender_other"):
+        if isinstance(data.get(key), str) and re.fullmatch(r"[A-Za-z0-9._, +-]{1,64}", data[key]):
+            out[key] = data[key]
+    if type(data.get("wsl")) is bool:
+        out["wsl"] = data["wsl"]
+    found = data.get("blender")
+    if (isinstance(found, dict) and found.get("kind") in ("native", "windows")
+            and isinstance(found.get("series"), str) and re.fullmatch(r"[0-9.]{0,16}", found["series"])):
+        out["blender"] = {"kind": found["kind"], "series": found["series"]}
+    return out
 
 
 def _probe(command, where, timeout, preamble=b""):
@@ -975,12 +1061,18 @@ def probe(host, timeout, *, shell=None):
     return _probe(command, where, timeout, preamble)
 
 
-def run(host, sha, backend, args, timeout, *, cancel=None, shell=None):
+def run(host, sha, backend, args, timeout, *, cancel=None, shell=None, files=None):
     """Run one job; return its cache result ('hit', 'miss' or 'bypass') or None.
 
     Setting the optional cancel event stops the job wherever it runs and raises RuntimeError.
-    shell is as for probe.
+    shell is as for probe. files is only for a corpus job on an SSH host (see the module text).
     """
+    corpus = list(args[:1]) == [CORPUS] if isinstance(args, (list, tuple)) else False
+    if files and not corpus:
+        _fail("only a corpus job may carry files")
+    if corpus and (host is None or (isinstance(host, str) and host.startswith("unix:"))):
+        _fail("a corpus job runs on an SSH worker; run tools/corpus.py without --farm on this machine")
+    files = _corpus_files(files) if corpus else []
     if host is None:
         return local_run(archive_commit(sha), sha, backend, args, timeout, cancel=cancel)
     if isinstance(host, str) and host.startswith("unix:"):
@@ -1006,7 +1098,7 @@ def run(host, sha, backend, args, timeout, *, cancel=None, shell=None):
 
     try:
         return cache_status(_exchange(command, where, dict(job, mode="run", sha=sha, backend=backend),
-                                      chunks(), timeout, output, cancel, preamble))
+                                      chunks(), timeout, output, cancel, preamble, files))
     finally:
         git.stdout.close()
         if git.poll() is None:

@@ -1,11 +1,17 @@
 //! Scene interchange and file I/O shared by the CPU and device launchers.
 pub mod emitters;
-pub mod ggx_energy;
+mod film;
+pub use film::{Film, Pass};
+mod materials;
+pub use materials::{GlassEnergy, coat, ggx_energy, pack_glass_table};
 mod math;
 pub mod medium;
+pub mod noise;
 mod scene;
+mod shader;
 pub use math::Vec3;
 pub use scene::*;
+pub use shader::{ClosureSample, Context as ShaderContext, PathState, apply_bump};
 use std::{
     env,
     fs::File,
@@ -16,7 +22,9 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+#[derive(Clone)]
 pub struct Options {
+    pub film: Film,
     pub scene: PathBuf,
     pub output: PathBuf,
     pub width: usize,
@@ -74,13 +82,14 @@ impl Options {
                 let mut r = args.drain(1..4).skip(1);
                 (r.next().unwrap(), r.next().unwrap())
             });
+        let film = Film::parse(&mut args)?;
         if !(args.len() == 8 || cpu && args.len() == 9)
             || args[1..]
                 .iter()
                 .any(|a| a == GROUPED_LIGHTS || a == SAMPLE_RANGE || a == FP64_ACCUM)
         {
             eprintln!(
-                "usage: {} {}{}[{SAMPLE_RANGE} start total] scene.br output.pfm width height spp \
+                "usage: {} {}{}[{SAMPLE_RANGE} start total] [film options] scene.br output.pfm|output.exr width height spp \
                  depth seed{}",
                 args[0].display(),
                 if cpu { "" } else { "[--grouped-lights] " },
@@ -103,6 +112,7 @@ impl Options {
         };
         let number = |i: usize, min, max| parse(&args[i], min, max);
         let mut options = Self {
+            film,
             scene: args[1].clone().into(),
             output: args[2].clone().into(),
             width: number(3, 1, 16384)?,

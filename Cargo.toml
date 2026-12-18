@@ -5,6 +5,9 @@ name = "br"
 version = "0.1.0"
 edition = "future"
 publish = false
+# The renderer combines MIT originals and Apache-2.0 and BSD-3-Clause portions from Cycles.
+license = "MIT AND Apache-2.0 AND BSD-3-Clause"
+include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/THIRD_PARTY_NOTICES.md", "/licenses/*.txt", "!/licenses/GPL-3.0-or-later.txt"]
 default-run = "br"
 
 [dependencies]
@@ -17,8 +20,12 @@ cuda = ["gpu", "dep:cc"]
 metal = ["gpu", "dep:cc"]
 
 [[bin]]
+name = "br"
+path = "src/cpu/main.rs"
+
+[[bin]]
 name = "br-gpu"
-path = "src/gpu.rs"
+path = "src/gpu/main.rs"
 required-features = ["gpu"]
 
 [build-dependencies]

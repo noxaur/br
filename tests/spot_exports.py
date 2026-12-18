@@ -10,9 +10,9 @@ to 180. Intensity is energy times 2^exposure times color over 4 pi, independent 
   hard      blend 0
   full      Spot Size pi, whose float32 value converts to just over 180 degrees
   flat      zero scale on one axis: skipped with a warning
-  thin      Z scale 1e-7, invertible but rejected by src/scene.rs: skipped with the same warning
+  thin      Z scale 1e-7, invertible but rejected by src/scene/mod.rs: skipped with the same warning
   slim      Z scale 1e-5, near the renderer's limit but accepted: exported
-  soft      Radius 0.5: exported as a point (radius 0) with a warning
+  soft      Radius 0.5: preserved as a finite spotlight
 Every other case sets Radius to 0, so it exports without warnings. Each renderer given (default build/br
 when it exists) must load a scene with every exported record and reject one with the thin record as written.
 Set BLENDER to choose the Blender executable.
@@ -68,7 +68,7 @@ def synthetic(exporter_path, out):
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
         _, _, lights, _ = mod.collect_for_render(scene)
-    records = [[float(x) for x in line.split()[1:]] for line in lights if line.startswith("spot ")]
+    records = [[float(x) for x in line.split()[1:18]] for line in lights if line.startswith("spot ")]
     failed = 0
 
     def check(what, ok):
@@ -77,7 +77,8 @@ def synthetic(exporter_path, out):
         print("%-40s %s" % (what, "ok" if ok else "FAIL"))
 
     check("six spot records, no other lights", len(records) == 6 and len(lights) == 6)
-    check("soft: warned about radius", "spot light soft approximated with zero radius" in err.getvalue())
+    check("soft: preserved radius", sum(line.endswith(" radius 0.5") for line in lights) == 1
+          and "spot light soft" not in err.getvalue())
     for name, (loc, rot, scale, size, blend, energy, exposure, color, *_) in cases.items():
         ob = bpy.data.objects[name]
         if name in ("flat", "thin"):

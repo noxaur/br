@@ -3,8 +3,15 @@
   python3 tools/check.py [--full | --cuda] [--strict] [--verbose] [--list] [NAME ...]
 
 Default (make test): build build/br, then run formatting, lint, CLI and parser, unit and exporter checks in
-parallel. No GPU, CUDA toolkit or Metal SDK is needed. Checks whose prerequisites are missing (NumPy, Blender)
-are skipped; the skips are listed only with --verbose or when another check fails. --strict fails instead.
+parallel. It also picks this machine's GPU backends: Metal on any Apple silicon Mac (its kernels compile at run
+time, so no Xcode is needed), CUDA where nvidia-smi lists a GPU and tools/cuda_preflight.py passes. For each it
+builds build/br-metal or build/br-cuda and runs the public black-box, camera shift, Sun, area light, portal and water
+checks on it, one GPU step at a time through the shared br queue. BR_TEST_GPU=none skips them; BR_TEST_GPU=metal,
+cuda or metal,cuda requires those backends and fails if one is unusable. Without a GPU nothing else is needed.
+Checks whose prerequisites are missing (NumPy, Blender) are skipped; the skips are listed only with --verbose
+or when another check fails. --strict fails instead. Without Blender, the Sun gate still runs its frozen Cycles
+comparison (tests/sun.py EXE --frozen). Sun visibility, area lights, portals and noise ramps retain their
+renderer checks (--blender none). The skipped live comparisons are listed with --verbose.
 --full (make check): strict, and also regenerates the Cycles references and runs tests/verify.py.
 --cuda (make check-cuda): runs tools/cuda_preflight.py first and stops there if it fails, then does
 everything in --full plus building build/br-cuda and running inputs, verify, cuda_dense and cuda_fp64
@@ -13,12 +20,16 @@ Stages run in order and stop at the first failure: preflight, prerequisites, bui
 A failing step prints its command, the end of its output and a fix, and the exit status is 1. A failing
 preflight prints only its own FAIL lines, unless it crashed or timed out.
 Set BLENDER to choose the Blender executable and BR_CHECK_JOBS to a positive integer to limit parallelism.
+ARTIFACTS sets where black-box failures are saved (default build/blackbox-failures).
+
+  python3 tools/check.py --role   print controller on Omarchy (make test then only dispatches), else local
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -39,10 +50,26 @@ class Check(NamedTuple):
     fix: str
     timeout: int = 900
     forward: bool = False  # on an ordinary failure, print only the step's own FAIL lines
+    queue: str = ""  # "gpu" waits for a ticket in the shared br queue, so local renders never overlap
+    degraded: tuple = ()  # (cmd, what it leaves out) run instead when needs are missing outside strict mode
 
 
 def blender():
     return shutil.which(os.environ.get("BLENDER", "blender"))
+
+
+def blender_path(env):
+    """The Sun, Sun visibility and water gates run plain `blender`; put the BLENDER executable's folder first on PATH."""
+    found = shutil.which(env.get("BLENDER", "blender"), path=env.get("PATH"))
+    # A case-insensitive name match also covers /Applications/Blender.app/Contents/MacOS/Blender.
+    if found and Path(found).name.lower() == "blender":
+        env["PATH"] = os.pathsep.join([str(Path(found).parent), env.get("PATH", "")])
+
+
+def blender_cli():
+    """The Sun, Sun visibility and water gates run `blender` by name; blender_path makes BLENDER that name."""
+    found = blender()
+    return found if found and Path(found).name.lower() == "blender" else None
 
 
 def numpy():
@@ -52,6 +79,8 @@ def numpy():
 NEEDS = {
     "numpy": (numpy, "NumPy is not installed; run python3 -m pip install numpy"),
     "blender": (blender, "Blender is not on PATH; install Blender 5.3 or set BLENDER to its path"),
+    "blender-cli": (blender_cli, "these gates run Blender as `blender`, which is not on PATH; install Blender 5.3 "
+                                "or set BLENDER to an executable named blender"),
 }
 
 PREFLIGHT = Check("cuda-preflight", [PY, "tools/cuda_preflight.py"], [],
@@ -66,6 +95,8 @@ REFERENCES = Check("references", MAKE + ["references"], ["blender"],
                    3600)
 
 CHECKS = [
+    Check("corpus-catalog", [PY, "tests/corpus_catalog.py"], [], "check the pinned catalog and safe extraction"),
+    Check("corpus-cli", [PY, "tests/corpus.py"], [], "check offline metrics, replay and dashboard output"),
     Check("format", MAKE + ["fmt", "RUSTFMT_FLAGS=--check"], [], "run make fmt"),
     Check("clippy", ["cargo", "clippy", "--release", "--locked", "--quiet", "--target-dir", "target", "--",
                      "-D", "warnings"], [],
@@ -112,9 +143,91 @@ CHECKS = [
           "rerun with python3 -m unittest discover -v -s tests/silhouette/tests"),
     Check("bump-exports", [PY, "tests/bump_exports.py"], ["blender"],
           "tools/export_blender.py changed Bump export; rerun python3 tests/bump_exports.py"),
+    Check("principled-exports", [PY, "tests/principled_exports.py", "--synthetic"], ["blender-cli"],
+          "check Principled material export and unsupported input warnings"),
     Check("volume-exports", [PY, "tests/volume_exports.py"], ["blender"],
           "tools/export_blender.py changed volume-only material export; rerun python3 tests/volume_exports.py"),
+    Check("parity-exports", [PY, "tests/parity_exports.py", "build/br"], ["blender-cli"],
+          "clip, sphere light, ray visibility or dense hair export changed; rerun python3 tests/parity_exports.py"),
 ]
+
+
+def artifacts():
+    return os.environ.get("ARTIFACTS") or "build/blackbox-failures"
+
+
+def public_checks(exe, suffix="", queue=""):
+    """Public black-box gates on one renderer; each joins only when this checkout has its script."""
+    out = []
+    if suffix:  # make test runs blackbox.py and camera_shift.py on build/br itself, after this script
+        out += [Check("blackbox" + suffix, [PY, "tests/blackbox.py", exe, "--artifacts", artifacts()], [],
+                      "rerun the printed replay command, or make blackbox BR=%s" % exe, queue=queue),
+                Check("camera-shift" + suffix, [PY, "tests/camera_shift.py", exe], [],
+                      "camera shift or sensor fit no longer matches Cycles; rerun python3 tests/camera_shift.py %s"
+                      % exe, queue=queue)]
+    sun = ROOT / "tests/sun.py"
+    if sun.is_file():
+        # A Sun gate without --frozen has no Blender-free part, so it is skipped whole without Blender.
+        frozen = "--frozen" in sun.read_text(errors="replace")
+        out.append(Check("sun" + suffix, [PY, "tests/sun.py", exe, "tools/export_blender.py"], ["blender-cli"],
+                         "the Sun lighting contract changed; rerun python3 tests/sun.py %s tools/export_blender.py"
+                         % exe, queue=queue,
+                         degraded=([PY, "tests/sun.py", exe, "--frozen"], "its live Blender exporter part")
+                         if frozen else ()))
+    if (ROOT / "tests/sun_visibility.py").is_file():
+        out.append(Check("sun-visibility" + suffix, [PY, "tests/sun_visibility.py", exe], ["blender-cli"],
+                         "a Sun disk or shadow visibility property or its Cycles control failed; rerun python3 "
+                         "tests/sun_visibility.py %s (add the printed --seed S --cases 1 to replay)" % exe,
+                         queue=queue, degraded=([PY, "tests/sun_visibility.py", exe, "--blender", "none"],
+                                                "its live Cycles part")))
+    for gate in ("medium_fields", "surface_optics", "shutter", "production_film", "mixed_parity",
+                 "camera_film", "geometry_assets", "transport", "shader_layers",
+                 "shader_context", "shader_bump", "shader_procedural",
+                 "shader_closures", "transparent", "portal_mirror", "portal_mix", "portal_emission",
+                 "ellipse_light_parity", "rectangle_light_parity", "noise_ramp", "noise_density", "pixel_jitter"):
+        script = f"tests/{gate}.py"
+        if (ROOT / script).is_file():
+            out.append(Check(gate.replace("_", "-") + suffix, [PY, script, exe], ["blender-cli"],
+                             f"replay the failing case with python3 {script} {exe} and the printed arguments",
+                             queue=queue, degraded=([PY, script, exe, "--blender", "none"],
+                                                    "its live Cycles part")))
+    script = "tests/volume_emission_blender/check.py"
+    if (ROOT / script).is_file():
+        out.append(Check("volume-emission" + suffix, [PY, script, exe], ["blender-cli"],
+                         f"compare volume emission with Cycles using python3 {script} {exe}", queue=queue))
+    for layer in ("coat", "transmission"):
+        for script, deps in ((f"tests/{layer}.py", []), (f"tests/{layer}_blender.py", ["blender-cli"])):
+            if (ROOT / script).is_file():
+                out.append(Check(Path(script).stem.replace("_", "-") + suffix, [PY, script, exe], deps,
+                                 f"check Principled {layer} with python3 {script} {exe}", queue=queue))
+    for name in ("shader_exports", "shader_groups", "shader_transforms", "shader_patterns"):
+        script = f"tests/{name}.py"
+        if (ROOT / script).is_file():
+            out.append(Check(name.replace("_", "-") + suffix, [PY, script, exe, "--artifacts", artifacts()],
+                             ["blender-cli"], f"compare shader links with Cycles using python3 {script} {exe}",
+                             queue=queue))
+    script = "tests/environment.py"
+    if (ROOT / script).is_file():
+        out.append(Check("environment" + suffix, [PY, script, exe, "--live"], ["blender-cli"],
+                         f"compare environment lighting with Cycles using python3 {script} {exe} --live",
+                         queue=queue, degraded=([PY, script, exe], "its live Cycles part")))
+    script = "tests/world_volume_blender/check.py"
+    if (ROOT / script).is_file():
+        out.append(Check("world-volume" + suffix, [PY, script, exe], ["blender-cli"],
+                         f"compare world scattering with Cycles using python3 {script} {exe}", queue=queue))
+    if (ROOT / "tests/water_paths.py").is_file():
+        out.append(Check("water-paths" + suffix, [PY, "tests/water_paths.py", exe], [],
+                         "a water light path property failed; rerun python3 tests/water_paths.py %s" % exe,
+                         queue=queue))
+    if (ROOT / "tests/water.py").is_file():
+        out.append(Check("water" + suffix, [PY, "tests/water.py", exe], ["blender-cli"],
+                         "glass, volume or glass-with-volume export or shading diverged from Cycles; rerun "
+                         "python3 tests/water.py %s" % exe, 1800, queue=queue))
+    return [c for c in out if Path(ROOT / c.cmd[1]).is_file()]
+
+
+# Optional public regressions join this workflow without making older commits fail to list or run checks.
+CHECKS += public_checks("build/br")
 FULL_CHECKS = [
     Check("verify", [PY, "tests/verify.py", "build/br"], [],
           "the CPU renderer no longer matches the analytic or Cycles expectations; see the assertion", 1800),
@@ -131,20 +244,90 @@ CUDA_CHECKS = [
 ]
 
 
-def plan(mode):
-    """Return (preflight, serial builds, parallel checks) for "test", "full" or "cuda"."""
+GPU_BUILDS = {"metal": Check("build-metal", MAKE + ["build/br-metal"], [],
+                              "fix the Metal build error above, or set BR_TEST_GPU=none to skip local GPU checks",
+                              1800),
+              "cuda": BUILD_CUDA}
+
+
+def detect_gpus(env, probe=None):
+    """Return ([backends], [skip reasons], [failures]) for make test, following BR_TEST_GPU."""
+    raw = env.get("BR_TEST_GPU", "auto").strip().lower() or "auto"
+    if raw == "none":
+        return [], ["skip local GPU checks: BR_TEST_GPU=none"], []
+    wanted = ["metal", "cuda"] if raw == "auto" else [w.strip() for w in raw.split(",") if w.strip()]
+    bad = [w for w in wanted if w not in GPU_BUILDS]
+    if bad:
+        return [], [], ["FAIL setup: BR_TEST_GPU=%r names %s; use auto, none, metal, cuda or metal,cuda"
+                        % (raw, ", ".join(bad))]
+    probe = probe or gpu_problem
+    picked, skips, failures = [], [], []
+    for backend in wanted:
+        problem = probe(backend, env)
+        if not problem:
+            picked.append(backend)
+        elif raw == "auto":
+            skips.append("skip %s checks: %s" % (backend, problem))
+        else:
+            failures.append("FAIL %s checks: %s\n  fix: make the backend usable, or unset BR_TEST_GPU to "
+                            "pick usable backends automatically" % (backend, problem))
+    return picked, skips, failures
+
+
+def gpu_problem(backend, env):
+    """None when this machine can build and run the backend, else why not."""
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                 errors="replace", env=env, cwd=ROOT)
+    try:
+        if backend == "metal":
+            # The kernels compile at run time, so no Xcode or standalone Metal compiler is needed.
+            if platform.system() != "Darwin" or platform.machine() != "arm64":
+                return "Metal runs only on an Apple silicon Mac"
+            return None
+        if not shutil.which("nvidia-smi", path=env.get("PATH")):
+            return "no NVIDIA GPU (nvidia-smi is not on PATH)"
+        listed = subprocess.run(["nvidia-smi", "-L"], timeout=60, **quiet)
+        if listed.returncode or "GPU" not in listed.stdout:
+            return "nvidia-smi lists no GPU: " + (listed.stdout.strip().splitlines() or ["no output"])[-1]
+        pre = subprocess.run([PY, "tools/cuda_preflight.py"], timeout=300, **quiet)
+        if pre.returncode:
+            fails = [l for l in pre.stdout.splitlines() if l.startswith("FAIL")] or pre.stdout.splitlines()[-1:]
+            return "the CUDA toolchain is not usable (%s); run make cuda-preflight" % "; ".join(fails)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "probe failed: %s" % e
+    return None
+
+
+def plan(mode, gpus=()):
+    """Return (preflight, serial builds, parallel checks) for "test", "full" or "cuda".
+
+    gpus lists the local GPU backends make test also builds and checks."""
     if mode == "test":
-        return [], [BUILD], CHECKS
+        gpu_checks = [c for b in gpus for c in public_checks("build/br-" + b, "-" + b, "gpu")]
+        return [], [BUILD] + [GPU_BUILDS[b] for b in gpus], CHECKS + gpu_checks
     builds = [BUILD] + ([BUILD_CUDA] if mode == "cuda" else []) + [REFERENCES]
     return ([PREFLIGHT] if mode == "cuda" else []), builds, CHECKS + FULL_CHECKS + (CUDA_CHECKS if mode == "cuda" else [])
+
+
+def queued(resource):
+    """A ticket in the shared br queue (BR_QUEUE_DIR of this process, not of the checks) for resource."""
+    sys.path.insert(0, str(ROOT))
+    from tools import compute_queue
+    return compute_queue.admitted(resource, interactive=True)
 
 
 def run(check, env):
     """Run one check quietly. Return None on success, else a report with the output tail and fix."""
     start = time.monotonic()
     try:
-        proc = subprocess.run(check.cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="replace", timeout=check.timeout)
+        kw = dict(cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT, text=True, errors="replace", timeout=check.timeout)
+        if check.queue:
+            # The step inherits the ticket, so an orphaned renderer still holds the GPU slot.
+            with queued(check.queue) as (ticket, _):
+                proc = subprocess.run(check.cmd, pass_fds=(ticket.fileno(),), **kw)
+        else:
+            proc = subprocess.run(check.cmd, **kw)
         ok, out = proc.returncode == 0, proc.stdout
         status = "exit status %d" % proc.returncode
         if check.forward and proc.returncode == 1 and "Traceback" not in out:
@@ -181,8 +364,10 @@ def jobs_from_env(env):
     return jobs
 
 
-def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr):
-    """Run the plan for mode. Return the exit status. runner(check, env) is injectable for tests."""
+def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=()):
+    """Run the plan for mode. Return the exit status. runner(check, env) is injectable for tests.
+
+    gpus lists make test's GPU backends; None detects them from BR_TEST_GPU and this machine."""
     env = dict(os.environ if env is None else env)
     say = lambda line: print(line, file=out, flush=True)
     try:
@@ -191,13 +376,26 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
         say("FAIL setup: %s" % e)
         return 2
     strict = strict or mode != "test"
-    preflight, builds, checks = plan(mode)
+    gpu_skips = []
+    if mode == "test" and gpus is None:
+        gpus, gpu_skips, failures = detect_gpus(env)
+        if failures:
+            for line in failures:
+                say(line)
+            return 1
+    preflight, builds, checks = plan(mode, gpus or ())
     if names:
         checks = [c for c in checks if c.name in names]
+        if mode == "test":
+            # A GPU build is needed only when a chosen check runs on that backend.
+            used = {str(arg) for c in checks for arg in c.cmd}
+            builds = [b for b in builds if b is BUILD or b.cmd[-1] in used]
+    blender_path(env)
 
     with tempfile.TemporaryDirectory(prefix="br-check-") as queue:
         os.chmod(queue, 0o700)
         # Tests use a private queue so they never wait on, or block, renders in other checkouts.
+        # GPU steps additionally hold a ticket in the shared queue, taken by this process (see run).
         env.update(BR_QUEUE_DIR=queue, PYTHONDONTWRITEBYTECODE="1")
 
         # Cheap gates first, so a missing CUDA toolkit or Blender fails before minutes of building.
@@ -211,14 +409,19 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
         todo, missing = [], {}
         for check in builds + checks:
             lacks = [NEEDS[n][1] for n in check.needs if not NEEDS[n][0]()]
-            if lacks:
+            if lacks and check.degraded and not strict:
+                # Run what still works without the prerequisite and name the part left out.
+                cmd, part = check.degraded
+                todo.append(check._replace(cmd=cmd, needs=[]))
+                missing.setdefault("; ".join(lacks), []).append("%s (%s)" % (check.name, part))
+            elif lacks:
                 # One line per distinct reason, naming every check it affects.
                 missing.setdefault("; ".join(lacks), []).append(check.name)
             else:
                 todo.append(check)
         lines = ["%s %s: %s" % ("FAIL" if strict else "skip", ", ".join(names), reason)
                  for reason, names in missing.items()]
-        problems, skips = (lines, []) if strict else ([], lines)
+        problems, skips = (lines, []) if strict else ([], gpu_skips + lines)
         if problems:
             for line in problems:
                 say(line)
@@ -249,6 +452,13 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
     return 1 if problems else 0
 
 
+def role():
+    """controller on Omarchy, which only dispatches farm work (tools/dispatch.py's detection), else local."""
+    sys.path.insert(0, str(ROOT))
+    from tools import dispatch
+    return "controller" if dispatch.is_omarchy() else "local"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     group = ap.add_mutually_exclusive_group()
@@ -259,10 +469,14 @@ def main(argv=None):
     ap.add_argument("--strict", action="store_true", help="fail instead of skipping checks with missing prerequisites")
     ap.add_argument("-v", "--verbose", action="store_true", help="also print passing and skipped steps")
     ap.add_argument("--list", action="store_true", help="list the steps for the chosen mode and exit")
+    ap.add_argument("--role", action="store_true", help="print controller on Omarchy, else local, and exit")
     ap.add_argument("names", nargs="*", help="run only these checks (preflight, builds and references always run)")
     a = ap.parse_args(argv)
+    if a.role:
+        print(role())
+        return 0
     mode = a.mode or "test"
-    preflight, builds, checks = plan(mode)
+    preflight, builds, checks = plan(mode, list(GPU_BUILDS) if mode == "test" else ())
     if a.list:
         for c in preflight + builds + checks:
             print("%-17s %s%s" % (c.name, " ".join(map(str, c.cmd)), "  [needs %s]" % ", ".join(c.needs) if c.needs else ""))
@@ -271,7 +485,7 @@ def main(argv=None):
     if unknown:
         ap.error("unknown check %s for this mode; see --list" % ", ".join(sorted(unknown)))
     try:
-        return execute(mode, a.names, a.strict, a.verbose)
+        return execute(mode, a.names, a.strict, a.verbose, gpus=None)
     except KeyboardInterrupt:
         print("check interrupted", file=sys.stderr)
         return 130

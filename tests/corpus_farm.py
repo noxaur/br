@@ -1,0 +1,561 @@
+# SPDX-License-Identifier: MIT
+"""Public CLI contracts of tools/corpus.py run --farm: routing, privacy, fallback and fidelity.
+
+  python3 tests/corpus_farm.py [--keep]
+
+Everything is synthetic and offline. A throwaway repository holds this checkout's tools, a catalog whose
+pins name small synthetic "scenes", and private files that must never leave. Remote machines exist only at
+their public boundary, as in tests/workflow: a fake ssh on PATH runs the requested remote command on this
+machine as that host (own HOME, queue, PATH and platform) and keeps a copy of every byte it was sent. A fake
+make writes a stub renderer and a fake blender plays the Cycles bridge, both driven by the scene's own text,
+so each scene's outcome is known in advance. The test reads only what a user can: exit status, messages,
+report.json, the returned images, and the bytes that crossed the fake network.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PY = sys.executable
+SECRET = "PRIVATE-SENTINEL-7f3a9c"
+
+FAKE_SSH = r'''#!PYTHON
+import os, subprocess, sys, threading
+from pathlib import Path
+argv = sys.argv[1:]
+host, remote = argv[argv.index("--") + 1].rpartition("@")[2], argv[argv.index("--") + 2]
+box = Path(os.environ["FAKE_HOSTS"]) / host
+if not box.is_dir() or (box / "down").exists():
+    sys.stderr.write("ssh: connect to host %s port 22: Connection refused\n" % host)
+    sys.exit(255)
+fd = os.open(box / "calls", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+n = os.fstat(fd).st_size
+os.write(fd, b"x")
+os.close(fd)
+drop = box / "drop_after"
+if drop.exists() and n >= int(drop.read_text()):
+    sys.stdin.buffer.read(1)
+    sys.stderr.write("Connection reset by peer\n")
+    sys.exit(255)
+env = {k: v for k, v in os.environ.items() if k not in ("FAKE_NODE", "BR_WORKERS", "BR_MAC_HOST", "TMPDIR")}
+env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host, BR_JOB_CACHE="0",
+           FAKE_PLATFORM=(box / "platform").read_text().strip(),
+           PATH=str(box / "bin") + os.pathsep + os.environ["FAKE_PATH"])
+for d in (box / "home", box / "queue"):
+    d.mkdir(mode=0o700, exist_ok=True)
+proc = subprocess.Popen(["/bin/sh", "-c", remote.replace("/usr/bin/python3", sys.executable)], env=env,
+                        stdin=subprocess.PIPE)
+def pump():
+    with open(box / ("received-%d.bin" % n), "wb") as copy:
+        while True:
+            chunk = sys.stdin.buffer.read1(1 << 16)
+            if not chunk:
+                break
+            copy.write(chunk)
+            copy.flush()
+            try:
+                proc.stdin.write(chunk)
+                proc.stdin.flush()
+            except OSError:
+                break
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+threading.Thread(target=pump, daemon=True).start()
+sys.exit(proc.wait())
+'''
+
+# make build/br or build/br-cuda: a renderer that draws the constant its scene.br asks for.
+FAKE_MAKE = r'''#!PYTHON
+import os, sys
+target = sys.argv[-1]
+os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+with open(target, "w") as f:
+    f.write(RENDERER)
+os.chmod(target, 0o755)
+'''
+
+RENDERER = r'''#!PYTHON
+import struct, sys
+args = [a for a in sys.argv[1:] if a != "--transparent"]
+if args[:1] == ["--pass"]:
+    args = args[2:]
+scene, out, width, height = args[0], args[1], int(args[2]), int(args[3])
+value = 0.0
+for line in open(scene):
+    if line.startswith("render "):
+        value = float(line.split()[1])
+with open(out, "wb") as f:
+    f.write(b"PF\n%d %d\n-1.0\n" % (width, height) + struct.pack("<f", value) * (3 * width * height))
+'''
+
+# The Cycles bridge of one host. The scene's text decides the reference, the export and its warnings.
+FAKE_BLENDER = r'''#!PYTHON
+import json, struct, sys, time
+from pathlib import Path
+VERSION, REPORTED = "@VERSION@", "@REPORTED@"
+if "--version" in sys.argv:
+    print("Blender " + VERSION)
+    sys.exit(0)
+rest = sys.argv[sys.argv.index("--") + 1:]
+source, out = Path(rest[0]), Path(rest[1])
+opt = {rest[i]: rest[i + 1] for i in range(2, len(rest) - 1) if rest[i].startswith("--")}
+size = int(opt.get("--size", 64))
+text = dict(line.split(" ", 1) for line in source.read_text().splitlines() if " " in line)
+if "hog" in text:
+    block = bytearray(int(text["hog"]) << 20)
+    for i in range(0, len(block), 4096):
+        block[i] = 1
+    time.sleep(30)
+out.mkdir(parents=True, exist_ok=True)
+meta = dict(schema=1, blender=REPORTED, build="02f0899d78e3", status=text.get("status", "ok"), detail=text.get(
+    "detail", ""), stage="cycles", mutations=[], dependencies=[], features=[], transparent=False, width=size,
+    height=size, seed=int(opt.get("--seed", 0)), spp=int(opt.get("--spp", 1)))
+if meta["status"] == "ok":
+    (out / "scene.br").write_text("render %s\n" % text.get("render", "0.5"))
+    issues = [dict(status="warning", feature="material", detail=text["warning"])] if "warning" in text else []
+    (out / "compatibility.json").write_text(json.dumps(dict(issues=issues)))
+    with open(out / "cycles.pfm", "wb") as f:
+        f.write(b"PF\n%d %d\n-1.0\n" % (size, size) + struct.pack("<f", float(text.get("reference", "0.5")))
+                * (3 * size * size))
+(out / "metadata.json").write_text(json.dumps(meta))
+'''
+
+SITE = r'''
+import os, sys
+if os.environ.get("FAKE_PLATFORM"):
+    sys.platform = os.environ["FAKE_PLATFORM"]
+import platform
+if os.environ.get("FAKE_HOST"):
+    platform.node = lambda: os.environ["FAKE_HOST"]
+if os.environ.get("FAKE_NODE"):
+    platform.system = lambda: "Linux"
+    platform.node = lambda: os.environ["FAKE_NODE"]
+    platform.release = lambda: "6.0-generic"
+'''
+
+# id -> (scene text, expected outcome of a matched render). The threshold is RMSE <= 0.02 + 0.20 * RMS.
+SCENES = {
+    "blender/shader/blackbody": ("reference 0.5\nrender 0.5\n", "pass"),
+    "blender/bsdf/diffuse": ("reference 0.5\nrender 0.61\n", "pass"),      # 0.11 <= 0.12, just inside
+    "blender/texture/checker": ("reference 0.5\nrender 0.63\n", "fail"),    # 0.13 > 0.12, just outside
+    "blender/light/area_light": ("reference 0.5\nrender 0.5\nwarning material uses a Color Ramp\n", "omission"),
+    "blender/camera/camera_ortho": ("status unsupported\ndetail no active camera\n", "unsupported"),
+    "blender/mesh/autosmooth_simple": ("reference 1.0\nrender 0.9\n", "pass"),
+}
+
+
+def executable(path, text, **fill):
+    text = text.replace("#!PYTHON", "#!" + PY)
+    for key, value in fill.items():
+        text = text.replace("@%s@" % key, value)
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+class World:
+    def __init__(self, tmp):
+        self.tmp = tmp
+        repo = self.repo = tmp / "repo"
+        (repo / "tools/blender").mkdir(parents=True)
+        for path in (ROOT / "tools").glob("*.py"):
+            if path.name != "cuda_preflight.py":  # the fake toolchain cannot pass a real preflight
+                shutil.copy(path, repo / "tools" / path.name)
+        for path in (ROOT / "tools/blender").glob("*.py"):
+            shutil.copy(path, repo / "tools/blender" / path.name)
+        (repo / "corpus").mkdir()
+        (repo / "src").mkdir()
+        (repo / "src/main.rs").write_text("// renderer\n")
+        (repo / "Makefile").write_text("all:\n")
+        (repo / ".gitignore").write_text("/build/\n__pycache__/\n")
+        # Private files: tracked or not, none may reach a worker.
+        for rel in ("assets/zz-private.png", "results/zz-private.csv", "scenes/zz-private.blend", ".env",
+                    "zz-notes.txt", "docs/zz-private.md"):
+            (repo / rel).parent.mkdir(exist_ok=True)
+            (repo / rel).write_text("%s %s\n" % (SECRET, rel))
+        data = json.loads((ROOT / "corpus/sources.json").read_text())
+        blobs = data["families"]["blender"]["blobs"]
+        cache = repo / "build/corpus"
+        self.hashes = {}
+        for key, (text, _) in SCENES.items():
+            name = key.split("/", 1)[1] + ".blend"
+            body, pointer = cache / "cache/blender" / name, cache / "pointers/blender" / name
+            body.parent.mkdir(parents=True, exist_ok=True)
+            pointer.parent.mkdir(parents=True, exist_ok=True)
+            body.write_text(text)
+            pointer.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n" % (
+                hashlib.sha256(text.encode()).hexdigest(), len(text)))
+            blobs[name] = hashlib.sha1(b"blob %d\0" % pointer.stat().st_size + pointer.read_bytes()).hexdigest()
+            self.hashes[key] = hashlib.sha256(text.encode()).hexdigest()
+            # Sidecar candidates of the real catalog are not cached here, so none is sent.
+        (repo / "corpus/sources.json").write_text(json.dumps(data))
+        (repo / "corpus/pilot.txt").write_text("\n".join(SCENES) + "\n")
+        (repo / "corpus/expanded.txt").write_text("\n".join(SCENES) + "\n")
+        # An unpinned file beside the pinned ones in the cache, and one inside a run folder.
+        (cache / "cache/blender/shader/zz-private.blend").write_text(SECRET + " cache\n")
+        (cache / "runs").mkdir()
+        (cache / "runs/zz-private-report.json").write_text(SECRET + " run\n")
+        git(repo, "init", "-q", "-b", "main")
+        # As in this checkout, the corpus runner and catalog are not committed yet.
+        git(repo, "add", "-A", "--", ".", ":!tools/corpus*.py", ":!tools/blender", ":!corpus", ":!zz-notes.txt")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        fake = tmp / "bin"
+        fake.mkdir()
+        executable(fake / "ssh", FAKE_SSH)
+        executable(fake / "make", FAKE_MAKE.replace("RENDERER", repr(RENDERER.replace("#!PYTHON", "#!" + PY))))
+        executable(fake / "cargo", "#!/bin/sh\nexit 0\n")
+        executable(fake / "rustc", "#!/bin/sh\nexit 1\n")
+        executable(fake / "nvcc", "#!/bin/sh\necho 'Cuda compilation tools, release 12.0'\n")
+        executable(fake / "nvidia-smi", "#!/bin/sh\necho 'GPU 0: Fake (UUID: GPU-0)'\n")
+        self.local_blender = tmp / "local-blender"
+        self.local_blender.mkdir()
+        executable(self.local_blender / "blender", FAKE_BLENDER, VERSION="5.3.0", REPORTED="5.3.0")
+        for exe in ("br", "br-cuda", "br-metal"):  # this machine's own stub renderers
+            executable(repo / "build" / exe, RENDERER)
+        (tmp / "site").mkdir()
+        (tmp / "site/sitecustomize.py").write_text(SITE)
+        self.hosts = tmp / "hosts"
+        self.hosts.mkdir()
+        self.workers = tmp / "workers"
+        self.workers.write_text("")
+        self.workers.chmod(0o600)
+        (tmp / "home").mkdir()
+        (tmp / "queue").mkdir(mode=0o700)
+        # No real Blender: each machine here has only the one this test gives it.
+        system = [d for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
+                  if d and not (Path(d) / "blender").exists()]
+        path = os.pathsep.join([str(fake), *system])
+        self.env = {"PATH": path, "FAKE_PATH": path,
+                    "HOME": str(tmp / "home"), "PYTHONPATH": str(tmp / "site"), "PYTHONDONTWRITEBYTECODE": "1",
+                    "FAKE_HOSTS": str(self.hosts), "BR_WORKERS": str(self.workers), "LANG": "C.UTF-8",
+                    "BR_QUEUE_DIR": str(tmp / "queue")}
+
+    def host(self, name, blender="5.3.0", reported=None, **files):
+        """A fake Linux/CUDA worker. blender=None installs none; reported is what its metadata claims."""
+        box = self.hosts / name
+        shutil.rmtree(box, ignore_errors=True)
+        (box / "bin").mkdir(parents=True)
+        (box / "platform").write_text("linux")
+        if blender:
+            executable(box / "bin/blender", FAKE_BLENDER, VERSION=blender, REPORTED=reported or blender)
+        for key, value in files.items():
+            (box / key).write_text(str(value))
+        names = sorted(p.name for p in self.hosts.iterdir())
+        self.workers.write_text("".join("%s %s\n" % (n, n) for n in names))
+
+    def reset(self):
+        shutil.rmtree(self.hosts)
+        self.hosts.mkdir()
+        self.workers.write_text("")
+        shutil.rmtree(self.repo / "build/corpus/runs")
+        (self.repo / "build/corpus/runs").mkdir()
+
+    def run(self, *args, code=0, blender=True, env=None, timeout=240):
+        full = dict(self.env, **(env or {}))
+        if blender:
+            full["PATH"] = str(self.local_blender) + os.pathsep + full["PATH"]
+        result = subprocess.run([PY, str(self.repo / "tools/corpus.py"), *map(str, args)], capture_output=True,
+                                text=True, timeout=timeout, env=full, cwd=self.tmp)
+        assert result.returncode == code and "Traceback" not in result.stderr, (args, result)
+        return result
+
+    def report(self, result):
+        folder = Path(result.stdout.splitlines()[0])
+        return folder, json.loads((folder / "report.json").read_text())
+
+    def received(self):
+        """Every byte any fake host was sent, per host."""
+        return {box.name: b"".join(p.read_bytes() for p in sorted(box.glob("received-*.bin")))
+                for box in self.hosts.iterdir()}
+
+
+    def headers(self):
+        """The job header of every connection any fake host accepted."""
+        return [json.loads(path.read_bytes().split(b"\n", 1)[0])
+                for box in self.hosts.iterdir() for path in sorted(box.glob("received-*.bin"))]
+
+    def only_probed(self):
+        return all(h["mode"] == "probe" and not h.get("sha") and all(n.startswith("tools/") for n, _ in h["files"])
+                   for h in self.headers())
+
+
+def rows(report, backend=None):
+    return {(r["id"], r["backend"]): r for r in report["results"] if backend in (None, r["backend"])}
+
+
+def check_fidelity_and_routing(w):
+    ids = list(SCENES)
+    local_run = w.run("run", *ids, "--backend", "cpu", code=1)
+    local_folder, local = w.report(local_run)
+    for key, (_, outcome) in SCENES.items():
+        assert rows(local)[key, "cpu"]["status"] == outcome, (key, rows(local)[key, "cpu"])
+    w.host("w1")
+    w.host("w2")
+    plan = json.loads(w.run("run", *ids, "--farm", "--plan").stdout)
+    assert set(plan["workers"]) == {"w1", "w2"} and plan["backends"] == dict(farm=["cpu", "cuda"], local=[])
+    for scene in plan["scenes"]:
+        assert scene["route"] == "farm", scene
+        assert {f["sha256"] for f in scene["files"]} >= {w.hashes[scene["id"]]}
+        assert all(f["path"].startswith(("cache/blender/", "pointers/blender/")) for f in scene["files"])
+    assert w.headers() and w.only_probed(), "a plan sent more than probes"
+    assert not list((w.repo / "build/corpus/runs").glob("run-*/.farm")), "a plan left a run"
+
+    farm_run = w.run("run", *ids, "--farm", "--farm-batch", "1", "--backend", "cpu", "--backend", "cuda",
+                     "--backend", "metal", code=1)
+    folder, farm = w.report(farm_run)
+    got = rows(farm)
+    assert len(farm["results"]) == farm["planned"] == 3 * len(ids) and len(got) == 3 * len(ids)
+    devices = set()
+    for key, (_, outcome) in SCENES.items():
+        cpu, cuda, metal = (got[key, b] for b in ("cpu", "cuda", "metal"))
+        for row in (cpu, cuda, metal):
+            assert row["status"] == outcome, (key, row["backend"], row["status"], row.get("detail"))
+            assert row["input_sha256"] == w.hashes[key] and row["replay"].startswith("python3 tools/corpus.py run")
+            assert "--farm" not in row["replay"], "the replay must reproduce the row on one machine"
+        prov = cpu["provenance"]
+        assert prov["route"] == "farm" and prov["device"] == cuda["provenance"]["device"]
+        assert prov["snapshot"] == farm["farm"]["snapshot"] and prov["stages"]["cache"] == prov["device"]
+        assert metal["provenance"]["route"] == "farm+local"
+        devices.add(prov["device"])
+        if outcome != "unsupported":
+            # Thresholds and scores are the single-machine ones, to the last digit.
+            assert cpu["metrics"] == rows(local)[key, "cpu"]["metrics"] == cuda["metrics"] == metal["metrics"]
+            assert prov["stages"]["blender"] == prov["stages"]["render"] == prov["device"]
+            assert metal["provenance"]["stages"]["blender"] == prov["device"]
+            assert metal["provenance"]["stages"]["render"] not in ("w1", "w2")
+            assert cpu["scene_sha256"] == metal["scene_sha256"] == cuda["scene_sha256"]
+            case = folder / cpu["folder"]
+            for name in ("cycles.pfm", "cpu.pfm", "cuda.pfm", "metal.pfm", "scene.br", "blender.log"):
+                assert (case / name).is_file(), (key, name)
+            assert prov["blender"] == dict(version="5.3.0", build="02f0899d78e3", matches_pin=True)
+        assert cpu.get("omissions", []) == rows(local)[key, "cpu"].get("omissions", [])
+    assert devices == {"w1", "w2"}, "one worker took every scene: %s" % devices
+    assert farm["criterion"] == local["criterion"] and farm["reference"] == local["reference"]
+    # No duplicate dispatch: every scene is in exactly one finished job.
+    sent = [key for job in farm["farm"]["jobs"] for key in job["ids"]]
+    assert sorted(sent) == sorted(ids) and all(j["outcome"] == "done" for j in farm["farm"]["jobs"])
+    assert not (folder / ".farm").exists() and "PFM" not in (folder / "index.html").read_text()[:20]
+    # The two runs agree; a different pair of runs is told apart.
+    agree = json.loads(w.run("agree", local_folder, folder, "--pair", "cpu:cpu", "--pair", "cpu:cuda",
+                             "--pair", "cpu:metal").stdout)
+    assert all(p["same"] == len(ids) and not p["differ"] for p in agree["pairs"]), agree
+    assert agree["references"]["compared"] == len(ids) - 1 and agree["references"]["worst_rmse"] == 0
+    other = w.run("run", *ids[:2], "--backend", "cpu", "--seed", "5", code=0)
+    w.run("agree", local_folder, w.report(other)[0], code=1)
+    w.run("agree", local_folder, w.tmp / "missing", code=2)
+    return farm
+
+
+def check_privacy(w, farm):
+    sent = w.received()
+    assert sent and all(sent.values())
+    for name, data in sent.items():
+        assert SECRET.encode() not in data and b"zz-private" not in data and b"zz-notes" not in data, name
+    everything = b"".join(sent.values())
+    for key, (text, _) in SCENES.items():
+        assert text.encode() in everything, "pinned public scene %s never reached a worker" % key
+    # The files a job carries are the worker tools and that job's proven inputs, nothing else.
+    for header in w.headers():
+        extra = [n for n, _ in header["files"] if not n.startswith("tools/")]
+        assert all(re.fullmatch(r"corpus-inputs/(cache|pointers)/blender/[a-z_]+/[a-z_]+\.blend", n)
+                   for n in extra), extra
+        if header["mode"] == "probe":
+            assert not extra and not header.get("sha")
+        else:
+            spec = json.loads(header["args"][2])
+            assert header["args"][0] == "--corpus" and set(spec["ids"]) <= set(SCENES)
+            assert len(extra) == 2 * len(spec["ids"])
+            assert set(header) == {"args", "artifact", "artifact_index", "mode", "sha", "backend", "timeout",
+                                   "worker", "files"}, sorted(header)
+    assert set(farm["farm"]["sent"]) == set(SCENES)
+    w.reset()
+    w.host("w1")
+    repo = w.repo
+    cache = repo / "build/corpus/cache/blender"
+    # A cached input that no longer matches its pin, a symlinked one and an uncached one all stay here.
+    (cache / "shader/blackbody.blend").write_text(SECRET + " tampered\n")
+    (cache / "bsdf/diffuse.blend").unlink()
+    (cache / "bsdf/diffuse.blend").symlink_to(repo / "zz-notes.txt")
+    (cache / "texture/checker.blend").unlink()
+    try:
+        plan = json.loads(w.run("run", "--pilot", "--farm", "--plan").stdout)
+        routes = {s["id"]: s for s in plan["scenes"]}
+        for key, why in (("blender/shader/blackbody", "do not match the pinned"), ("blender/bsdf/diffuse", ""),
+                         ("blender/texture/checker", "offline cache miss")):
+            assert routes[key]["route"] == "local" and why in routes[key]["reason"], routes[key]
+        result = w.run("run", "--pilot", "--farm", "--backend", "cpu", code=1)
+        _, report = w.report(result)
+        got = rows(report)
+        for key in ("blender/shader/blackbody", "blender/bsdf/diffuse", "blender/texture/checker"):
+            row = got[key, "cpu"]
+            assert row["status"] in ("error", "skipped") and row["provenance"]["route"] == "local-fallback", row
+            assert "metrics" not in row
+        assert got["blender/mesh/autosmooth_simple", "cpu"]["provenance"]["route"] == "farm"
+        assert SECRET.encode() not in b"".join(w.received().values())
+        named = {n for h in w.headers() for n, _ in h["files"]}
+        assert not any(key in n for n in named for key in ("blackbody", "diffuse", "checker")), named
+    finally:
+        for key in ("blender/shader/blackbody", "blender/bsdf/diffuse", "blender/texture/checker"):
+            path = cache / (key.split("/", 1)[1] + ".blend")
+            path.unlink(missing_ok=True)
+            path.write_text(SCENES[key][0])
+    # Paths and unknown names are refused before anything is probed or sent.
+    w.reset()
+    w.host("w1")
+    for bad in ("../zz-notes.txt", str(repo / "zz-notes.txt"), "blender/shader/zz-private"):
+        assert "select --pilot or known scene IDs" in w.run("run", bad, "--farm", code=2).stderr
+    assert "not a remote worker" in w.run("run", "--pilot", "--farm", "--device", "nosuch", code=2).stderr
+    assert "one machine" in w.run("run", "--pilot", "--farm", "--mutation", "shift", "--reduce", code=2).stderr
+    assert "nothing leaves this machine" in w.run("run", "--pilot", "--plan", code=2).stderr
+    assert "add --backend cpu" in w.run("run", "--pilot", "--farm", "--backend", "metal", code=2).stderr
+    assert w.only_probed(), "a refused command reached a worker with more than a probe"
+
+
+def check_fallback(w):
+    ids = list(SCENES)[:4]
+    # No usable worker: one is down, one has no Blender. Everything runs here and says why.
+    w.reset()
+    w.host("down1", down="")
+    w.host("bare", blender=None)
+    result = w.run("run", *ids, "--farm", "--backend", "cpu", code=1)
+    folder, report = w.report(result)
+    assert "unreachable" in report["farm"]["excluded"]["down1"] and "no Blender 5.3" in report["farm"]["excluded"]["bare"]
+    for key in ids:
+        row = rows(report)[key, "cpu"]
+        assert row["status"] == SCENES[key][1] and row["provenance"]["route"] == "local-fallback", row
+        assert "no worker can take corpus jobs" in row["provenance"]["reason"]
+    assert w.only_probed()
+    # --farm-only never renders here: the rows are skipped with the reason and nothing is rendered.
+    result = w.run("run", *ids, "--farm", "--farm-only", "--backend", "cpu", code=1)
+    folder, report = w.report(result)
+    assert all(r["status"] == "skipped" and "--farm-only" in r["detail"] and "metrics" not in r
+               for r in report["results"]) and len(report["results"]) == len(ids)
+    assert not list(folder.glob("*/cpu.pfm")) and not list(folder.glob("*/cycles.pfm"))
+
+    # A worker that drops mid-job is retired; its scenes finish on the other one, once each.
+    w.reset()
+    w.host("flaky", drop_after=2)  # the probe and one job connect, then the line drops
+    w.host("steady")
+    result = w.run("run", *ids, "--farm", "--farm-batch", "1", "--backend", "cpu", "--backend", "cuda", code=1)
+    _, report = w.report(result)
+    got = rows(report)
+    assert len(report["results"]) == 2 * len(ids) == len(got)
+    assert all(got[key, b]["status"] == SCENES[key][1] for key in ids for b in ("cpu", "cuda"))
+    outcomes = [(j["device"], j["outcome"]) for j in report["farm"]["jobs"]]
+    assert ("flaky", "lost") in outcomes and "retired (lost)" in report["farm"]["excluded"]["flaky"], outcomes
+    finished = [key for j in report["farm"]["jobs"] if j["outcome"] == "done" for key in j["ids"]]
+    assert sorted(finished) == sorted(ids), "a scene finished twice or never: %s" % finished
+    assert "WORKER" not in result.stderr and "flaky" in result.stderr
+
+    # A worker whose Blender is the wrong version is found out by its first job and retired.
+    w.reset()
+    w.host("old", blender="5.2.1")
+    w.host("good")
+    result = w.run("run", *ids, "--farm", "--backend", "cpu", code=1)
+    _, report = w.report(result)
+    assert "5.2.1" in report["farm"]["excluded"]["old"], report["farm"]["excluded"]
+    assert all(r["provenance"]["device"] == "good" and r["status"] == SCENES[r["id"]][1] for r in report["results"])
+
+    # A reference from an unexpected Blender is never scored, even if the worker claimed 5.3.
+    w.reset()
+    w.host("liar", reported="5.2.9")
+    result = w.run("run", ids[0], "--farm", "--farm-only", "--backend", "cpu", code=1)
+    _, report = w.report(result)
+    row = report["results"][0]
+    assert row["status"] == "error" and "uncertain provenance" in row["detail"] and "metrics" not in row, row
+
+    # The controller renders nothing: it needs --farm, and what the farm cannot do is skipped, not rendered.
+    controller = {"FAKE_NODE": "omarchy"}
+    w.reset()
+    assert "add --farm" in w.run("run", "--pilot", env=controller, code=2).stderr
+    w.host("w1")
+    (w.repo / "build/corpus/cache/blender/shader/blackbody.blend").write_text("changed\n")
+    try:
+        result = w.run("run", *ids, "--farm", "--backend", "cuda", "--backend", "metal", env=controller, code=1)
+    finally:
+        (w.repo / "build/corpus/cache/blender/shader/blackbody.blend").write_text(SCENES[ids[0]][0])
+    folder, report = w.report(result)
+    got = rows(report)
+    assert got[ids[0], "cuda"]["status"] == "skipped" and "controller renders nothing" in got[ids[0], "cuda"]["detail"]
+    assert got[ids[1], "cuda"]["status"] == "pass" and got[ids[1], "cuda"]["provenance"]["device"] == "w1"
+    assert got[ids[1], "metal"]["status"] == "skipped" and "only on the Mac" in got[ids[1], "metal"]["detail"]
+    assert not list(folder.glob("*/metal.pfm"))
+
+
+def check_safeguards(w):
+    w.reset()
+    cache = w.repo / "build/corpus/cache/blender/shader/blackbody.blend"
+    pointer = w.repo / "build/corpus/pointers/blender/shader/blackbody.blend"
+    saved = cache.read_text(), pointer.read_text(), (w.repo / "corpus/sources.json").read_text()
+    text = "hog 600\n"
+    try:
+        cache.write_text(text)
+        pointer.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n" % (
+            hashlib.sha256(text.encode()).hexdigest(), len(text)))
+        data = json.loads(saved[2])
+        data["families"]["blender"]["blobs"]["shader/blackbody.blend"] = hashlib.sha1(
+            b"blob %d\0" % pointer.stat().st_size + pointer.read_bytes()).hexdigest()
+        (w.repo / "corpus/sources.json").write_text(json.dumps(data))
+        result = w.run("run", "blender/shader/blackbody", "--memory-mib", "256", code=1)
+        _, report = w.report(result)
+        row = report["results"][0]
+        assert row["status"] == "error" and row["stage"] == "blender", row
+        for part in ("memory limit: blender.log held", "above the 0.25 GiB limit (--memory-mib 256)",
+                     "this host has", "raise --memory-mib or BR_CORPUS_MEMORY_MIB"):
+            assert part in row["detail"], (part, row["detail"])
+        assert "--memory-mib 256" in row["replay"] and row["resources"]["blender"]["peak_rss_mib"] > 256
+        assert report["limits"]["memory_mib"] == 256 and report["limits"]["memory"] == "--memory-mib 256"
+        # The same limit from the environment, and a limit the step fits under.
+        result = w.run("run", "blender/shader/blackbody", env={"BR_CORPUS_MEMORY_MIB": "300"}, code=1)
+        assert "BR_CORPUS_MEMORY_MIB=300" in w.report(result)[1]["results"][0]["detail"]
+    finally:
+        cache.write_text(saved[0])
+        pointer.write_text(saved[1])
+        (w.repo / "corpus/sources.json").write_text(saved[2])
+    _, report = w.report(w.run("run", "blender/shader/blackbody"))
+    assert report["results"][0]["status"] == "pass" and "automatic for" in report["limits"]["memory"]
+    assert report["limits"]["memory_mib"] >= 1024
+    for env, flags, message in (({"BR_CORPUS_MEMORY_MIB": "lots"}, [], "BR_CORPUS_MEMORY_MIB must be whole MiB"),
+                                ({}, ["--memory-mib", "12"], "--memory-mib takes whole MiB"),
+                                ({}, ["--disk-reserve-mib", "1"], "--disk-reserve-mib takes whole MiB")):
+        assert message in w.run("run", "blender/shader/blackbody", *flags, env=env, code=2).stderr
+    result = subprocess.run([PY, str(w.repo / "tools/corpus.py"), "run", "blender/shader/blackbody",
+                             "--disk-reserve-mib", "1048576"], capture_output=True, text=True, timeout=60,
+                            env=dict(w.env, PATH=str(w.local_blender) + os.pathsep + w.env["PATH"]))
+    assert result.returncode and "disk reserve (--disk-reserve-mib)" in result.stderr, result
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="br-corpus-farm-")).resolve()
+    try:
+        w = World(tmp)
+        before = (git(w.repo, "status", "--porcelain", "--untracked-files=all"), git(w.repo, "rev-parse", "HEAD"),
+                  git(w.repo, "for-each-ref"), git(w.repo, "stash", "list"))
+        farm = check_fidelity_and_routing(w)
+        check_privacy(w, farm)
+        check_fallback(w)
+        check_safeguards(w)
+        after = (git(w.repo, "status", "--porcelain", "--untracked-files=all"), git(w.repo, "rev-parse", "HEAD"),
+                 git(w.repo, "for-each-ref"), git(w.repo, "stash", "list"))
+        assert before == after, "a farm run changed the checkout, its refs or its stash"
+    finally:
+        if "--keep" in sys.argv:
+            print("kept", tmp)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print("corpus farm routing, privacy, fallback, fidelity and safeguards passed")
+
+
+if __name__ == "__main__":
+    main()

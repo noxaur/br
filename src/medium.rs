@@ -1,17 +1,181 @@
-//! Homogeneous box media: clipping, Beer-Lambert transmittance, the Draine phase function and
-//! the distance sampling of direct single scattering. The CPU renderer uses these in f64; the
+//! Participating box media: clipping, Beer-Lambert transmittance, the Draine phase function and
+//! distance sampling for each scattering event. The CPU renderer uses these in f64; the
 //! devices implement the same formulas in f32 (see `~/.cache/br-haze-contract.txt`, v1).
-use crate::{MAX_MEDIA, Medium, Vec3 as V};
+use crate::{MAX_INTERIOR_MEDIA, MAX_MEDIA, Medium, Vec3 as V};
 use std::f64::consts::PI;
 
 /// Below this optical depth a medium's free-flight density is treated as uniform over its chord.
 const THIN: f64 = 1e-6;
 
+/// A bounded density multiplier sampled at the vertices of a 64³ lattice.
+/// Evaluate the same Blender fBM once for all backends. Flat order is X fastest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Density {
+    pub values: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub shape: [usize; 3],
+    pub shell: Vec<[V; 3]>,
+    pub mean: f64,
+}
+const N: usize = 65;
+impl Density {
+    pub fn new(p: [f32; 17]) -> Self {
+        use rayon::prelude::*;
+        let remap = |x: f32, i: usize| {
+            let t = ((x - p[i]) / (p[i + 1] - p[i])).clamp(0., 1.);
+            p[i + 2] * (1. - t) + p[i + 3] * t
+        };
+        let values: Vec<_> = (0..N * N * N)
+            .into_par_iter()
+            .map(|i| {
+                let uvw = [i % N, i / N % N, i / N / N].map(|v| v as f32 / (N - 1) as f32);
+                let radius = (0..3)
+                    .map(|k| (uvw[k] - p[10 + k]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                let radial = remap(radius, 13);
+                if radial == 0. {
+                    return 0.;
+                }
+                let q = std::array::from_fn(|k| uvw[k] * p[k]);
+                radial * remap(crate::noise::distorted(q, p[3], p[4], p[5]), 6)
+            })
+            .collect();
+        let mean = values.iter().map(|&v| v as f64).sum::<f64>() / values.len() as f64;
+        Self {
+            values,
+            mean,
+            indices: vec![],
+            shape: [N; 3],
+            shell: vec![],
+        }
+    }
+    fn at(&self, pos: V) -> f64 {
+        let [nx, ny, _] = self.shape;
+        let p = self.lattice(pos.map(|x| x.clamp(0., 1.))).array();
+        let [x, y, z] = std::array::from_fn(|i| (p[i] as usize).min(self.shape[i] - 2));
+        let base = x + nx * (y + ny * z);
+        let value = |i: usize| {
+            if self.indices.is_empty() {
+                self.values[i] as f64
+            } else {
+                self.indices
+                    .binary_search(&(i as u32))
+                    .map_or(0., |j| self.values[j] as f64)
+            }
+        };
+        let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        let row = |i: usize| mix(value(i), value(i + 1), p[0] - x as f64);
+        let plane = |i| mix(row(i), row(i + nx), p[1] - y as f64);
+        mix(plane(base), plane(base + nx * ny), p[2] - z as f64)
+    }
+    fn lattice(&self, p: V) -> V {
+        let [x, y, z] = self.shape.map(|n| (n - 1) as f64);
+        p * V(x, y, z)
+    }
+
+    /// Find successive oriented crossings. Using the nearest face rather than
+    /// counting hits avoids double crossings on shared edges. The first exit
+    /// determines occupancy even for a camera or shadow origin inside a shell.
+    fn occupied(&self, o: V, d: V, a: f64, b: f64) -> f64 {
+        let (mut t, mut sum) = (a, 0.);
+        for _ in 0..self.shell.len() {
+            let mut next = f64::INFINITY;
+            let mut exit = false;
+            for &[v, e, f] in &self.shell {
+                let p = d.cross(f);
+                let det = e.dot(p);
+                if det == 0. {
+                    continue;
+                }
+                let q = o - v;
+                let x = q.dot(p) / det;
+                let y = d.dot(q.cross(e)) / det;
+                if x >= 0. && y >= 0. && x + y <= 1. {
+                    let hit = f.dot(q.cross(e)) / det;
+                    if hit > t && hit < next {
+                        next = hit;
+                        exit = det < 0.;
+                    }
+                }
+            }
+            if exit {
+                if a == b {
+                    return 1.;
+                }
+                sum += next.min(b) - t;
+            }
+            if next >= b {
+                break;
+            }
+            t = next;
+        }
+        if a == b {
+            0.
+        } else {
+            (sum / (b - a)).clamp(0., 1.)
+        }
+    }
+}
 impl Medium {
+    fn active(&self, inside: u32) -> bool {
+        self.boundary == 0 || inside & (1 << (self.boundary - 1)) != 0
+    }
+    fn local(&self, v: V, w: f64) -> V {
+        let Some(rows) = self.world_to_box else {
+            return v;
+        };
+        let [x, y, z] = rows.map(|[x, y, z, t]| V(x, y, z).dot(v) + t * w);
+        V(x, y, z)
+    }
+    pub fn scattering_at(&self, x: V) -> V {
+        match &self.density {
+            None => self.scatter,
+            Some(grid) if !grid.shell.is_empty() => {
+                self.scatter * grid.occupied(x, V(1., 0.373, 0.511), 0., 0.)
+            }
+            Some(grid) => {
+                self.scatter
+                    * grid
+                        .at((self.local(x, 1.) - self.min) * (self.max - self.min).map(f64::recip))
+            }
+        }
+    }
+    fn average(&self, o: V, d: V, a: f64, b: f64) -> f64 {
+        let Some(grid) = &self.density else {
+            return 1.;
+        };
+        if !grid.shell.is_empty() {
+            return grid.occupied(o, d, a, b);
+        }
+        let scale = (self.max - self.min).map(f64::recip);
+        let start = (self.local(o + d * a, 1.) - self.min) * scale;
+        let delta = self.local(d, 0.) * (b - a) * scale;
+        let n = (grid.lattice(delta).map(f64::abs).largest().ceil() as usize).clamp(1, 1024);
+        (0..n)
+            .map(|i| grid.at(start + delta * ((i as f64 + 0.5) / n as f64)))
+            .sum::<f64>()
+            / n as f64
+    }
+
     /// The part of [t0, t1] where o + t d lies in the closed box, if it has positive length.
     /// t1 may be infinite; d need not be normalised.
     pub fn clip(&self, o: V, d: V, t0: f64, t1: f64) -> Option<(f64, f64)> {
+        // Do not normalize d here. The slab parameters remain world distances.
+        let (o, d) = (self.local(o, 1.), self.local(d, 0.));
         let (mut lo, mut hi) = (t0, t1);
+        for &[x, y, z, h] in &self.planes {
+            let n = V(x, y, z);
+            let dist = h - n.dot(o);
+            let rate = n.dot(d);
+            if rate > 0. {
+                hi = hi.min(dist / rate);
+            } else if rate < 0. {
+                lo = lo.max(dist / rate);
+            } else if dist < 0. {
+                return None;
+            }
+        }
         let (o, d, min, max) = (o.array(), d.array(), self.min.array(), self.max.array());
         for k in 0..3 {
             if d[k] == 0. {
@@ -42,13 +206,134 @@ impl Medium {
 /// Beer-Lambert transmittance along o + t d for t in [0, t1]: every medium adds its
 /// extinction times its clipped length. d must be unit length; t1 may be infinite.
 pub fn transmittance(media: &[Medium], o: V, d: V, t1: f64) -> V {
+    transmittance_active(media, u32::MAX, o, d, t1)
+}
+
+pub fn transmittance_active(media: &[Medium], inside: u32, o: V, d: V, t1: f64) -> V {
     let mut tau = V::ZERO;
-    for m in media {
+    for m in media.iter().filter(|m| m.active(inside)) {
         if let Some((a, b)) = m.clip(o, d, 0., t1) {
-            tau = tau + m.extinction() * (b - a);
+            tau = tau + m.extinction() * ((b - a) * m.average(o, d, a, b));
         }
     }
     tau.map(|x| (-x).exp())
+}
+
+/// Integral of transmittance times emission on a unit-direction path segment.
+/// Split at every box boundary, using interval-average extinction for grids
+/// overlapping a constant source. Re-sum active coefficients to avoid
+/// cancellation when a dense medium ends inside a weaker one.
+pub fn emission(media: &[Medium], o: V, d: V, tend: f64) -> V {
+    emission_active(media, u32::MAX, o, d, tend)
+}
+
+pub fn emission_active(media: &[Medium], inside: u32, o: V, d: V, tend: f64) -> V {
+    if !media.iter().any(|m| m.emission != V::ZERO) {
+        return V::ZERO;
+    }
+    let (mut t, mut tr, mut sum) = (0., V::splat(1.), V::ZERO);
+    loop {
+        let mut next = f64::INFINITY;
+        let (mut k, mut source) = (V::ZERO, V::ZERO);
+        for m in media.iter().filter(|m| m.active(inside)) {
+            if let Some((a, b)) = m.clip(o, d, t, tend) {
+                if a > t {
+                    next = next.min(a);
+                } else {
+                    next = next.min(b);
+                    if m.density.is_none() {
+                        k = k + m.extinction();
+                        source = source + m.emission;
+                    }
+                }
+            }
+        }
+        if !next.is_finite() {
+            return sum;
+        }
+        for m in media
+            .iter()
+            .filter(|m| m.active(inside) && m.density.is_some())
+        {
+            if m.clip(o, d, t, next).is_some() {
+                let avg = m.average(o, d, t, next);
+                k = k + m.extinction() * avg;
+                source = source + m.emission * avg;
+            }
+        }
+        let length = next - t;
+        let integral = k.map(|x| {
+            if x == 0. {
+                length
+            } else {
+                -(-x * length).exp_m1() / x
+            }
+        });
+        sum = sum + tr * source * integral;
+        tr = tr * k.map(|x| (-x * length).exp());
+        t = next;
+    }
+}
+
+type Parts = [(f64, f64, f64); MAX_MEDIA + MAX_INTERIOR_MEDIA];
+
+/// Clipped interval and selection weight of every scattering medium on the segment, and their sum.
+fn selection(media: &[Medium], inside: u32, o: V, d: V, tend: f64) -> (Parts, f64) {
+    let mean = |x: V| (x.0 + x.1 + x.2) / 3.;
+    let mut parts = [(0., 0., 0.); MAX_MEDIA + MAX_INTERIOR_MEDIA];
+    let mut total = 0.;
+    for (i, m) in media.iter().enumerate().filter(|(_, m)| m.active(inside)) {
+        let s = mean(m.scatter) * m.density.as_ref().map_or(1., |g| g.mean);
+        if s <= 0. {
+            continue;
+        }
+        let Some((a, b)) = m.clip(o, d, 0., tend) else {
+            continue;
+        };
+        let (l, k) = (b - a, mean(m.extinction()));
+        let w = if m.density.is_some() || k * l < THIN {
+            s * l
+        } else {
+            s / k * -(-k * l).exp_m1()
+        };
+        parts[i] = (a, b, w);
+        total += w;
+    }
+    (parts, total)
+}
+
+/// Each scattering medium on the segment with its clipped interval, and the joint density
+/// with which [`sample_active`] picks that medium at distance `t(index, start, end)`.
+/// A light-centered distance proposal combines with it by the balance heuristic.
+pub fn densities(
+    media: &[Medium],
+    inside: u32,
+    o: V,
+    d: V,
+    tend: f64,
+    mut visit: impl FnMut(usize, f64, f64, &dyn Fn(f64) -> f64),
+) {
+    let mean = |x: V| (x.0 + x.1 + x.2) / 3.;
+    let (parts, total) = selection(media, inside, o, d, tend);
+    if !(total > 0. && total.is_finite()) {
+        return;
+    }
+    for (i, &(a, b, w)) in parts[..media.len()].iter().enumerate() {
+        if w <= 0. {
+            continue;
+        }
+        let (l, k) = (b - a, mean(media[i].extinction()));
+        let uniform = media[i].density.is_some() || k * l < THIN;
+        visit(i, a, b, &|t: f64| {
+            if !(a..=b).contains(&t) {
+                0.
+            } else if uniform {
+                w / total / l
+            } else {
+                w / total * k * (-k * (t - a)).exp() / -(-k * l).exp_m1()
+            }
+        });
+    }
 }
 
 /// A scattering distance chosen by [`sample`].
@@ -61,32 +346,27 @@ pub struct Scatter {
     pub pdf: f64,
 }
 
-/// Chooses one scattering distance on [0, tend] for the single-scattering estimate
+/// Chooses one scattering distance on [0, tend] for the in-scattering estimate
 /// sum_i integral T(t) sigma_s,i(t) L_i(t) dt. Medium i is chosen with probability W_i / W,
 /// W_i = mean(sigma_s,i) / mean(sigma_t,i) * (1 - exp(-mean(sigma_t,i) l_i)), and t within
 /// its clipped interval by the truncated exponential of mean(sigma_t,i) (uniform when the
-/// chord is optically thin). None when no medium on the segment scatters.
+/// chord is optically thin). Grids use uniform distance and mean scatter times chord length
+/// for selection, applying local scatter at the sampled point. None when no medium on the segment scatters.
 pub fn sample(media: &[Medium], o: V, d: V, tend: f64, u: f64, v: f64) -> Option<Scatter> {
+    sample_active(media, u32::MAX, o, d, tend, u, v)
+}
+
+pub fn sample_active(
+    media: &[Medium],
+    inside: u32,
+    o: V,
+    d: V,
+    tend: f64,
+    u: f64,
+    v: f64,
+) -> Option<Scatter> {
     let mean = |x: V| (x.0 + x.1 + x.2) / 3.;
-    let mut parts = [(0., 0., 0.); MAX_MEDIA];
-    let mut total = 0.;
-    for (i, m) in media.iter().enumerate() {
-        let s = mean(m.scatter);
-        if s <= 0. {
-            continue;
-        }
-        let Some((a, b)) = m.clip(o, d, 0., tend) else {
-            continue;
-        };
-        let (l, k) = (b - a, mean(m.extinction()));
-        let w = if k * l < THIN {
-            s * l
-        } else {
-            s / k * -(-k * l).exp_m1()
-        };
-        parts[i] = (a, b, w);
-        total += w;
-    }
+    let (parts, total) = selection(media, inside, o, d, tend);
     if !(total > 0. && total.is_finite()) {
         return None;
     }
@@ -104,7 +384,7 @@ pub fn sample(media: &[Medium], o: V, d: V, tend: f64, u: f64, v: f64) -> Option
     let i = pick?;
     let (a, b, w) = parts[i];
     let (l, k) = (b - a, mean(media[i].extinction()));
-    let (t, q) = if k * l < THIN {
+    let (t, q) = if media[i].density.is_some() || k * l < THIN {
         (a + v * l, 1. / l)
     } else {
         let e = (-k * l).exp_m1();
@@ -131,12 +411,18 @@ mod tests {
         alpha: f64,
     ) -> Medium {
         Medium {
+            world_to_box: None,
+            planes: Vec::new(),
             min: V(min[0], min[1], min[2]),
             max: V(max[0], max[1], max[2]),
             scatter: V(s[0], s[1], s[2]),
             absorb: V(a[0], a[1], a[2]),
+            emission: V::ZERO,
             g,
             alpha,
+            interior: false,
+            boundary: 0,
+            density: None,
         }
     }
     fn close(a: f64, b: f64, rel: f64) -> bool {
@@ -194,7 +480,7 @@ mod tests {
             0.,
         );
         let (o, d) = (V(-4., 0., 0.), V(1., 0., 0.));
-        let t = transmittance(&[a], o, d, f64::INFINITY);
+        let t = transmittance(std::slice::from_ref(&a), o, d, f64::INFINITY);
         assert!(close(t.0, (-0.8f64).exp(), 1e-12));
         let t = transmittance(&[a, b], o, d, f64::INFINITY);
         assert!(close(t.0, (-2.8f64).exp(), 1e-12));

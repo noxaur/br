@@ -32,7 +32,7 @@ Success prints nothing. A failure prints the executable, case, measurement and l
 references into build/emission, exports them with tools/export_blender.py and checks the Cycles frames
 against the closed form. Every export must be free of warnings and match the committed fixture, and the
 Cycles block means must match cycles.json. It also exports two materials with linked Emission inputs that
-the exporter cannot evaluate (a Light Path strength and an image-driven Principled strength) and requires a
+the exporter cannot evaluate (a hyperbolic sine strength and an image-alpha-driven Principled strength) and requires a
 warning for each and no emission on either. --update rewrites the fixtures and cycles.json instead.
 Executables given with --blender are also compared with the full Cycles frames. -v prints the measurements.
 """
@@ -161,12 +161,13 @@ def blender_scenes():
                            emission=(.3, .2, .1), strength=1.5), 60, (0, 0, 0))
             panel()
         else:
-            # Unsupported inputs: Light Path strength (as Liberty Prime's Totality) and an image-driven
-            # Principled strength (as its Weathered steel). Both should warn and export no emission.
+            # Unsupported inputs: hyperbolic sine and an image-alpha-driven
+            # Principled strength. Both should warn and export no emission.
             mat = material("path", "emission", color=(.5, .21, .08), strength=12)
             nodes, links = mat.node_tree.nodes, mat.node_tree.links
-            links.new(nodes.new("ShaderNodeLightPath").outputs["Diffuse Depth"],
-                      nodes["Emission"].inputs["Strength"])
+            source = nodes.new("ShaderNodeMath")
+            source.operation = "SINH"
+            links.new(source.outputs[0], nodes["Emission"].inputs["Strength"])
             plane(mat, 1, (-1, 0, 0))
             mat = material("direct", "principled", color=(.8, .8, .8), metallic=0, roughness=.5,
                            emission=(.09, .8, 1), strength=0)
@@ -176,6 +177,11 @@ def blender_scenes():
             tex = nodes.new("ShaderNodeTexImage")
             tex.image = image
             links.new(tex.outputs["Color"], nodes["Principled BSDF"].inputs["Emission Strength"])
+            alpha = mat.copy()
+            alpha.name = "alpha"
+            nodes, links = alpha.node_tree.nodes, alpha.node_tree.links
+            links.new(nodes["Image Texture"].outputs["Alpha"], nodes["Principled BSDF"].inputs["Emission Strength"])
+            plane(alpha, 1, (0, 0, 0))
             plane(mat, 1, (1, 0, 0))
             image.pack()
             bpy.ops.wm.save_as_mainfile(filepath=str(BUILD / (name + ".blend")))
@@ -254,7 +260,7 @@ def map_range(b, from_min, from_max, to_min, to_max, clamp):
 
 
 def sample(texture, mapping, u, v):
-    """RGB of a texture at barycentric (u, v), as src/texture.rs samples it."""
+    """RGB of a texture at barycentric (u, v), as src/cpu/texture.rs samples it."""
     width, height, pixels = texture
     filter, uv = mapping
     closest, extend = filter.startswith("closest"), filter.endswith("_extend")
@@ -334,6 +340,8 @@ def parse(path):
         elif words[0] == "point":
             values = list(map(float, words[1:7]))
             points.append((values[:3], values[3:]))
+        elif words in (["surface_bounces", "1", "1", "12"], ["filter_glossy", "1"]):
+            continue
         elif words[0] != "object":
             raise ValueError("%s: unexpected record %s" % (path, words[0]))
     if any(world):
@@ -544,11 +552,14 @@ def check_linked():
     out, warnings, found = export("linked")
     if found:
         return found
-    for name in ("path", "direct"):
+    for name in ("path", "alpha"):
         if not any(name in w and "emission" in w.lower() for w in warnings):
             found.append("no emission warning for material %s (warnings: %s)" % (name, warnings or "none"))
-    for line in out.read_text().splitlines():
-        if line.startswith("mat ") and " emission " in line + " ":
+    records = out.read_text().splitlines()
+    if not any(line.startswith("bind ") and "_direct emission_strength " in line for line in records):
+        found.append("missing image-driven Principled Emission Strength")
+    for line in records:
+        if line.startswith("mat ") and "_direct " not in line and " emission " in line + " ":
             found.append("unsupported emission was exported: " + line)
     return found
 

@@ -1,0 +1,539 @@
+{
+ "scene_sha256": "b96bc8b32bc31ac4c292a8e1ffb2fa9403b4e2a0f09e6f961131d9f632d8df6e",
+ "exporter_sha256": "abed003b3f5b2f2d81f3bd39d022729740f49832bd04262c329ceaad41638de8",
+ "ref_seeds": [4101, 5209, 6317, 7411],
+ "ref_spp": 4096,
+ "cases": {
+  "landscape_zero": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 48,
+    "height": 32,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 48,
+   "height": 32,
+   "sensor_fit": "AUTO",
+   "blender_shift": [0.0, 0.0],
+   "shift": [0.0, 0.0],
+   "control": "landscape_zero",
+   "exporter": "exported",
+   "candidate_sha256": "cfa00ff6b3db5e37fb565b3138a5894a045d64bdfb8379a6c259b3537ef03710",
+   "reference_sha256": "cbec1d598abc46d56dc1fa2f76ffa57585f9255b9edda97b42f8ce07658baeff",
+   "top": 1.203666,
+   "rois": {
+    "red": {
+     "pixels": 35,
+     "mean": [0.4327421, 0.0845882, 0.0845882],
+     "se": [6.73e-06, 8.72e-06, 8.72e-06]
+    },
+    "green": {
+     "pixels": 26,
+     "mean": [0.0957256, 0.5121888, 0.1304308],
+     "se": [2.55e-06, 4.71e-06, 2.11e-06]
+    },
+    "blue": {
+     "pixels": 11,
+     "mean": [0.0739494, 0.1241468, 0.4253311],
+     "se": [7.93e-06, 8.43e-06, 2.252e-05]
+    },
+    "floor": {
+     "pixels": 1005,
+     "mean": [0.6260728, 0.626011, 0.625963],
+     "se": [1.1e-06, 1.14e-06, 1.18e-06]
+    },
+    "dark": {
+     "pixels": 12,
+     "mean": [0.0061275, 0.0040886, 0.0040886],
+     "se": [1.152e-05, 7.96e-06, 7.96e-06]
+    }
+   },
+   "centroids": {
+    "red": [18.552139, 14.9515],
+    "green": [28.919306, 17.509407],
+    "blue": [23.688284, 16.994735]
+   }
+  },
+  "landscape_right": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 48,
+    "height": 32,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 48,
+   "height": 32,
+   "sensor_fit": "AUTO",
+   "blender_shift": [0.25, 0.0],
+   "shift": [0.25, 0.0],
+   "control": "landscape_zero",
+   "exporter": "exported",
+   "candidate_sha256": "11699f614bd81a9248c403e17faf2fd856f2cc7eb35f669afe43b0f2a9a1cfec",
+   "reference_sha256": "aa03afad6e893233433d973782937d0099a72ebe1e6cfe26db673de6fe9bc686",
+   "top": 1.203666,
+   "rois": {
+    "red": {
+     "pixels": 35,
+     "mean": [0.4327499, 0.0845977, 0.0845977],
+     "se": [1.051e-05, 8.03e-06, 8.03e-06]
+    },
+    "green": {
+     "pixels": 26,
+     "mean": [0.0957146, 0.5121923, 0.1304211],
+     "se": [3.86e-06, 2.061e-05, 5.09e-06]
+    },
+    "blue": {
+     "pixels": 11,
+     "mean": [0.073933, 0.1241251, 0.4252783],
+     "se": [3.01e-06, 6.89e-06, 3.964e-05]
+    },
+    "floor": {
+     "pixels": 1016,
+     "mean": [0.6886814, 0.6886204, 0.6885729],
+     "se": [3.8e-07, 6.2e-07, 5.8e-07]
+    },
+    "dark": {
+     "pixels": 14,
+     "mean": [0.0067788, 0.0050341, 0.0050341],
+     "se": [9.04e-06, 9.06e-06, 9.06e-06]
+    }
+   },
+   "centroids": {
+    "red": [6.551991, 14.95162],
+    "green": [16.919163, 17.509602],
+    "blue": [11.688141, 16.994942]
+   }
+  },
+  "landscape_down": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 48,
+    "height": 32,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 48,
+   "height": 32,
+   "sensor_fit": "AUTO",
+   "blender_shift": [0.0, -0.12],
+   "shift": [0.0, -0.180000002],
+   "control": "landscape_zero",
+   "exporter": "exported",
+   "candidate_sha256": "3cbe3c5d012a8ff8730dcd82b8ad1292555ed9bb8186644426d7f2fe5bb1db46",
+   "reference_sha256": "7b6d4ae46396d161fb4ca38db6229976428f64029641b71a9b5f73c909d5a219",
+   "top": 1.201263,
+   "rois": {
+    "red": {
+     "pixels": 30,
+     "mean": [0.4276152, 0.0546723, 0.0546723],
+     "se": [7e-06, 2.42e-06, 2.42e-06]
+    },
+    "green": {
+     "pixels": 30,
+     "mean": [0.1076076, 0.5109078, 0.141216],
+     "se": [9.65e-06, 2.029e-05, 1.035e-05]
+    },
+    "blue": {
+     "pixels": 12,
+     "mean": [0.0962157, 0.1442988, 0.4327972],
+     "se": [7.79e-06, 8.42e-06, 1.913e-05]
+    },
+    "floor": {
+     "pixels": 1289,
+     "mean": [0.670299, 0.6701761, 0.67013],
+     "se": [3.2e-07, 2.5e-07, 2.7e-07]
+    },
+    "dark": {
+     "pixels": 9,
+     "mean": [0.002845, 0.0005552, 0.0005552],
+     "se": [1.614e-05, 8.33e-06, 8.33e-06]
+    }
+   },
+   "centroids": {
+    "red": [18.552142, 20.708541],
+    "green": [28.919359, 23.263513],
+    "blue": [23.688331, 22.778202]
+   }
+  },
+  "landscape_diag": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 48,
+    "height": 32,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 48,
+   "height": 32,
+   "sensor_fit": "AUTO",
+   "blender_shift": [-0.15, 0.08],
+   "shift": [-0.149999996, 0.120000016],
+   "control": "landscape_zero",
+   "exporter": "exported",
+   "candidate_sha256": "ba8c9df90520b55d9d22b9db0838bdee0f1e82276f6042e11a8b00d4cad289fb",
+   "reference_sha256": "009bf18a7348cfdd755c51984f556e3bf349ebab3bf11ee66a401aa8d7c1bc55",
+   "top": 1.181934,
+   "rois": {
+    "red": {
+     "pixels": 32,
+     "mean": [0.4244968, 0.071341, 0.071341],
+     "se": [4.95e-06, 1.97e-06, 1.97e-06]
+    },
+    "green": {
+     "pixels": 27,
+     "mean": [0.101114, 0.5013673, 0.1344685],
+     "se": [4.81e-06, 1.625e-05, 3.62e-06]
+    },
+    "blue": {
+     "pixels": 12,
+     "mean": [0.0608314, 0.1097643, 0.4033622],
+     "se": [1.842e-05, 1.519e-05, 1.436e-05]
+    },
+    "floor": {
+     "pixels": 785,
+     "mean": [0.5010393, 0.5009926, 0.5009759],
+     "se": [8.2e-07, 7.5e-07, 8.1e-07]
+    },
+    "dark": {
+     "pixels": 207,
+     "mean": [0.0021267, 0.0021267, 0.0021267],
+     "se": [1.7e-07, 1.7e-07, 1.7e-07]
+    }
+   },
+   "centroids": {
+    "red": [25.766663, 11.10759],
+    "green": [36.115384, 13.671576],
+    "blue": [30.88233, 13.137302]
+   }
+  },
+  "landscape_vfit": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 48,
+    "height": 32,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 48,
+   "height": 32,
+   "sensor_fit": "VERTICAL",
+   "blender_shift": [0.2, -0.1],
+   "shift": [0.133333325, -0.100000006],
+   "control": "landscape_zero",
+   "exporter": "exported",
+   "candidate_sha256": "200e3ff4e156556f9aee57a58425ebd25ee490a8ae13b96785b9c339a83bfd58",
+   "reference_sha256": "f8c255b21f1d6fc02917ca749409b9bba62adc805054d661f09c507fb7cfd5f3",
+   "top": 1.20346,
+   "rois": {
+    "red": {
+     "pixels": 34,
+     "mean": [0.4224903, 0.0856072, 0.0856072],
+     "se": [5.68e-06, 6.14e-06, 6.14e-06]
+    },
+    "green": {
+     "pixels": 28,
+     "mean": [0.0924066, 0.5300793, 0.1288793],
+     "se": [1.254e-05, 5.84e-06, 1.159e-05]
+    },
+    "blue": {
+     "pixels": 11,
+     "mean": [0.0577443, 0.1146317, 0.4559558],
+     "se": [4.1e-06, 6.28e-06, 1.994e-05]
+    },
+    "floor": {
+     "pixels": 1173,
+     "mean": [0.7036151, 0.7037512, 0.7036914],
+     "se": [4.9e-07, 2.7e-07, 4.4e-07]
+    },
+    "dark": {
+     "pixels": 6,
+     "mean": [0.0001201, 0.0002401, 0.0009606],
+     "se": [1.42e-06, 2.83e-06, 1.133e-05]
+    }
+   },
+   "centroids": {
+    "red": [12.161511, 18.146577],
+    "green": [22.521172, 20.712272],
+    "blue": [17.303841, 20.173038]
+   }
+  },
+  "portrait_zero": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 32,
+    "height": 48,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 32,
+   "height": 48,
+   "sensor_fit": "AUTO",
+   "blender_shift": [0.0, 0.0],
+   "shift": [0.0, 0.0],
+   "control": "portrait_zero",
+   "exporter": "exported",
+   "candidate_sha256": "c3c40bc8e21e4b8369549b932834c430940fafe7c8aa8e28979d287810905508",
+   "reference_sha256": "b109c333e07c9bdb4f8d4c5cfd3e0f28b3b9650358b9961e40afeff47b35cbb1",
+   "top": 1.198036,
+   "rois": {
+    "red": {
+     "pixels": 35,
+     "mean": [0.4327334, 0.0845791, 0.0845791],
+     "se": [6.33e-06, 4.72e-06, 4.72e-06]
+    },
+    "green": {
+     "pixels": 26,
+     "mean": [0.095717, 0.5121983, 0.1304238],
+     "se": [4.66e-06, 1.622e-05, 3.41e-06]
+    },
+    "blue": {
+     "pixels": 11,
+     "mean": [0.0739379, 0.1241325, 0.4253001],
+     "se": [1.235e-05, 9.74e-06, 2.254e-05]
+    },
+    "floor": {
+     "pixels": 904,
+     "mean": [0.71306, 0.7129913, 0.7129379],
+     "se": [1.25e-06, 1.18e-06, 1.21e-06]
+    },
+    "dark": {
+     "pixels": 265,
+     "mean": [0.0008563, 0.000764, 0.000764],
+     "se": [5.1e-07, 4.9e-07, 4.9e-07]
+    }
+   },
+   "centroids": {
+    "red": [10.552204, 22.951395],
+    "green": [20.919168, 25.509387],
+    "blue": [15.688233, 24.994782]
+   }
+  },
+  "portrait_left": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 32,
+    "height": 48,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 32,
+   "height": 48,
+   "sensor_fit": "AUTO",
+   "blender_shift": [-0.15, 0.0],
+   "shift": [-0.225000002, 0.0],
+   "control": "portrait_zero",
+   "exporter": "exported",
+   "candidate_sha256": "ca71f953c60e7e091bb851f6d922939559786566d87a871734a1c635d36fb633",
+   "reference_sha256": "90673dcd7585084c1d4e9da8caa08da8ce7fcf567aec68e37cff133f981d344d",
+   "top": 1.113653,
+   "rois": {
+    "red": {
+     "pixels": 36,
+     "mean": [0.4113888, 0.0787562, 0.0787562],
+     "se": [5.31e-06, 6.59e-06, 6.59e-06]
+    },
+    "green": {
+     "pixels": 24,
+     "mean": [0.094016, 0.5198966, 0.129506],
+     "se": [6.54e-06, 1.338e-05, 5.79e-06]
+    },
+    "blue": {
+     "pixels": 12,
+     "mean": [0.0732489, 0.1210089, 0.407569],
+     "se": [1.267e-05, 1.14e-05, 2.459e-05]
+    },
+    "floor": {
+     "pixels": 895,
+     "mean": [0.5949969, 0.5948525, 0.5948525],
+     "se": [7.4e-07, 6.6e-07, 6.6e-07]
+    },
+    "dark": {
+     "pixels": 263,
+     "mean": [0.0006772, 0.0006772, 0.0006772],
+     "se": [5e-08, 5e-08, 5e-08]
+    }
+   },
+   "centroids": {
+    "red": [17.766541, 22.951543],
+    "green": [28.115403, 25.50933],
+    "blue": [22.882394, 24.994885]
+   }
+  },
+  "portrait_up": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 32,
+    "height": 48,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 32,
+   "height": 48,
+   "sensor_fit": "AUTO",
+   "blender_shift": [0.0, 0.18],
+   "shift": [0.0, 0.180000007],
+   "control": "portrait_zero",
+   "exporter": "exported",
+   "candidate_sha256": "e6836420bd144953a2ffde31575d136f0c369bd8c67d6c01ba339ffb9247cf1a",
+   "reference_sha256": "53086d2e6204118f42abf2a482c7f9822c80caa37ff0a54f10f273bb91a5f859",
+   "top": 1.196022,
+   "rois": {
+    "red": {
+     "pixels": 31,
+     "mean": [0.4345768, 0.0597594, 0.0597594],
+     "se": [4.84e-06, 4.96e-06, 4.96e-06]
+    },
+    "green": {
+     "pixels": 29,
+     "mean": [0.1000459, 0.4996469, 0.133346],
+     "se": [7.18e-06, 2.539e-05, 8.57e-06]
+    },
+    "blue": {
+     "pixels": 13,
+     "mean": [0.0736252, 0.122072, 0.412753],
+     "se": [5.16e-06, 3.85e-06, 2.493e-05]
+    },
+    "floor": {
+     "pixels": 634,
+     "mean": [0.6468063, 0.6470702, 0.6468633],
+     "se": [2.27e-06, 2.28e-06, 2.32e-06]
+    },
+    "dark": {
+     "pixels": 552,
+     "mean": [0.0007413, 0.0006729, 0.0006729],
+     "se": [5e-07, 4.6e-07, 4.6e-07]
+    }
+   },
+   "centroids": {
+    "red": [10.552112, 14.301325],
+    "green": [20.919299, 16.873734],
+    "blue": [15.688179, 16.362349]
+   }
+  },
+  "portrait_diag": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 32,
+    "height": 48,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 32,
+   "height": 48,
+   "sensor_fit": "AUTO",
+   "blender_shift": [0.1, -0.12],
+   "shift": [0.149999987, -0.120000005],
+   "control": "portrait_zero",
+   "exporter": "exported",
+   "candidate_sha256": "b74e3fccf2b5b8732c74c27e318afaf84929207895ef6a0b0cca11ef1e300d3b",
+   "reference_sha256": "0e72e86a79c6101d45804001821f38f3e26a99ebf953cf4cd0afd3dddad31a8b",
+   "top": 1.202695,
+   "rois": {
+    "red": {
+     "pixels": 32,
+     "mean": [0.4060073, 0.0558043, 0.0558043],
+     "se": [7.81e-06, 8.4e-07, 8.4e-07]
+    },
+    "green": {
+     "pixels": 28,
+     "mean": [0.1067489, 0.5180978, 0.141028],
+     "se": [6.09e-06, 1.471e-05, 6.76e-06]
+    },
+    "blue": {
+     "pixels": 12,
+     "mean": [0.0905276, 0.1367994, 0.4144299],
+     "se": [7.29e-06, 7.6e-06, 1.401e-05]
+    },
+    "floor": {
+     "pixels": 1100,
+     "mean": [0.7668918, 0.7666709, 0.7666709],
+     "se": [5.2e-07, 5.7e-07, 5.7e-07]
+    },
+    "dark": {
+     "pixels": 73,
+     "mean": [0.0012175, 0.0012175, 0.0012175],
+     "se": [1.13e-06, 1.13e-06, 1.13e-06]
+    }
+   },
+   "centroids": {
+    "red": [5.766564, 28.708302],
+    "green": [16.115386, 31.263234],
+    "blue": [10.882376, 30.778152]
+   }
+  },
+  "portrait_hfit": {
+   "reference": {
+    "scene_sha256": "137149abd2f4d8fd6e1382cf12771883931ce89c398fb41c6c5f24378b6b3ad0",
+    "frame": 1,
+    "camera": "ShiftCam",
+    "width": 32,
+    "height": 48,
+    "depth": 1,
+    "color_space": "scene-linear"
+   },
+   "width": 32,
+   "height": 48,
+   "sensor_fit": "HORIZONTAL",
+   "blender_shift": [-0.1, 0.2],
+   "shift": [-0.100000006, 0.133333325],
+   "control": "portrait_zero",
+   "exporter": "exported",
+   "candidate_sha256": "01351bc0aa1fcbab9128777568a9c2ef371dc37a7314ad825f0727346b737d2d",
+   "reference_sha256": "df2344773e7967b6b83ddb5d3967b3ce2a3bee899148a2b6d1af24475e5e9389",
+   "top": 1.170609,
+   "rois": {
+    "red": {
+     "pixels": 31,
+     "mean": [0.4203804, 0.0555986, 0.0555986],
+     "se": [1.82e-06, 5.93e-06, 5.93e-06]
+    },
+    "green": {
+     "pixels": 29,
+     "mean": [0.1016295, 0.5012597, 0.134932],
+     "se": [7.71e-06, 1.219e-05, 7.95e-06]
+    },
+    "blue": {
+     "pixels": 12,
+     "mean": [0.0672997, 0.1125198, 0.3838406],
+     "se": [2.54e-06, 2.98e-06, 1.169e-05]
+    },
+    "floor": {
+     "pixels": 699,
+     "mean": [0.6278779, 0.6273167, 0.6272804],
+     "se": [6.2e-07, 6.6e-07, 6.2e-07]
+    },
+    "dark": {
+     "pixels": 460,
+     "mean": [0.0001459, 0.0001459, 0.0001459],
+     "se": [5.3e-07, 5.3e-07, 5.3e-07]
+    }
+   },
+   "centroids": {
+    "red": [13.766601, 16.538896],
+    "green": [24.115405, 19.113336],
+    "blue": [18.88231, 18.624789]
+   }
+  }
+ },
+ "blender": "5.3.0"
+}

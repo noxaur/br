@@ -93,8 +93,10 @@ BUSY_LOAD = 0.5
 # --fixture NAME runs tests/NAME.py of the job's commit; the name is never a path.
 FIXTURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 # Fixtures that do not map to tests/NAME.py: dense picks its script by backend
-# (tools/job_worker.py DENSE), so it needs one of these.
-ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py")}
+# (tools/job_worker.py DENSE), so it needs one of these; sun_frozen and sun_visibility_frozen run
+# the Blender-free parts of those gates (tools/job_worker.py ALIASES).
+ALIASES = {"dense": ("tests/metal_dense.py", "tests/cuda_dense.py"),
+           "sun_frozen": ("tests/sun.py",), "sun_visibility_frozen": ("tests/sun_visibility.py",)}
 # Build cache results transport.run may return; anything else is reported as unknown.
 CACHE_STATUSES = ("hit", "miss", "bypass")
 GROUPED = "--grouped-lights"
@@ -452,6 +454,10 @@ def scene_path(value, sha, root=ROOT):
     try:
         rel = lexical.relative_to(root)
     except ValueError:
+        # The checkout spelled through a symlinked prefix (macOS /var is /private/var): the
+        # ancestor that resolves to the checkout, so no link inside the checkout is followed.
+        rel = next((lexical.relative_to(a) for a in lexical.parents if a.resolve() == root), None)
+    if rel is None:
         real = lexical.resolve()
         try:
             # The checkout reached through a symlinked prefix (or a link into it).
@@ -628,13 +634,15 @@ def dispatch(opt, *, log, root=ROOT, env=None):
     raise DispatchError("no device could be reached")  # not reached: order is never empty
 
 
-def run_on(fleet, device, host, sha, backend, args, timeout, cancel=None):
-    """transport().run with the device's shell and an optional cancel event."""
+def run_on(fleet, device, host, sha, backend, args, timeout, cancel=None, files=None):
+    """transport().run with the device's shell, an optional cancel event and a corpus job's files."""
     extra = {}
     if fleet.shell(device):
         extra["shell"] = fleet.shell(device)
     if cancel is not None:
         extra["cancel"] = cancel
+    if files is not None:
+        extra["files"] = files
     return transport().run(host, sha, backend, args, timeout, **extra)
 
 
@@ -684,6 +692,8 @@ def split(opt, sha, args, results, fleet, deadline, log):
         except RuntimeError as exc:
             if cancel.is_set() or stop.is_set():
                 raise
+            if UNREACHED.search(str(exc)):  # the worker was lost, not shown the part is broken
+                raise split_render.WorkerLost(summary(exc)) from None
             raise RuntimeError(summary(exc)) from None
         statuses[label] = status if status in CACHE_STATUSES else "unknown"
 

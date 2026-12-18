@@ -1,0 +1,971 @@
+// SPDX-License-Identifier: MIT AND Apache-2.0
+// Integer Math adapted for br from Cycles integer_math.h, copyright 2026 Blender Authors.
+//! Material-local value graphs. Lower in declaration order so every input
+//! names a complete, typed value and no graph walk or recursion is needed.
+//! One scalar register per instruction, at most three per source node.
+use crate::{Frame, Image, Mapping, Result, Vec3};
+use std::collections::HashMap;
+
+mod closure;
+use closure::Closure;
+mod context;
+pub use context::{Context, PathState};
+use context::{Field, shader_facing, shader_fresnel};
+mod pattern;
+mod procedural;
+
+const LIMIT: usize = 64;
+const FIRST: usize = 7; // zero, world-space position xyz, UV xyz
+include!(concat!(env!("OUT_DIR"), "/shader_ops.rs"));
+
+fn safe_div(a: f32, b: f32) -> f32 {
+    if b == 0. { 0. } else { a / b }
+}
+fn floor(a: f32) -> f32 {
+    a.floor()
+}
+fn ceil(a: f32) -> f32 {
+    a.ceil()
+}
+fn sqrt(a: f32) -> f32 {
+    a.sqrt()
+}
+fn atan2(a: f32, b: f32) -> f32 {
+    a.atan2(b)
+}
+fn safe_asin(a: f32) -> f32 {
+    a.clamp(-1., 1.).asin()
+}
+fn sin(a: f32) -> f32 {
+    a.sin()
+}
+fn cos(a: f32) -> f32 {
+    a.cos()
+}
+fn safe_mod(a: f32, b: f32) -> f32 {
+    if b == 0. { 0. } else { a % b }
+}
+// Integer sockets truncate their inputs. Keep intermediate arithmetic in
+// wrapping 32-bit lanes, including the signed minimum divided by -1.
+fn integer_math(op: u8, a: f32, b: f32, c: f32) -> f32 {
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let result = match op {
+        0 => a.wrapping_add(b),
+        1 => a.wrapping_sub(b),
+        2 => a.wrapping_mul(b),
+        3 => a.wrapping_mul(b).wrapping_add(c),
+        4..=9 if b == 0 => 0,
+        4..=9 => {
+            let q = a.wrapping_div(b);
+            let r = a.wrapping_rem(b);
+            let opposite = (a < 0) != (b < 0);
+            match op {
+                5 if opposite && r != 0 => q - 1,
+                6 if !opposite && r != 0 => q + 1,
+                7 if r.unsigned_abs() * 2 >= b.unsigned_abs() => q + if opposite { -1 } else { 1 },
+                8 => r,
+                9 if opposite && r != 0 => r + b,
+                9 => r,
+                _ => q,
+            }
+        }
+        10 if b < 0 && a.unsigned_abs() != 1 => 0,
+        10 => a.wrapping_pow(b as u32),
+        11 => a.min(b),
+        12 => a.max(b),
+        13 => a.wrapping_abs(),
+        14 => a.wrapping_neg(),
+        15 => a.signum(),
+        _ => {
+            let (mut x, mut y) = (a.unsigned_abs(), b.unsigned_abs());
+            while y != 0 {
+                (x, y) = (y, x % y);
+            }
+            if op == 17 && x != 0 {
+                (a.unsigned_abs() / x).wrapping_mul(b.unsigned_abs()) as i32
+            } else {
+                x as i32
+            }
+        }
+    };
+    result as f32
+}
+
+fn safe_floor_mod(a: f32, b: f32) -> f32 {
+    if b == 0. { 0. } else { a - (a / b).floor() * b }
+}
+fn safe_pow(a: f32, b: f32) -> f32 {
+    if b == 0. {
+        1.
+    } else if a == 0. || (a < 0. && b != b.floor()) {
+        0.
+    } else {
+        a.powf(b)
+    }
+}
+fn lower(a: f32, b: f32) -> f32 {
+    a.min(b)
+}
+fn higher(a: f32, b: f32) -> f32 {
+    a.max(b)
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Scalar(u8),
+    Triple([u8; 3]),
+}
+impl Value {
+    fn scalar(self) -> Result<u8> {
+        match self {
+            Self::Scalar(r) => Ok(r),
+            _ => Err("expected scalar".into()),
+        }
+    }
+    fn triple(self) -> Result<[u8; 3]> {
+        match self {
+            Self::Triple(r) => Ok(r),
+            _ => Err("expected triple".into()),
+        }
+    }
+    fn lane(self, i: usize) -> u8 {
+        match self {
+            Self::Scalar(r) => r,
+            Self::Triple(r) => r[i],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Builder {
+    nodes: HashMap<String, Value>,
+    program: Program,
+    closures: HashMap<String, u8>,
+    expressions: Vec<Closure>,
+    root: Option<u8>,
+}
+
+// References are typed before lowering. No device opcodes, float-encoded
+// addresses or padding frames enter the reference interpreter.
+#[derive(Clone, Copy)]
+enum Instruction {
+    Bump {
+        normal: [u8; 3],
+        height: u8,
+        strength: u8,
+        distance: u8,
+        width: u8,
+    },
+    TangentNormal([u8; 3], u8, [[u8; 3]; 3]),
+    Context(Field, u8),
+    Literal(f32),
+    Texture(procedural::Texture),
+    Arithmetic(Op, [u8; 3]),
+    Image {
+        uv: [u8; 2],
+        image: u8,
+    },
+    Noise {
+        position: [u8; 3],
+        parameters: [u8; 4],
+    },
+}
+
+impl Instruction {
+    fn width(self) -> usize {
+        match self {
+            Self::Image { .. } | Self::Texture(_) | Self::Bump { .. } | Self::TangentNormal(..) => {
+                3
+            }
+            Self::Noise { .. } => 2,
+            _ => 1,
+        }
+    }
+
+    fn pack(self, data: &mut Vec<Frame>) {
+        match self {
+            Self::Texture(t) => t.pack(data),
+            Self::Context(field, lane) => data.push([-21., field as u8 as f32, lane.into(), 0.]),
+            Self::Bump {
+                normal: [x, y, z],
+                height,
+                strength,
+                distance,
+                width,
+            } => data.extend([
+                [-20., x.into(), y.into(), z.into()],
+                [height, strength, distance, width].map(f32::from),
+                [0.; 4],
+            ]),
+            Self::TangentNormal([x, y, z], strength, [t, b, n]) => data.extend([
+                [-41., x.into(), y.into(), z.into()],
+                [
+                    strength.into(),
+                    pack_normal(Some(t)),
+                    pack_normal(Some(b)),
+                    pack_normal(Some(n)),
+                ],
+                [0.; 4],
+            ]),
+            Self::Literal(v) => data.push([0., v, 0., 0.]),
+            Self::Arithmetic(op, [a, b, c]) => data.push([op as u8, a, b, c].map(f32::from)),
+            Self::Image { uv: [u, v], image } => {
+                data.extend([[-1., u.into(), v.into(), image.into()], [0.; 4], [0.; 4]])
+            }
+            Self::Noise {
+                position: [x, y, z],
+                parameters,
+            } => data.extend([
+                [-2., x.into(), y.into(), z.into()],
+                parameters.map(f32::from),
+            ]),
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Program {
+    code: Vec<Instruction>,
+    registers: usize,
+    surface: Vec<Closure>,
+    images: Vec<Mapping>,
+    base: Option<[u8; 3]>,
+    normal: Option<[u8; 3]>,
+    diffuse_weight: bool,
+    transparent: Option<[u8; 3]>,
+    metallic: Option<u8>,
+    roughness: Option<u8>,
+    emission_color: Option<[u8; 3]>,
+    emission_strength: Option<u8>,
+}
+
+impl Builder {
+    fn closure(&self, id: &str) -> Result<u8> {
+        self.closures
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("expected earlier closure {id}"))
+    }
+    fn get(&self, id: &str) -> Result<Value> {
+        self.nodes
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("unknown or forward node {id}"))
+    }
+    fn emit(&mut self, instruction: Instruction) -> u8 {
+        let r = FIRST + self.program.registers;
+        self.program.registers += instruction.width();
+        self.program.code.push(instruction);
+        r as u8
+    }
+    fn literal(&mut self, text: &str) -> Result<u8> {
+        let v = text
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("invalid literal {text}"))?;
+        Ok(self.emit(Instruction::Literal(v)))
+    }
+    fn arithmetic(&mut self, op: Op, args: [Value; 3]) -> Value {
+        let mut lane = |i| self.emit(Instruction::Arithmetic(op, args.map(|arg| arg.lane(i))));
+        if args.iter().all(|x| matches!(x, Value::Scalar(_))) {
+            Value::Scalar(lane(0))
+        } else {
+            Value::Triple(std::array::from_fn(lane))
+        }
+    }
+    pub(crate) fn node(
+        &mut self,
+        id: &str,
+        op: &str,
+        args: &[&str],
+        image: impl Fn(&str) -> Option<Image>,
+    ) -> Result<()> {
+        use Value::*;
+        if self.nodes.len() + self.closures.len() >= LIMIT {
+            return Err(format!("exceeds {LIMIT} nodes"));
+        }
+        if id.is_empty() || self.nodes.contains_key(id) || self.closures.contains_key(id) {
+            return Err(format!("missing or duplicate node {id}"));
+        }
+        if let Some(kind) = op.strip_prefix("closure_") {
+            let color = |id| self.get(id)?.triple();
+            let scalar = |id| self.get(id)?.scalar();
+            let mut optics = None;
+            let mut film = None;
+            let args = match (kind, args) {
+                (
+                    "glass"
+                    | "glass_multi"
+                    | "glass_medium"
+                    | "glass_multi_medium"
+                    | "transmission"
+                    | "transmission_medium",
+                    [core @ .., "optics", t, eta, inv_abbe, a, rot, tangent],
+                ) => {
+                    optics = Some(closure::GlassOptics {
+                        film_dispersion: [scalar(t)?, scalar(eta)?, scalar(inv_abbe)?],
+                        amount: scalar(a)?,
+                        rotation: scalar(rot)?,
+                        tangent: color(tangent)?,
+                    });
+                    core
+                }
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [core @ .., "film", t, eta, ior],
+                ) => {
+                    film = Some([scalar(t)?, scalar(eta)?, scalar(ior)?]);
+                    core
+                }
+                _ => args,
+            };
+            let opaque = closure::OpaqueFlags {
+                multi: kind.ends_with("_multi"),
+                film,
+            };
+            let (args, normal) = match (kind, args) {
+                ("subsurface", [_, _, _, "walk", _, _, _, n])
+                | ("subsurface", [_, _, _, "walk", _, n])
+                | ("diffuse" | "translucent", [_, n])
+                | ("toon" | "refraction_beckmann", [_, _, _, n])
+                | (
+                    "glass"
+                    | "glass_multi"
+                    | "glass_medium"
+                    | "glass_multi_medium"
+                    | "transmission"
+                    | "transmission_medium"
+                    | "principled"
+                    | "principled_multi"
+                    | "subsurface",
+                    [_, _, _, n],
+                )
+                | ("coat" | "specular", [_, _, _, _, _, n])
+                | ("sheen", [_, _, _, _, n])
+                | ("anisotropic" | "anisotropic_multi", [_, _, _, _, _, _, n]) => {
+                    (&args[..args.len() - 1], Some(color(n)?))
+                }
+                _ => (args, None),
+            };
+            let expression = match (kind, args) {
+                ("empty", []) => Closure::Empty,
+                ("diffuse", [c]) => Closure::Diffuse(color(c)?, normal),
+                ("translucent", [c]) => Closure::Translucent(color(c)?, normal),
+                ("toon", [c, a, b]) => Closure::Toon(color(c)?, scalar(a)?, scalar(b)?, normal),
+                ("refraction_beckmann", [c, a, b]) => {
+                    Closure::Refraction(color(c)?, scalar(a)?, scalar(b)?, normal)
+                }
+                ("transparent", [c]) => Closure::Transparent(color(c)?),
+                ("emission", [c, s]) => Closure::Emission(color(c)?, Some(scalar(s)?)),
+                ("radiance", [c]) => Closure::Emission(color(c)?, None),
+                ("principled" | "principled_multi", [c, m, r]) => {
+                    Closure::Principled(color(c)?, scalar(m)?, scalar(r)?, opaque, normal)
+                }
+                (
+                    "glass"
+                    | "glass_multi"
+                    | "glass_medium"
+                    | "glass_multi_medium"
+                    | "transmission"
+                    | "transmission_medium",
+                    [c, ior, r],
+                ) => Closure::Glass(
+                    color(c)?,
+                    scalar(ior)?,
+                    scalar(r)?,
+                    normal,
+                    closure::GlassFlags {
+                        optics,
+                        multi: kind.contains("_multi"),
+                        medium: kind.ends_with("_medium"),
+                        principled: kind.starts_with("transmission"),
+                    },
+                ),
+                ("anisotropic" | "anisotropic_multi", [c, m, r, a, rot, t]) => {
+                    Closure::Anisotropic(
+                        color(c)?,
+                        scalar(m)?,
+                        scalar(r)?,
+                        opaque,
+                        normal,
+                        scalar(a)?,
+                        scalar(rot)?,
+                        color(t)?,
+                    )
+                }
+                ("coat" | "specular", [base, tint, w, r, ior]) => Closure::Layer(
+                    self.closure(base)?,
+                    color(tint)?,
+                    scalar(w)?,
+                    scalar(r)?,
+                    Some(scalar(ior)?),
+                    normal,
+                    kind == "specular",
+                ),
+                ("sheen", [base, tint, w, r]) => Closure::Layer(
+                    self.closure(base)?,
+                    color(tint)?,
+                    scalar(w)?,
+                    scalar(r)?,
+                    None,
+                    normal,
+                    false,
+                ),
+                ("subsurface", [c, scale, radius]) => {
+                    Closure::Subsurface(color(c)?, scalar(scale)?, color(radius)?, normal, None)
+                }
+                ("subsurface", [c, scale, radius, "walk", g]) => Closure::Subsurface(
+                    color(c)?,
+                    scalar(scale)?,
+                    color(radius)?,
+                    normal,
+                    Some([scalar(g)?, 0, 0]),
+                ),
+                ("subsurface", [c, scale, radius, "walk", g, ior, r]) => Closure::Subsurface(
+                    color(c)?,
+                    scalar(scale)?,
+                    color(radius)?,
+                    normal,
+                    Some([scalar(g)?, scalar(ior)?, scalar(r)?]),
+                ),
+                ("mix", [f, a, b]) => Closure::Mix(self.closure(a)?, self.closure(b)?, scalar(f)?),
+                ("add", [a, b]) => Closure::Add(self.closure(a)?, self.closure(b)?),
+                _ => return Err(format!("invalid closure operation or arity for {op}")),
+            };
+            self.closures
+                .insert(id.into(), self.expressions.len() as u8);
+            self.expressions.push(expression);
+            return Ok(());
+        }
+        if let Some(value) = procedural::Texture::parse(self, op, args) {
+            self.nodes.insert(id.into(), value?);
+            return Ok(());
+        }
+        let v = match (op, args) {
+            ("bump", [h, s, d, w, n]) => {
+                let first = self.emit(Instruction::Bump {
+                    height: self.get(h)?.scalar()?,
+                    strength: self.get(s)?.scalar()?,
+                    distance: self.get(d)?.scalar()?,
+                    width: self.get(w)?.scalar()?,
+                    normal: self.get(n)?.triple()?,
+                });
+                Triple([first, first + 1, first + 2])
+            }
+            ("tangent_normal", [rgb, strength, t, b, n]) => {
+                let first = self.emit(Instruction::TangentNormal(
+                    self.get(rgb)?.triple()?,
+                    self.get(strength)?.scalar()?,
+                    [
+                        self.get(t)?.triple()?,
+                        self.get(b)?.triple()?,
+                        self.get(n)?.triple()?,
+                    ],
+                ));
+                Triple([first, first + 1, first + 2])
+            }
+            ("value", [x]) => Scalar(self.literal(x)?),
+            ("color", [x, y, z]) => Triple([self.literal(x)?, self.literal(y)?, self.literal(z)?]),
+            (name, []) if Field::parse(name).is_some() => {
+                let field = Field::parse(name).unwrap();
+                let mut load = |i| self.emit(Instruction::Context(field, i));
+                if field.vector() {
+                    Triple([load(0), load(1), load(2)])
+                } else {
+                    Scalar(load(0))
+                }
+            }
+            ("attribute" | "attribute_alpha", [slot]) => {
+                let slot = slot
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&i| i < 8)
+                    .ok_or("invalid shader attribute slot")?;
+                if op == "attribute_alpha" {
+                    Scalar(self.emit(Instruction::Context(Field::Alpha, slot * 3)))
+                } else {
+                    Triple(std::array::from_fn(|i| {
+                        self.emit(Instruction::Context(Field::Attribute, slot * 3 + i as u8))
+                    }))
+                }
+            }
+            ("uv", []) => Triple([4, 5, 6]),
+            ("noise", [coord, scale, detail, rough, distortion]) => {
+                let [x, y, z] = self.get(coord)?.triple()?;
+                let params = [
+                    self.get(scale)?.scalar()?,
+                    self.get(detail)?.scalar()?,
+                    self.get(rough)?.scalar()?,
+                    self.get(distortion)?.scalar()?,
+                ];
+                Scalar(self.emit(Instruction::Noise {
+                    position: [x, y, z],
+                    parameters: params,
+                }))
+            }
+            ("image", [name, filter, coord]) => {
+                let image =
+                    image(name).ok_or_else(|| format!("unknown or incomplete texture {name}"))?;
+                let [u, v, _] = self.get(coord)?.triple()?;
+                let index = self.program.images.len();
+                self.program.images.push(Mapping::identity(image, filter)?);
+                let first = self.emit(Instruction::Image {
+                    uv: [u, v],
+                    image: index as u8,
+                });
+                Triple([first, first + 1, first + 2])
+            }
+            ("position", []) => Triple([1, 2, 3]),
+            ("x" | "y" | "z", [a]) => {
+                Scalar(self.get(a)?.triple()?[(op.as_bytes()[0] - b'x') as usize])
+            }
+            ("combine", [x, y, z]) => Triple([
+                self.get(x)?.scalar()?,
+                self.get(y)?.scalar()?,
+                self.get(z)?.scalar()?,
+            ]),
+            ("mix", [f, a, b]) => {
+                let f = self.get(f)?.scalar()?;
+                let (a, b) = (self.get(a)?, self.get(b)?);
+                if std::mem::discriminant(&a) != std::mem::discriminant(&b) {
+                    return Err("mix inputs must have the same type".into());
+                }
+                self.arithmetic(Op::Mix, [Scalar(f), a, b])
+            }
+            ("clamp", [x, lo, hi]) => {
+                let (lo, hi) = (self.get(lo)?.scalar()?, self.get(hi)?.scalar()?);
+                self.arithmetic(Op::Clamp, [self.get(x)?, Scalar(lo), Scalar(hi)])
+            }
+            (name, args) if name.starts_with("int_") => {
+                let opcode = integer_op(name, args.len())
+                    .ok_or_else(|| format!("invalid operation or arity for {name}"))?;
+                let mut lanes = [0; 3];
+                for (dst, id) in lanes.iter_mut().zip(args) {
+                    *dst = self.get(id)?.scalar()?;
+                }
+                Scalar(self.emit(Instruction::Arithmetic(opcode, lanes)))
+            }
+            (_, [a]) => {
+                let op = match op {
+                    "floor" => Op::Floor,
+                    "ceil" => Op::Ceil,
+                    "fract" => Op::Fract,
+                    "sqrt" => Op::Sqrt,
+                    "sin" => Op::Sin,
+                    "asin" => Op::Asin,
+                    "cos" => Op::Cos,
+                    _ => return Err(format!("invalid operation or arity for {op}")),
+                };
+                self.arithmetic(op, [self.get(a)?, Scalar(0), Scalar(0)])
+            }
+            (_, [a, b]) => {
+                let op = match op {
+                    "add" => Op::Add,
+                    "sub" => Op::Sub,
+                    "mul" => Op::Mul,
+                    "div" => Op::Div,
+                    "min" => Op::Min,
+                    "max" => Op::Max,
+                    "mod" => Op::Mod,
+                    "atan2" => Op::Atan2,
+                    "floor_mod" => Op::FloorMod,
+                    "pow" => Op::Pow,
+                    "fresnel" => Op::Fresnel,
+                    "facing" => Op::Facing,
+                    _ => return Err(format!("unknown operation {op}")),
+                };
+                self.arithmetic(op, [self.get(a)?, self.get(b)?, Scalar(0)])
+            }
+            _ => return Err(format!("invalid operation or arity for {op}")),
+        };
+        self.nodes.insert(id.into(), v);
+        Ok(())
+    }
+    pub(crate) fn bind(&mut self, slot: &str, id: &str, principled: bool) -> Result<()> {
+        if self.root.is_some() {
+            return Err("surface conflicts with other bindings".into());
+        }
+        if slot == "surface" {
+            let p = &self.program;
+            if principled
+                || p.normal.is_some()
+                || p.binds_base()
+                || p.binds_mr()
+                || p.binds_emission()
+                || p.binds_transparent()
+            {
+                return Err("surface requires an unbound diffuse material".into());
+            }
+            self.root = Some(self.closure(id)?);
+            return Ok(());
+        }
+        let value = self.get(id)?;
+        let p = &mut self.program;
+        match slot {
+            "normal" if p.normal.is_none() => p.normal = Some(value.triple()?),
+            "base_color" if p.base.is_none() => p.base = Some(value.triple()?),
+            "diffuse_weight" if !principled && p.base.is_none() => {
+                p.base = Some(value.triple()?);
+                p.diffuse_weight = true;
+            }
+            "transparent_weight" if !principled && p.transparent.is_none() => {
+                p.transparent = Some(value.triple()?)
+            }
+            "emission_color" if p.emission_color.is_none() => {
+                p.emission_color = Some(value.triple()?)
+            }
+            "emission_strength" if p.emission_strength.is_none() => {
+                p.emission_strength = Some(value.scalar()?)
+            }
+            "metallic" if principled && p.metallic.is_none() => p.metallic = Some(value.scalar()?),
+            "roughness" if principled && p.roughness.is_none() => {
+                p.roughness = Some(value.scalar()?)
+            }
+            _ => return Err(format!("invalid or duplicate binding {slot}")),
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> Result<Program> {
+        let mut p = self.program;
+        if let Some(root) = self.root {
+            p.surface = Closure::compile(&self.expressions, root);
+        }
+        if p.normal.is_none()
+            && !p.binds_transparent()
+            && !p.binds_base()
+            && !p.binds_mr()
+            && !p.binds_emission()
+        {
+            return Err("no output binding".into());
+        }
+        Ok(p)
+    }
+}
+
+#[derive(Default)]
+pub struct Outputs {
+    pub normal: Option<Vec3>,
+    pub scattering: Option<closure::Scattering>,
+    pub transparent: Vec3,
+    pub base: Option<Vec3>,
+    pub metallic: Option<f32>,
+    pub roughness: Option<f32>,
+    emission_color: Option<[f32; 3]>,
+    emission_strength: f32,
+}
+
+impl Outputs {
+    pub fn radiance(&self, fallback: Vec3) -> Vec3 {
+        let rgb = self
+            .emission_color
+            .unwrap_or_else(|| fallback.array().map(|v| v as f32));
+        rgb.map(|v| (v * self.emission_strength).clamp(-1e12, 1e12))
+            .into()
+    }
+}
+
+// Register indices are bytes. A 24-bit integer fits exactly in the unused
+// lane of either a closure or a material header. Zero means no normal input.
+fn pack_normal(ids: Option<[u8; 3]>) -> f32 {
+    let [x, y, z] = ids.unwrap_or_default();
+    u32::from_le_bytes([x, y, z, 0]) as f32
+}
+
+fn read_normal(ids: Option<[u8; 3]>, r: &[f32]) -> Option<Vec3> {
+    let n = Vec3::from(ids?.map(|i| r[i as usize]));
+    (n.dot(n) > 1e-30).then(|| n.unit())
+}
+
+/// Cycles surface gradient, shared by the graph and specialized noise paths.
+pub fn apply_bump(
+    [strength, scale, width]: [f32; 3],
+    n: Vec3,
+    [dx, dy]: [Vec3; 2],
+    heights: [f32; 3],
+) -> Vec3 {
+    let (rx, ry) = (dy.cross(n), n.cross(dx));
+    let [hc, hx, hy] = heights;
+    let det = dx.dot(rx) as f32;
+    let grad = rx * (hx - hc) as f64 + ry * (hy - hc) as f64;
+    let r = n * (width * det.abs()) as f64
+        - grad
+            * if det < 0. {
+                -scale as f64
+            } else {
+                scale as f64
+            };
+    let l2 = r.dot(r) as f32;
+    if l2 <= 0. || !l2.is_finite() {
+        return n;
+    }
+    let r = r * (l2.sqrt().recip() as f64);
+    if strength == 1. {
+        return r;
+    }
+    let r = r * strength as f64 + n * (1. - strength) as f64;
+    if r.dot(r) > 1e-30 { r.unit() } else { n }
+}
+
+/// Random variate and available continuation events at this path vertex.
+#[derive(Default)]
+pub struct ClosureSample {
+    pub pick: f32,
+    pub scatter: bool,
+    pub pass: bool,
+}
+
+impl Program {
+    pub fn has_surface(&self) -> bool {
+        !self.surface.is_empty()
+    }
+    pub(crate) fn binds_normal(&self) -> bool {
+        self.normal.is_some()
+            || self.surface.iter().any(|c| {
+                matches!(
+                    c,
+                    Closure::Diffuse(_, Some(_))
+                        | Closure::Translucent(_, Some(_))
+                        | Closure::Toon(_, _, _, Some(_))
+                        | Closure::Refraction(_, _, _, Some(_))
+                        | Closure::Glass(_, _, _, Some(_), _)
+                        | Closure::Anisotropic(_, _, _, _, Some(_), ..)
+                        | Closure::Layer(_, _, _, _, _, Some(_), _)
+                        | Closure::Subsurface(_, _, _, Some(_), _)
+                        | Closure::Principled(_, _, _, _, Some(_))
+                )
+            })
+    }
+    pub(crate) fn binds_base(&self) -> bool {
+        self.has_surface() || self.base.is_some()
+    }
+    pub(crate) fn binds_mr(&self) -> bool {
+        self.metallic.is_some() || self.roughness.is_some()
+    }
+
+    pub fn binds_transparent(&self) -> bool {
+        self.transparent.is_some()
+            || self
+                .surface
+                .iter()
+                .any(|c| matches!(c, Closure::Transparent(_)))
+    }
+    pub fn binds_emission(&self) -> bool {
+        self.surface
+            .iter()
+            .any(|c| matches!(c, Closure::Emission(..)))
+            || self.emission_color.is_some()
+            || self.emission_strength.is_some()
+    }
+
+    pub(crate) fn has_medium(&self) -> bool {
+        self.surface
+            .iter()
+            .any(|c| matches!(c, Closure::Glass(_,_,_,_,f) if f.medium))
+    }
+    pub fn uses_random_walk(&self) -> bool {
+        self.surface
+            .iter()
+            .any(|c| matches!(c, Closure::Subsurface(_, _, _, _, Some(_))))
+    }
+    pub fn uses_glass_table(&self) -> bool {
+        self.surface
+            .iter()
+            .any(|c| matches!(c, Closure::Glass(_,_,_,_,f) if f.multi))
+    }
+    /// GPU header has a count and output register indices. Zero means
+    /// retain the existing material value, including any texture mapping.
+    pub fn pack(
+        &self,
+        data: &mut Vec<Frame>,
+        glass_table: usize,
+        boundary: u8,
+        mut mapping: impl FnMut(&mut Vec<Frame>, &Mapping),
+    ) {
+        let [x, y, z] = self.base.unwrap_or_default().map(f32::from);
+        data.push([self.registers as f32, x, y, z]);
+        data.push([
+            self.metallic.unwrap_or_default() as f32,
+            self.roughness.unwrap_or_default() as f32,
+            f32::from(self.diffuse_weight),
+            pack_normal(self.normal),
+        ]);
+        let [x, y, z] = self.emission_color.unwrap_or_default().map(f32::from);
+        data.push([x, y, z, self.emission_strength.unwrap_or_default() as f32]);
+        let [x, y, z] = self.transparent.unwrap_or_default().map(f32::from);
+        data.push([x, y, z, self.surface.len() as f32]);
+        for instruction in &self.code {
+            instruction.pack(data);
+        }
+        for node in &self.surface {
+            data.extend(node.pack(f32::from_bits((data.len() - glass_table) as u32), boundary));
+        }
+        for m in &self.images {
+            mapping(data, m);
+        }
+    }
+
+    pub fn evaluate(
+        &self,
+        position: Vec3,
+        ctx: Context<'_>,
+        uv: [f32; 2],
+        sample: impl Fn(&Mapping, f32, f32) -> Vec3,
+    ) -> Outputs {
+        self.evaluate_hit(position, ctx, uv, sample, ClosureSample::default())
+    }
+
+    pub fn evaluate_hit(
+        &self,
+        position: Vec3,
+        ctx: Context<'_>,
+        uv: [f32; 2],
+        sample: impl Fn(&Mapping, f32, f32) -> Vec3,
+        ClosureSample {
+            pick,
+            scatter,
+            pass,
+        }: ClosureSample,
+    ) -> Outputs {
+        let mut r = [0.; FIRST + 3 * LIMIT];
+        r[1..4].copy_from_slice(&position.array().map(|v| v as f32));
+        r[4..6].copy_from_slice(&uv);
+        // A Bump samples the exact same typed height graph at two neighboring
+        // points. Replaying a prefix avoids cloning nodes or recursively
+        // evaluating earlier normal layers, each with its own filter width.
+        let mut start = 0;
+        let mut dst = FIRST;
+        for (i, &op) in self.code.iter().enumerate() {
+            let Instruction::Bump {
+                normal,
+                height,
+                strength,
+                distance,
+                width,
+            } = op
+            else {
+                continue;
+            };
+            dst = self.values(&self.code[start..i], dst, &mut r, ctx, &sample);
+            let load = |id: u8| r[id as usize];
+            let width = load(width).max(0.);
+            let offset = |dp: Vec3, duv: [f32; 2], db: [f32; 2]| {
+                let mut shifted = ctx;
+                let mut scratch = r;
+                let p = position + dp * width as f64;
+                scratch[1..4].copy_from_slice(&p.array().map(|v| v as f32));
+                for k in 0..2 {
+                    scratch[4 + k] += duv[k] * width;
+                    shifted.bary[k] += db[k] * width;
+                }
+                self.values(&self.code[..i], FIRST, &mut scratch, shifted, &sample);
+                scratch[height as usize]
+            };
+            let n = read_normal(Some(normal), &r).unwrap_or(ctx.normal);
+            let q = apply_bump(
+                [load(strength).max(0.), load(distance), width],
+                n,
+                [ctx.dpdx, ctx.dpdy],
+                [
+                    load(height),
+                    offset(ctx.dpdx, ctx.duvdx, ctx.dbdx),
+                    offset(ctx.dpdy, ctx.duvdy, ctx.dbdy),
+                ],
+            );
+            r[dst..dst + 3].copy_from_slice(&q.array().map(|x| x as f32));
+            dst += op.width();
+            start = i + 1;
+        }
+        self.values(&self.code[start..], dst, &mut r, ctx, &sample);
+        if self.has_surface() {
+            return closure::interpret(&self.surface, &r, ctx, pick, scatter, pass);
+        }
+        let read = |id: u8| r[id as usize].clamp(0., 1.);
+        Outputs {
+            scattering: None,
+            normal: read_normal(self.normal, &r),
+            transparent: self.transparent.map_or(Vec3::ZERO, |rgb| {
+                rgb.map(|id| r[id as usize].max(0.)).into()
+            }),
+            base: self.base.map(|rgb| {
+                if self.diffuse_weight {
+                    rgb.map(|id| r[id as usize].max(0.)).into()
+                } else {
+                    rgb.map(read).into()
+                }
+            }),
+            metallic: self.metallic.map(read),
+            roughness: self.roughness.map(read),
+            emission_color: self
+                .emission_color
+                .map(|ids| ids.map(|id| r[id as usize].max(0.))),
+            emission_strength: self
+                .emission_strength
+                .map_or(1., |id| r[id as usize].max(0.)),
+        }
+    }
+
+    fn values(
+        &self,
+        code: &[Instruction],
+        mut dst: usize,
+        r: &mut [f32],
+        ctx: Context<'_>,
+        sample: &impl Fn(&Mapping, f32, f32) -> Vec3,
+    ) -> usize {
+        let finite = |v: f32| if v.is_finite() { v } else { 0. };
+        for &instruction in code {
+            let load = |i: u8| r[i as usize];
+            match instruction {
+                // A differential pass keeps previously computed normal layers.
+                Instruction::Bump { .. } => {}
+                Instruction::TangentNormal(rgb, strength, basis) => {
+                    let [x, y, z] = rgb.map(|id| 2. * load(id) - 1.);
+                    let s = load(strength).max(0.);
+                    let [t, b, n] = basis.map(|ids| Vec3::from(ids.map(load)));
+                    let v = t * (x * s) as f64
+                        + b * (y * s) as f64
+                        + n * (1. + (z - 1.) * s.min(1.)) as f64;
+                    let n = if v.dot(v) <= 1e-30 || s == 0. {
+                        ctx.normal
+                    } else if n.dot(ctx.geometric) < 0. {
+                        -v.unit()
+                    } else {
+                        v.unit()
+                    };
+                    r[dst..dst + 3].copy_from_slice(&n.array().map(|x| finite(x as f32)));
+                }
+                Instruction::Texture(t) => {
+                    let rgb = t.evaluate(load).map(finite);
+                    r[dst..dst + 3].copy_from_slice(&rgb);
+                }
+                Instruction::Context(field, lane) => r[dst] = finite(ctx.value(field, lane)),
+                Instruction::Literal(v) => r[dst] = v,
+                Instruction::Arithmetic(op, args) => {
+                    let [a, b, c] = args.map(load);
+                    r[dst] = finite(apply(op as u8, a, b, c));
+                }
+                Instruction::Image { uv, image } => {
+                    let [u, v] = uv.map(load);
+                    let rgb = sample(&self.images[image as usize], u, v);
+                    r[dst..dst + 3].copy_from_slice(&rgb.array().map(|x| finite(x as f32)));
+                }
+                Instruction::Noise {
+                    position,
+                    parameters,
+                } => {
+                    let [scale, detail, rough, distortion] = parameters.map(load);
+                    let p = position.map(|id| (load(id) * scale).clamp(-1e30, 1e30));
+                    r[dst] = crate::noise::distorted(
+                        p,
+                        detail.clamp(0., 15.),
+                        rough.clamp(0., 1.),
+                        distortion.clamp(-1e30, 1e30),
+                    );
+                }
+            }
+            dst += instruction.width();
+        }
+        dst
+    }
+}

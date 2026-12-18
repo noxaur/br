@@ -1,11 +1,11 @@
 """Blender surface emission export regressions (nothing is rendered).
 
-  python3 tests/emission_exports.py [path/to/Liberty Prime.blend]
+  python3 tests/emission_exports.py ["path/to/Syzygy - Liberty Prime.blend"]
 
 The synthetic scene always runs. It checks the `emission` material suffix: a constant Emission Surface exports
 base 0 0 0 and Color x Strength; a Principled Surface keeps its reflection and adds Emission Color x Emission
 Strength; a Principled Emission Strength from Map Range of the blue channel of its Metallic/Roughness texture
-adds `blue fromMin fromMax toMin toMax clamp`. Every other link, negative values and emitters inside Mix shaders
+adds `blue fromMin fromMax toMin toMax clamp`. Direct image color exports through a graph. Unsupported links, negative values and emitters inside unsupported Mix shaders
 warn and drop the emission, never falling back to socket defaults. The written file is loaded by build/br when
 it exists. The Liberty Prime file is checked only when given as the argument or in BR_LIBERTY_PRIME: only the
 emissive material graphs are extracted (no pixels are read). Set BLENDER to choose Blender.
@@ -72,10 +72,12 @@ def material(name, kind, **kw):
         node.node_tree = group(name + "_outer", outer)
         tree.links.new(node.outputs[0], out.inputs["Surface"])
         return mat
-    elif kind == "mix":
+    elif kind in {"mix", "rough_mix"}:
         m = tree.nodes.new("ShaderNodeMixShader")
         tree.links.new(emission(tree, None).outputs[0], m.inputs[1])
-        tree.links.new(tree.nodes.new("ShaderNodeBsdfDiffuse").outputs[0], m.inputs[2])
+        diffuse = tree.nodes.new("ShaderNodeBsdfDiffuse")
+        diffuse.inputs["Roughness"].default_value = .5 if kind == "rough_mix" else 0
+        tree.links.new(diffuse.outputs[0], m.inputs[2])
         tree.links.new(m.outputs[0], out.inputs["Surface"])
         return mat
     else:
@@ -89,11 +91,15 @@ def material(name, kind, **kw):
     socket = shader.inputs["Strength" if kind == "emission" else "Emission Strength"]
     if link == "light_path":
         lp = tree.nodes.new("ShaderNodeLightPath")
-        tree.links.new(lp.outputs["Diffuse Depth"], socket)
-    elif link == "color":
+        tree.links.new(lp.outputs["Is Singular Ray"], socket)
+    elif link == "sinh":
+        node = tree.nodes.new("ShaderNodeMath")
+        node.operation = "SINH"
+        tree.links.new(node.outputs[0], socket)
+    elif link in ("color", "alpha"):
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = bpy.data.images.new(name + "_c", 2, 2)
-        tree.links.new(tex.outputs["Color"], shader.inputs["Color" if kind == "emission" else "Emission Color"])
+        tree.links.new(tex.outputs["Alpha" if link == "alpha" else "Color"], shader.inputs["Color" if kind == "emission" else "Emission Color"])
     elif link == "zero_color":
         # Strength 0 emits nothing, so a linked Color needs no warning.
         socket.default_value = 0
@@ -113,17 +119,20 @@ def material(name, kind, **kw):
         mr = tree.nodes.new("ShaderNodeMapRange")
         uv = tree.nodes.new("ShaderNodeUVMap")
         uv.uv_map = kw.get("layer", "UVMap")
+        uv.from_instancer = kw.get("instancer", False)
         tree.links.new(uv.outputs["UV"], tex.inputs["Vector"])
         mr.clamp = link != "unclamped"
         for k, v in zip(("From Min", "From Max", "To Min", "To Max"), (.195, .957, 0, 7.2)):
             mr.inputs[k].default_value = v
         if link == "unclamped":
-            mr.inputs["To Min"].default_value = 0.5  # stays positive below From Min: 0.5 - .195/.762 * 6.7 < 0
+            mr.inputs["To Min"].default_value = 0.5  # becomes negative below From Min: 0.5 - .195/.762 * 6.7 < 0
         source = sep
         if link == "other":
             other = tree.nodes.new("ShaderNodeTexImage")
             other.image = bpy.data.images.new(name + "_other", 2, 2)
             other.image.colorspace_settings.name = "Non-Color"
+            if kw.get("instancer"):
+                tree.links.new(uv.outputs["UV"], other.inputs["Vector"])
             source = tree.nodes.new("ShaderNodeSeparateXYZ")
             tree.links.new(other.outputs["Color"], source.inputs[0])
         tree.links.new(source.outputs["Y" if link == "green" else "Z"], mr.inputs["Value"])
@@ -142,25 +151,32 @@ CASES = {
     "glow": (("emission",), (0, 0, 0), False, C, None, None),
     "dark": (("emission", dict(strength=0)), (0, 0, 0), False, None, None, None),
     "negative": (("emission", dict(strength=-1)), (0, 0, 0), False, None, None, "negative or non-finite"),
-    "light_path": (("emission", dict(link="light_path")), (0, 0, 0), False, None, None,
-                   "Emission Strength: unsupported link (LIGHT_PATH), ignoring emission"),
-    "textured": (("emission", dict(link="color")), (0, 0, 0), False, None, None, "Emission Color is linked"),
+    "light_path": (("emission", dict(link="light_path")), (0, 0, 0), False, (1, 1, 1), None, None),
+    "hyperbolic": (("emission", dict(link="sinh")), (0, 0, 0), False, None, None,
+                   "Emission Strength: unsupported link (MATH), ignoring emission"),
+    "textured": (("emission", dict(link="color")), (0, 0, 0), False, (1, 1, 1), None, None),
+    "alpha": (("emission", dict(link="alpha")), (0, 0, 0), False, None, None, "Emission Color is linked"),
     "marrow": (("principled",), (.98, .412, .079), None, M, None, None),
     "plain": (("principled", dict(strength=0)), (.98, .412, .079), None, None, None, None),
     "steel": (("principled", dict(link="blue")), (.98, .412, .079), True, B, (.195, .957, 0, 7.2, 1), None),
-    "unclamped": (("principled", dict(link="unclamped")), (.98, .412, .079), True, None, None,
-                  "negative or huge strength"),
-    "green": (("principled", dict(link="green")), (.98, .412, .079), True, None, None,
-              "blue channel of the Metallic/Roughness texture"),
-    "other": (("principled", dict(link="other")), (.98, .412, .079), True, None, None,
-              "blue channel of the Metallic/Roughness texture"),
+    # The ordinary value graph handles these three non-packed strengths. Instancer UVs
+    # keep the corresponding rejection cases outside the graph subset.
+    "unclamped": (("principled", dict(link="unclamped")), (.98, .412, .079), True, (1, 1, 1), None, None),
+    "unclamped_inst": (("principled", dict(link="unclamped", instancer=True)), (.98, .412, .079), True, None, None,
+                       "negative or huge strength"),
+    "green": (("principled", dict(link="green")), (.98, .412, .079), True, (1, 1, 1), None, None),
+    "green_inst": (("principled", dict(link="green", instancer=True)), (.98, .412, .079), True, None, None,
+                   "blue channel of the Metallic/Roughness texture"),
+    "other": (("principled", dict(link="other")), (.98, .412, .079), True, (1, 1, 1), None, None),
+    "other_inst": (("principled", dict(link="other", instancer=True)), (.98, .412, .079), True, None, None,
+                   "blue channel of the Metallic/Roughness texture"),
     "zero_color": (("principled", dict(link="zero_color")), (.98, .412, .079), None, None, None, None),
     # The material keeps its blue emission; this mesh has no such UV layer, so it gets no mr and does not emit.
     "no_uv": (("principled", dict(link="blue", layer="Missing")), (.98, .412, .079), True, B,
               (.195, .957, 0, 7.2, 1), "blue-channel Emission Strength is lost"),
-    "mix": (("mix",), None, False, None, None, "emission from Emission is not exported"),
-    "group": (("group",), None, False, None, None,
-              "emission from group_outer/group_inner/Emission is not exported"),
+    "mix": (("mix",), (0, 0, 0), False, (1, 1, 1), None, None),
+    "rough_mix": (("rough_mix",), None, False, None, None, "emission from Emission is not exported"),
+    "group": (("group",), (0, 0, 0), False, (1, 1, 1), None, None),
     "dangling": (("dangling",), None, None, None, None, None),
 }
 
@@ -208,6 +224,19 @@ def synthetic():
             ok = ok and close(rec[k + 1:k + 4], want)
             tail = rec[k + 4:]
             ok = ok and (tail == [] if blue is None else tail[0] == "blue" and close(tail[1:], blue))
+        if name == "light_path":
+            ok = ok and any(l.startswith(f"node {mid} ") and l.endswith(" singular_ray") for l in lines)
+        if name in {"mix", "group"}:
+            ops = [l.split()[3] for l in lines if l.startswith(f"node {mid} ")]
+            ok = ok and any(l.startswith(f"bind {mid} surface ") for l in lines)
+            ok = ok and ops.count("closure_emission") == 1
+            if name == "mix":
+                ok = ok and "closure_diffuse" in ops and "closure_mix" in ops
+            else:
+                ok = ok and any(l.startswith(f"node {mid} ") and l.split()[3:] == ["value", "5"] for l in lines)
+        if name in {"textured", "green", "unclamped", "other"}:
+            ok = ok and any(l.startswith(f"bind {mid} emission_color ") for l in lines)
+            ok = ok and any(l.startswith(f"bind {mid} emission_strength ") for l in lines)
         if blue:
             ok = ok and all(("mr" in t) == (name != "no_uv") for t in tris if t[1] == mid)
         warned = [l for l in err.splitlines() if ("material %s:" % name) in l or l.endswith(" for %s" % mid) or
@@ -250,7 +279,11 @@ def liberty():
     for name, n in want.items():
         color, emission, err = got[name]
         assert emission[0] == "emission" and len(emission) == 1 + n, (name, emission)
-        assert "emission" not in err, (name, err)  # Weathered steel keeps its unrelated Bevel warning
+        # The coat warning names emission as the incompatible layer. Its own
+        # emission record and all nine parameters are still checked below.
+        if name == "Weathered steel":
+            err = err.replace("unsupported Coat combination with emission, other layers or indirect shader, ignoring coat", "")
+        assert "emission" not in err.lower(), (name, err)
     steel = got["Weathered steel"][1]
     assert steel[4] == "blue" and all(abs(float(a) - b) < 1e-6 for a, b in zip(steel[5:], (.195, .957, 0, 7.2, 1)))
     assert all(abs(float(a) - b) < 1e-6 for a, b in zip(steel[1:4], (.09, .8, 1))), steel

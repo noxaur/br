@@ -1,0 +1,521 @@
+//! Sample ranges, shutter integration and output transforms shared by all launchers.
+use crate::{Options, Result, Scene, Vec3};
+use std::io::{BufWriter, Write};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub enum Pass {
+    #[default]
+    Combined,
+    Alpha,
+    Depth,
+    Normal,
+    Albedo,
+    ShadingNormal,
+    Samples,
+}
+
+#[derive(Clone, Default)]
+pub struct Film {
+    pub pass: Pass,
+    pub transparent: bool,
+    pub denoise: bool,
+    pub srgb: bool,
+    pub agx: bool,
+    pub oidn: bool,
+    pub adaptive: Option<f32>,
+    pub converged: std::sync::Arc<[bool]>,
+    pub exposure: f32,
+    pub multilayer: bool,
+}
+
+impl Film {
+    pub(crate) fn parse(args: &mut Vec<std::ffi::OsString>) -> Result<Self> {
+        let mut film = Self::default();
+        while let Some(flag) = args.get(1).and_then(|a| a.to_str()) {
+            let value = args.get(2).and_then(|s| s.to_str()).unwrap_or("");
+            let n = match flag {
+                "--pass" => {
+                    film.pass = match value {
+                        "combined" => Pass::Combined,
+                        "alpha" => Pass::Alpha,
+                        "depth" => Pass::Depth,
+                        "normal" => Pass::Normal,
+                        "albedo" => Pass::Albedo,
+                        "shading-normal" => Pass::ShadingNormal,
+                        "samples" => Pass::Samples,
+                        _ => return Err("expected --pass combined|alpha|depth|normal|albedo|shading-normal|samples".into()),
+                    };
+                    2
+                }
+                "--oidn" => {
+                    film.oidn = true;
+                    1
+                }
+                "--adaptive" => {
+                    film.adaptive = Some(
+                        value
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| *v > 0. && *v <= 1.)
+                            .ok_or("expected --adaptive relative error in (0,1]")?,
+                    );
+                    2
+                }
+                "--denoise" => {
+                    film.denoise = true;
+                    1
+                }
+                "--transparent" => {
+                    film.transparent = true;
+                    1
+                }
+                "--multilayer" => {
+                    film.multilayer = true;
+                    1
+                }
+                "--view" => {
+                    film.agx = value == "agx";
+                    film.srgb = match value {
+                        "srgb" => true,
+                        "linear" | "agx" => false,
+                        _ => return Err("expected --view linear|srgb|agx".into()),
+                    };
+                    2
+                }
+                "--exposure" => {
+                    film.exposure = value
+                        .parse()
+                        .ok()
+                        .filter(|v| (-32.0..=32.0).contains(v))
+                        .ok_or("expected --exposure in [-32,32]")?;
+                    2
+                }
+                _ => break,
+            };
+            args.drain(1..=n);
+        }
+        if film.oidn && film.denoise {
+            return Err("select either --oidn or --denoise".into());
+        }
+        if film.pass != Pass::Combined
+            && (film.oidn || film.agx || film.denoise || film.srgb || film.exposure != 0.)
+        {
+            return Err("display transforms and denoising require --pass combined".into());
+        }
+        if film.adaptive.is_some() && !matches!(film.pass, Pass::Combined | Pass::Samples) {
+            return Err("--adaptive requires combined or samples".into());
+        }
+        Ok(film)
+    }
+}
+
+type Image = Vec<[f32; 3]>;
+impl Options {
+    pub fn develop(
+        &self,
+        gpu: bool,
+        mut render: impl FnMut(Scene, &Self) -> Result<Image>,
+    ) -> Result<()> {
+        let exr = self
+            .output
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exr"));
+        if self.film.multilayer && (!exr || self.film.pass != Pass::Combined) {
+            return Err("--multilayer requires combined EXR output".into());
+        }
+        let scene = Scene::load(&self.scene, gpu)?;
+        let moving =
+            scene.shutter.is_some() || scene.camera_motion.is_some() || scene.geometry_motion();
+        let transparent = self.film.transparent || scene.transparent_film;
+        let film_gain = scene.film_exposure.unwrap_or(1.);
+        let aspect = scene.pixel_aspect.unwrap_or(1.) as f32;
+        // A frame uses one immutable scene revision, including when the input is a FIFO.
+        // Each lowering may reorder triangles or consume textures, so keep the source
+        // until the last requested pass and shutter interval.
+        let combined = self.film.pass == Pass::Combined;
+        let need_alpha = transparent
+            && combined
+            && (exr || self.film.srgb || self.film.agx || self.film.denoise || self.film.oidn);
+        if self.spp != self.sample_total
+            && (self.film.adaptive.is_some() || self.film.oidn || self.film.agx)
+        {
+            return Err("adaptive sampling, OIDN and AgX require a complete sample range".into());
+        }
+        let total = self.sample_total;
+        let count = if moving {
+            total.min(scene.shutter.as_ref().map_or(16, |s| s.count()))
+        } else {
+            1
+        };
+        // Each adaptive batch visits every shutter interval. Stopping early must
+        // never truncate the shutter to the beginning of a moving exposure.
+        let mut integrate = |pass, batch: Option<(u32, u32, &[bool])>| -> Result<Image> {
+            let mut samples = 0;
+            let mut sum = Vec::<[f64; 3]>::new();
+            for k in 0..count {
+                let start = k * total / count;
+                let end = (k + 1) * total / count;
+                let (lo, hi) = if let Some((i, batches, _)) = batch {
+                    let offset = |n: u32| ((end - start) as u64 * n as u64 / batches as u64) as u32;
+                    (start + offset(i), start + offset(i + 1))
+                } else {
+                    (
+                        start.max(self.sample_start),
+                        end.min(self.sample_start + self.spp),
+                    )
+                };
+                if lo >= hi {
+                    continue;
+                }
+                let mut opts = self.clone();
+                opts.sample_start = lo;
+                opts.spp = hi - lo;
+                samples += opts.spp;
+                if let Some((_, _, mask)) = batch {
+                    opts.film.converged = mask.into();
+                }
+                // A partial final interval must not repeat an earlier quantile
+                // or omit a stratum when total isn't a multiple of count.
+                let mut scene = if let Some(shutter) = &scene.shutter {
+                    shutter.evaluate(k, count)?
+                } else {
+                    scene.clone()
+                };
+                scene.pass = pass;
+                scene.transparent_film = transparent;
+                if moving {
+                    let t = ((k * total / count) + ((k + 1) * total / count)) as f64
+                        / (2. * total as f64);
+                    scene.sample_geometry(t)?;
+                    if let Some([a, b]) = scene.camera_motion {
+                        let basis = |[_, d, u]: [Vec3; 3]| {
+                            let z = -d.unit();
+                            let x = u.cross(z).unit();
+                            [x, z.cross(x), z]
+                        };
+                        let [_, up, back] = crate::scene::interpolate_frame(basis(a), basis(b), t);
+                        scene.eye = a[0] * (1. - t) + b[0] * t;
+                        scene.target = scene.eye - back;
+                        scene.up = up;
+                    }
+                }
+                let frame = render(scene, &opts)?;
+                if count == 1 || opts.spp == self.spp {
+                    return Ok(frame);
+                }
+                if sum.is_empty() {
+                    sum.resize(frame.len(), [0.; 3]);
+                }
+                for (px, c) in sum.iter_mut().zip(frame) {
+                    for i in 0..3 {
+                        px[i] += c[i] as f64 * opts.spp as f64;
+                    }
+                }
+            }
+            Ok(sum
+                .into_iter()
+                .map(|p| p.map(|c| (c / samples as f64) as f32))
+                .collect())
+        };
+        let mut counts = if self.film.adaptive.is_some()
+            || self.film.multilayer
+            || self.film.pass == Pass::Samples
+        {
+            vec![[self.spp as f32; 3]; self.width * self.height]
+        } else {
+            Vec::new()
+        };
+        let mut rgb = if let Some(error) = self.film.adaptive {
+            let batches = (total / count).clamp(1, 64);
+            // Use equal-sized batches where possible. The final partial batch
+            // participates with its actual sample count.
+            let mut mean = vec![[0f64; 3]; counts.len()];
+            let mut m2 = mean.clone();
+            let mut done = vec![false; counts.len()];
+            let mut samples = 0;
+            for i in 0..batches {
+                let frame = integrate(Pass::Combined, Some((i, batches, &done)))?;
+                let cumulative = (0..count)
+                    .map(|k| {
+                        let size = (k + 1) * total / count - k * total / count;
+                        (size as u64 * (i + 1) as u64 / batches as u64) as u32
+                    })
+                    .sum::<u32>();
+                let weight = f64::from(cumulative - samples);
+                samples = cumulative;
+                for (j, p) in frame.iter().enumerate() {
+                    if done[j] {
+                        continue;
+                    }
+                    counts[j] = [samples as f32; 3];
+                    let mut converged = i >= 3 && samples >= 16;
+                    for c in 0..3 {
+                        let delta = f64::from(p[c]) - mean[j][c];
+                        mean[j][c] += delta * weight / f64::from(samples);
+                        m2[j][c] += weight * delta * (f64::from(p[c]) - mean[j][c]);
+                        let tolerance = f64::from(error) * mean[j][c].abs().max(0.01);
+                        converged &=
+                            m2[j][c] <= tolerance * tolerance * f64::from(samples) * f64::from(i);
+                    }
+                    done[j] = converged;
+                }
+                if done.iter().all(|&v| v) {
+                    break;
+                }
+            }
+            mean.into_iter().map(|p| p.map(|x| x as f32)).collect()
+        } else if self.film.pass == Pass::Samples {
+            Vec::new()
+        } else {
+            integrate(self.film.pass, None)?
+        };
+        if self.film.pass == Pass::Samples {
+            rgb = std::mem::take(&mut counts);
+        }
+        let alpha = need_alpha
+            .then(|| integrate(Pass::Alpha, None))
+            .transpose()?;
+        let guides = self.film.oidn || self.film.multilayer;
+        let albedo = guides.then(|| integrate(Pass::Albedo, None)).transpose()?;
+        let shading = guides
+            .then(|| integrate(Pass::ShadingNormal, None))
+            .transpose()?;
+        if combined {
+            if self.film.denoise {
+                rgb = bilateral(&rgb, self.width, self.height, alpha.as_deref());
+            }
+            if self.film.oidn {
+                let mut filtered = self.bridge(
+                    "oidn",
+                    &[&rgb, albedo.as_ref().unwrap(), shading.as_ref().unwrap()],
+                )?;
+                if let Some(mask) = &alpha {
+                    // Keep additive emission and exact background where coverage is zero.
+                    for ((p, a), raw) in filtered.iter_mut().zip(mask).zip(&rgb) {
+                        if a[0] == 0. {
+                            *p = *raw;
+                        }
+                    }
+                }
+                rgb = filtered;
+            }
+            if self.film.srgb || self.film.exposure != 0. || film_gain != 1. {
+                let gain = film_gain * self.film.exposure.exp2();
+                for (i, px) in rgb.iter_mut().enumerate() {
+                    // Apply nonlinear views to straight color, then restore coverage.
+                    // Zero-alpha emissive volumes may still contribute radiance.
+                    let coverage = alpha.as_ref().map_or(1., |a| a[i][0]);
+                    let scale = if coverage > 0. { coverage } else { 1. };
+                    *px = px.map(|x| {
+                        let x = x * gain;
+                        if !self.film.srgb {
+                            x
+                        } else if x <= 0.0031308 * scale {
+                            12.92 * x
+                        } else {
+                            scale * (1.055 * (x / scale).powf(1. / 2.4) - 0.055)
+                        }
+                    });
+                }
+            }
+        }
+        if self.film.agx {
+            let scale = |i: usize| {
+                alpha
+                    .as_ref()
+                    .map_or(1., |a| if a[i][0] > 0. { a[i][0] } else { 1. })
+            };
+            for (i, p) in rgb.iter_mut().enumerate() {
+                *p = p.map(|x| x / scale(i));
+            }
+            rgb = self.bridge("agx", &[&rgb])?;
+            for (i, p) in rgb.iter_mut().enumerate() {
+                *p = p.map(|x| x * scale(i));
+            }
+        }
+        if !exr {
+            return self.write(rgb.into_iter());
+        }
+        let depth = self
+            .film
+            .multilayer
+            .then(|| integrate(Pass::Depth, None))
+            .transpose()?;
+        let normal = self
+            .film
+            .multilayer
+            .then(|| integrate(Pass::Normal, None))
+            .transpose()?;
+        let mut channels = vec![("B", &rgb, 2), ("G", &rgb, 1), ("R", &rgb, 0)];
+        if combined {
+            channels.insert(
+                0,
+                (
+                    "A",
+                    alpha.as_ref().unwrap_or(&rgb),
+                    if transparent { 0 } else { 3 },
+                ),
+            );
+        }
+        if let (Some(z), Some(n)) = (&depth, &normal) {
+            for (channel, name) in channels.iter_mut().zip([
+                "ViewLayer.Combined.A",
+                "ViewLayer.Combined.B",
+                "ViewLayer.Combined.G",
+                "ViewLayer.Combined.R",
+            ]) {
+                channel.0 = name;
+            }
+            channels.extend([
+                ("ViewLayer.Depth.Z", z, 0),
+                ("ViewLayer.Normal.X", n, 0),
+                ("ViewLayer.Normal.Y", n, 1),
+                ("ViewLayer.Normal.Z", n, 2),
+            ]);
+            let a = albedo.as_ref().unwrap();
+            let n = shading.as_ref().unwrap();
+            channels.extend([
+                ("ViewLayer.Denoising Albedo.R", a, 0),
+                ("ViewLayer.Denoising Albedo.G", a, 1),
+                ("ViewLayer.Denoising Albedo.B", a, 2),
+                ("ViewLayer.Denoising Normal.X", n, 0),
+                ("ViewLayer.Denoising Normal.Y", n, 1),
+                ("ViewLayer.Denoising Normal.Z", n, 2),
+                ("ViewLayer.Sample Count.X", &counts, 0),
+            ]);
+            channels.sort_by_key(|c| c.0);
+        }
+        self.exr(&channels, aspect)
+            .map_err(|e| format!("cannot write {}: {e}", self.output.display()))
+    }
+
+    fn bridge(&self, mode: &str, planes: &[&Image]) -> Result<Image> {
+        use std::process::{Command, Stdio};
+        let python = std::env::var_os("BR_FILM_PYTHON").unwrap_or_else(|| "python3".into());
+        let mut child = Command::new(python)
+            .args(["-c", include_str!("film_bridge.py"), mode])
+            .arg(self.width.to_string())
+            .arg(self.height.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{mode}: unable to start BR_FILM_PYTHON: {e}"))?;
+        let sent = (|| -> std::io::Result<()> {
+            let mut writer = BufWriter::new(child.stdin.take().unwrap());
+            for plane in planes {
+                for c in plane.iter().flatten() {
+                    writer.write_all(&c.to_ne_bytes())?;
+                }
+            }
+            writer.flush()
+        })();
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("{mode}: {e}"))?;
+        if !output.status.success()
+            || sent.is_err()
+            || output.stdout.len() != self.width * self.height * 12
+        {
+            return Err(format!(
+                "{mode} failed, check BR_FILM_PYTHON and {}",
+                if mode == "agx" {
+                    "PyOpenColorIO, NumPy and OCIO config"
+                } else {
+                    "BR_OIDN_LIBRARY (Open Image Denoise 2)"
+                }
+            ));
+        }
+        let image: Image = output
+            .stdout
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|p| {
+                std::array::from_fn(|i| f32::from_ne_bytes(p[4 * i..4 * i + 4].try_into().unwrap()))
+            })
+            .collect();
+        if !image.iter().flatten().all(|c| c.is_finite()) {
+            return Err(format!("{mode} produced nonfinite values"));
+        }
+        Ok(image)
+    }
+
+    // OpenEXR v2, uncompressed scanlines, FLOAT channels in lexicographic order.
+    fn exr(&self, channels: &[(&str, &Image, usize)], aspect: f32) -> std::io::Result<()> {
+        let mut out = BufWriter::new(std::fs::File::create(&self.output)?);
+        let mut h = Vec::<u8>::new();
+        h.extend(20000630u32.to_le_bytes());
+        h.extend(2u32.to_le_bytes());
+        let mut attr = |name: &str, kind: &str, value: &[u8]| {
+            h.extend(format!("{name}\0{kind}\0").as_bytes());
+            h.extend((value.len() as u32).to_le_bytes());
+            h.extend(value);
+        };
+        let mut list = Vec::new();
+        for (name, _, _) in channels {
+            list.extend(name.as_bytes());
+            list.push(0);
+            for n in [2u32, 0, 1, 1] {
+                list.extend(n.to_le_bytes());
+            }
+        }
+        list.push(0);
+        attr("channels", "chlist", &list);
+        attr("compression", "compression", &[0]);
+        let window = [0, 0, self.width as u32 - 1, self.height as u32 - 1]
+            .map(u32::to_le_bytes)
+            .concat();
+        attr("dataWindow", "box2i", &window);
+        attr("displayWindow", "box2i", &window);
+        attr("lineOrder", "lineOrder", &[0]);
+        attr("pixelAspectRatio", "float", &aspect.to_le_bytes());
+        attr("screenWindowCenter", "v2f", &[0; 8]);
+        attr("screenWindowWidth", "float", &1f32.to_le_bytes());
+        h.push(0);
+        out.write_all(&h)?;
+        let size = self.width * channels.len() * 4;
+        for y in 0..self.height {
+            let offset = (h.len() + 8 * self.height + y * (size + 8)) as u64;
+            out.write_all(&offset.to_le_bytes())?;
+        }
+        for y in 0..self.height {
+            out.write_all(&(y as u32).to_le_bytes())?;
+            out.write_all(&(size as u32).to_le_bytes())?;
+            let start = (self.height - 1 - y) * self.width;
+            for &(_, image, i) in channels {
+                for p in &image[start..start + self.width] {
+                    out.write_all(&p.get(i).copied().unwrap_or(1.).to_le_bytes())?;
+                }
+            }
+        }
+        out.flush()
+    }
+}
+
+fn bilateral(src: &[[f32; 3]], w: usize, h: usize, alpha: Option<&[[f32; 3]]>) -> Image {
+    let mut dst = Vec::with_capacity(src.len());
+    for (i, &p) in src.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let mut sum = Vec3::ZERO;
+        let mut weight = 0.;
+        let center = Vec3::from(p);
+        let scale = 0.08 + 0.2 * center.length();
+        for v in y.saturating_sub(2)..=(y + 2).min(h - 1) {
+            for u in x.saturating_sub(2)..=(x + 2).min(w - 1) {
+                let j = v * w + u;
+                if alpha.is_some_and(|a| (a[i][0] - a[j][0]).abs() > 0.05) {
+                    continue;
+                }
+                let q = Vec3::from(src[j]);
+                let delta = q - center;
+                let distance = (v.abs_diff(y).pow(2) + u.abs_diff(x).pow(2)) as f64;
+                let k = (-distance / 4. - delta.dot(delta) / (2. * scale * scale)).exp();
+                sum = sum + q * k;
+                weight += k;
+            }
+        }
+        dst.push((sum * weight.recip()).array().map(|x| x as f32));
+    }
+    dst
+}

@@ -1,0 +1,3242 @@
+#[path = "transport.rs"]
+mod transport;
+use crate::{
+    bvh::{Bvh, Hit},
+    principled::Bsdf,
+    sampling::Sampler,
+    texture,
+};
+use br::{
+    Emission, Light, Medium, Options, PathState, PointClamp, Result, Scene, Screen, ShaderContext,
+    Shape, Special, Triangle, Vec3 as V,
+    emitters::{self, Emitters, mis},
+    medium,
+};
+use rayon::prelude::*;
+use std::f64::consts::{FRAC_1_PI, PI, TAU};
+
+/// Shadow rays cross at most this many `shadow` glass faces, as Cycles' Transparent Max Bounces
+/// 12; one more blocks the light.
+const TRANSPARENT_MAX: usize = 12;
+
+/// A shadow segment and the path state inherited at its origin.
+#[derive(Clone, Copy)]
+struct ShadowRay {
+    path: PathState,
+    o: V,
+    d: V,
+    tmax: f64,
+    inside: u32,
+    crossings: usize,
+}
+
+/// Analytic light hit after a smooth or filtered scatter. Only filtered
+/// glass competes with a light sample, represented by a positive BSDF PDF.
+#[derive(Clone, Copy)]
+struct LightRay {
+    excluded: u32,
+    local_mis: bool,
+    reflected: bool,
+    diffuse: bool,
+    pdf: f64,
+}
+impl LightRay {
+    fn delta(reflected: bool, excluded: u32) -> Self {
+        Self {
+            excluded,
+            local_mis: false,
+            reflected,
+            diffuse: false,
+            pdf: 0.,
+        }
+    }
+    fn visible(self, diffuse: bool, glossy: bool, transmission: bool) -> bool {
+        if self.local_mis {
+            diffuse && glossy
+        } else if self.diffuse {
+            diffuse
+        } else if self.reflected {
+            glossy
+        } else {
+            transmission
+        }
+    }
+    fn weight(self, inv_light_pdf: f64) -> f64 {
+        if self.pdf > 0. {
+            mis(self.pdf * inv_light_pdf, 1.)
+        } else {
+            1.
+        }
+    }
+}
+
+fn sun_direction(axis: V, angle: f64, u: f64, v: f64) -> V {
+    let c = (0.5 * angle).cos();
+    direction_about(axis, 1. - u * (1. - c), v)
+}
+
+fn direction_about(axis: V, z: f64, v: f64) -> V {
+    let a = if axis.0.abs() > 0.8 {
+        V(0., 1., 0.)
+    } else {
+        V(1., 0., 0.)
+    };
+    let tangent = axis.cross(a).unit();
+    let bitangent = axis.cross(tangent);
+    let p = TAU * v;
+    (axis * z
+        + tangent * ((1. - z * z).sqrt() * p.cos())
+        + bitangent * ((1. - z * z).sqrt() * p.sin()))
+    .unit()
+}
+
+/// GGX glass with an optional Filter Glossy lower bound on alpha. The opaque
+/// Principled layer still uses the original Fresnel to attenuate diffuse.
+struct GlassFilter {
+    tangent: V,
+    aspect: f64,
+    film: V,
+    n: V,
+    view: V,
+    alpha: f64,
+    ior: f64,
+    eta: f64, // transmitted / incident IOR
+    transmission: f64,
+    tint: V,
+    principled: bool,
+    reflect: bool,
+    refract: bool,
+}
+
+fn glass_fresnel(c: f64, eta: f64) -> f64 {
+    let t2 = eta * eta + c * c - 1.;
+    if t2 <= 0. {
+        return 1.;
+    }
+    let t = t2.sqrt();
+    let p = eta * eta * c;
+    0.5 * (((c - t) / (c + t)).powi(2) + ((p - t) / (p + t)).powi(2))
+}
+
+impl GlassFilter {
+    fn ellipse(&self, w: V, aspect: f64) -> f64 {
+        (w.dot(self.tangent) * aspect).powi(2)
+            + (w.dot(self.n.cross(self.tangent)) / aspect).powi(2)
+    }
+    fn lambda(&self, c: f64, w: V) -> f64 {
+        let tan2 = if self.aspect > 0. && self.aspect != 1. {
+            self.ellipse(w, self.aspect.recip()) / (c * c)
+        } else {
+            1. / (c * c) - 1.
+        };
+        0.5 * ((1. + self.alpha.powi(2) * tan2).sqrt() - 1.)
+    }
+    // Directional albedo of the original, smooth closures. Cycles keeps
+    // these selection probabilities when it broadens the microfacets.
+    fn weights(&self) -> [f64; 3] {
+        let nv = self.n.dot(self.view);
+        let t = self.transmission;
+        let mean = |c: V| (c.0 + c.1 + c.2) / 3.;
+        let tint = mean(self.tint);
+        let fv = if self.reflect {
+            glass_fresnel(nv, self.ior)
+        } else {
+            0.
+        };
+        let fg = glass_fresnel(nv, self.eta);
+        let wd = (1. - t) * (1. - fv) * mean(self.tint * self.tint);
+        let wr = (1. - t) * fv;
+        let wt = if self.principled {
+            t * (fg + (1. - fg) * tint)
+        } else {
+            t
+        };
+        let total = (wd + wr + wt).max(1e-12);
+        [wd / total, wr / total, wt / total]
+    }
+    /// Cosine-weighted BSDF and the full solid-angle mixture density.
+    fn eval(&self, l: V) -> (V, f64) {
+        self.eval_visible(l, true, true, true)
+    }
+
+    // Light visibility masks the evaluated closures, not the sampling density.
+    // Cycles classifies the glass closure as both glossy and transmissive.
+    fn eval_visible(
+        &self,
+        l: V,
+        allow_diffuse: bool,
+        glossy: bool,
+        transmission: bool,
+    ) -> (V, f64) {
+        let nv = self.n.dot(self.view);
+        let nl = self.n.dot(l);
+        if nv <= 0. || nl == 0. {
+            return (V::ZERO, 0.);
+        }
+        let [wd, wr, wt] = self.weights();
+        let t = self.transmission;
+        let tint = (self.tint.0 + self.tint.1 + self.tint.2) / 3.;
+        // Disabling reflective caustics removes the opaque Fresnel layer,
+        // leaving the diffuse part of partial transmission unattenuated.
+        let fv = if self.reflect {
+            glass_fresnel(nv, self.ior)
+        } else {
+            0.
+        };
+        let lambert = if allow_diffuse {
+            self.tint * self.tint * ((1. - t) * (1. - fv) * nl.max(0.) * FRAC_1_PI)
+        } else {
+            V::ZERO
+        };
+        let diffuse = wd * nl.max(0.) * FRAC_1_PI;
+        if self.alpha == 0. || (nl > 0. && !self.reflect) || (nl < 0. && !self.refract) {
+            return (lambert, diffuse);
+        }
+        let h = self.view + l * if nl < 0. { self.eta } else { 1. };
+        let h2 = h.dot(h);
+        if h2 <= 1e-20 {
+            return (lambert, diffuse);
+        }
+        let h = h.unit();
+        let vh = self.view.dot(h).abs();
+        let nh = self.n.dot(h);
+        let f = glass_fresnel(vh, self.eta);
+        let pr = if self.principled {
+            f / (f + (1. - f) * tint).max(1e-12)
+        } else {
+            f
+        };
+        let (weight, prob, jac) = if nl < 0. {
+            (
+                self.tint
+                    * (if transmission || glossy {
+                        t * (1. - f)
+                    } else {
+                        0.
+                    }),
+                wt * (1. - pr),
+                self.eta.powi(2) * vh * l.dot(h).abs() / h2,
+            )
+        } else {
+            let color = if self.principled {
+                V::splat(1.)
+            } else {
+                self.tint
+            };
+            (
+                color
+                    * ((if glossy || transmission { t * f } else { 0. })
+                        + if glossy {
+                            (1. - t) * glass_fresnel(vh, self.ior)
+                        } else {
+                            0.
+                        }),
+                wr + wt * pr,
+                0.25,
+            )
+        };
+        let a2 = self.alpha.powi(2);
+        let weight = if self.film.0 > 0. {
+            let film = br::coat::iridescence(vh, self.film, None);
+            if nl < 0. {
+                weight * (V::splat(1.) - film) * (1. - f).max(1e-12).recip()
+            } else {
+                weight * film * f.max(1e-12).recip()
+            }
+        } else {
+            weight
+        };
+        let den = if self.aspect > 0. && self.aspect != 1. {
+            self.ellipse(h, self.aspect) + a2 * nh * nh
+        } else {
+            1. + nh * nh * (a2 - 1.)
+        };
+        let common = jac * a2 / (PI * nv * den.powi(2));
+        let mask = 1. + self.lambda(nv, self.view);
+        (
+            lambert + weight * (common / (mask + self.lambda(nl, l))),
+            diffuse + prob * common / mask,
+        )
+    }
+
+    /// GGX visible normals by spherical cap sampling. A sample below the
+    /// wrong hemisphere contributes zero. Keep the chosen lobe label even
+    /// though the throughput evaluates every closure for that direction.
+    /// Returns the direction, diffuse label and singular transmission PDF (zero otherwise).
+    fn sample(&self, pick: f64, u: f64, v: f64, choice: f64) -> Option<(V, bool, f64)> {
+        let n = self.n;
+        let nv = n.dot(self.view);
+        if nv <= 0. {
+            return None;
+        }
+        let [wd, wr, _] = self.weights();
+        if pick < wd {
+            return Some((hemisphere(n, TAU * u, v), true, 0.));
+        }
+        let opaque = pick < wd + wr;
+        let stretch = |w: V| {
+            if self.aspect > 0. && self.aspect != 1. {
+                let b = n.cross(self.tangent);
+                self.tangent * (self.alpha / self.aspect * w.dot(self.tangent))
+                    + b * (self.alpha * self.aspect * w.dot(b))
+                    + n * w.dot(n)
+            } else {
+                w * self.alpha + n * ((1. - self.alpha) * w.dot(n))
+            }
+        };
+        let view = stretch(self.view).unit();
+        let z = 1. - v * (1. + view.dot(n));
+        let h = stretch(direction_about(n, z, u) + view).unit();
+        let vh = h.dot(self.view);
+        let eta = if opaque { self.ior } else { self.eta };
+        let f = glass_fresnel(vh, eta);
+        let tint = if self.principled {
+            (self.tint.0 + self.tint.1 + self.tint.2) / 3.
+        } else {
+            1.
+        };
+        let reflect = opaque || choice * (f + (1. - f) * tint) < f;
+        let l = if reflect {
+            h * (2. * vh) - self.view
+        } else {
+            (h * (vh - (eta * eta + vh * vh - 1.).max(0.).sqrt()) - self.view) * eta.recip()
+        }
+        .unit();
+        let nl = n.dot(l);
+        if (nl > 0.) != reflect || nl == 0. {
+            return None;
+        }
+        // As eta approaches one the refractive half-vector degenerates.
+        // Cycles keeps the sampled direction but treats the transmission
+        // as singular, using a large finite PDF for MIS instead of masking.
+        let singular_pdf = if !self.principled && !reflect && (eta as f32 - 1.).abs() < 1e-4 {
+            (1. - f) * 1e6
+        } else {
+            0.
+        };
+        Some((l, false, singular_pdf))
+    }
+}
+
+struct World<'a> {
+    scene: &'a Scene,
+    bvh: &'a Bvh,
+    emissive: bool,
+    emitters: Emitters,
+    volume_emitters: Option<Emitters>,
+    /// By triangle index, true for `noshadow` specials that light-sampling shadow
+    /// rays pass through. Empty when the scene has none.
+    no_shadow: Vec<bool>,
+    /// Whether any glass lets shadow rays through (`shadow` tint), so shadow rays must
+    /// walk their hits in order instead of stopping at the first.
+    shadow_glass: bool,
+    sun_disk: bool,
+    local_mis: bool,
+    /// Some object is hidden from diffuse, glossy or transmission rays.
+    typed_visibility: bool,
+}
+/// A path segment o + t d, t in [0, tend] (tend may be infinite), and whether it runs
+/// inside a `medium` glass boundary, where the interior media apply.
+#[derive(Clone, Copy)]
+struct Segment {
+    o: V,
+    d: V,
+    tend: f64,
+    inside: u32,
+}
+struct Surface {
+    hit: Hit,
+    p: V,
+    ng: V,
+    ns: V,
+}
+// Relative to cosine-weighted Lambert sampling. The Toon response is
+// constant inside the cone and falls linearly in angle at its rim.
+fn toon_weight(params: Option<[f64; 2]>, cosine: f64) -> f64 {
+    let Some([size, smooth]) = params else {
+        return 1.;
+    };
+    let limit = (size + smooth).min(1.) * PI * 0.5;
+    let theta = cosine.clamp(0., 1.).acos();
+    if theta >= limit || cosine <= 0. {
+        return 0.;
+    }
+    let falloff = if smooth > 0. {
+        ((size + smooth - theta * 2. / PI) / smooth).min(1.)
+    } else {
+        1.
+    };
+    falloff / (2. * (1. - limit.cos()) * cosine)
+}
+/// A shaded path vertex: lifted origin, geometric, unmapped and final shading
+/// normals, and whether directions below ng are cut off and bump shadowing applies.
+struct Vertex {
+    toon: Option<[f64; 2]>,
+    path: PathState,
+    index: usize,
+    o: V,
+    ng: V,
+    ns: V,
+    n: V,
+    view: V,
+    smooth: bool,
+    mapped: bool,
+    /// Inside a `medium` glass boundary, where the interior media apply.
+    inside: u32,
+}
+/// A point on an area or ellipse light for the pair (u, v), as w + offset in light units
+/// (the sum keeps the order of the original expression, so frames stay byte-identical).
+fn area_point(l: &Light, w: V, u: f64, v: f64) -> V {
+    let (x, y) = if l.shape == Shape::Ellipse {
+        let r = 0.5 * u.sqrt();
+        let phi = TAU * v;
+        (r * phi.cos(), r * phi.sin())
+    } else {
+        (u - 0.5, v - 0.5)
+    };
+    w + l.u * x + l.v * y
+}
+
+/// A single position proposal shared by surface, glass and phase vertices.
+/// The disk's projected-area factor is distinct from its geometric distance.
+/// A rectangle may instead use a solid-angle proposal, with density 1/omega.
+struct LampTarget {
+    w: V,
+    projection: f64,
+    solid: Option<f64>,
+}
+
+fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool) -> LampTarget {
+    let mut w = l.position - o;
+    let mut projection = 1.;
+    let mut solid = None;
+    match l.shape {
+        Shape::Point | Shape::Spot if l.sphere && w.dot(w) > 0. => {
+            // Cycles samples the cone a sphere subtends, or every direction from inside it.
+            // The projection keeps intensity * projection / t^2 equal to radiance / pdf.
+            let (r2, d2) = (l.radius * l.radius, w.dot(w));
+            let d = d2.sqrt();
+            let outside = d2 > r2;
+            let (cosine, spread) = if outside {
+                let x = r2 / d2;
+                let cap = x / (1. + (1. - x).sqrt());
+                (1. - u * cap, 2. * cap)
+            } else {
+                (1. - 2. * u, 4.)
+            };
+            let root = (r2 - d2 + d2 * cosine * cosine).max(0.).sqrt();
+            let t = if outside {
+                d * cosine - root
+            } else {
+                d * cosine + root
+            };
+            projection = spread * t * t / r2;
+            w = direction_about(w * d.recip(), cosine, v) * t;
+        }
+        Shape::Point | Shape::Spot if l.radius > 0. && w.dot(w) > 0. => {
+            let dist = (w.dot(w) + u * l.radius * l.radius).sqrt();
+            projection = w.length() / dist;
+            w = direction_about(w.unit(), projection, v) * dist;
+        }
+        Shape::Point | Shape::Spot => {}
+        _ => {
+            let rect = solid_angle && l.shape == Shape::Rectangle;
+            if let Some((offset, ratio)) = rect.then(|| rect_solid_angle(l, o, u, v)).flatten() {
+                w = offset;
+                solid = Some(ratio);
+            } else {
+                w = area_point(l, w, u, v);
+            }
+        }
+    }
+    LampTarget {
+        w,
+        projection,
+        solid,
+    }
+}
+
+fn finite_light(l: &Light) -> bool {
+    matches!(l.shape, Shape::Rectangle | Shape::Ellipse) || l.radius > 0.
+}
+
+/// Largest |cos| between a rectangle's unit edges that still counts as a rectangle: exported
+/// edges are float32, so intended right angles arrive with |cos| near 1e-7.
+const RECT_ORTHO: f64 = 1e-5;
+/// Uniform solid-angle sample of a rectangle light seen from o (Urena, Fajardo and King 2013),
+/// for the Sobol pair (u, v) that area sampling would use. Returns the offset from o to the
+/// sampled point and omega / A (the solid angle over the light's area |U x V|), or None,
+/// decided from o and the light alone, never from (u, v): edges further from a right angle
+/// than RECT_ORTHO, zero or non-finite edges, o within 1e-5 of the light's size of its plane,
+/// or a solid angle of at most 1e-2 sr (the same gates as cuda_trace.cuh rectSolidAngle).
+/// V is made orthogonal to U first; that keeps |U x V| and moves points by under 1e-5 of |V|.
+fn rect_solid_angle(l: &Light, o: V, u: f64, v: f64) -> Option<(V, f64)> {
+    let (exl, vl) = (l.u.length(), l.v.length());
+    if !(exl > 0. && vl > 0. && (exl * vl).is_finite()) {
+        return None;
+    }
+    let x = l.u * exl.recip();
+    let along = x.dot(l.v);
+    if along.abs() > RECT_ORTHO * vl {
+        return None;
+    }
+    let vp = l.v - x * along;
+    let eyl = vp.length();
+    let y = vp * eyl.recip();
+    let mut z = x.cross(y);
+    let d = l.position - l.u * 0.5 - l.v * 0.5 - o;
+    let mut z0 = d.dot(z);
+    if z0 > 0. {
+        z = -z;
+        z0 = -z0;
+    }
+    if z0.is_nan() || z0 >= -1e-5 * (exl + eyl) {
+        return None;
+    }
+    let (x0, y0) = (d.dot(x), d.dot(y));
+    let (x1, y1) = (x0 + exl, y0 + eyl);
+    let (v00, v01, v10, v11) = (V(x0, y0, z0), V(x0, y1, z0), V(x1, y0, z0), V(x1, y1, z0));
+    let n0 = v00.cross(v10).unit();
+    let n1 = v10.cross(v11).unit();
+    let n2 = v11.cross(v01).unit();
+    let n3 = v01.cross(v00).unit();
+    let angle = |a: V, b: V| (-a.dot(b)).clamp(-1., 1.).acos();
+    let (g0, g1, g2, g3) = (angle(n0, n1), angle(n1, n2), angle(n2, n3), angle(n3, n0));
+    let k = TAU - g2 - g3;
+    let omega = g0 + g1 - k;
+    if !(omega > 1e-2 && omega.is_finite()) {
+        return None;
+    }
+    let (b0, b1) = (n0.2, n2.2);
+    let au = u * omega + k;
+    let fu = (au.cos() * b0 - b1) / au.sin();
+    let cu = ((fu * fu + b0 * b0).sqrt().recip().copysign(fu)).clamp(-1., 1.);
+    let xu = -(cu * z0) / (1. - cu * cu).max(0.).sqrt();
+    let xu = if xu.is_nan() { x0 } else { xu.clamp(x0, x1) };
+    let dd = (xu * xu + z0 * z0).sqrt();
+    let h0 = y0 / (dd * dd + y0 * y0).sqrt();
+    let h1 = y1 / (dd * dd + y1 * y1).sqrt();
+    let hv = h0 + v * (h1 - h0);
+    // |hv| near 1 is the near (hv < 0) or far edge.
+    let yv = if hv * hv < 1. - 1e-12 {
+        hv * dd / (1. - hv * hv).sqrt()
+    } else if hv < 0. {
+        y0
+    } else {
+        y1
+    };
+    let yv = if yv.is_nan() { y0 } else { yv.clamp(y0, y1) };
+    Some((x * xu + y * yv + z * z0, omega / (exl * eyl)))
+}
+
+/// Preserve chromaticity when limiting one throughput-weighted hit, before summation.
+fn cap_hit(rgb: V, limit: f64) -> V {
+    if limit <= 0. {
+        return rgb;
+    }
+    // Above three times the largest allowed limit, the clamp always binds.
+    // Normalize extreme values before summing to avoid overflow.
+    let peak = rgb.largest();
+    if peak > 3e12 {
+        let unit = rgb.map(|v| v / peak);
+        return unit * (3. * limit / (unit.0 + unit.1 + unit.2));
+    }
+    let mean = (rgb.0 + rgb.1 + rgb.2) / 3.;
+    if mean > limit {
+        rgb * (limit / mean)
+    } else {
+        rgb
+    }
+}
+
+fn hemisphere(n: V, angle: f64, r2: f64) -> V {
+    let axis = if n.0.abs() > 0.5 {
+        V(0., 1., 0.)
+    } else {
+        V(1., 0., 0.)
+    };
+    let u = axis.cross(n).unit();
+    let r = r2.sqrt();
+    (u * (angle.cos() * r) + n.cross(u) * (angle.sin() * r) + n * (1. - r2).max(0.).sqrt()).unit()
+}
+impl World<'_> {
+    /// Whether triangle `j` blocks a light-sampling shadow ray.
+    fn occludes(&self, j: usize) -> bool {
+        self.no_shadow.is_empty() || !self.no_shadow[j]
+    }
+    /// The media a path segment sees: the global ones, plus the interior ones `inside`
+    /// a `medium` glass boundary.
+    fn media(&self, inside: u32) -> &[Medium] {
+        let s = self.scene;
+        if inside != 0 {
+            &s.media
+        } else {
+            &s.media[..s.outside_media]
+        }
+    }
+    /// A light-sampling shadow ray o + t d, t in (0, tmax), starting `inside` or outside the
+    /// interior media. None when blocked. Otherwise return the product of the transparent
+    /// weights, legacy glass tints (at most TRANSPARENT_MAX glass crossings), and
+    /// the interior media transmittance on the parts inside. Global media are the caller's.
+    /// `fast` picks the traversal the call site used before shadow glass existed, so scenes
+    /// without it keep their exact bits.
+    fn shadow(&self, ray: ShadowRay, fast: bool, keep: impl Fn(usize) -> bool) -> Option<V> {
+        let s = self.scene;
+        let ShadowRay {
+            o, d, tmax, inside, ..
+        } = ray;
+        let interior = s.media.len() > s.outside_media;
+        let segment = |o: V, t: f64, inside: u32| {
+            if inside != 0 && interior {
+                medium::transmittance_active(&s.media[s.outside_media..], inside, o, d, t)
+            } else {
+                V::splat(1.)
+            }
+        };
+        if !self.shadow_glass {
+            let hit = if fast {
+                self.bvh.post(&s.triangles, o, d, tmax, true, &keep)
+            } else {
+                self.bvh.trace(&s.triangles, o, d, tmax, true, &keep)
+            };
+            return hit.is_none().then(|| segment(o, tmax, inside));
+        }
+        self.walk_shadow(ray, false, keep, |o, t, inside, _, _| segment(o, t, inside))
+    }
+
+    // Visit each unobstructed interval, including the one before a blocking surface.
+    // The visitor sees the accumulated tint and returns this interval's attenuation.
+    fn walk_shadow(
+        &self,
+        ray: ShadowRay,
+        phase: bool,
+        keep: impl Fn(usize) -> bool,
+        mut segment: impl FnMut(V, f64, u32, V, usize) -> V,
+    ) -> Option<V> {
+        let s = self.scene;
+        let mut tint = V::splat(1.);
+        let mut glass = 0;
+        let ShadowRay {
+            mut o,
+            d,
+            mut tmax,
+            mut inside,
+            mut crossings,
+            path,
+        } = ray;
+        loop {
+            let Some(h) = self.bvh.trace(&s.triangles, o, d, tmax, false, &keep) else {
+                return Some(tint * segment(o, tmax, inside, tint, crossings));
+            };
+            let attenuation = segment(o, h.t, inside, tint, crossings);
+            let tri = &s.triangles[h.index];
+            if let Some(Special::Glass {
+                shadow: Some(t),
+                medium,
+                ..
+            }) = s.special[tri.material].map(|sp| sp.kind)
+            {
+                if glass + crossings >= s.transparent_bounces.unwrap_or(TRANSPARENT_MAX) {
+                    return None;
+                }
+                glass += 1;
+                tint = tint * t * attenuation;
+                if medium {
+                    inside = transport::cross(
+                        inside,
+                        *s.boundaries.get(&tri.material).unwrap_or(&1),
+                        d.dot(tri.normal) < 0.,
+                    );
+                }
+            } else {
+                let shader = s.shaders[tri.material].as_ref()?;
+                if !shader.binds_transparent()
+                    || crossings + glass >= s.transparent_bounces.unwrap_or(8)
+                {
+                    return None;
+                }
+                crossings += 1;
+                let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
+                let ctx = self.shader_context(
+                    h,
+                    d,
+                    0.,
+                    PathState {
+                        length: h.t,
+                        transparent: crossings + glass - 1,
+                        shadow: !phase,
+                        volume: phase,
+                        singular: path.singular && !phase,
+                        depth: path.depth + 1,
+                        ..path
+                    },
+                );
+                let outputs = shader.evaluate(o + d * h.t, ctx, uv.map(|v| v as f32), |m, u, v| {
+                    texture::sample_uv(&s.pixels, m, [u.into(), v.into()])
+                });
+                tint = tint * outputs.transparent * attenuation;
+            }
+            if tint.largest() <= 0. {
+                return None;
+            }
+            // Continue past the face from the side the ray leaves to, as glass paths do.
+            let p = o + d * h.t;
+            let side = if tri.normal.dot(d) > 0. {
+                tri.normal
+            } else {
+                -tri.normal
+            };
+            o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
+            tmax = (tmax - h.t).max(0.);
+        }
+    }
+    /// Radiance leaving a hit on an emissive material, the same on both sides.
+    fn emitted(&self, e: &Emission, tri: &Triangle, h: Hit, d: V, dp: f64, path: PathState) -> V {
+        if let Some(shader) = &self.scene.shaders[tri.material]
+            && shader.binds_emission()
+        {
+            let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
+            return shader
+                .evaluate(
+                    tri.a + tri.e1 * h.u + tri.e2 * h.v,
+                    self.shader_context(h, d, dp, path),
+                    uv.map(|v| v as f32),
+                    |m, u, v| texture::sample_uv(&self.scene.pixels, m, [u.into(), v.into()]),
+                )
+                .radiance(e.color);
+        }
+        let Some(map) = &e.blue else {
+            return e.color;
+        };
+        tri.mr.map_or(V::ZERO, |i| {
+            let blue = texture::sample(&self.scene.pixels, &self.scene.mappings[i], h).2;
+            e.color * map.eval(blue)
+        })
+    }
+    /// A point on a two-sided mesh emitter, its area density and emitted radiance.
+    fn emitter_point(
+        &self,
+        table: &Emitters,
+        u: f64,
+        v: f64,
+        origin: V,
+        path: PathState,
+    ) -> (usize, V, f64, V) {
+        let (k, u) = table.pick(u);
+        let index = table.triangles[k];
+        let tri = &self.scene.triangles[index];
+        let (u, v) = emitters::barycentrics(u, v);
+        let h = Hit { index, t: 0., u, v };
+        let direction = tri.a + tri.e1 * u + tri.e2 * v - origin;
+        let path = PathState {
+            depth: path.depth + 1,
+            length: direction.length(),
+            sampled: true,
+            ..path
+        };
+        let e = self.scene.emission[tri.material]
+            .as_ref()
+            .map_or(V::ZERO, |e| {
+                self.emitted(e, tri, h, direction.unit(), 0., path)
+            });
+        (index, tri.a + tri.e1 * u + tri.e2 * v, table.density[k], e)
+    }
+    /// One light sample of the emissive triangles, without the path
+    /// throughput, weighted by the power heuristic against BSDF sampling.
+    /// `bsdf` is None for the legacy Lambertian, whose albedo is already in
+    /// the throughput.
+    fn next_event<const MEDIA: bool>(
+        &self,
+        crossings: usize,
+        at: &Vertex,
+        bsdf: Option<&Bsdf>,
+        st: &Sampler,
+        si: u32,
+        bounce: usize,
+    ) -> V {
+        let s = self.scene;
+        let (u, v) = st.light(si, (1 << 33) + bounce as u64);
+        let (i, p, density, e) = self.emitter_point(&self.emitters, u, v, at.o, at.path);
+        if i == at.index || e == V::ZERO {
+            return V::ZERO;
+        }
+        let t = &s.triangles[i];
+        let w = p - at.o;
+        let r2 = w.dot(w);
+        let r = r2.sqrt();
+        if r2 <= 0. || !r2.is_finite() {
+            return V::ZERO;
+        }
+        let dir = w * r.recip();
+        // Two-sided emitter: either face counts.
+        let facing = t.normal.dot(dir).abs();
+        let cosine = at.n.dot(dir);
+        if facing <= 0. || cosine <= 0. || at.smooth && at.ng.dot(dir) <= 0. {
+            return V::ZERO;
+        }
+        let Some(pass) = self.shadow(
+            ShadowRay {
+                path: at.path,
+                o: at.o,
+                d: dir,
+                tmax: r * (1. - 1e-7),
+                inside: at.inside,
+                crossings,
+            },
+            false,
+            |j| {
+                j != i
+                    && self.occludes(j)
+                    && s.visibility.get(&t.object).is_none_or(|m| {
+                        s.visibility
+                            .get(&s.triangles[j].object)
+                            .is_none_or(|v| m[1] & v[0] == 0)
+                    })
+            },
+        ) else {
+            return V::ZERO;
+        };
+        let (f, bsdf_pdf) = match bsdf {
+            None => (
+                V::splat(FRAC_1_PI * toon_weight(at.toon, cosine)),
+                cosine * FRAC_1_PI,
+            ),
+            Some(b) => b.eval(at.n, at.view, dir),
+        };
+        let shadow = if at.mapped {
+            texture::shadow(at.ns, at.n, dir)
+        } else {
+            1.
+        };
+        let light_pdf = density * r2 / facing;
+        let mut le = e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf);
+        if self.shadow_glass || MEDIA && at.inside != 0 {
+            le = le * pass;
+        }
+        if !MEDIA {
+            le
+        } else {
+            le * medium::transmittance(self.media(0), at.o, dir, r)
+        }
+    }
+    /// At each scattering event, connect to analytic and mesh lights through attenuated
+    /// shadow rays. Trace a phase-sampled direction for emission and any additional
+    /// scattering events allowed by both the scene and the remaining path depth.
+    #[inline(never)]
+    fn in_scatter(
+        &self,
+        parent: PathState,
+        seg: Segment,
+        st: &Sampler,
+        si: u32,
+        bounce: usize,
+        depth: usize,
+    ) -> V {
+        let crossings = parent.transparent;
+        let Segment { o, d, tend, inside } = seg;
+        let s = self.scene;
+        let media = self.media(inside);
+        let (u, v) = st.light(si, 0x1000_0000 + bounce as u64);
+        let Some(sc) = medium::sample_active(media, inside, o, d, tend, u, v) else {
+            return V::ZERO;
+        };
+        let m = &media[sc.medium];
+        let x = o + d * sc.t;
+        let mesh = self.volume_emitters.as_ref().unwrap_or(&self.emitters);
+        // Point and spot lights also get a distance proposal centered on each light. The
+        // density of that proposal at distance t along this segment, within [a, b]:
+        // equiangular sampling (Kulla and Fajardo 2012) cancels the inverse-square peak.
+        let equiangular = |l: &Light, a: f64, b: f64, t: Option<f64>, u: f64| {
+            let along = (l.position - o).dot(d);
+            let near = (l.position - (o + d * along)).length();
+            if !(near > 0. && near.is_finite() && b > a) {
+                return (0., 0.);
+            }
+            let (lo, hi) = (((a - along) / near).atan(), ((b - along) / near).atan());
+            if !(hi > lo) {
+                return (0., 0.);
+            }
+            let offset = match t {
+                Some(t) if (a..=b).contains(&t) => t - along,
+                Some(_) => return (0., 0.),
+                None => near * (lo + u * (hi - lo)).tan(),
+            };
+            (
+                (along + offset).clamp(a, b),
+                near / ((hi - lo) * (near * near + offset * offset)),
+            )
+        };
+        let local = |l: &Light| l.volume && matches!(l.shape, Shape::Point | Shape::Spot);
+        let direct = |x: V,
+                      d: V,
+                      inside: u32,
+                      m: &Medium,
+                      order: usize,
+                      crossings: usize,
+                      receiver: Option<usize>,
+                      scale: &dyn Fn(&Light) -> f64| {
+            let excluded = receiver
+                .and_then(|i| s.exclusions.get(&s.triangles[i].object))
+                .copied()
+                .unwrap_or(0);
+            let angular = |mu: f64| {
+                if receiver.is_some() {
+                    mu.max(0.) * FRAC_1_PI
+                } else {
+                    m.phase(mu)
+                }
+            };
+            let mesh = if receiver.is_some() {
+                &self.emitters
+            } else {
+                mesh
+            };
+            let path = PathState {
+                depth: parent.depth + order + usize::from(receiver.is_some()),
+                volume: receiver.is_none(),
+                transparent: crossings,
+                ..parent
+            };
+            // Keep first-event samples unchanged and decorrelate subsequent light
+            // samples with the same 32-bit dimension offset as the GPU backends.
+            let offset = ((order as u32) + u32::from(receiver.is_some()) * 0x10000)
+                .wrapping_mul(0x9e37_79b9) as u64;
+            let mut sum = V::ZERO;
+            let mut dim = 129 + bounce as u64;
+            for l in &s.lights {
+                let (u, v) = if finite_light(l) {
+                    let pair = st.light(si, (0x0800_0000 + dim + offset) & 0xffff_ffff);
+                    dim += 128;
+                    pair
+                } else {
+                    (0., 0.)
+                };
+                let LampTarget { w, projection, .. } = lamp_target(l, x, u, v, false);
+                let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
+                    l.power * PI.recip()
+                } else {
+                    l.power
+                };
+                if receiver.map_or(!l.volume, |_| !l.diffuse || l.link & excluded != 0) {
+                    continue;
+                }
+                let r2 = w.dot(w);
+                let r = r2.sqrt();
+                let geometry = match l.shape {
+                    Shape::Point => projection,
+                    Shape::Spot => projection * l.spot(-w),
+                    _ => (l.back.dot(w) / r).max(0.),
+                };
+                if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
+                    continue;
+                }
+                let dir = w * r.recip();
+                let Some(pass) = self.shadow(
+                    ShadowRay {
+                        path,
+                        o: x,
+                        d: dir,
+                        tmax: r * (1. - 1e-7),
+                        inside,
+                        crossings,
+                    },
+                    false,
+                    |j| self.occludes(j),
+                ) else {
+                    continue;
+                };
+                let attenuation = medium::transmittance(self.media(0), x, dir, r) * pass;
+                sum = sum
+                    + intensity * attenuation * (geometry * angular(d.dot(dir)) / r2 * scale(l));
+            }
+            for (k, sun) in s.suns.iter().enumerate() {
+                if receiver.map_or(!sun.volume, |_| !sun.diffuse || sun.link & excluded != 0) {
+                    continue;
+                }
+                let (su, sv) = st.light(
+                    si,
+                    (0x5900_0000 + ((k as u64) << 16) + 2 * bounce as u64 + offset) & 0xffff_ffff,
+                );
+                let dir = sun_direction(sun.direction, sun.angle, su, sv);
+                if let Some(pass) = self.shadow(
+                    ShadowRay {
+                        path,
+                        o: x,
+                        d: dir,
+                        tmax: f64::INFINITY,
+                        inside,
+                        crossings,
+                    },
+                    true,
+                    |j| self.occludes(j),
+                ) {
+                    let c = (0.5 * sun.angle).cos();
+                    let trans = medium::transmittance(self.media(0), x, dir, f64::INFINITY) * pass;
+                    sum = sum + sun.irradiance * trans * (2. / (1. + c) * angular(d.dot(dir)));
+                }
+            }
+            // Phase rays collect volume emission and world light only. A surface emitter therefore
+            // gets the full area-to-solid-angle estimator, without a second MIS term.
+            if !mesh.is_empty() {
+                let (u, v) = st.light(si, (0x2800_0000 + bounce as u64 + offset) & 0xffff_ffff);
+                let (i, p, density, e) = self.emitter_point(mesh, u, v, x, path);
+                let w = p - x;
+                let r2 = w.dot(w);
+                if r2 > 0. && r2.is_finite() && e != V::ZERO {
+                    let r = r2.sqrt();
+                    let dir = w * r.recip();
+                    let facing = s.triangles[i].normal.dot(dir).abs();
+                    if facing > 0.
+                        && let Some(pass) = self.shadow(
+                            ShadowRay {
+                                path,
+                                o: x,
+                                d: dir,
+                                tmax: r,
+                                inside,
+                                crossings,
+                            },
+                            false,
+                            |j| j != i && self.occludes(j),
+                        )
+                    {
+                        let tr = medium::transmittance(self.media(0), x, dir, r) * pass;
+                        sum = sum + e * tr * (angular(d.dot(dir)) * facing / (density * r2));
+                    }
+                }
+            }
+            if receiver.is_some() && !s.world_no_diffuse {
+                let (u, v) = st.light(si, (0x5e00_0000 + bounce as u64 + offset) & 0xffff_ffff);
+                let wi = direction_about(d, u.sqrt(), v);
+                if let Some(pass) = self.shadow(
+                    ShadowRay {
+                        path,
+                        o: x,
+                        d: wi,
+                        tmax: f64::INFINITY,
+                        inside,
+                        crossings,
+                    },
+                    true,
+                    |j| self.occludes(j),
+                ) {
+                    sum = sum
+                        + pass
+                            * medium::transmittance(self.media(0), x, wi, f64::INFINITY)
+                            * texture::environment(s, wi);
+                }
+            }
+            sum
+        };
+        let emission = s
+            .media
+            .iter()
+            .any(|source| (source.emission * m.scatter) != V::ZERO);
+        let world = !s.world_no_volume && (s.world * m.scatter) != V::ZERO;
+        let extra = s.volume_bounces.min(depth - bounce - 1);
+        let mut crossings = crossings;
+        // Balance the two distance proposals at the sampled point. The light-centered
+        // one covers the interval spanned by every scattering medium on the segment.
+        let mut interval = (f64::INFINITY, 0f64);
+        let mut distance_pdf = 0.;
+        medium::densities(media, inside, o, d, tend, |i, a, b, pdf| {
+            interval = (interval.0.min(a), interval.1.max(b));
+            if i == sc.medium {
+                distance_pdf = pdf(sc.t);
+            }
+        });
+        let mut sum = direct(x, d, inside, m, 0, crossings, None, &|l| {
+            if !local(l) {
+                return 1.;
+            }
+            let (_, pdf) = equiangular(l, interval.0, interval.1, Some(sc.t), 0.);
+            distance_pdf / (distance_pdf + pdf)
+        });
+        let indirect = extra > 0
+            && s.surface_bounces
+                .is_none_or(|limits| parent.diffuse < limits[0]);
+        if emission
+            || indirect
+            || world
+            || (extra > 0
+                && (!mesh.is_empty()
+                    || s.lights.iter().any(|l| l.volume)
+                    || s.suns.iter().any(|l| l.volume)))
+        {
+            let mut weight = V::splat(1.);
+            let (mut x, mut d, mut inside, mut m) = (x, d, inside, m);
+            for order in 0..=extra {
+                if order == extra && !emission && !world {
+                    break;
+                }
+                let dim = (order as u64) << 16 | bounce as u64;
+                // Sample Henyey-Greenstein about d, leaving only Draine's angular
+                // correction in phase / pdf. Invert for |g| and reflect for g < 0.
+                let (u, v) = st.light(si, 0x1800_0000 + dim);
+                let g = m.g.abs();
+                let ratio = (1. - g) / (1. - g + 2. * g * u);
+                let z = (1. - 2. * (1. - u) * (1. + g * u) * ratio * ratio).clamp(-1., 1.);
+                let dir = direction_about(d, if m.g < 0. { -z } else { z }, v);
+                let correction = (1. + m.alpha * z * z) / (1. + m.alpha * (1. + 2. * g * g) / 3.);
+                let mut incoming = V::ZERO;
+                let mut next = None;
+                let mut count = 0.;
+                let mut interval = 0;
+                let path = PathState {
+                    depth: parent.depth + order,
+                    transparent: crossings,
+                    ..parent
+                };
+                let escape = self.walk_shadow(
+                    ShadowRay {
+                        path,
+                        o: x,
+                        d: dir,
+                        tmax: f64::INFINITY,
+                        inside,
+                        crossings,
+                    },
+                    true,
+                    |j| self.occludes(j),
+                    |o, t, inside, tint, used| {
+                        let media = self.media(inside);
+                        if emission {
+                            incoming =
+                                incoming + tint * medium::emission_active(media, inside, o, dir, t);
+                        }
+                        if order < extra {
+                            // Shadow glass splits a ray into intervals. Keep one
+                            // uniformly among those with scattering, multiplying
+                            // by their count to estimate the sum over all of them.
+                            let slot = dim + (interval << 12);
+                            interval += 1;
+                            let (u, v) = st.light(si, 0x3000_0000 + slot);
+                            if let Some(sc) = medium::sample_active(media, inside, o, dir, t, u, v)
+                            {
+                                count += 1.;
+                                if count == 1. || st.light(si, 0x3800_0000 + slot).0 * count < 1. {
+                                    let m = &media[sc.medium];
+                                    let tr =
+                                        medium::transmittance_active(media, inside, o, dir, sc.t);
+                                    next = Some((
+                                        used,
+                                        o + dir * sc.t,
+                                        inside,
+                                        m,
+                                        tint * tr
+                                            * m.scattering_at(o + dir * sc.t)
+                                            * sc.pdf.recip(),
+                                    ));
+                                }
+                            }
+                        }
+                        medium::transmittance_active(media, inside, o, dir, t)
+                    },
+                );
+                // The phase ray has scattered at least once. Its escape term
+                // is separate from the unscattered world seen by the camera.
+                if world && let Some(tr) = escape {
+                    incoming = incoming + tr * texture::environment(s, dir);
+                }
+                // The continuous phase proposal can also land on a diffuse
+                // receiver. Connect it to lights once, excluding hit emission
+                // already integrated by the mesh-light proposal.
+                if indirect
+                    && order < extra
+                    && let Some(hit) = self.bvh.trace(&s.triangles, x, dir, 1e300, false, |_| true)
+                {
+                    let tri = &s.triangles[hit.index];
+                    if s.special[tri.material].is_none() {
+                        let albedo = tri.mapping.map_or(s.materials[tri.material], |i| {
+                            texture::sample(&s.pixels, &s.mappings[i], hit)
+                        });
+                        let fraction =
+                            s.principled[tri.material].map_or(1., |p| 1. - p.metallic as f64);
+                        if fraction > 0. && albedo.largest() > 0. {
+                            let ng = if tri.normal.dot(dir) < 0. {
+                                tri.normal
+                            } else {
+                                -tri.normal
+                            };
+                            let p = x + dir * hit.t + ng * 1e-7;
+                            let tr = medium::transmittance_active(
+                                self.media(inside),
+                                inside,
+                                x,
+                                dir,
+                                hit.t,
+                            );
+                            let reflected = direct(
+                                p,
+                                ng,
+                                inside,
+                                m,
+                                order,
+                                crossings,
+                                Some(hit.index),
+                                &|_| 1.,
+                            );
+                            incoming = incoming + tr * albedo * reflected * fraction;
+                        }
+                    }
+                }
+                sum = sum + weight * incoming * correction;
+                let Some((used, p, interior, material, factor)) = next else {
+                    break;
+                };
+                weight = weight * (correction * count) * factor;
+                if weight == V::ZERO {
+                    break;
+                }
+                (x, d, inside, m) = (p, dir, interior, material);
+                crossings = used;
+                sum = sum + weight * direct(x, d, inside, m, order + 1, crossings, None, &|_| 1.);
+            }
+        }
+        let mut total = medium::transmittance_active(media, inside, o, d, sc.t)
+            * m.scattering_at(o + d * sc.t)
+            * sum
+            * sc.pdf.recip();
+        // The light-centered proposal, once per light. Sum the media at the drawn
+        // point, each balanced against its own distance density.
+        if interval.1 > interval.0 {
+            let path = PathState {
+                volume: true,
+                ..parent
+            };
+            for (k, l) in s.lights.iter().enumerate().filter(|(_, l)| local(l)) {
+                let dim = (0x6a00_0000 + bounce as u64 + 128 * k as u64) & 0xffff_ffff;
+                let (u, _) = st.light(si, dim);
+                let (t, proposal) = equiangular(l, interval.0, interval.1, None, u);
+                if proposal <= 0. {
+                    continue;
+                }
+                let x = o + d * t;
+                let (lu, lv) = if finite_light(l) {
+                    st.light(
+                        si,
+                        (0x6b00_0000 + bounce as u64 + 128 * k as u64) & 0xffff_ffff,
+                    )
+                } else {
+                    (0., 0.)
+                };
+                let LampTarget { w, projection, .. } = lamp_target(l, x, lu, lv, false);
+                let r2 = w.dot(w);
+                let r = r2.sqrt();
+                let geometry = if l.shape == Shape::Spot {
+                    projection * l.spot(-w)
+                } else {
+                    projection
+                };
+                if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
+                    continue;
+                }
+                let dir = w * r.recip();
+                let Some(pass) = self.shadow(
+                    ShadowRay {
+                        path,
+                        o: x,
+                        d: dir,
+                        tmax: r * (1. - 1e-7),
+                        inside,
+                        crossings: parent.transparent,
+                    },
+                    false,
+                    |j| self.occludes(j),
+                ) else {
+                    continue;
+                };
+                let mut scattering = V::ZERO;
+                medium::densities(media, inside, o, d, tend, |i, a, b, pdf| {
+                    if (a..=b).contains(&t) {
+                        let m = &media[i];
+                        scattering = scattering
+                            + m.scattering_at(x) * (m.phase(d.dot(dir)) / (proposal + pdf(t)));
+                    }
+                });
+                let attenuation = medium::transmittance(self.media(0), x, dir, r)
+                    * pass
+                    * medium::transmittance_active(media, inside, o, d, t);
+                total = total + l.power * attenuation * scattering * (geometry / r2);
+            }
+        }
+        total
+    }
+    /// Radiance of the lights the ray o + t d leaving a glass or mirror event meets for t in
+    /// (0, tend), each attenuated by media up to the light: rectangles and ellipses on
+    /// their front side, and points with a radius as a disk facing o. Lights disabled
+    /// for the event (`reflected` or transmitted) are skipped. Lights neither block
+    /// nor end the path. With an active limit each light must be weighted before
+    /// clamping. Otherwise the caller weights the sum as usual.
+    fn lights_seen<const MEDIA: bool>(
+        &self,
+        seg: Segment,
+        ray: LightRay,
+        throughput: V,
+        limit: f64,
+    ) -> V {
+        let Segment { o, d, tend, inside } = seg;
+        let s = self.scene;
+        let mut sum = V::ZERO;
+        let attenuate = |le: V, t: f64| {
+            let value = if MEDIA {
+                le * medium::transmittance_active(self.media(inside), inside, o, d, t)
+            } else {
+                le
+            };
+            if limit > 0. {
+                cap_hit(throughput * value, limit)
+            } else {
+                value
+            }
+        };
+        for l in &s.lights {
+            if l.no_mis
+                || ray.excluded & l.link != 0
+                || !ray.visible(l.diffuse, l.glossy, l.transmission)
+            {
+                continue;
+            }
+            let tend = if l.blocker != 0 && tend.is_finite() {
+                self.bvh
+                    .trace(&s.triangles, o, d, f64::INFINITY, false, |j| {
+                        s.visibility
+                            .get(&s.triangles[j].object)
+                            .is_none_or(|v| v[0] & l.blocker == 0)
+                    })
+                    .map_or(f64::INFINITY, |h| h.t)
+            } else {
+                tend
+            };
+            if matches!(l.shape, Shape::Point | Shape::Spot) {
+                if l.radius <= 0. {
+                    continue;
+                }
+                let c = l.position - o;
+                if l.sphere {
+                    let (r2, d2, along) = (l.radius * l.radius, c.dot(c), c.dot(d));
+                    let root = r2 - d2 + along * along;
+                    if !(root >= 0. && d2.is_finite()) {
+                        continue;
+                    }
+                    let outside = d2 > r2;
+                    let t = if outside {
+                        along - root.sqrt()
+                    } else {
+                        along + root.sqrt()
+                    };
+                    if t > 0. && t < tend {
+                        let solid = if outside {
+                            let x = r2 / d2;
+                            TAU * x / (1. + (1. - x).sqrt())
+                        } else {
+                            2. * TAU
+                        };
+                        sum = sum
+                            + attenuate(
+                                l.power
+                                    * (PI * r2).recip()
+                                    * ray.weight(solid)
+                                    * if l.shape == Shape::Spot {
+                                        l.spot(-d)
+                                    } else {
+                                        1.
+                                    },
+                                t,
+                            );
+                    }
+                    continue;
+                }
+                let distance = c.length();
+                if !(distance > 0. && distance.is_finite()) {
+                    continue;
+                }
+                let facing = d.dot(c) / distance;
+                if facing <= 0. {
+                    continue;
+                }
+                let t = distance / facing;
+                let q = d * t - c;
+                if t > 0. && t < tend && q.dot(q) <= l.radius * l.radius {
+                    let area = PI * l.radius * l.radius;
+                    sum = sum
+                        + attenuate(
+                            l.power
+                                * area.recip()
+                                * ray.weight(area * facing / (t * t))
+                                * if l.shape == Shape::Spot {
+                                    l.spot(-d)
+                                } else {
+                                    1.
+                                },
+                            t,
+                        );
+                }
+                continue;
+            }
+            if l.shape != Shape::Rectangle && l.shape != Shape::Ellipse {
+                continue;
+            }
+            let facing = d.dot(l.back);
+            if facing <= 0. {
+                continue;
+            }
+            let t = l.back.dot(l.position - o) / facing;
+            if !(t > 0. && t < tend) {
+                continue;
+            }
+            // Skewed full-width axes: solve q = x u + y v in the light plane.
+            let n = l.u.cross(l.v);
+            let nn = n.dot(n);
+            let q = o + d * t - l.position;
+            let (x, y) = (q.cross(l.v).dot(n) / nn, l.u.cross(q).dot(n) / nn);
+            let area = nn.sqrt();
+            let (inside, area) = if l.shape == Shape::Ellipse {
+                (x * x + y * y <= 0.25, area * PI * 0.25)
+            } else {
+                (x.abs() <= 0.5 && y.abs() <= 0.5, area)
+            };
+            if !inside {
+                continue;
+            }
+            let inv_pdf = if !ray.local_mis && ray.pdf > 0. && l.shape == Shape::Rectangle {
+                rect_solid_angle(l, o, 0.5, 0.5)
+                    .map_or(area * facing / (t * t), |(_, ratio)| area * ratio)
+            } else {
+                area * facing / (t * t)
+            };
+            sum = sum + attenuate(l.power * (PI * area).recip() * ray.weight(inv_pdf), t);
+        }
+        sum
+    }
+    /// Radiance of the finite Sun disks an escaping ray o + t d leaving a glass or mirror event
+    /// points into, weighted like [`Self::lights_seen`]. Cycles shows a Sun of angle a > 0 to
+    /// glossy and transmission rays with uniform radiance E / (pi sin^2(a / 2)), so the
+    /// disk carries irradiance E; a zero angle is a delta no ray sees.
+    /// The segment must escape: its tend is not read.
+    fn suns_seen<const MEDIA: bool>(
+        &self,
+        seg: Segment,
+        ray: LightRay,
+        throughput: V,
+        limit: f64,
+    ) -> V {
+        let Segment { o, d, inside, .. } = seg;
+        let s = self.scene;
+        let mut sum = V::ZERO;
+        for sun in &s.suns {
+            let half = 0.5 * sun.angle;
+            let visible = ray.excluded & sun.link == 0
+                && ray.visible(sun.diffuse, sun.glossy, sun.transmission);
+            if !visible || half <= 0. || d.dot(sun.direction) < half.cos() {
+                continue;
+            }
+            let mut le = sun.irradiance
+                * (PI * half.sin().powi(2)).recip()
+                * ray.weight(TAU * (1. - half.cos()));
+            if MEDIA {
+                le = le
+                    * medium::transmittance_active(self.media(inside), inside, o, d, f64::INFINITY);
+            }
+            sum = sum
+                + if limit > 0. {
+                    cap_hit(throughput * le, limit)
+                } else {
+                    le
+                };
+        }
+        sum
+    }
+    fn glass_normal(&self, h: Hit, ng: V, p: V, dp: f32) -> V {
+        let mut ns = self.smooth(h, ng);
+        let material = self.scene.triangles[h.index].material;
+        if let Some(Special::Glass { bumps, .. }) = self.scene.special[material].map(|m| m.kind) {
+            for layer in bumps.iter().flatten() {
+                ns = texture::world_bumped(layer, p, ns, ng, dp);
+            }
+        }
+        ns
+    }
+
+    /// Scatters `d` at a smooth dielectric hit: reflection with the exact
+    /// unpolarized Fresnel probability (picked by `u`), else Snell refraction.
+    /// The caller supplies the incident-to-transmitted index ratio eta.
+    /// Returns the unit outgoing direction, whether it reflected and the chosen normal.
+    fn glass(d: V, eta: f64, u: f64, ns: V, ng: V, film: V) -> (V, bool, V) {
+        let scatter = |n: V| {
+            let cosi = -d.dot(n);
+            if cosi <= 0. {
+                return None;
+            }
+            let sin2t = eta * eta * (1. - cosi * cosi);
+            let (out, reflected) = if sin2t >= 1. {
+                (d + n * (2. * cosi), true)
+            } else {
+                let cost = (1. - sin2t).sqrt();
+                let rs = (eta * cosi - cost) / (eta * cosi + cost);
+                let rp = (cosi - eta * cost) / (cosi + eta * cost);
+                let probability = if film.0 > 0. {
+                    br::coat::iridescence(cosi, film, None).dot(V::splat(1. / 3.))
+                } else {
+                    0.5 * (rs * rs + rp * rp)
+                };
+                if u < probability {
+                    (d + n * (2. * cosi), true)
+                } else {
+                    (d * eta + n * (eta * cosi - cost), false)
+                }
+            };
+            let out = out.unit();
+            let side = out.dot(ng);
+            (if reflected { side > 0. } else { side < 0. }).then_some((out, reflected, n))
+        };
+        if eta == 1. && film.0 <= 0. {
+            return (d, false, ns);
+        }
+        (if ns == ng { None } else { scatter(ns) })
+            .or_else(|| scatter(ng))
+            .unwrap_or((d, false, ng))
+    }
+    fn shader_context(&self, h: Hit, d: V, dp: f64, path: PathState) -> ShaderContext<'_> {
+        let tri = &self.scene.triangles[h.index];
+        let ng = if tri.normal.dot(d) > 0. {
+            -tri.normal
+        } else {
+            tri.normal
+        };
+        ShaderContext::new(
+            tri,
+            [h.u as f32, h.v as f32],
+            d,
+            self.smooth(h, ng),
+            dp,
+            path,
+        )
+    }
+
+    fn smooth(&self, h: Hit, ng: V) -> V {
+        let Some(i) = self.scene.triangles[h.index].smooth else {
+            return ng;
+        };
+        let [a, b, c] = self.scene.normals[i];
+        let q = a * (1. - h.u - h.v) + b * h.u + c * h.v;
+        if q.dot(q) <= 1e-12 {
+            ng
+        } else if q.dot(ng) < 0. {
+            -q.unit()
+        } else {
+            q.unit()
+        }
+    }
+
+    // Enamel uses only the shading object's triangles for Raycast and AO.
+    fn screen(
+        &self,
+        c: &Screen,
+        base: V,
+        surface: Surface,
+        st: &Sampler,
+        si: u32,
+        bounce: usize,
+    ) -> V {
+        let Surface { hit, p, ng, ns } = surface;
+        let ts = &self.scene.triangles;
+        let object = ts[hit.index].object;
+        let local = |i: usize| ts[i].object == object;
+        let mut value = 0.;
+        if object >= 0
+            && let Some(h) = self.bvh.trace(
+                ts,
+                p + ng * c.offset as f64,
+                ng * c.sign as f64,
+                c.length as f64,
+                false,
+                local,
+            )
+        {
+            let hn = self.smooth(h, ts[h.index].normal);
+            let [a, b, lo, hi] = c.range;
+            let mut distance = lo + (h.t as f32 - a) / (b - a) * (hi - lo);
+            if c.clamp {
+                distance = distance.clamp(lo.min(hi), lo.max(hi));
+            }
+            value = distance as f64 * hn.dot(ng).abs();
+            if value != 0. && c.samples > 0 && c.distance > 0. {
+                let mut open = 0;
+                for j in 0..c.samples {
+                    let (r2, phi) = st.light(si, (1 << 32) + 64 * bounce as u64 + j as u64);
+                    let d = hemisphere(ns, phi * TAU, r2);
+                    if self
+                        .bvh
+                        .trace(ts, p, d, c.distance as f64, true, |i| {
+                            i != hit.index && local(i)
+                        })
+                        .is_none()
+                    {
+                        open += 1;
+                    }
+                }
+                value *= open as f64 / c.samples as f64;
+            }
+        }
+        let [a, b] = c.stops;
+        let x = value as f32;
+        V::from(std::array::from_fn(|i| {
+            let k = i + 1;
+            let ramp = if x <= a[0] {
+                a[k]
+            } else if x >= b[0] {
+                b[k]
+            } else {
+                a[k] + (x - a[0]) / (b[0] - a[0]) * (b[k] - a[k])
+            };
+            1. - ((1. - c.factor) + c.factor * (1. - ramp)) * (1. - base.array()[i] as f32)
+        }))
+    }
+
+    /// Light tree probabilities of at most two point lights at `o` with normal `n`:
+    /// mean RGB power * max(0, cos) / d^2, before occlusion, normalized without overflow.
+    /// A single light is always selected. A light at `o` itself has no importance, so the
+    /// other takes p = 1 if it has any; zero total importance selects none.
+    fn point_pmf(&self, o: V, n: V) -> [f64; 2] {
+        let lights = &self.scene.lights;
+        if lights.len() == 1 {
+            return [1., 0.];
+        }
+        let (mut g, mut r2) = ([0.; 2], [0.; 2]);
+        for ((gi, ri), l) in g.iter_mut().zip(&mut r2).zip(lights) {
+            let w = l.position - o;
+            *ri = w.dot(w);
+            if *ri > 0. {
+                // Mean RGB power, summed in thirds so finite powers cannot overflow.
+                let mean = l.power.0 / 3. + l.power.1 / 3. + l.power.2 / 3.;
+                *gi = mean * (n.dot(w) / ri.sqrt()).max(0.);
+            }
+        }
+        let live = |i: usize| g[i] > 0. && g[i].is_finite() && r2[i].is_finite();
+        match (live(0), live(1)) {
+            (true, false) => return [1., 0.],
+            (false, true) => return [0., 1.],
+            (false, false) => return [0.; 2],
+            (true, true) => {}
+        }
+        // g_i / r2_i normalized: scale the powers and cross-multiply by distances relative to
+        // the largest, so every factor stays in [0, 1].
+        let (gm, rm) = (g[0].max(g[1]), r2[0].max(r2[1]));
+        let x = [g[0] / gm * (r2[1] / rm), g[1] / gm * (r2[0] / rm)];
+        let total = x[0] + x[1];
+        if total > 0. {
+            [x[0] / total, x[1] / total]
+        } else {
+            [0.; 2]
+        }
+    }
+
+    /// GGX or cosine entry, exponential free flights and Henyey-Greenstein scattering.
+    /// At every collision combine the three free-flight proposals using
+    /// balance weights. Zero radii have a separate point mass at entry.
+    fn random_walk(
+        &self,
+        entry: Surface,
+        color: V,
+        radii: V,
+        settings: V,
+        incident: V,
+        mut sample: impl FnMut() -> (f64, f64),
+    ) -> Option<(Surface, V)> {
+        let g = settings.0.clamp(-0.99, 0.99);
+        let ts = &self.scene.triangles;
+        let object = ts[entry.hit.index].object;
+        let (u, az) = sample();
+        let channel = (3. * u) as usize;
+        let radius = radii.array()[channel];
+        let balance = radii.smallest() > 0. && radii.largest() != radii.smallest();
+        let mut weight = if radii.smallest() > 0. {
+            V::splat(1.)
+        } else {
+            let mut mask = [0f32; 3];
+            mask[channel] = 3.;
+            mask.into()
+        };
+        if radius == 0. {
+            return Some((entry, weight * color));
+        }
+        // d'Eon, A Hitchhiker's Guide to Multiple Scattering, Eq. 53.7.
+        let alpha = color.map(|c| {
+            let x = 4.20863 * c - (9.59217 + 41.6808 * c + 17.7126 * c * c).sqrt() + 4.09712;
+            ((1. - x * x) / (1. - g * x * x)).clamp(0., 1.)
+        });
+        let mut dir = if settings.1 > 0. {
+            let n = entry.ns;
+            let alpha = settings.2.clamp(0., 1.).powi(2);
+            let stretch = |w: V| w * alpha + n * ((1. - alpha) * n.dot(w));
+            let view = stretch(-incident).unit();
+            let z = 1. - az * (1. + view.dot(n));
+            let h = stretch(direction_about(n, z, (3. * u).fract()) + view).unit();
+            let eta = settings.1.clamp(1.01, 3.8).recip();
+            let vh = -incident.dot(h);
+            let ray = incident * eta + h * (eta * vh - (1. - eta * eta * (1. - vh * vh)).sqrt());
+            if ray.dot(entry.ng) >= 0. {
+                return None;
+            }
+            ray.unit()
+        } else {
+            direction_about(-entry.ng, (3. * u).fract().sqrt(), az)
+        };
+        let mut p = entry.p;
+        for step in 0..256 {
+            let (u, roulette) = sample();
+            let sum = weight.0 + weight.1 + weight.2;
+            if sum <= 0. {
+                return None;
+            }
+            let (radius, u) = if balance {
+                // Split the unit variate into a channel choice and its
+                // conditional residual, independent of the roulette draw.
+                let x = u * sum;
+                if x < weight.0 {
+                    (radii.0, x / weight.0)
+                } else if x < weight.0 + weight.1 {
+                    (radii.1, (x - weight.0) / weight.1)
+                } else {
+                    (radii.2, (x - weight.0 - weight.1) / weight.2.max(1e-30))
+                }
+            } else {
+                (radius, u)
+            };
+            let distance = -radius * (1. - u).clamp(1e-12, 1.).ln();
+            let exit = self.bvh.trace(ts, p, dir, distance, false, |i| {
+                ts[i].object == object && (step != 0 || i != entry.hit.index)
+            });
+            if balance {
+                let t = exit.map_or(distance, |h| h.t);
+                let pdf = radii.map(|r| {
+                    let tr = (-t / r).exp();
+                    if exit.is_some() { tr } else { tr / r }
+                });
+                weight = weight * pdf * (sum / weight.dot(pdf).max(1e-30));
+            }
+            if let Some(hit) = exit {
+                let mut ng = ts[hit.index].normal;
+                if ng.dot(dir) < 0. {
+                    ng = -ng;
+                }
+                return Some((
+                    Surface {
+                        hit,
+                        p: p + dir * hit.t,
+                        ng,
+                        ns: self.smooth(hit, ng),
+                    },
+                    weight,
+                ));
+            }
+            p = p + dir * distance;
+            weight = weight * alpha;
+            if step >= 3 {
+                let survival = weight.largest().min(0.99);
+                if roulette >= survival {
+                    return None;
+                }
+                weight = weight * survival.recip();
+            }
+            let (u, az) = sample();
+            let z = if g.abs() < 1e-3 {
+                2. * u - 1.
+            } else {
+                let q = (1. - g * g) / (1. - g + 2. * g * u);
+                ((1. + g * g - q * q) / (2. * g)).clamp(-1., 1.)
+            };
+            dir = direction_about(dir, z, az);
+        }
+        None
+    }
+
+    /// MEDIA is whether the scene has media; without them the loop compiles to its media-free form.
+    fn radiance<const MEDIA: bool>(
+        &self,
+        ray: crate::camera::PrimaryRay,
+        depth: usize,
+        st: &Sampler,
+        si: u32,
+    ) -> V {
+        let s = self.scene;
+        let mut light = V::ZERO;
+        let mut throughput = V::splat(1.);
+        let (mut o, mut d, mut dp, mut spread) = (ray.origin, ray.direction, ray.dp, ray.dd);
+        let mut state = transport::Transport::camera(s, o);
+        state.path.window = ray.window;
+        let mut spectral_channel = None;
+        let strength = s.filter_glossy.unwrap_or_default() as f64;
+        let max_crossings = s.transparent_bounces.unwrap_or(8);
+        for step in 0..=depth + max_crossings {
+            let crossings = state.path.transparent;
+            let bounce = step - crossings;
+            let inside = state.inside;
+            if bounce > depth
+                || !state.survive(s, &mut throughput, |n| {
+                    st.light(si, 0x6100_0000 + n as u64).0
+                })
+            {
+                break;
+            }
+            let previous_light = state.analytic;
+            let prior_distance = std::mem::take(&mut state.passed_distance);
+            let can_scatter = state.can_scatter(s, depth);
+            let limit = s
+                .hit_clamp
+                .map_or(0., |v| v[usize::from(bounce - state.portals > 1)]);
+            let hit = if bounce == 0 {
+                self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
+                    s.visibility
+                        .get(&s.triangles[j].object)
+                        .is_none_or(|v| v[2] & 1 == 0)
+                })
+            } else if self.typed_visibility {
+                // Cycles tests an object against the scatter that produced the ray: diffuse
+                // or glossy, and additionally transmission when it crossed the surface.
+                let kind = if state.path.from_diffuse { 2 } else { 4 };
+                let transmitted = state.path.transmitted;
+                self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
+                    s.visibility
+                        .get(&s.triangles[j].object)
+                        .is_none_or(|v| v[2] & kind == 0 || (transmitted && v[2] & 8 == 0))
+                })
+            } else {
+                self.bvh.post(&s.triangles, o, d, 1e300, false, |_| true)
+            };
+            let guide = matches!(s.pass, br::Pass::Albedo | br::Pass::ShadingNormal);
+            if guide && hit.is_none() {
+                return V::ZERO;
+            }
+            match s.pass {
+                br::Pass::Depth => return V::splat(hit.map_or(0., |h| h.t + ray.clip)),
+                br::Pass::Normal => return hit.map_or(V::ZERO, |h| s.triangles[h.index].normal),
+                br::Pass::Alpha if bounce > 0 => return V::splat(1.),
+                _ => {}
+            }
+            if bounce == 0 && matches!(s.pass, br::Pass::Combined) {
+                for lamp in &s.lights {
+                    if lamp.camera_power.largest() <= 0. {
+                        continue;
+                    }
+                    let c = lamp.position - o;
+                    let along = c.dot(d);
+                    let off = c - d * along;
+                    let r2 = lamp.radius * lamp.radius;
+                    let disc = r2 - off.dot(off);
+                    if disc < 0. {
+                        continue;
+                    }
+                    let t = along - disc.sqrt();
+                    if t <= 0. || hit.is_some_and(|h| h.t <= t) {
+                        continue;
+                    }
+                    let mut le = throughput * lamp.camera_power * (1. / (PI * r2));
+                    if MEDIA {
+                        le = le * medium::transmittance_active(self.media(inside), inside, o, d, t);
+                    }
+                    light = light + if limit > 0. { cap_hit(le, limit) } else { le };
+                }
+            }
+            // A linked mesh lamp behind an excluded blocker is visible to the
+            // light connection. The original hit still owns surface transport.
+            if bounce > 0
+                && let Some(front) = hit
+                && let Some(mask) = s.visibility.get(&s.triangles[front.index].object)
+            {
+                let mut groups = mask[0];
+                while groups != 0 {
+                    let bit = 1 << groups.trailing_zeros();
+                    groups &= !bit;
+                    let Some(h) = self
+                        .bvh
+                        .trace(&s.triangles, o, d, f64::INFINITY, false, |j| {
+                            s.visibility
+                                .get(&s.triangles[j].object)
+                                .is_none_or(|v| v[0] & bit == 0)
+                        })
+                    else {
+                        continue;
+                    };
+                    let tri = &s.triangles[h.index];
+                    if s.visibility.get(&tri.object).is_some_and(|v| v[1] == bit)
+                        && let Some(e) = &s.emission[tri.material]
+                    {
+                        let path = PathState {
+                            length: prior_distance + h.t,
+                            ..state.path
+                        };
+                        let le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
+                        let pdf = self.emitters.density_of(h.index) * path.length.powi(2)
+                            / tri.normal.dot(d).abs();
+                        let w = state.mesh_pdf.map_or(1., |p| mis(p, pdf));
+                        light = light + cap_hit(throughput * le * w, limit);
+                    }
+                }
+            }
+            if let Some(ray) = state.analytic.take() {
+                let seg = Segment {
+                    o,
+                    d,
+                    tend: hit.map_or(f64::INFINITY, |h| h.t),
+                    inside,
+                };
+                let mut sum = self.lights_seen::<MEDIA>(seg, ray, throughput, limit);
+                if hit.is_none() && !ray.local_mis {
+                    sum = sum + self.suns_seen::<MEDIA>(seg, ray, throughput, limit);
+                }
+                light = light + if limit > 0. { sum } else { throughput * sum };
+            }
+            if MEDIA {
+                // The segment to the hit, or to infinity on escape: in-scattering
+                // along it while surface NEE would still be allowed, then extinction.
+                let tend = hit.map_or(f64::INFINITY, |h| h.t);
+                if can_scatter {
+                    let seg = Segment { o, d, tend, inside };
+                    light = light
+                        + throughput * self.in_scatter(state.path, seg, st, si, bounce, depth);
+                }
+                // Emission remains visible on the last segment, including inside glass.
+                light = light
+                    + throughput * medium::emission_active(self.media(inside), inside, o, d, tend);
+                throughput = throughput
+                    * medium::transmittance_active(self.media(inside), inside, o, d, tend);
+            }
+            let Some(h) = hit else {
+                if s.pass == br::Pass::Alpha {
+                    return V::splat(1. - throughput.dot(V::splat(1. / 3.)));
+                }
+                if bounce == 0 && s.transparent_film {
+                    return light;
+                }
+                let mut sky = texture::environment(s, d) * state.world;
+                if bounce == 0 {
+                    for sun in &s.suns {
+                        let half = 0.5 * sun.angle;
+                        if sun.camera && half > 0. && d.dot(sun.direction) >= half.cos() {
+                            sky = sky + sun.irradiance * (PI * half.sin().powi(2)).recip();
+                        }
+                    }
+                }
+                return light + cap_hit(throughput * sky, limit);
+            };
+            let tri = &s.triangles[h.index];
+            let excluded = *s.exclusions.get(&tri.object).unwrap_or(&0);
+            let path = PathState {
+                length: prior_distance + h.t,
+                ..state.path
+            };
+            // Camera rays and BSDF rays find every emitter. Emitters in the light
+            // table are also light-sampled, so BSDF hits on them take the power
+            // heuristic weight; the rest keep full weight.
+            if let Some(e) = &s.emission[tri.material] {
+                let mut le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
+                let density = self.emitters.density_of(h.index);
+                if let Some(pdf) = state.mesh_pdf
+                    && density > 0.
+                {
+                    let facing = tri.normal.dot(d).abs();
+                    le = le * mis(pdf, density * (prior_distance + h.t).powi(2) / facing);
+                }
+                light = light + cap_hit(throughput * le, limit);
+            }
+            let mut glass_diffuse = None;
+            let mut graph_normal = None;
+            let mut graph_lobe = None;
+            let alpha_floor = if state.min_pdf < strength {
+                0.5 * (1. - state.min_pdf / strength).sqrt()
+            } else {
+                0.
+            };
+            let mut special = s.special[tri.material].map(|sp| sp.kind);
+            let mut surface = s.principled[tri.material];
+            let mut color = s.materials[tri.material];
+            if let Some(shader) = &s.shaders[tri.material]
+                && shader.has_surface()
+            {
+                let p = o + d * h.t;
+                let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
+                let result = shader.evaluate_hit(
+                    p,
+                    self.shader_context(h, d, dp + h.t * spread, path),
+                    uv.map(|v| v as f32),
+                    |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
+                    br::ClosureSample {
+                        pick: st.light(si, 0x5200_0000 + step as u64).0 as f32,
+                        scatter: can_scatter,
+                        pass: crossings < max_crossings,
+                    },
+                );
+                graph_normal = result.normal;
+                let lobe = result.scattering.unwrap();
+                if lobe.weight == 0. {
+                    break;
+                }
+                throughput = throughput * f64::from(lobe.weight) * lobe.attenuation;
+                graph_lobe = Some(lobe);
+                color = lobe.color;
+                if lobe.pass {
+                    let ng = if tri.normal.dot(d) < 0. {
+                        tri.normal
+                    } else {
+                        -tri.normal
+                    };
+                    throughput = throughput * color;
+                    o = p - ng * (1e-7 * p.map(f64::abs).largest().max(1.));
+                    state.analytic = previous_light;
+                    state.passed_distance = prior_distance + h.t;
+                    state.path.transparent += 1;
+                    continue;
+                }
+                if let Some(mut ior) = lobe.ior {
+                    if lobe.inv_abbe > 0. {
+                        // Sample one RGB band for the entire path, so a parallel
+                        // slab uses the same refractive index at both interfaces.
+                        let channel = *spectral_channel.get_or_insert_with(|| {
+                            let i = (st.light(si, 0x5a00_0000).0 * 3.) as usize;
+                            let mut mask = [0f32; 3];
+                            mask[i] = 3.;
+                            throughput = throughput * V::from(mask);
+                            i
+                        });
+                        let wavelength = [0.610f64, 0.545, 0.450][channel];
+                        let shift = (wavelength.powi(-2) - 0.5876f64.powi(-2))
+                            / (0.4861f64.powi(-2) - 0.6563f64.powi(-2));
+                        ior = (ior + (ior - 1.) * (shift * lobe.inv_abbe) as f32).max(1e-5);
+                    }
+                    let a = lobe.roughness.powi(2);
+                    special = Some(Special::Glass {
+                        ior,
+                        alpha: if a * a <= 2e-10 { 0. } else { a },
+                        energy: None,
+                        transmission: lobe.transmission.then_some(1.),
+                        shadow: None,
+                        medium: lobe.medium,
+                        bumps: [None; 2],
+                    });
+                }
+                surface = lobe.metallic.map(|metallic| br::Principled {
+                    metallic,
+                    roughness: lobe.roughness,
+                    multiscatter: lobe.multiscatter,
+                    coat: None,
+                });
+            }
+            if guide && special.is_some() {
+                return if s.pass == br::Pass::Albedo {
+                    color
+                } else {
+                    let ng = if tri.normal.dot(d) < 0. {
+                        tri.normal
+                    } else {
+                        -tri.normal
+                    };
+                    graph_normal.unwrap_or_else(|| self.smooth(h, ng))
+                };
+            }
+            match special {
+                None => {}
+                Some(Special::ImageEmission {
+                    scale,
+                    bias,
+                    floor,
+                    gains,
+                }) => {
+                    let rgb = tri
+                        .mapping
+                        .map_or(V::ZERO, |i| texture::sample(&s.pixels, &s.mappings[i], h));
+                    let mut strength =
+                        (floor as f64).max(bias as f64 + scale as f64 * state.path.diffuse as f64);
+                    for [threshold, low, high] in gains {
+                        strength *= if state.portals as f32 > threshold {
+                            high
+                        } else {
+                            low
+                        } as f64;
+                    }
+                    if s.pass == br::Pass::Alpha {
+                        return V::splat(1.);
+                    }
+                    return light + cap_hit(throughput * (rgb * rgb) * strength, limit);
+                }
+                Some(Special::Glass {
+                    ior,
+                    alpha,
+                    energy,
+                    transmission,
+                    medium,
+                    ..
+                }) => {
+                    if !can_scatter {
+                        break;
+                    }
+                    let p = o + d * h.t;
+                    let (u, v) = st.get(si, bounce + 1);
+                    // Cycles inverts the glass IOR on exit, but the opaque
+                    // Principled dielectric uses the forward IOR on both sides.
+                    // Only the glass fraction undergoes internal reflection.
+                    let opaque = transmission.is_some_and(|w| v >= w as f64);
+                    let ior = if medium && !opaque {
+                        ior / state.exterior_ior(s, *s.boundaries.get(&tri.material).unwrap_or(&1))
+                    } else {
+                        ior
+                    };
+                    let eta = if opaque || tri.normal.dot(d) < 0. {
+                        (ior as f64).recip()
+                    } else {
+                        ior as f64
+                    };
+                    let ng = if tri.normal.dot(d) < 0. {
+                        tri.normal
+                    } else {
+                        -tri.normal
+                    };
+                    let ns = graph_normal
+                        .unwrap_or_else(|| self.glass_normal(h, ng, p, (dp + h.t * spread) as f32));
+                    let mut film = graph_lobe.map_or(V::ZERO, |l| l.film);
+                    film.2 = eta.recip();
+                    if tri.normal.dot(d) >= 0. {
+                        film.1 *= film.2;
+                    }
+                    // A rough closure samples its own microfacet below. Do not
+                    // choose its normal based on a hypothetical smooth event.
+                    let (out, reflected, n) = if alpha > 0. {
+                        (d, false, if ns.dot(d) < 0. { ns } else { ng })
+                    } else {
+                        Self::glass(d, eta, u, ns, ng, film)
+                    };
+                    let tint = color;
+                    let [reflect, refract] = if state.path.from_diffuse {
+                        s.glass_caustics.unwrap_or([true; 2])
+                    } else {
+                        [true; 2]
+                    };
+                    let dynamic = graph_lobe
+                        .filter(|g| g.multiscatter && alpha > 0.)
+                        .map(|g| br::GlassEnergy::new(g.roughness, ior));
+                    let tint = energy
+                        .map(|i| &s.glass_energy[i])
+                        .or(dynamic.as_ref())
+                        .map_or(tint, |table| {
+                            table.compensate(tint, n.dot(-d), tri.normal.dot(d) < 0., refract)
+                        });
+                    let filter = GlassFilter {
+                        film,
+                        tangent: graph_lobe.map_or(V::ZERO, |g| g.tangent),
+                        aspect: graph_lobe.map_or(0., |g| g.aspect),
+                        reflect,
+                        refract,
+                        n,
+                        view: -d,
+                        alpha: if ior == 1. {
+                            0.
+                        } else {
+                            alpha_floor.max(alpha as f64)
+                        },
+                        transmission: transmission.unwrap_or(1.) as f64,
+                        ior: ior as f64,
+                        eta: if tri.normal.dot(d) < 0. {
+                            ior as f64
+                        } else {
+                            (ior as f64).recip()
+                        },
+                        tint: if transmission.is_some() {
+                            tint.map(f64::sqrt)
+                        } else {
+                            tint
+                        },
+                        principled: transmission.is_some(),
+                    };
+                    let transmitted_media = if medium {
+                        transport::cross(
+                            inside,
+                            *s.boundaries.get(&tri.material).unwrap_or(&1),
+                            tri.normal.dot(d) < 0.,
+                        )
+                    } else {
+                        inside
+                    };
+                    if filter.alpha > 0. {
+                        // Filter Glossy makes even fully transmitting glass non-singular.
+                        // Weight each direct sample against the outgoing BSDF strategy.
+                        let direct = |l: V,
+                                      dist: f64,
+                                      power: V,
+                                      allow_diffuse: bool,
+                                      glossy: bool,
+                                      transmission: bool,
+                                      inv_pdf: f64| {
+                            let back = ng.dot(l) < 0.;
+                            let origin = p + ng
+                                * (if back { -1e-7 } else { 1e-7 }
+                                    * p.map(f64::abs).largest().max(1.));
+                            let Some(pass) = self.shadow(
+                                ShadowRay {
+                                    path,
+                                    o: origin,
+                                    d: l,
+                                    tmax: dist * (1. - 1e-7),
+                                    inside: if back { transmitted_media } else { inside },
+                                    crossings,
+                                },
+                                true,
+                                |j| self.occludes(j),
+                            ) else {
+                                return V::ZERO;
+                            };
+                            let (f, pdf) =
+                                filter.eval_visible(l, allow_diffuse, glossy, transmission);
+                            let weight = mis(1., pdf * inv_pdf);
+                            let mut value = f * power * pass * weight;
+                            if MEDIA {
+                                value =
+                                    value * medium::transmittance(self.media(0), origin, l, dist);
+                            }
+                            value
+                        };
+                        for (k, lamp) in s.lights.iter().enumerate() {
+                            if excluded & lamp.link != 0 {
+                                continue;
+                            }
+                            if filter.transmission == 1. && !lamp.glossy && !lamp.transmission {
+                                continue;
+                            }
+                            let (a, b) = st.light(si, 129 + bounce as u64 + 128 * k as u64);
+                            let LampTarget {
+                                w,
+                                projection,
+                                solid,
+                            } = lamp_target(lamp, p, a, b, true);
+                            let mut power = lamp.power;
+                            let mut inv_pdf = 0.;
+                            match lamp.shape {
+                                Shape::Rectangle | Shape::Ellipse => {
+                                    let cos = lamp.back.dot(w.unit());
+                                    if cos <= 0. {
+                                        continue;
+                                    }
+                                    let area = lamp.u.cross(lamp.v).length()
+                                        * if lamp.shape == Shape::Ellipse {
+                                            PI * 0.25
+                                        } else {
+                                            1.
+                                        };
+                                    let ratio = solid.unwrap_or(cos / w.dot(w));
+                                    power = power * (ratio * w.dot(w) * FRAC_1_PI);
+                                    inv_pdf = area * ratio;
+                                }
+                                Shape::Spot => {
+                                    power = power * (projection * lamp.spot(-w));
+                                    inv_pdf =
+                                        PI * lamp.radius * lamp.radius * projection / w.dot(w);
+                                }
+                                Shape::Point if lamp.radius > 0. => {
+                                    power = power * projection;
+                                    inv_pdf =
+                                        PI * lamp.radius * lamp.radius * projection / w.dot(w);
+                                }
+                                Shape::Point => {}
+                            }
+                            if w.dot(w) > 0. {
+                                light = light
+                                    + throughput
+                                        * direct(
+                                            w.unit(),
+                                            w.length(),
+                                            power * w.dot(w).recip(),
+                                            lamp.diffuse,
+                                            lamp.glossy,
+                                            lamp.transmission,
+                                            inv_pdf,
+                                        );
+                            }
+                        }
+                        for (k, sun) in s.suns.iter().enumerate() {
+                            if excluded & sun.link != 0 {
+                                continue;
+                            }
+                            if filter.transmission == 1. && !sun.glossy && !sun.transmission {
+                                continue;
+                            }
+                            let (a, b) =
+                                st.light(si, 0x7000_0000 + ((k as u64) << 16) + bounce as u64);
+                            let cos = (0.5 * sun.angle).cos();
+                            light = light
+                                + throughput
+                                    * direct(
+                                        sun_direction(sun.direction, sun.angle, a, b),
+                                        f64::INFINITY,
+                                        sun.irradiance * (2. / (1. + cos)),
+                                        sun.diffuse,
+                                        sun.glossy,
+                                        sun.transmission,
+                                        TAU * (1. - cos),
+                                    );
+                        }
+                        let (a, b) = st.light(si, 0x4900_0000 + bounce as u64);
+                        let Some((l, diffuse, singular_pdf)) = filter.sample(v, a, b, u) else {
+                            break;
+                        };
+                        let reflected = n.dot(l) > 0.;
+                        if (!diffuse && reflected && !reflect)
+                            || (!reflected && !refract)
+                            || (ng.dot(l) > 0.) != reflected
+                        {
+                            break;
+                        }
+                        let (value, pdf) = if singular_pdf > 0. {
+                            (tint * singular_pdf, singular_pdf)
+                        } else {
+                            filter.eval(l)
+                        };
+                        if pdf <= 0. || !pdf.is_finite() {
+                            break;
+                        }
+                        throughput = throughput * value * pdf.recip();
+                        if throughput.largest() <= 0. {
+                            break;
+                        }
+                        state.min_pdf = state.min_pdf.min(pdf);
+                        if medium && !reflected {
+                            state.inside = transmitted_media;
+                        }
+                        dp += h.t * spread;
+                        spread = spread.max(1.);
+                        o = p + ng
+                            * (if reflected { 1e-7 } else { -1e-7 }
+                                * p.map(f64::abs).largest().max(1.));
+                        d = l;
+                        state.analytic = Some(LightRay {
+                            excluded,
+                            local_mis: false,
+                            reflected,
+                            diffuse,
+                            pdf,
+                        });
+                        // Mesh emitters use BSDF sampling alone on this branch.
+                        state.mesh_pdf = None;
+                        state.scatter(s, diffuse, reflected);
+                        continue;
+                    }
+                    if opaque && (!reflected || !reflect) {
+                        glass_diffuse = Some(filter);
+                    } else {
+                        if (reflected && !reflect) || (!reflected && !refract) {
+                            break;
+                        }
+                        dp += h.t * spread;
+                        if medium && !reflected {
+                            state.inside = transmitted_media;
+                        }
+                        throughput = throughput
+                            * match (transmission, reflected) {
+                                (None, _) => tint,
+                                (Some(_), true) => V::splat(1.),
+                                (Some(_), false) => tint.map(f64::sqrt),
+                            };
+                        if film.0 > 0. {
+                            let f = br::coat::iridescence(-n.dot(d), film, None);
+                            let factor = if reflected { f } else { V::splat(1.) - f };
+                            throughput = throughput
+                                * factor
+                                * factor.dot(V::splat(1. / 3.)).max(1e-12).recip();
+                        }
+                        // Leave from the side the new direction points to, so the
+                        // boundary is not hit again.
+                        let side = if tri.normal.dot(out) > 0. {
+                            tri.normal
+                        } else {
+                            -tri.normal
+                        };
+                        o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
+                        d = out;
+                        state.mesh_pdf = None;
+                        state.scatter(s, false, reflected);
+                        state.path.singular = true;
+                        state.analytic = Some(LightRay::delta(reflected, excluded));
+                        if throughput.largest() <= 0. {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                Some(Special::Portal {
+                    mut offset,
+                    mut mirror,
+                    mix,
+                }) => {
+                    // Translate (and mirror per axis) without scattering. The jump is free, but
+                    // the hit used a depth step, and the next hit is not light sampled.
+                    if bounce == depth {
+                        break;
+                    }
+                    dp += h.t * spread;
+                    let hit = o + d * h.t;
+                    let mut tint = s.materials[tri.material];
+                    if let Some(m) = mix {
+                        if m.alternate(hit, state.portals) {
+                            (offset, mirror, tint) = (m.offset, m.mirror, m.tint);
+                        } else if state.portals > 0 {
+                            tint = m.repeat;
+                        }
+                    }
+                    state.portals += 1;
+                    state.path.portals = state.portals;
+                    o = hit * mirror + offset;
+                    d = d * mirror;
+                    throughput = throughput * tint;
+                    state.mesh_pdf = None;
+                    if throughput.largest() <= 0. {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if !guide
+                && !can_scatter
+                && !s.shaders[tri.material]
+                    .as_ref()
+                    .is_some_and(|s| s.binds_transparent())
+            {
+                break;
+            }
+            dp += h.t * spread;
+            let p = o + d * h.t;
+            let ng = if tri.normal.dot(d) < 0. {
+                tri.normal
+            } else {
+                -tri.normal
+            };
+            let ns = self.smooth(h, ng);
+            let mut albedo = tri
+                .mapping
+                .map_or(color, |i| texture::sample(&s.pixels, &s.mappings[i], h));
+            if let Some(i) = tri.noise_ramp {
+                albedo = texture::noise_ramp(&s.noise_ramps[i], h);
+            }
+            if let Some(i) = tri.screen {
+                albedo = self.screen(
+                    &s.screens[i],
+                    albedo,
+                    Surface { hit: h, p, ng, ns },
+                    st,
+                    si,
+                    bounce,
+                );
+            }
+            let mut n = glass_diffuse.as_ref().map_or(ns, |g| g.n);
+            if let Some(i) = tri.normal_map {
+                let map = &s.normal_maps[i];
+                n = texture::mapped(map, texture::sample(&s.pixels, &map.mapping, h), h, n, ng);
+            }
+            if let Some(i) = tri.bump {
+                n = texture::bumped(&s.bumps[i], h, n, ng, dp as f32);
+            }
+            // Red is roughness and green is metallic. glTF packs roughness in green
+            // and metallic in blue, so its textures need repacking.
+            let mut mr = surface.map_or([0.; 2], |c| [c.metallic, c.roughness]);
+            if let Some(shader) = &s.shaders[tri.material]
+                && !shader.has_surface()
+            {
+                let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
+                let outputs = shader.evaluate(
+                    p,
+                    self.shader_context(h, d, dp, path),
+                    uv.map(|v| v as f32),
+                    |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
+                );
+                graph_normal = outputs.normal;
+                albedo = outputs.base.unwrap_or(albedo);
+                if crossings < max_crossings && outputs.transparent.largest() > 0. {
+                    // Choose one continuation after evaluating emission. Both the
+                    // diffuse direct estimate and its BSDF ray use the same weight.
+                    let t = outputs.transparent.largest();
+                    let r = if can_scatter {
+                        albedo.largest().max(0.)
+                    } else {
+                        0.
+                    };
+                    let chance = t / (t + r);
+                    if r == 0. || st.light(si, 0x5200_0000 + step as u64).0 < chance {
+                        throughput = throughput * outputs.transparent * chance.recip();
+                        o = p - ng * (1e-7 * p.map(f64::abs).largest().max(1.));
+                        state.analytic = previous_light;
+                        state.passed_distance = prior_distance + h.t;
+                        state.path.transparent += 1;
+                        continue;
+                    }
+                    throughput = throughput * ((t + r) / r);
+                }
+                mr[0] = outputs.metallic.unwrap_or(mr[0]);
+                mr[1] = outputs.roughness.unwrap_or(mr[1]);
+            }
+            if guide {
+                return if s.pass == br::Pass::Albedo {
+                    albedo
+                } else {
+                    graph_normal.unwrap_or(n)
+                };
+            }
+            if !can_scatter {
+                break;
+            }
+            let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
+            let toon = graph_lobe.and_then(|g| g.toon);
+            let translucent = graph_lobe.is_some_and(|g| g.translucent);
+            if translucent {
+                ng = -ng;
+                ns = -ns;
+                n = -n;
+            }
+            if let Some((ior, g)) = graph_lobe.and_then(|g| g.refraction.map(|ior| (ior, g))) {
+                let eta = if tri.normal.dot(d) < 0. {
+                    1. / ior
+                } else {
+                    ior
+                };
+                let (u, v) = st.get(si, bounce + 1);
+                let alpha = f64::from(g.roughness).powi(2);
+                let z = (1. - alpha * alpha * (1. - u).max(1e-12).ln())
+                    .sqrt()
+                    .recip();
+                let micro = direction_about(n, z, v);
+                let ci = -d.dot(micro);
+                let k = 1. - eta * eta * (1. - ci * ci);
+                if k < 0. || ci <= 0. {
+                    break;
+                }
+                let out = d * eta + micro * (eta * ci - k.sqrt());
+                if out.dot(ng) >= 0. || out.dot(n) >= 0. {
+                    break;
+                }
+                let masking = |c: f64| {
+                    let a = c / (alpha * (1. - c * c).max(0.).sqrt()).max(1e-12);
+                    if a >= 1.6 {
+                        1.
+                    } else {
+                        (3.535 * a + 2.181 * a * a) / (1. + 2.276 * a + 2.577 * a * a)
+                    }
+                };
+                let nv = (-d.dot(n)).max(1e-8);
+                throughput =
+                    throughput * albedo * (ci * masking(nv) * masking(-out.dot(n)) / (nv * z));
+                d = out;
+                o = p - ng * (1e-7 * p.map(f64::abs).largest().max(1.));
+                state.scatter(s, false, false);
+                state.path.singular = alpha == 0.;
+                state.mesh_pdf = None;
+                state.analytic = Some(LightRay::delta(false, excluded));
+                continue;
+            }
+            let mut exit_index = h.index;
+            let bsdf = surface.map(|c| {
+                let (m, r) = tri.mr.map_or((mr[0] as f64, mr[1] as f64), |i| {
+                    let t = texture::sample(&s.pixels, &s.mappings[i], h);
+                    (t.1.clamp(0., 1.), t.0.clamp(0., 1.))
+                });
+                // Single scattering turns the compensation off (E = 1) and keeps the
+                // diffuse under ED/E, the dielectric reflectance of escaping light.
+                let (e, eavg, ed) = br::ggx_energy::lookup(r, n.dot(-d).clamp(0., 1.));
+                let (e, ed) = if c.multiscatter {
+                    (e, ed)
+                } else {
+                    (1., ed / e.max(1e-6))
+                };
+                let base = Bsdf::new(albedo, m, r)
+                    .multiscatter(e, eavg, ed)
+                    .with_sun_disk(self.sun_disk || graph_lobe.is_some());
+                let base = if let Some(g) = graph_lobe {
+                    base.graph_lobe(g.tangent, g.aspect, g.coat_ior, g.sheen, r)
+                        .with_film(g.film)
+                } else {
+                    base
+                };
+                let Some(i) = c.coat else { return base };
+                let coat = &s.coats[i];
+                if coat.weight == 0. && tri.coat_maps[0].is_none() {
+                    return base;
+                }
+                let [weight, roughness] = tri.coat_maps.map(|map| {
+                    map.map(|(index, channel)| {
+                        use br::CoatChannel::*;
+                        let rgb = texture::sample(&s.pixels, &s.mappings[index], h);
+                        match channel {
+                            Red => rgb.0,
+                            Green => rgb.1,
+                            Blue => rgb.2,
+                            Luma => rgb.dot(V(0.2126, 0.7152, 0.0722)),
+                        }
+                        .clamp(0., 1.)
+                    })
+                });
+                let weight = weight.unwrap_or(coat.weight);
+                base.with_sun_disk(weight > 0.)
+                    .with_coat(coat, n.dot(-d), weight, roughness)
+            });
+            let bsdf = bsdf.map(|b| b.filtered(alpha_floor));
+            let view = -d;
+            let mut mapped =
+                tri.normal_map.is_some() || tri.bump.is_some() || graph_normal.is_some();
+            let mut smooth = mapped || tri.smooth.is_some();
+            o = p + ng * (1e-7 * p.map(f64::abs).largest().max(1.));
+            if let Some(g) = graph_lobe.filter(|g| g.radius.largest() > 0. && g.walk.is_some()) {
+                let mut dimension = 0x5800_0000 + step as u64 * 1024;
+                let Some((exit, attenuation)) = self.random_walk(
+                    Surface {
+                        hit: h,
+                        p,
+                        ng,
+                        ns: n,
+                    },
+                    albedo,
+                    g.radius,
+                    g.walk.unwrap(),
+                    d,
+                    || {
+                        dimension += 1;
+                        st.light(si, dimension)
+                    },
+                ) else {
+                    break;
+                };
+                albedo = attenuation;
+                ng = exit.ng;
+                ns = exit.ns;
+                n = ns;
+                mapped = false;
+                smooth = true;
+                exit_index = exit.hit.index;
+                o = exit.p + ng * (1e-7 * exit.p.map(f64::abs).largest().max(1.));
+            } else if let Some(g) = graph_lobe.filter(|g| g.radius.largest() > 0.) {
+                // Sample a channel and a radial diffusion distance, then
+                // project the disk back to the same surface. Retain the
+                // original point when the disk falls beyond the silhouette.
+                let (u, v) = st.light(si, 0x5700_0000 + step as u64);
+                let channel = ((u * 3.) as usize).min(2);
+                let radius = g.radius.array()[channel];
+                let distance = -radius * (1. - v).max(1e-7).ln();
+                let reach = distance + 1e-3;
+                let start = p
+                    + ng * reach
+                    + hemisphere(ng, (u * 3.).fract() * std::f64::consts::TAU, 1.) * distance;
+                if let Some(exit) =
+                    self.bvh
+                        .trace(&s.triangles, start, -ng, 2. * reach, false, |_| true)
+                    && s.triangles[exit.index].material == tri.material
+                {
+                    o = start - ng * (exit.t - 1e-7 * p.map(f64::abs).largest().max(1.));
+                }
+                // Evaluate all three radial PDFs under the same sample.
+                // Channels of radius zero are point masses at the entry.
+                let pdf = g.radius.map(|r| {
+                    if radius == 0. {
+                        f64::from(r == 0.)
+                    } else if r == 0. {
+                        0.
+                    } else {
+                        (-distance / r).exp() / r
+                    }
+                });
+                throughput = throughput * pdf * (3. / (pdf.0 + pdf.1 + pdf.2));
+            }
+            let mut dim = 129 + bounce as u64;
+            if bsdf.is_none() {
+                throughput = throughput * albedo;
+            }
+            // Point clamp: the first scatter vertex takes the direct limit, later ones the
+            // indirect limit. Zero leaves the light loop unchanged.
+            let point_limit = s
+                .point_clamp
+                .and(s.hit_clamp)
+                .map_or(0., |v| v[usize::from(bounce - state.portals > 0)]);
+            let pmf = if point_limit > 0. && s.point_clamp == Some(PointClamp::Tree) {
+                self.point_pmf(o, n)
+            } else {
+                [0.; 2]
+            };
+            let visibility = |dir: V, diffuse: bool, glossy: bool| {
+                if diffuse == glossy || bsdf.is_none() {
+                    return f64::from(diffuse);
+                }
+                let share = bsdf.as_ref().unwrap().diffuse_share(n, view, dir);
+                if diffuse { share } else { 1. - share }
+            };
+            for (li, l) in s.lights.iter().enumerate() {
+                if excluded & l.link != 0 {
+                    continue;
+                }
+                let (u, v) = if finite_light(l) {
+                    let pair = st.light(si, dim);
+                    dim += 128;
+                    pair
+                } else {
+                    (0., 0.)
+                };
+                let LampTarget {
+                    w,
+                    projection,
+                    solid,
+                } = lamp_target(l, o, u, v, bsdf.is_none());
+                let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
+                    l.power * PI.recip()
+                } else {
+                    l.power
+                };
+                let r2 = w.dot(w);
+                let r = r2.sqrt();
+                let mut cosine = n.dot(w) / r;
+                match l.shape {
+                    Shape::Point => cosine *= projection,
+                    Shape::Spot => cosine *= projection * l.spot(-w),
+                    _ => cosine *= (l.back.dot(w) / r).max(0.),
+                }
+                if r2 <= 0. || cosine <= 0. || smooth && ng.dot(w) <= 0. {
+                    continue;
+                }
+                let dir = w * r.recip();
+                cosine *= visibility(dir, l.diffuse, l.glossy) * toon_weight(toon, n.dot(dir));
+                if cosine <= 0. {
+                    continue;
+                }
+                let Some(pass) = self.shadow(
+                    ShadowRay {
+                        path,
+                        o,
+                        d: dir,
+                        tmax: r * (1. - 1e-7),
+                        inside,
+                        crossings,
+                    },
+                    true,
+                    |j| {
+                        self.occludes(j)
+                            && (l.blocker == 0
+                                || s.visibility
+                                    .get(&s.triangles[j].object)
+                                    .is_none_or(|v| l.blocker & v[0] == 0))
+                    },
+                ) else {
+                    continue;
+                };
+                let mut shadow = 1.;
+                if mapped {
+                    shadow = texture::shadow(ns, n, dir);
+                    cosine *= shadow;
+                }
+                // Legacy keeps its exact expression; principled uses f(v, l).
+                let mut direct = match &bsdf {
+                    None if solid.is_some() => {
+                        let ratio = solid.unwrap_or(0.);
+                        throughput
+                            * intensity
+                            * (n.dot(dir)
+                                * shadow
+                                * ratio
+                                * FRAC_1_PI
+                                * toon_weight(toon, n.dot(dir)))
+                    }
+                    None => throughput * intensity * (cosine / (r2 * PI)),
+                    Some(b) => {
+                        let (value, pdf) = b.eval(n, view, dir);
+                        if self.local_mis && finite_light(l) && l.glossy && l.diffuse {
+                            let projected = match l.shape {
+                                Shape::Point | Shape::Spot => PI * l.radius * l.radius * projection,
+                                _ => {
+                                    l.u.cross(l.v).length()
+                                        * l.back.dot(dir)
+                                        * if l.shape == Shape::Ellipse {
+                                            PI * 0.25
+                                        } else {
+                                            1.
+                                        }
+                                }
+                            };
+                            cosine *= mis(1., pdf * projected / r2);
+                        }
+                        throughput * value * intensity * (cosine / r2)
+                    }
+                };
+                if MEDIA {
+                    direct = direct * medium::transmittance(self.media(0), o, dir, r);
+                }
+                if self.shadow_glass || MEDIA && inside != 0 {
+                    direct = direct * pass;
+                }
+                if point_limit > 0. {
+                    // A selected sample weighs direct / p, so its clamp scales back by p.
+                    let p = if s.point_clamp == Some(PointClamp::Uniform) {
+                        (s.lights.len() as f64).recip()
+                    } else {
+                        pmf[li]
+                    };
+                    // An unselectable light, or a limit that underflows to 0, adds nothing.
+                    let cap = p * point_limit;
+                    if cap <= 0. {
+                        continue;
+                    }
+                    direct = cap_hit(direct, cap);
+                }
+                light = light + direct;
+            }
+            // Every Sun, one uniform solid-angle sample each; sun k has its own dimensions.
+            // A Cycles-singular principled surface reflects each disk as a perfect mirror.
+            let mirror = bsdf.as_ref().is_some_and(Bsdf::delta);
+            for (k, sun) in s.suns.iter().enumerate() {
+                if excluded & sun.link != 0 {
+                    continue;
+                }
+                let (u, v) = st.light(si, 0x7000_0000 + ((k as u64) << 16) + bounce as u64);
+                let l = sun_direction(sun.direction, sun.angle, u, v);
+                let cosine = n.dot(l).max(0.)
+                    * visibility(l, sun.diffuse, sun.glossy)
+                    * toon_weight(toon, n.dot(l));
+                let pass = if cosine > 0. && (!smooth || ng.dot(l) > 0.) {
+                    self.shadow(
+                        ShadowRay {
+                            path,
+                            o,
+                            d: l,
+                            tmax: f64::INFINITY,
+                            inside,
+                            crossings,
+                        },
+                        true,
+                        |j| self.occludes(j),
+                    )
+                } else {
+                    None
+                };
+                if let Some(pass) = pass {
+                    let c = (0.5 * sun.angle).cos();
+                    // Uniform solid angle sampling of the solar disk: L/pdf = 2E/(1+cos r).
+                    let le = sun.irradiance * (2. / (1. + c));
+                    let f = match &bsdf {
+                        Some(b) => b.sun(n, view, l),
+                        None => V(1. / PI, 1. / PI, 1. / PI),
+                    };
+                    let mut direct = throughput * f * le * cosine;
+                    if mapped {
+                        direct = direct * texture::shadow(ns, n, l);
+                    }
+                    if MEDIA {
+                        direct = direct * medium::transmittance(self.media(0), o, l, f64::INFINITY);
+                    }
+                    if self.shadow_glass || MEDIA && inside != 0 {
+                        direct = direct * pass;
+                    }
+                    light = light + direct;
+                }
+            }
+            if !self.emitters.is_empty() {
+                let at = Vertex {
+                    toon,
+                    path,
+                    index: exit_index,
+                    o,
+                    ng,
+                    ns,
+                    n,
+                    view,
+                    smooth,
+                    mapped,
+                    inside,
+                };
+                light = light
+                    + throughput
+                        * self.next_event::<MEDIA>(crossings, &at, bsdf.as_ref(), st, si, bounce);
+            }
+            if throughput.largest() <= 0.
+                || !cfg!(feature = "trace-black")
+                    && bounce + 1 == depth
+                    && s.world == V::ZERO
+                    && !self.emissive
+                    && !mirror
+                    && !(self.local_mis && bsdf.is_some())
+            {
+                break;
+            }
+            let (phi, r2) = if glass_diffuse.is_some() {
+                // The regular pair selected the lobe, so sample its direction independently.
+                st.light(si, 0x4800_0000 + bounce as u64)
+            } else {
+                st.get(si, bounce + 1)
+            };
+            if let Some(b) = &bsdf {
+                let Some((l, w, pdf, diffuse)) = b.sample_lobe(n, view, phi, r2, hemisphere) else {
+                    break;
+                };
+                d = l;
+                throughput = throughput * w;
+                state.mesh_pdf = (pdf > 0.).then_some(pdf);
+                state.scatter(s, diffuse, true);
+                state.path.singular = pdf == 0.;
+                if self.local_mis && pdf > 0. {
+                    state.analytic = Some(LightRay {
+                        excluded,
+                        local_mis: true,
+                        diffuse,
+                        reflected: true,
+                        pdf,
+                    });
+                }
+                if pdf == 0. {
+                    state.analytic = Some(LightRay::delta(true, excluded));
+                } else if s.world_no_diffuse != s.world_no_glossy {
+                    let share = b.diffuse_share(n, view, d);
+                    state.world = if s.world_no_diffuse {
+                        1. - share
+                    } else {
+                        share
+                    };
+                }
+            } else {
+                state.scatter(s, true, true);
+                d = hemisphere(n, phi * TAU, r2);
+                state.path.transmitted = translucent;
+                throughput = throughput * toon_weight(toon, n.dot(d));
+                state.mesh_pdf = Some(n.dot(d) * FRAC_1_PI);
+            }
+            if smooth && ng.dot(d) <= 0. {
+                break;
+            }
+            if mapped {
+                throughput = throughput * texture::shadow(ns, n, d);
+                if throughput.largest() <= 0. {
+                    break;
+                }
+            }
+            if let Some(pdf) = state.mesh_pdf {
+                state.min_pdf = state
+                    .min_pdf
+                    .min(glass_diffuse.map_or(pdf, |g| g.eval(d).1));
+            }
+            spread = spread.max(1.);
+        }
+        if matches!(s.pass, br::Pass::Albedo | br::Pass::ShadingNormal) {
+            V::ZERO
+        } else if s.pass == br::Pass::Alpha {
+            V::splat(1.)
+        } else {
+            light
+        }
+    }
+}
+pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
+    let world = World {
+        scene: s,
+        bvh,
+        // The final segment can still see image emitters and volume emission.
+        emissive: s.emission.iter().any(Option::is_some)
+            || s.media.iter().any(|m| m.emission != V::ZERO)
+            || s.special
+                .iter()
+                .flatten()
+                .any(|sp| matches!(sp.kind, Special::ImageEmission { .. })),
+        // The CPU sampler's uniforms are multiples of 2^-53.
+        emitters: Emitters::new(s, 53),
+        volume_emitters: Emitters::volume(s, 53),
+        sun_disk: s.has_sun_disk(),
+        local_mis: s.local_light_mis(),
+        typed_visibility: s.visibility.values().any(|v| v[2] & 14 != 0),
+        shadow_glass: s.shaders.iter().flatten().any(|s| s.binds_transparent())
+            || s.special.iter().flatten().any(|sp| {
+                matches!(
+                    sp.kind,
+                    Special::Glass {
+                        shadow: Some(_),
+                        ..
+                    }
+                )
+            }),
+        // Any `noshadow` material record, ordinary or special (scene.rs no_shadow).
+        no_shadow: if s.no_shadow.contains(&true) {
+            s.triangles
+                .iter()
+                .map(|t| s.no_shadow[t.material])
+                .collect()
+        } else {
+            Vec::new()
+        },
+    };
+    let camera = crate::camera::Camera::new(s, opts)?;
+    let mut pixels = vec![[0.; 3]; opts.width * opts.height];
+    pixels
+        .par_chunks_mut(opts.width)
+        .rev()
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                if !opts.film.converged.is_empty()
+                    && opts.film.converged[(opts.height - 1 - y) * opts.width + x]
+                {
+                    continue;
+                }
+                let st = Sampler::new(opts.seed, x, y, opts.sample_total, opts.depth);
+                let mut color = V::ZERO;
+                // Global sample indices of this range; the mean stays over its own spp samples.
+                for si in opts.sample_start..opts.sample_start + opts.spp {
+                    let ray = camera.sample(&st, si, x, y);
+                    if ray.direction == V::ZERO {
+                        continue;
+                    }
+                    color = color
+                        + if s.media.is_empty() {
+                            world.radiance::<false>(ray, opts.depth, &st, si)
+                        } else {
+                            world.radiance::<true>(ray, opts.depth, &st, si)
+                        };
+                }
+                *pixel = color.array().map(|x| (x / opts.spp as f64) as f32);
+            }
+        });
+    Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Mean pixel of a 32 x 32, depth 1 render of `scene` over seeds 1 to 4.
+    fn mean(name: &str, scene: &str, spp: u32) -> (Scene, V) {
+        let path = std::env::temp_dir().join(format!("br-render-{}-{name}.br", std::process::id()));
+        std::fs::write(&path, scene).unwrap();
+        let mut s = Scene::load(&path, false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bvh = Bvh::new(&mut s.triangles);
+        let mut sum = V::ZERO;
+        for seed in 1..=4 {
+            let opts = Options {
+                film: Default::default(),
+                scene: PathBuf::new(),
+                output: PathBuf::new(),
+                width: 32,
+                height: 32,
+                spp,
+                depth: 1,
+                seed,
+                threads: 1,
+                grouped_lights: false,
+                fp64_accum: false,
+                sample_start: 0,
+                sample_total: spp,
+            };
+            for p in render(&s, &bvh, &opts).unwrap() {
+                sum = sum + V::from(p) * (1. / (4. * 1024.));
+            }
+        }
+        (s, sum)
+    }
+
+    fn load(name: &str, scene: &str) -> (Scene, Bvh) {
+        let path = std::env::temp_dir().join(format!("br-render-{}-{name}.br", std::process::id()));
+        std::fs::write(&path, scene).unwrap();
+        let mut s = Scene::load(&path, false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bvh = Bvh::new(&mut s.triangles);
+        (s, bvh)
+    }
+    /// One render of `scene` at the given size, samples, depth and seed.
+    fn frame(
+        name: &str,
+        scene: &str,
+        size: usize,
+        spp: u32,
+        depth: usize,
+        seed: u64,
+    ) -> Vec<[f32; 3]> {
+        let (s, bvh) = load(name, scene);
+        let opts = Options {
+            film: Default::default(),
+            scene: PathBuf::new(),
+            output: PathBuf::new(),
+            width: size,
+            height: size,
+            spp,
+            depth,
+            seed,
+            threads: 1,
+            grouped_lights: false,
+            fp64_accum: false,
+            sample_start: 0,
+            sample_total: spp,
+        };
+        render(&s, &bvh, &opts).unwrap()
+    }
+    fn average(pixels: &[[f32; 3]]) -> V {
+        pixels.iter().fold(V::ZERO, |a, &p| a + V::from(p)) * (1. / pixels.len() as f64)
+    }
+
+    const ROOM: &str = "camera 0 -6 2 0 0 1 0 0 1 50\n\
+        world 0.05 0.06 0.07\n\
+        mat floor 0.8 0.7 0.6\n\
+        mat steel 0.7 0.7 0.7 principled 1 0.3\n\
+        mat lamp 0 0 0 emission 6 5 4\n\
+        tri floor -9 -9 0 9 -9 0 9 9 0\n\
+        tri floor -9 -9 0 9 9 0 -9 9 0\n\
+        tri steel -1 0 0 1 0 0 0 0 2\n\
+        tri lamp -0.5 1 3 0.5 1 3 0 2 3\n\
+        point 2 -1 3 4 4 4\n\
+        spot -2 -1 3 1 0 0 0 1 0 0 0 -1 60 0.2 9 9 9\n\
+        area 0 3 2.5 1 0 0 0 1 0 5 5 5\n\
+        ellipse 0 -3 2.5 1 0 0 0 0.5 0 3 3 3\n";
+
+    // Media that no ray reaches, and novolume flags, leave frames byte-identical.
+    #[test]
+    fn media_off_every_ray_change_nothing() {
+        let far = "medium 100 100 100 101 101 101 1 1 1 1 1 1 0.3 0.6\n";
+        let flagged = ROOM
+            .replace("4 4 4\n", "4 4 4 novolume\n")
+            .replace("5 5 5\n", "5 5 5 novolume\n");
+        let base = frame("room", ROOM, 24, 8, 3, 9);
+        assert!(average(&base).largest() > 0.);
+        assert_eq!(
+            frame("room-far", &(ROOM.to_owned() + far), 24, 8, 3, 9),
+            base
+        );
+        assert_eq!(frame("room-flagged", &flagged, 24, 8, 3, 9), base);
+    }
+
+    // A non-scattering slab between the camera, the floor and the light: every camera, shadow and
+    // emitter segment is attenuated over its full length, so central pixels drop by
+    // exp(-sigma_a (camera chord + light chord)), whatever samples the paths take. The light is
+    // 0.3 off the axis, so its chord through the slab is sqrt(1 + 0.15^2).
+    #[test]
+    fn absorbing_slab_attenuates_camera_shadow_and_emitter_segments() {
+        let slab = "medium -50 -50 0.5 50 50 1.5 0 0 0 0.5 0.5 0.5 0 0\n";
+        for (name, light) in [
+            ("point", "point 0.3 0 2 3 3 3\n"),
+            (
+                "emitter",
+                "mat lamp 0 0 0 emission 9 9 9\ntri lamp 0.29 -0.01 2 0.31 -0.01 2 0.3 0.01 2\n",
+            ),
+        ] {
+            let scene = format!(
+                "camera 0 0 5 0 0 0 0 1 0 0.5\nmat floor 0.8 0.8 0.8\n\
+                 tri floor -9 -9 0 9 -9 0 9 9 0\ntri floor -9 -9 0 9 9 0 -9 9 0\n{light}"
+            );
+            let clear = frame(name, &scene, 4, 64, 1, 3);
+            let hazy = frame(name, &(scene.clone() + slab), 4, 64, 1, 3);
+            let (a, b) = (average(&clear), average(&hazy));
+            assert!(a.largest() > 0.);
+            for (x, y) in a.array().into_iter().zip(b.array()) {
+                let want = (-0.5 * (1. + (1f64 + 0.15 * 0.15).sqrt())).exp();
+                assert!((y / x - want).abs() < 2e-3 * want, "{name} {a:?} {b:?}");
+            }
+        }
+    }
+
+    // A plane above the ray hides the lights from every scatter point; the ray never meets it.
+    #[test]
+    fn in_scatter_shadow_rays_see_meshes() {
+        let scene = "camera 0 -5 0 0 0 0 0 0 1 10\n\
+            medium -3 -6 -3 3 6 3 0.2 0.2 0.2 0 0 0 0.3 0\n\
+            mat roof 0.5 0.5 0.5\n\
+            tri roof -9 -9 1 9 -9 1 9 9 1\ntri roof -9 -9 1 9 9 1 -9 9 1\n\
+            point 0 0 2 9 9 9\nspot 0 2 2 1 0 0 0 1 0 0 0 -1 90 0 9 9 9\narea 0 0 2.5 1 0 0 0 1 0 9 9 9\n";
+        assert_eq!(average(&frame("roof", scene, 8, 16, 2, 5)), V::ZERO);
+    }
+
+    /// Direct single scattering seen along the central ray of a narrow camera inside a medium, by
+    /// quadrature over the ray (and the area light), against the rendered mean of a few pixels.
+    #[test]
+    fn in_scattering_matches_quadrature() {
+        let media = "medium -3 -6 -3 3 6 3 0.06 0.1 0.14 0.03 0.01 0 0.31 0.61\n\
+            medium -1 -2 -1 1 1 1 0.2 0.1 0 0 0 0.1 -0.4 0\n";
+        let camera = "camera 0 -5 0 0 0 0 0 0 1 0.05\n";
+        let lights = [
+            "point 1 0 0.5 4 3 2\n",
+            "spot 0 2 1.5 1 0 0 0 1 0 0 0 -1 60 0.3 30 30 30\n",
+            "area 0 -1 2 1.5 0 0 0 1 0 20 20 20\n",
+            "ellipse 0.5 3 -1 0 1 0 0 0 1 20 10 5\n",
+        ];
+        for light in lights {
+            let scene = format!("{camera}{media}{light}");
+            let (s, _) = load("quad", &scene);
+            let l = &s.lights[0];
+            let (o, d) = (V(0., -5., 0.), V(0., 1., 0.));
+            // Radiance-weighted single scattering from a point p on the light with intensity i.
+            let at = |x: V, p: V, i: V, geometry: &dyn Fn(V, f64) -> f64| {
+                let w = p - x;
+                let r = w.length();
+                let dir = w * r.recip();
+                let mut sum = V::ZERO;
+                for m in s.media.iter().filter(|m| inside(m, x)) {
+                    sum = sum + m.scatter * m.phase(d.dot(dir));
+                }
+                sum * i * (geometry(w, r) / (r * r)) * medium::transmittance(&s.media, x, dir, r)
+            };
+            let n = 4000;
+            let mut exact = V::ZERO;
+            for j in 0..n {
+                let t = (j as f64 + 0.5) * 11. / n as f64;
+                let x = o + d * t;
+                let mut lx = V::ZERO;
+                match l.shape {
+                    Shape::Point => lx = at(x, l.position, l.power, &|_, _| 1.),
+                    Shape::Spot => lx = at(x, l.position, l.power, &|w, _| l.spot(-w)),
+                    _ => {
+                        let k = 48;
+                        for a in 0..k {
+                            for b in 0..k {
+                                let (u, v) =
+                                    ((a as f64 + 0.5) / k as f64, (b as f64 + 0.5) / k as f64);
+                                let p = area_point(l, l.position, u, v);
+                                let facing = |w: V, r: f64| (l.back.dot(w) / r).max(0.);
+                                lx = lx
+                                    + at(x, p, l.power * PI.recip(), &facing)
+                                        * (1. / (k * k) as f64);
+                            }
+                        }
+                    }
+                }
+                exact = exact + medium::transmittance(&s.media, o, d, t) * lx * (11. / n as f64);
+            }
+            let got = average(&frame("quad", &scene, 4, 4096, 1, 11));
+            for (g, e) in got.array().into_iter().zip(exact.array()) {
+                assert!((g - e).abs() <= 0.01 * e, "{light} {got:?} {exact:?}");
+            }
+            let off = scene
+                .replace("\n", " novolume\n")
+                .replacen(" novolume", "", 3);
+            assert_eq!(average(&frame("quad-off", &off, 4, 64, 1, 11)), V::ZERO);
+        }
+    }
+    fn inside(m: &br::Medium, x: V) -> bool {
+        (0..3).all(|k| (m.min.array()[k]..=m.max.array()[k]).contains(&x.array()[k]))
+    }
+
+    // A `blue` emitter left out of the light table, here because a far
+    // brighter constant emitter under the floor makes its share negligible,
+    // is found only by BSDF rays, at full weight: the frame keeps the energy
+    // it has when the emitter is light sampled.
+    #[test]
+    fn masked_emitters_left_to_bsdf_rays_keep_their_energy() {
+        let plate = "camera 0 0 5 0 0 4 0 1 0 50\n\
+            mat floor 0.8 0.8 0.8\n\
+            mat steel 0.8 0.8 0.8 principled 0 0.5 emission 0.09 0.8 1 blue 0.195 0.957 0 7.2 1\n\
+            tex t 2 2 linear\n\
+            row 3f000000000000003f8000003f000000000000003e000000\n\
+            row 3f000000000000003f0000003f000000000000003f400000\n\
+            tri floor -9 -9 0 9 -9 0 9 9 0\n\
+            tri floor -9 -9 0 9 9 0 -9 9 0\n\
+            tri steel -0.5 -0.5 1 0.5 -0.5 1 0.5 0.5 1 mr t linear 0 0 1 0 1 1\n\
+            tri steel -0.5 -0.5 1 0.5 0.5 1 -0.5 0.5 1 mr t linear 0 0 1 1 0 1\n";
+        let sun = "mat sun 0 0 0 emission 1e9 1e9 1e9\ntri sun -1 -1 -1 1 -1 -1 0 1 -1\n";
+        let (lit, a) = mean("sampled", plate, 256);
+        let steel = |s: &Scene| {
+            let e = Emitters::new(s, 53);
+            (0..s.triangles.len())
+                .filter(|&i| s.emission[s.triangles[i].material].is_some_and(|e| e.blue.is_some()))
+                .map(|i| e.density_of(i) > 0.)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steel(&lit), [true, true]);
+        let (dark, b) = mean("skipped", &(plate.to_owned() + sun), 256);
+        assert_eq!(steel(&dark), [false, false]);
+        for (x, y) in a.array().into_iter().zip(b.array()) {
+            assert!(x > 0. && (x - y).abs() < 0.01 * x, "{a:?} {b:?}");
+        }
+    }
+}

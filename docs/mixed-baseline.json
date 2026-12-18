@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "blender": "5.3.0",
+  "depth": 5,
+  "size": [
+    32,
+    32
+  ],
+  "before": {
+    "3989": {
+      "shutter": {
+        "spp": 256,
+        "warnings": [],
+        "linear_rgb_rmse": 0.04622743758974631,
+        "scene_sha256": "8c19ab6f2cd387bda3af051c79ddf974983637d69c093ff8bcd0aacf26b12034"
+      },
+      "ring": {
+        "spp": 256,
+        "warnings": [
+          "object Torus: material VolumeAbsorption.001 is volume-only (Volume linked, Surface unlinked), omitting 480 triangles; its volume is not exported (a triangle is not on a box face, so the mesh is not an axis-aligned box, expected 4 to 256 boundary triangles), so these faces render transparent"
+        ],
+        "linear_rgb_rmse": 0.1779641099891852,
+        "scene_sha256": "2743996fdd41417c7a2f65bc395e304620602b86cd3703c718d7fd1fcdcaa178"
+      },
+      "wax": {
+        "spp": 256,
+        "warnings": [],
+        "linear_rgb_rmse": 0.149768862970377,
+        "scene_sha256": "4d29d61f219e578e64ba3b1b17335f988c054cf8abd875a1a2ac752ff3fa53dd"
+      },
+      "bounce": {
+        "spp": 1024,
+        "warnings": [],
+        "linear_rgb_rmse": 0.0495278549991932,
+        "scene_sha256": "17385e52c08efa3b7dba6d64fe9f3164bfc067cf937ab54c0640be1a9f734344"
+      }
+    },
+    "7919": {
+      "shutter": {
+        "spp": 256,
+        "warnings": [],
+        "linear_rgb_rmse": 0.04649359298498496,
+        "scene_sha256": "8c19ab6f2cd387bda3af051c79ddf974983637d69c093ff8bcd0aacf26b12034"
+      },
+      "ring": {
+        "spp": 256,
+        "warnings": [
+          "object Torus: material VolumeAbsorption.001 is volume-only (Volume linked, Surface unlinked), omitting 480 triangles; its volume is not exported (a triangle is not on a box face, so the mesh is not an axis-aligned box, expected 4 to 256 boundary triangles), so these faces render transparent"
+        ],
+        "linear_rgb_rmse": 0.17781118293480164,
+        "scene_sha256": "2743996fdd41417c7a2f65bc395e304620602b86cd3703c718d7fd1fcdcaa178"
+      },
+      "wax": {
+        "spp": 256,
+        "warnings": [],
+        "linear_rgb_rmse": 0.14949015546167996,
+        "scene_sha256": "f416948a7cf1550044f3de85cac35f7ee3f8f40dd769b3e65efc50047083da10"
+      },
+      "bounce": {
+        "spp": 1024,
+        "warnings": [],
+        "linear_rgb_rmse": 0.049580171243447387,
+        "scene_sha256": "17385e52c08efa3b7dba6d64fe9f3164bfc067cf937ab54c0640be1a9f734344"
+      }
+    }
+  },
+  "sources": {
+    "br": "c8232d6d9f3f46f2c999e8cc2d29bff8402f3b65ab6519d516070e39e6ded570",
+    "export_blender.py": "80d64cb305ce07c4711fb65a3a13ca4d5c463ccb4dfad02124dfd59b6f4b17b1"
+  }
+}

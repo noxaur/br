@@ -1,4 +1,4 @@
-"""Generate src/ggx_energy.rs, the unit-Fresnel GGX directional albedo table.
+"""Generate src/materials/ggx_energy.rs, the unit-Fresnel GGX directional albedo table.
 
   python3 tools/ggx_energy.py [--check]
 
@@ -37,7 +37,7 @@ def favg(nodes=64):
     x, w = np.polynomial.legendre.leggauss(nodes)
     mu = 0.5 * (x + 1)
     return float(np.sum(w * fresnel(mu) * mu))
-OUT = Path(__file__).resolve().parents[1] / "src" / "ggx_energy.rs"
+OUT = Path(__file__).resolve().parents[1] / "src" / "materials" / "ggx_energy.rs"
 
 
 def tanh_sinh(level):

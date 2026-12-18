@@ -1,0 +1,47 @@
+# Shader graphs
+
+Start with the [exporter](../tools/export_blender.py), [CPU interpreter](../src/shader/) and [GPU interpreter](../src/gpu/shared/shader.inc).
+Use the [inventory](shader-coverage.md) to distinguish an exported operation from a tested image.
+
+The exporter shares socket conversion, group traversal and operations across domains.
+Surface graphs run at hits. Uniform lamp, world and volume inputs fold at export.
+[Displacement](geometry.md#displacement) supports point attributes and procedural vertex fields.
+Pixel Wireframe uses the mean projected width of the two ray differentials.
+Supported Generated volume fields use a 33³ lattice on axis-aligned boxes.
+Fine detail can alias. Unsupported spatial lamps and arbitrary world graphs still warn.
+
+## Scene records
+
+```text
+mat paint 0.5 0.5 0.5 principled 0 0.5
+node paint p position
+node paint u x p
+node paint low value 0
+node paint high value 1
+node paint t clamp u low high
+node paint a color 0.1 0.2 0.8
+node paint b color 0.9 0.3 0.1
+node paint rgb mix t a b
+bind paint base_color rgb
+bind paint roughness t
+```
+
+References point backward within one material. A whole `surface` binding excludes other bindings.
+Unsupported value links can fall back independently. A failed closure branch can lose the entire surface, including emission.
+Check exporter warnings before debugging transport.
+
+## Shading decisions
+
+- Generated coordinates follow original points or Blender’s propagated rest positions. Recomputing from deformed bounds makes textures slide. Missing correspondence still warns.
+- Numeric surface links preserve signed radiance. Explicit emission still clips negative colors.
+- Integer Math truncates inputs and uses 32-bit arithmetic. Float registers can round results beyond ±2²⁴.
+- Voronoi uses W alone in 1D and XYZ plus W in 4D. The 1D lattice hashes floating-point coordinates. Using integer PCG there changes the pattern.
+- Linear HSV/HSL ramps use a 257-entry lookup. Check narrow transitions against Cycles.
+- Camera-visible point lights evaluate Is Camera Ray as false in Blender 5.3. Treating them like mesh emitters inverted the red/green [control](../tests/transport.py).
+- Translucent scatters into the opposite hemisphere. Diffuse Toon uses a cone with angular falloff. Beckmann Refraction samples only transmission and omits explicit lamp sampling.
+- Ambient Occlusion is baked at vertices. Small occluders between vertices can disappear.
+- Preserve branch normals when mixing closures. A single averaged normal changes both highlights. Second derivatives through nested bump heights remain approximate.
+- Clamp individual diffuse colors before adding them. Clamping the sum loses valid energy. The double-diffuse Cycles control returns red 1.75.
+- Transparent crossings preserve direction and scattering depth. Camera and shadow paths share the crossing budget.
+- Graph emission participates in light sampling. Small bright regions can be noisy with area sampling. Legacy portal-dependent image emission remains hit-only.
+- RGB dispersion and thin film are approximations. Validate stacked interfaces separately from a single layer.

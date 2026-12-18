@@ -1,0 +1,239 @@
+//! Surface-local values for the material interpreter. See context.inc for the
+//! corresponding device representation, including the compact ray footprint.
+use crate::{Frame, Triangle, Vec3 as V};
+
+#[derive(Clone, Copy, Default)]
+pub struct PathState {
+    pub depth: usize,
+    pub diffuse: u32,
+    pub glossy: u32,
+    pub transmission: u32,
+    pub transparent: usize,
+    pub length: f64,
+    pub from_diffuse: bool,
+    pub transmitted: bool,
+    pub shadow: bool,
+    pub sampled: bool,
+    pub singular: bool,
+    pub volume: bool,
+    pub portals: usize,
+    pub window: V,
+}
+
+#[derive(Clone, Copy)]
+pub struct Context<'a> {
+    pub normal: V,
+    pub geometric: V,
+    pub incoming: V,
+    pub tangent: V,
+    pub bitangent: V,
+    pub dpdx: V,
+    pub dpdy: V,
+    pub duvdx: [f32; 2],
+    pub duvdy: [f32; 2],
+    pub bary: [f32; 2],
+    pub dbdx: [f32; 2],
+    pub dbdy: [f32; 2],
+    pub backfacing: bool,
+    pub path: PathState,
+    attributes: &'a [[Frame; 3]],
+}
+
+impl<'a> Context<'a> {
+    pub fn new(
+        tri: &'a Triangle,
+        bary: [f32; 2],
+        d: V,
+        normal: V,
+        dp: f64,
+        path: PathState,
+    ) -> Self {
+        let backfacing = tri.normal.dot(d) > 0.;
+        let geometric = if backfacing { -tri.normal } else { tri.normal };
+        let [u, v, b, c, e, f] = tri.graph_uv.unwrap_or_default().map(f64::from);
+        let (du, dv, eu, ev) = (b - u, c - v, e - u, f - v);
+        let det = du * ev - dv * eu;
+        let sign = if det < 0. { -1. } else { 1. };
+        let axis = if det == 0. {
+            tri.e1
+        } else {
+            (tri.e1 * ev - tri.e2 * dv) * sign
+        };
+        let tangent = (axis - normal * axis.dot(normal)).unit();
+        let bitangent = normal.cross(tangent) * sign;
+
+        // Cycles differential_from_compact(Ng, dP), as in bump.inc. The dual
+        // edge basis maps world offsets to barycentric and UV increments.
+        let V(x, y, z) = geometric;
+        let a = if x != y || x != z {
+            V(z - y, x - z, y - x)
+        } else {
+            V(z - y, x + z, -y - x)
+        }
+        .unit();
+        let dual = tri.normal * tri.normal.dot(tri.e1.cross(tri.e2)).recip();
+        let offset = |dir: V| {
+            let p = dir * dp;
+            let s = p.dot(tri.e2.cross(dual));
+            let t = p.dot(dual.cross(tri.e1));
+            (
+                p,
+                [s as f32, t as f32],
+                [(s * du + t * eu) as f32, (s * dv + t * ev) as f32],
+            )
+        };
+        let (dpdx, dbdx, duvdx) = offset(a);
+        let (dpdy, dbdy, duvdy) = offset(geometric.cross(a));
+        Self {
+            normal,
+            geometric,
+            incoming: -d,
+            tangent,
+            bitangent,
+            dpdx,
+            dpdy,
+            duvdx,
+            duvdy,
+            bary,
+            dbdx,
+            dbdy,
+            backfacing,
+            path,
+            attributes: &tri.graph_attrs,
+        }
+    }
+
+    pub(super) fn value(self, field: Field, lane: u8) -> f32 {
+        let path = self.path;
+        let i = lane as usize;
+        let surface = path.depth > 0 && !path.shadow && !path.sampled && !path.volume;
+        let vector = match field {
+            Field::Normal => self.normal,
+            Field::Geometric => self.geometric,
+            Field::Incoming => self.incoming,
+            Field::Tangent => self.tangent,
+            Field::Bitangent => self.bitangent,
+            Field::Reflection => {
+                self.normal * (2. * self.normal.dot(self.incoming)) - self.incoming
+            }
+            Field::Window => path.window,
+            Field::PixelWidth => {
+                let projected = |v: V| (v - self.incoming * v.dot(self.incoming)).length();
+                return ((projected(self.dpdx) + projected(self.dpdy)) * 0.5) as f32;
+            }
+            Field::Length => return path.length as f32,
+            Field::Depth => return path.depth as f32,
+            Field::DiffuseDepth => return path.diffuse as f32,
+            Field::GlossyDepth => return path.glossy as f32,
+            Field::TransmissionDepth => return path.transmission as f32,
+            Field::TransparentDepth => return path.transparent as f32,
+            Field::Camera => return (path.depth == 0 && !path.shadow) as u8 as f32,
+            Field::Shadow => return path.shadow as u8 as f32,
+            Field::Backfacing => return self.backfacing as u8 as f32,
+            Field::Singular => return (path.singular && !path.sampled) as u8 as f32,
+            Field::Volume => return (path.volume && !path.sampled && !path.shadow) as u8 as f32,
+            Field::PortalDepth => return path.portals as f32,
+            Field::Diffuse => return (surface && path.from_diffuse) as u8 as f32,
+            Field::Glossy => return (surface && !path.from_diffuse) as u8 as f32,
+            Field::Transmission => return (surface && path.transmitted) as u8 as f32,
+            Field::Reflect => return (surface && !path.transmitted) as u8 as f32,
+            Field::Attribute | Field::Alpha => {
+                let index = if field == Field::Alpha { 3 } else { i % 3 };
+                let Some([a, b, c]) = self.attributes.get(i / 3) else {
+                    return 0.;
+                };
+                let [u, v] = self.bary;
+                return a[index] * (1. - u - v) + b[index] * u + c[index] * v;
+            }
+        };
+        vector.array()[i] as f32
+    }
+}
+
+// Discriminants are shared with shaderContextValue in context.inc.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub(super) enum Field {
+    Normal,
+    Geometric,
+    Incoming,
+    Tangent,
+    Bitangent,
+    Reflection,
+    Length,
+    Depth,
+    DiffuseDepth,
+    GlossyDepth,
+    TransmissionDepth,
+    TransparentDepth,
+    Camera,
+    Shadow,
+    Backfacing,
+    Diffuse,
+    Glossy,
+    Transmission,
+    Reflect,
+    Attribute,
+    Alpha,
+    Singular,
+    Volume,
+    PortalDepth,
+    PixelWidth,
+    Window,
+}
+
+impl Field {
+    pub(super) fn parse(op: &str) -> Option<Self> {
+        use Field::*;
+        Some(match op {
+            "normal" => Normal,
+            "geometric" => Geometric,
+            "incoming" => Incoming,
+            "tangent" => Tangent,
+            "bitangent" => Bitangent,
+            "reflection" => Reflection,
+            "ray_length" => Length,
+            "depth" => Depth,
+            "diffuse_depth" => DiffuseDepth,
+            "glossy_depth" => GlossyDepth,
+            "transmission_depth" => TransmissionDepth,
+            "transparent_depth" => TransparentDepth,
+            "camera_ray" => Camera,
+            "shadow_ray" => Shadow,
+            "backfacing" => Backfacing,
+            "diffuse_ray" => Diffuse,
+            "glossy_ray" => Glossy,
+            "transmission_ray" => Transmission,
+            "reflection_ray" => Reflect,
+            "singular_ray" => Singular,
+            "volume_ray" => Volume,
+            "portal_depth" => PortalDepth,
+            "window" => Window,
+            "pixel_width" => PixelWidth,
+            _ => return None,
+        })
+    }
+    pub(super) fn vector(self) -> bool {
+        (self as u8) <= Self::Reflection as u8 || matches!(self, Self::Attribute | Self::Window)
+    }
+}
+
+// Dielectric Fresnel and Layer Weight, with the relative IOR supplied by the
+// exporter so back-face hits can use the reciprocal.
+pub(super) fn shader_fresnel(dot: f32, eta: f32) -> f32 {
+    let c = dot.abs().min(1.);
+    let g2 = eta * eta - 1. + c * c;
+    if g2 <= 0. {
+        return 1.;
+    }
+    let g = g2.sqrt();
+    let a = (g - c) / (g + c);
+    let b = (c * (g + c) - 1.) / (c * (g - c) + 1.);
+    0.5 * a * a * (1. + b * b)
+}
+
+pub(super) fn shader_facing(dot: f32, blend: f32) -> f32 {
+    let b = blend.clamp(0., 0.99999);
+    let exponent = if b < 0.5 { 2. * b } else { 0.5 / (1. - b) };
+    1. - dot.abs().min(1.).powf(exponent)
+}

@@ -251,6 +251,15 @@ impl Emitters {
     }
     /// `new` with budgets of scanned texels and quadrature lookups.
     fn within(scene: &Scene, bits: i32, scan: f64, lookups: f64) -> Self {
+        Self::build(scene, bits, scan, lookups, false)
+    }
+    /// Use a separate distribution when some lights are hidden from volume rays.
+    /// Otherwise both sampling strategies can use the surface table.
+    pub fn volume(scene: &Scene, bits: i32) -> Option<Self> {
+        (!scene.media.is_empty() && scene.no_volume.iter().any(|&hidden| hidden))
+            .then(|| Self::build(scene, bits, SCAN_TOTAL, LOOKUPS, true))
+    }
+    fn build(scene: &Scene, bits: i32, scan: f64, lookups: f64, volume: bool) -> Self {
         // (triangle, area, weight); a `blue` weight is completed below.
         let mut candidates = Vec::new();
         // (candidate, mapping, map, steps, bound weight) of each `blue` triangle that may emit.
@@ -258,11 +267,26 @@ impl Emitters {
         let mut bounds = Bounds::new(scan);
         let (mut constant, mut bounded) = (0., 0.);
         for (i, t) in scene.triangles.iter().enumerate() {
+            if volume && scene.no_volume[t.material] {
+                continue;
+            }
             let Some(Emission { color, blue }) = &scene.emission[t.material] else {
                 continue;
             };
             let area = 0.5 * t.e1.cross(t.e2).length();
-            let w = area * (color.0 + color.1 + color.2);
+            // A graph can emit anywhere, including away from its vertices and
+            // centroid. Keep every such triangle eligible with unit-white weight.
+            let graph = scene
+                .shaders
+                .get(t.material)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| s.binds_emission());
+            let w = area
+                * if graph {
+                    3.
+                } else {
+                    color.0 + color.1 + color.2
+                };
             if !(w > 0. && w.is_finite()) {
                 continue;
             }

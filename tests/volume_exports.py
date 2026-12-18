@@ -4,7 +4,7 @@
 
 A material whose Cycles output has a Volume link but no Surface link renders in Cycles as a transparent
 boundary around the volume, so its faces must be omitted rather than exported as opaque default-gray diffuse.
-Unsupported volumes warn; supported ones (closed axis-aligned box, constant Volume Scatter, Volume Absorption
+Unsupported volumes warn; supported ones (closed convex volumes, constant Volume Scatter, Volume Absorption
 or Add Shader) export a medium record instead. Checked cases:
   volume_only    every face volume-only: no triangles, one warning naming the material
   mixed_slots    one object, faces split between a diffuse slot and a volume-only slot: only the diffuse
@@ -16,10 +16,13 @@ or Add Shader) export a medium record instead. Checked cases:
   inactive_out   two All outputs, the active one is volume-only: omitted
 Medium cases (no triangles; the record or the warning reason is checked):
   hg_box         Henyey-Greenstein scatter on a scaled box turned 90 degrees: medium, alpha 0
+  rotated_box    local bounds and world transform for a rotated box
+  sphere         all 80 outward hull planes on a convex mesh
   draine_add     Add Shader of Draine scatter and absorption: both coefficients, g and alpha
   absorb_only    absorption with a reroute and a negative-density scatter on the other Add input: g 0, alpha 0
   g_clamp        anisotropy 1 is clamped to 0.999 as in Cycles
-  linked_density, rotated_box, sphere, open_box, flipped, mixed_phase, hidden, principled_add: warn, no medium
+  nonconvex      complete triangle shell with matching world bounds
+  linked_density, open_box, flipped, mixed_phase, hidden, principled_add: warn, no medium
 Also: lights hidden from volume scatter end in novolume (Light.volume_factor is ignored), the volume of a
 material with a Surface and a world volume each warn.
 Set BLENDER to choose the Blender executable.
@@ -113,14 +116,18 @@ def medium_cases():
                     [29.5, 19.5, -0.5, 30.5, 20.5, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0.999, 0]),
         "linked_density": ([("scatter", (1, 1, 1), None, "HENYEY_GREENSTEIN", 0, 0)], "cube", (0, 30, 0), (1, 1, 1), 0,
                            "Density is linked"),
-        "rotated_box": ([SCATTER], "cube", (10, 30, 0), (1, 1, 1), 0.5, "not an axis-aligned box"),
-        "sphere": ([SCATTER], "sphere", (20, 30, 0), (1, 1, 1), 0, "not an axis-aligned box"),
+        "rotated_box": ([SCATTER], "cube", (10, 30, 0), (1, 1, 1), 0.5,
+                        [-.5] * 3 + [.5] * 3 + hg + [math.cos(.5), -math.sin(.5), 0, 10,
+                                                     math.sin(.5), math.cos(.5), 0, 30, 0, 0, 1, 0]),
+        "sphere": ([SCATTER], "sphere", (20, 30, 0), (1, 1, 1), 0,
+                   [19.5, 29.5, -.5, 20.5, 30.5, .5] + hg),
+        "nonconvex": ([SCATTER], "dent", (20, 40, 0), (1, 1, 1), 0, [19.5, 39.5, -.5, 20.5, 40.5, .5] + hg),
         "open_box": ([SCATTER], "open", (30, 30, 0), (1, 1, 1), 0, "box faces are missing"),
         "flipped": ([SCATTER], "flipped", (40, 30, 0), (1, 1, 1), 0, "flipped normals"),
         "mixed_phase": ([SCATTER, DRAINE], "cube", (50, 30, 0), (1, 1, 1), 0, "different phase functions"),
         "hidden": ([SCATTER], "cube", (60, 30, 0), (1, 1, 1), 0, "visible_shadow"),
         "principled_add": ([SCATTER, ("principled",) + (None,) * 5], "cube", (70, 30, 0), (1, 1, 1), 0,
-                           "is not a Volume Scatter"),
+                           "different phase functions"),
     }
 
 
@@ -134,6 +141,9 @@ def medium_object(name, mat, kind, location, scale, rot):
         bmesh.ops.create_uvsphere(bm, u_segments=8, v_segments=6, radius=0.5)
     else:
         bmesh.ops.create_cube(bm, size=1.0)
+        if kind == "dent":
+            bm.verts.ensure_lookup_table()
+            bm.verts[0].co *= -.4
         if kind == "open":
             bm.faces.ensure_lookup_table()
             bmesh.ops.delete(bm, geom=[bm.faces[0]], context="FACES_ONLY")
@@ -163,6 +173,7 @@ def material(name, surface=True, volume=False, outputs=None):
     diffuse.inputs["Color"].default_value = (*RGB, 1)
     vol = tree.nodes.new("ShaderNodeVolumePrincipled")
     vol.inputs["Density"].default_value = 2.0
+    vol.inputs["Blackbody Intensity"].default_value = 1.0  # unsupported volume warning control
     made = []
     for target, s, v, active in outputs or [("ALL", surface, volume, True)]:
         out = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -281,7 +292,24 @@ def synthetic(exporter_path):
         failed += not ok
         print("%-15s %-15s volume warnings %s expected %s %s"
               % (name, "", sorted(m for _, m in got_warn), sorted(m for _, m in want_warn), "ok" if ok else "FAIL"))
-    got_media = [[float(x) for x in r.split()[1:]] for r in records if r.startswith("medium ")]
+    got_media = []
+    for record in records:
+        if record.startswith("medium "):
+            values = record.split()[1:]
+            if "shell" in values:
+                assert values[14:16] == ["shell", "12"] and len(values) == 16 + 9*12
+                assert len(set(zip(*[iter(values[16:])]*3))) == 8
+                values = values[:14]
+            elif "hull" in values:
+                assert values[14:16] == ["hull", "80"]
+                assert len(values) == 16 + 4*80
+                for i in range(16, len(values), 4):
+                    x, y, z, h = map(float, values[i:i+4])
+                    assert .4 < h - 20*x - 30*y <= .5
+                values = values[:14]
+            elif len(values) > 14:
+                assert values.pop(14) == "transform"
+            got_media.append([float(x) for x in values])
     want_media = [m[-1] for m in media.values() if not isinstance(m[-1], str)]
     for name, m in media.items():
         want = m[-1]
