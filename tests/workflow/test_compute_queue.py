@@ -1,5 +1,6 @@
 """Exercise the CLI and queue in independent processes without renderer hardware."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -66,6 +67,26 @@ class QueueTests(unittest.TestCase):
             if time.monotonic() >= deadline:
                 self.fail(str(self.queue()))
             time.sleep(.02)
+
+    def test_long_cli_wait_reports_ticket_once_and_preserves_exit(self):
+        # Hold a real public renderer slot past the former ten-second repeat.
+        repo = self.root / "repo"
+        shutil.copytree(ROOT / "tools", repo / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(ROOT / "br", repo)
+        (repo / "build").mkdir()
+        renderer = repo / "build/br"
+        renderer.write_text('#!/bin/sh\nif [ "$1" = hold ]; then sleep 11; else exit 7; fi\n')
+        renderer.chmod(0o755)
+        env = dict(self.env, BR_QUEUE_VERBOSE="0")
+        with subprocess.Popen([repo / "br", "cpu", "hold"], env=env) as first:
+            self.until(lambda: any("running" in line for line in self.queue()))
+            result = subprocess.run([repo / "br", "cpu", "next"], env=env, capture_output=True,
+                                    text=True, timeout=20)
+            self.assertEqual(first.wait(timeout=5), 0)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn("waiting for another job", result.stderr)
 
     def test_priority_parallelism_and_clock(self):
         self.launch('first', hold=True)

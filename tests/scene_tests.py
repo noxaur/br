@@ -19,7 +19,7 @@ def run(root, *args, status=0, extra=None):
     result = subprocess.run([sys.executable, "tools/scene_tests.py", *args], cwd=root,
                             env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == status and "Traceback" not in result.stderr, (extra, result)
-    return result.stdout
+    return result.stdout + result.stderr
 
 
 def check_matrix(root):
@@ -60,6 +60,9 @@ proof = json.loads(subprocess.check_output([sys.executable, "tools/ingest.py", "
 digest = proof["files"][0]["sha256"]
 folder = Path(tempfile.mkdtemp(prefix="run-", dir="build/corpus/runs")).resolve()
 print(folder)
+for i in range(844):
+    print("scene progress", i)
+print("batch warning", file=sys.stderr)
 row = dict(id=key, backend="cpu", category="bsdf", area="materials", folder="0000-none",
            input_sha256=digest, status="pass", replay="python3 tools/corpus.py run " + key,
            metrics=dict(combined=dict(rmse=0, limit=.02, within_limit=True)))
@@ -106,6 +109,15 @@ if mode == "duplicate" and "--ingest" in sys.argv:
         links = json.loads((parent / "scenes.json").read_text())
         report = json.loads(Path(links["report"]).read_text())
         assert Path(links["dashboard"]).is_file()
+        assert "scene progress" not in log and "batch warning" not in log and len(log.splitlines()) < 16, log
+        batch_log = Path(links["report"]).with_name("batches.log").read_text()
+        assert "scene progress 843" in batch_log and "batch warning" in batch_log
+        if mode == "pass":
+            verbose = run(root, "--verbose", "--backend", "cpu", "--offline", *ids,
+                          extra={"BR_TEST_REMOTE_BACKENDS": ""})
+            assert "scene progress 843" in verbose
+        if mode == "unsupported" and strict:
+            assert "no camera" in log and "replay python3 tools/corpus.py run " + ids[1] in log
         assert bool(report["problems"]) == bool(status), (mode, log)
         assert report["coverage"]["decoded_bytes"] == report["coverage"]["covered_bytes"] == size
         assert report["planned"] == 2 and report["coverage"]["indexed"] == 2
@@ -144,6 +156,18 @@ def main():
         assert [(r["backend"], r["id"]) for r in report["results"]] == [("metal", key) for key in env_ids]
         assert all(r["status"] != "pass" and "replay" in r for r in report["results"])
         assert (out / "index.html").is_file() and path.read_bytes() == b"bad input"
+        # An empty cache across the broad selection must keep the full report
+        # while grouping the repeated path-specific misses on the console.
+        log = run(root, "--backend", "cpu", "--offline", status=1,
+                  extra={"BLENDER": "no-test-blender", "BR_TEST_REMOTE_BACKENDS": ""})
+        assert log.count("offline cache miss") == 1 and len(log.splitlines()) <= 12, log
+        assert "replay " in log and "SKIP" in log
+        assert len(log.splitlines()) <= 3 and "batches.log" in log, log
+        assert "\x1b" not in log
+        assert [line[:7] for line in log.splitlines()] == ["FAIL   ", "log    ", "replay "], log
+        matrix, = set((root / "build/corpus/runs").glob("matrix-*")) - {out}
+        report = json.loads((matrix / "report.json").read_text())
+        assert report["planned"] == len(ids) and set(report["unavailable"]) == set(ids)
         check_matrix(root)
     print("Scene matrix CLI, backend filters, source coverage, pin and replay checks passed")
 

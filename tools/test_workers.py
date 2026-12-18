@@ -53,6 +53,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -416,6 +417,7 @@ class Board:
             self.pending[backend] -= 1
             if not self.pending[backend]:
                 self.lock.notify_all()
+            return len(self.failed)
 
 
 def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose, first):
@@ -442,14 +444,16 @@ def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose, first):
                     "moving %s to another %s worker" % (name, backend) if left else
                     "no %s worker is left" % backend), sys.stderr)
                 return
-            board.finish(backend, name, device, text)
+            if board.finish(backend, name, device, text) > 3 and not verbose:
+                continue
             say("FAIL %s %s on %s (%.0f s): %s" % (backend, name, device, time.monotonic() - start,
                                                    dispatch.summary(text)), sys.stderr)
             if verbose:
                 say("\n".join("    " + line for line in text.splitlines()), sys.stderr)
             continue
         board.finish(backend, name, device)
-        say("ok   %s %s on %s (%.0f s)" % (backend, name, device, time.monotonic() - start))
+        if verbose:
+            say("ok   %s %s on %s (%.0f s)" % (backend, name, device, time.monotonic() - start))
 
 
 def distribute(selected, slots, fleet, sha, timeout, verbose):
@@ -465,10 +469,18 @@ def distribute(selected, slots, fleet, sha, timeout, verbose):
                                         args=(board, fleet, slot, sha, timeout, cancel, verbose, first)))
     for t in threads:
         t.start()
+    start = time.monotonic()
+    notice = 30
     try:
         for t in threads:
             while t.is_alive():
                 t.join(0.5)
+                elapsed = time.monotonic() - start
+                if elapsed >= notice:
+                    with board.lock:
+                        say(f"Workers: {len(board.passed)} passed, {len(board.failed)} failed, "
+                            f"{sum(board.pending.values())} outstanding ({elapsed:.0f}s elapsed)", sys.stderr)
+                    notice *= 2
     except KeyboardInterrupt:
         cancel.set()
         with board.lock:
@@ -533,14 +545,19 @@ def main(argv=None):
             }
             opt.report.write_text(json.dumps(evidence, indent=2) + "\n")
     report()
-    say("remote tests on %s (working tree snapshot of HEAD %s)" % (sha[:12], head[:12]))
-    if kept:
+    detail = opt.verbose or opt.plan
+    if detail:
+        say("remote tests on %s (working tree snapshot of HEAD %s)" % (sha[:12], head[:12]))
+    if kept and detail:
         say("kept local: %d path%s%s" % (len(kept), "" if len(kept) == 1 else "s",
                                          "" if opt.verbose else " (--verbose lists them)"))
         if opt.verbose:
             for path, why in kept:
                 say("  %s: %s" % (path, why))
-    if "cpu" in selected:
+    if "cpu" in selected and not detail and len(cpu_skipped) > 2:
+        reasons = Counter(why for _, _, why in cpu_skipped)
+        say("skip cpu on workers: " + ", ".join(f"{n} {why}" for why, n in reasons.items()))
+    elif "cpu" in selected:
         covered = {GATES[g]: g for g in public}
         for name, script, why in cpu_skipped:
             part = (" (its Blender-free part runs as %s)" % covered[script]) if script in covered else ""
@@ -548,9 +565,13 @@ def main(argv=None):
                 % (name, why, part))
     if opt.verbose:
         say("changed since %s: %s" % (base[:12], " ".join(changed) or "nothing"))
+
+    def selection(names):
+        return " ".join(names) if detail else f"{len(names)} fixtures"
+
     for backend in BACKENDS:
-        if backend in selected:
-            say("selected %s: %s" % (backend, " ".join(selected[backend])))
+        if detail and backend in selected:
+            say("selected %s: %s" % (backend, selection(selected[backend])))
     if not selected:
         say("no remote tests selected: no change since %s affects a renderer backend%s"
             % (base[:12], "" if controller else "; the cpu checks ran locally"))
@@ -580,6 +601,9 @@ def main(argv=None):
     results = dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, log, fleet)
     unreachable = ["%s: %s" % (d, dispatch.brief(i)) for (d, _), i in results.items() if isinstance(i, Exception)]
     evidence["unreachable"] = [d for (d, _), i in results.items() if isinstance(i, Exception)]
+    if not detail and len(unreachable) > 3:
+        say(f"{len(unreachable)} workers unreachable (showing 3)", sys.stderr)
+        unreachable = unreachable[:3]
     for line in unreachable:
         say("worker unreachable: " + line, sys.stderr)
     slots, skipped = [], []
@@ -587,7 +611,8 @@ def main(argv=None):
         found = [s for s in dispatch.ranked(results, backend, fleet) if s[1] is not None]
         if found:
             slots.extend(found)
-            say("%s workers: %s" % (backend, " ".join(s[0] for s in found)))
+            if detail:
+                say("%s workers: %s" % (backend, " ".join(s[0] for s in found)))
         else:
             skipped.append(backend)
     evidence["workers"] = {backend: [slot[0] for slot in slots if slot[2] == backend] for backend in selected}
@@ -597,10 +622,10 @@ def main(argv=None):
         names = selected.pop(backend)
         if controller and (backend == "cpu" or opt.backend):
             say("FAIL %s tests (%s): no reachable worker offers the %s backend. %s"
-                % (backend, " ".join(names), backend, CONTROLLER_FIX), sys.stderr)
+                % (backend, selection(names), backend, CONTROLLER_FIX), sys.stderr)
             status = 1
         else:
-            say("SKIP %s tests (%s): no reachable worker offers %s" % (backend, " ".join(names), backend))
+            say("SKIP %s tests (%s): no reachable worker offers %s" % (backend, selection(names), backend))
     if not selected:
         return status
     try:
@@ -613,16 +638,30 @@ def main(argv=None):
     for row in evidence["results"]:
         row["status"], row["device"] = outcomes.get((row["backend"],row["fixture"]), ("not run",None))
     report()
+    reported = set()
     for backend, name in board.lost:
+        if not opt.verbose and backend in reported:
+            continue
+        reported.add(backend)
         say("FAIL %s %s: not run, every %s worker was lost; check the workers above and rerun"
             % (backend, name, backend), sys.stderr)
     total = sum(len(n) for n in selected.values())
     say("remote tests: %d passed, %d failed, %d not run, of %d%s" % (
         len(board.passed), len(board.failed), len(board.lost), total,
         "" if not skipped else "; skipped backends: " + ", ".join(skipped)))
-    if board.failed and not opt.verbose:
-        say("rerun with python3 tools/test_workers.py --verbose for each failure's full output, or "
-            "./br run --device NAME --backend B --commit %s --fixture TEST" % sha[:12], sys.stderr)
+    if board.failed or board.lost:
+        logs = opt.report.parent if opt.report else ROOT / "build/test-runs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=logs, prefix="workers-", suffix=".log", delete=False) as log:
+            for i, (backend, name, device, error) in enumerate(board.failed):
+                replay = shlex.join(["./br", "run", "--device", device, "--backend", backend,
+                                     "--commit", sha, "--fixture", name])
+                print(f"FAIL {backend} {name} on {device}\n{error}\nreplay {replay}", file=log)
+                if i == 0:
+                    say("replay " + replay, sys.stderr)
+            for backend, name in board.lost:
+                print(f"Not run: {backend} {name}", file=log)
+        say(f"Worker failures: {log.name}", sys.stderr)
     return 1 if board.failed or board.lost or status else 0
 
 

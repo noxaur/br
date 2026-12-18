@@ -2,6 +2,7 @@
 
 ## Next
 
+- Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Compile spatially varying world and lamp inputs beyond uniform folding and the direct environment map.
 - Validate propagated rest coordinates through shape keys combined with topology changes.
