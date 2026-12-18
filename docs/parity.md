@@ -16,6 +16,7 @@ Use an [ingestion package](ingestion.md) to keep the source, its files and a sce
 | Does the graph survive export? | [Shader inventory](shader-coverage.md) and [graph limits](shader-graphs.md) |
 | Does it move and shade correctly? | [Geometry](geometry.md), [media](medium-fields.md) and [mixed scenes](acceptance.md) |
 | Are we comparing the same pixels? | [Camera and film](camera-film.md), [shift](camera-shift.md) and [private references](liberty-prime.md) |
+| Where does br differ from the Cycles kernel? | [Correctness reference](cycles-correctness.md) with closed-form cases |
 | How do I reproduce a failure? | [Testing](testing.md) and [open cases](../REQUESTS.md) |
 
 ## Decisions worth keeping

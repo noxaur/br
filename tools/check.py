@@ -101,6 +101,8 @@ CHECKS = [
     Check("scene-tests", [PY, "tests/scene_tests.py"], [], "check offline public scene test routing"),
     Check("corpus-catalog", [PY, "tests/corpus_catalog.py"], [], "check the pinned catalog and safe extraction"),
     Check("corpus-cli", [PY, "tests/corpus.py"], [], "check offline metrics, replay and dashboard output"),
+    Check("corpus-bias", [PY, "tests/corpus_bias.py"], [],
+          "the two-sweep bias diagnostic mislabelled a synthetic sweep; rerun python3 tests/corpus_bias.py --keep"),
     Check("corpus-farm", [PY, "tests/corpus_farm.py"], [],
           "check what tools/corpus.py run --farm sends, where it routes, how it falls back and that scores match "
           "a single-machine run; rerun python3 tests/corpus_farm.py --keep to inspect the throwaway farm"),
@@ -237,6 +239,10 @@ def public_checks(exe, suffix="", queue=""):
         out.append(Check("water-paths" + suffix, [PY, "tests/water_paths.py", exe], [],
                          "a water light path property failed; rerun python3 tests/water_paths.py %s" % exe,
                          queue=queue))
+    if (ROOT / "tests/cycles_correctness.py").is_file():
+        out.append(Check("cycles-correctness" + suffix, [PY, "tests/cycles_correctness.py", exe], [],
+                         "a closed-form Cycles contract failed (docs/cycles-correctness.md); rerun python3 "
+                         "tests/cycles_correctness.py %s" % exe, queue=queue))
     if (ROOT / "tests/water.py").is_file():
         out.append(Check("water" + suffix, [PY, "tests/water.py", exe], ["blender-cli"],
                          "glass, volume or glass-with-volume export or shading diverged from Cycles; rerun "

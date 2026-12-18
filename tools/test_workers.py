@@ -93,6 +93,8 @@ SNAPSHOT_UNTRACKED = (
     "tests/environment.py", "tests/coat.py", "tests/transmission.py",
     "tests/portal_mirror.py", "tests/portal_mix.py", "tests/portal_emission.py",
     "tests/water.py", "tests/water_paths.py", "tests/water/*.py", "tests/water/*.br", "tests/water/*.json",
+    "tests/cycles_correctness.py", "tests/cycles_correctness_open.py", "tests/cycles_correctness/*.br",
+    "tests/cycles_correctness/*.json",
     "src/*.rs", "src/*.h", "src/*.cuh", "src/*.cu", "src/*.inc", "src/*.mm",
     # The corpus runner and its pinned catalog, for tools/corpus.py run --farm. Corpus inputs never ship
     # in a snapshot: tools/corpus_farm.py sends each one only after proving it against these pins.
@@ -141,7 +143,8 @@ GATES = {"coat": "tests/coat.py", "transmission": "tests/transmission.py", "envi
          "ellipse_light_parity": "tests/ellipse_light_parity.py",
          "rectangle_light_parity": "tests/rectangle_light_parity.py",
          "portal_mirror": "tests/portal_mirror.py", "portal_mix": "tests/portal_mix.py",
-         "portal_emission": "tests/portal_emission.py", "water_paths": "tests/water_paths.py"}
+         "portal_emission": "tests/portal_emission.py", "water_paths": "tests/water_paths.py",
+         "cycles_correctness": "tests/cycles_correctness.py"}
 # Used only when tools/check.py cannot be read.
 CPU_FALLBACK = ["inputs", "properties", "cpu_boundaries", "split_sequence"]
 # Scripts each fixture runs, for change selection.

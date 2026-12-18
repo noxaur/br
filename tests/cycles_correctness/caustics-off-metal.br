@@ -1,0 +1,10 @@
+camera 0 0 1.9 0 0 0 0 1 0 40
+world 0 0 0
+mat floor 1 1 1
+mat metal 1 1 1 principled 1 .5
+tri floor -6 -6 0 6 -6 0 6 6 0
+tri floor -6 -6 0 6 6 0 -6 6 0
+tri metal -6 -6 2 6 6 2 6 -6 2
+tri metal -6 -6 2 -6 6 2 6 6 2
+point 0 0 1 10 10 10 nodiffuse
+glass_caustics 0 0

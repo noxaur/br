@@ -81,6 +81,9 @@ The seven gains since `260dd7b` cover two dicing scenes, three hair scenes, link
 Run `python3 tools/corpus_replicates.py RUN_A RUN_B ...` with distinct candidate and reference seeds and otherwise identical settings.
 It reports per-render variance and the mean cross-product of residuals from different seed pairs. That estimate of squared bias can be negative near zero. Two runs are exploratory. Neither the estimate nor a higher sample count changes the original score.
 
+`python3 tools/corpus_bias.py SWEEP_A SWEEP_B` needs only the kept images of two sweeps with different seeds.
+It screens for failures that more samples may pass and for passes with a difference that survives a change of seeds. Its labels are exploratory: one pair of seed pairs is not a convergence study, and its band uses spread across pixels, not across seeds. `python3 tests/corpus_bias.py` checks the tool on seeded synthetic sweeps. See the [results at 50d679b](cycles-correctness.md#corpus-mismatches).
+
 Two Cycles renders at 32 spp can differ by more than the threshold. Render the scene at 2048 spp and
 compare the seed 237 reference with it before debugging br. The difference estimates sampling noise for this pair. It does not bound the error of another renderer.
 

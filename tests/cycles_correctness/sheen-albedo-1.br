@@ -1,0 +1,11 @@
+camera 0 0 2 0 0 0 0 1 0 2
+world 1 1 1
+mat m 0 0 0
+node m white color 1 1 1
+node m one value 1
+node m r value 1
+node m empty closure_empty
+node m root closure_sheen empty white one r
+bind m surface root
+tri m -5 -5 0 5 -5 0 5 5 0
+tri m -5 -5 0 5 5 0 -5 5 0

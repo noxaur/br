@@ -1,0 +1,124 @@
+{
+ "schema": 1,
+ "cycles_revision": "02f0899d78e374b63e7181d9061e1f7ab03419cc",
+ "br_commit": "50d679b9559c4d6c844f2b75cd583aaa14c29db9",
+ "date": "2026-12-18",
+ "workers": [
+  "render-pc5",
+  "render-pc1"
+ ],
+ "seed": 4409,
+ "replay": "python3 tests/cycles_correctness.py build/br --strict --seed 4409",
+ "worker_replay": "./br run --fixture cycles_correctness_open --device NAME --backend cpu|cuda|metal",
+ "note": "Run each command from this folder with build/br replaced by the renderer under test. The value is defined by the case of the same name in tests/cycles_correctness.py.",
+ "failures": [
+  {
+   "case": "ggx-peak-0.05",
+   "backlog": "B2",
+   "scene": "ggx-peak-0.05.br",
+   "command": "build/br ggx-peak-0.05.br ggx-peak-0.05.pfm 4 4 4 2 4409",
+   "br_cpu": 88.42,
+   "br_cuda": 88.4,
+   "cycles": 1414.7
+  },
+  {
+   "case": "ggx-peak-0.03",
+   "backlog": "B2",
+   "scene": "ggx-peak-0.03.br",
+   "command": "build/br ggx-peak-0.03.br ggx-peak-0.03.pfm 4 4 4 2 4409",
+   "br_cpu": 88.42,
+   "br_cuda": 88.4,
+   "cycles": 10916.0
+  },
+  {
+   "case": "depth-perspective",
+   "backlog": "B4",
+   "scene": "depth-perspective.br",
+   "command": "build/br --pass depth depth-perspective.br depth-perspective.pfm 8 8 1 1 4409",
+   "br_cpu": 8.285,
+   "br_cuda": 8.415,
+   "cycles": 5.0
+  },
+  {
+   "case": "normal-back",
+   "backlog": "B5",
+   "scene": "normal-back.br",
+   "command": "build/br --pass normal normal-back.br normal-back.pfm 4 4 1 1 4409",
+   "br_cpu": -1.0,
+   "br_cuda": -1.0,
+   "cycles": 1.0
+  },
+  {
+   "case": "caustics-off-metal",
+   "backlog": "B1",
+   "scene": "caustics-off-metal.br",
+   "command": "build/br caustics-off-metal.br caustics-off-metal.pfm 8 8 256 4 4409",
+   "br_cpu": 0.4222,
+   "br_cuda": 0.4213,
+   "cycles": 0.0
+  },
+  {
+   "case": "bokeh-polygon",
+   "backlog": "B9",
+   "scene": "bokeh-polygon.br",
+   "command": "build/br bokeh-polygon.br bokeh-polygon.pfm 48 48 1024 1 4409",
+   "br_cpu": 0.5368,
+   "br_cuda": 0.5418,
+   "cycles": -0.5438
+  },
+  {
+   "case": "sheen-albedo-0.5",
+   "backlog": "B13",
+   "scene": "sheen-albedo-0.5.br",
+   "command": "build/br sheen-albedo-0.5.br sheen-albedo-0.5.pfm 8 8 512 5 4409",
+   "br_cpu": 0.08334,
+   "br_cuda": 0.08333,
+   "cycles": 0.0186
+  },
+  {
+   "case": "sheen-albedo-1",
+   "backlog": "B13",
+   "scene": "sheen-albedo-1.br",
+   "command": "build/br sheen-albedo-1.br sheen-albedo-1.pfm 8 8 512 5 4409",
+   "br_cpu": 0.1414,
+   "br_cuda": 0.1414,
+   "cycles": 0.3419
+  },
+  {
+   "case": "clamp-area-direct",
+   "backlog": "B3",
+   "scene": "clamp-area-direct.br",
+   "command": "build/br clamp-area-direct.br clamp-area-direct.pfm 4 4 64 2 4409",
+   "br_cpu": 0.9998,
+   "br_cuda": 0.9999,
+   "cycles": 0.2
+  },
+  {
+   "case": "portals-depth-1",
+   "backlog": "B7",
+   "scene": "portals-depth-1.br",
+   "command": "build/br portals-depth-1.br portals-depth-1.pfm 4 4 4 1 4409",
+   "br_cpu": 0.0,
+   "br_cuda": 0.0,
+   "cycles": 0.75
+  },
+  {
+   "case": "glossy-normal-55deg",
+   "backlog": "B6",
+   "scene": "glossy-normal-55deg.br",
+   "command": "build/br glossy-normal-55deg.br glossy-normal-55deg.pfm 8 8 256 3 4409",
+   "br_cpu": 0.002035,
+   "br_cuda": 0.0,
+   "cycles": 0.5
+  },
+  {
+   "case": "spot-inside-sphere",
+   "backlog": "B12",
+   "scene": "spot-inside-sphere.br",
+   "command": "build/br spot-inside-sphere.br spot-inside-sphere.pfm 8 8 256 1 4409",
+   "br_cpu": 0.0405,
+   "br_cuda": 0.04212,
+   "cycles": 0.1592
+  }
+ ]
+}

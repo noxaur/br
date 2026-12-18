@@ -651,7 +651,7 @@ if not os.environ.get("FAKE_HOST"):
     def test_fleet_make_default_exercises_local_and_remote_backends(self):
         self.host("lab")
         self.cpu_stubs()
-        for name in ("scene_tests", "corpus", "corpus_catalog", "corpus_farm"):
+        for name in ("scene_tests", "corpus", "corpus_bias", "corpus_catalog", "corpus_farm"):
             self.edit("tests/%s.py" % name, "pass\n")
         for folder in ("tests", "tests/regression/tests", "tests/silhouette/tests"):
             self.edit(folder + "/test_stub.py", "import unittest\nclass Stub(unittest.TestCase):\n    def test_ok(self): pass\n")
