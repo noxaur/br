@@ -287,7 +287,7 @@ class Farm:
                                reference_seed=a.reference_seed, reference_spp=a.reference_spp,
                                depth=a.depth, seed=a.seed, timeout=a.timeout, max_mib=a.max_mib,
                                memory_mib=a.memory_mib, disk_reserve_mib=a.disk_reserve_mib, mutation=a.mutation,
-                               aux=a.aux, baseline=a.baseline), separators=(",", ":"), sort_keys=True)
+                               aux=a.aux, baseline=a.baseline, ingest=a.ingest), separators=(",", ":"), sort_keys=True)
 
     def plan(self):
         scenes = []
@@ -327,6 +327,11 @@ class Farm:
                 problem = "the worker's input hash differs from the bytes sent"
             elif any(sent.get(name) != value for name, value in row.get("sidecar_sha256", {}).items()):
                 problem = "the worker used a sidecar that was not sent"
+            if self.args.ingest and row.get("metrics"):
+                proof = row.get("ingestion", {})
+                if (proof.get("source_sha256") != main or proof.get("replay") != "exact"
+                        or not proof.get("package_id")):
+                    problem = "missing or mismatched ingestion replay"
             meta = row.get("metadata")
             if not problem and isinstance(meta, dict):
                 if not str(meta.get("blender", "")).startswith(host.SERIES + "."):
@@ -642,7 +647,7 @@ class Farm:
         settings = returned.get("settings", {})
         wanted = dict(seed=a.seed, size=a.size, spp=a.spp, depth=a.depth, mutation=a.mutation, aux=a.aux,
                       reference_seed=a.reference_seed, reference_spp=a.reference_spp,
-                      baseline=a.baseline, timeout=a.timeout, max_mib=a.max_mib)
+                      baseline=a.baseline, ingest=a.ingest, timeout=a.timeout, max_mib=a.max_mib)
         if returned.get("schema") != 1 or any(settings.get(k) != v for k, v in wanted.items()):
             raise ValueError("the returned report used other settings than this job")
         rows = returned.get("results")

@@ -226,6 +226,25 @@ def prepare(args, item, folder, mutation):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(sidecar, target)
                     row.setdefault("sidecar_sha256", {})[relative] = digest(target)
+        if args.ingest:
+            row["stage"] = "ingestion"
+            package = folder / "package"
+            status, detail = execute([sys.executable, ROOT / "tools/ingest.py", "capture", path, package,
+                                      "--root", root, "--blender", blender, "--timeout", args.timeout],
+                                     folder, "ingestion.log", args.timeout)
+            measured(row, "ingestion")
+            if status != "ok":
+                return dict(row, status=status, detail=detail)
+            manifest = json.loads((package / "manifest.json").read_text())
+            relative = path.relative_to(root)
+            root = package / "source"
+            path = root / relative
+            if not manifest["complete"] or manifest["source"]["sha256"] != row["input_sha256"] or (
+                    digest(path) != row["input_sha256"] or manifest["snapshot"]["replay_match"] != "exact"):
+                return dict(row, status="error", detail="ingestion did not reproduce the pinned input exactly")
+            row["ingestion"] = dict(package_id=manifest["package_id"], replay="exact",
+                                    source_sha256=row["input_sha256"], rendering="not claimed")
+            row["provenance"]["stages"]["ingestion"] = here()
         cmd = [blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "-t", "4",
                "--python-exit-code", "1", "--python", BRIDGE, "--", path, folder, "--root", root,
                "--size", args.size, "--spp", args.reference_spp, "--depth", args.depth, "--seed", args.reference_seed,
@@ -288,6 +307,8 @@ def render(args, folder, base, backend):
               "--size", args.size, "--spp", args.spp, "--seed", args.seed, "--depth", args.depth,
               "--timeout", args.timeout, "--mutation", row["mutation"], "--max-mib", args.max_mib,
               *(["--memory-mib", args.memory_mib] if args.memory_mib else [])]
+    if args.ingest:
+        replay.append("--ingest")
     if args.reference_seed != args.seed or args.reference_spp != args.spp:
         replay.extend(["--reference-seed", args.reference_seed, "--reference-spp", args.reference_spp])
     row["replay"] = shlex.join(list(map(str, replay)) + (["--baseline"] if args.baseline else [])
@@ -340,9 +361,10 @@ def agree(args):
         runs.append((folder, report, {(r["id"], r["mutation"], r["backend"]): r for r in report["results"]}))
     (fa, ra, a), (fb, rb, b) = runs
     for report in (ra, rb):
+        report["settings"].setdefault("ingest", False)
         for key in ("seed", "spp"):
             report["settings"].setdefault("reference_" + key, report["settings"].get(key))
-    keys = ("seed", "size", "spp", "depth", "mutation", "aux", "reference_seed", "reference_spp")
+    keys = ("seed", "size", "spp", "depth", "mutation", "aux", "reference_seed", "reference_spp", "ingest")
     settings = {k: (ra["settings"].get(k), rb["settings"].get(k)) for k in keys
                 if ra["settings"].get(k) != rb["settings"].get(k)}
     pairs = [tuple(p.split(":")) for p in args.pair] or [
@@ -418,6 +440,7 @@ def main():
         p.add_argument("--mutation", choices=MUTATIONS, default="none")
         p.add_argument("--reduce", action="store_true")
         p.add_argument("--aux", action="store_true")
+        p.add_argument("--ingest", action="store_true", help="capture and replay each blend before rendering its packaged source")
         p.add_argument("--baseline", action="store_true")
         p.add_argument("--memory-mib", type=int, default=0,
                        help="stop a step whose process tree holds more (default: by host, see corpus_host.py)")

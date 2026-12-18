@@ -39,6 +39,7 @@ bpy.data.libraries.write(library, {mat})
 bpy.data.materials.remove(mat)
 def save(name):
     bpy.ops.wm.save_as_mainfile(filepath=str(root / "assets" / (name + ".blend")), relative_remap=False)
+save("plain")
 image = bpy.data.images.new("External", 1, 1)
 image.source, image.filepath, image.use_fake_user = "FILE", library, True
 save("image")
@@ -123,6 +124,28 @@ def main():
         assert all("metrics" not in r and r["replay"] for r in report["results"])
         html = (folder / "index.html").read_text()
         assert "&lt;script&gt;unsafe()" in html and "<script>unsafe()" not in html
+        if (root / "assets/plain.blend").exists():
+            scene = root / "build/corpus/cache/blender/bsdf/diffuse.blend"
+            scene.parent.mkdir(parents=True, exist_ok=True)
+            for fixture, code in (("plain", 0), ("image", 1)):
+                shutil.copyfile(root / f"assets/{fixture}.blend", scene)
+                blob = b"blob %d\0" % scene.stat().st_size + scene.read_bytes()
+                data["families"]["blender"]["blobs"]["bsdf/diffuse.blend"] = hashlib.sha1(blob).hexdigest()
+                lock.write_text(json.dumps(data))
+                out = run(cli, "preflight", "blender/bsdf/diffuse", "--ingest", code=code)
+                folder = Path(out.splitlines()[0])
+                row, = json.loads((folder / "report.json").read_text())["results"]
+                case = folder / row["folder"]
+                assert "--ingest" in row["replay"]
+                if code:
+                    assert row["stage"] == "ingestion" and row["status"] == "error", row
+                    assert not (case / "package").exists() and not (case / "cycles.pfm").exists()
+                else:
+                    proof = row["ingestion"]
+                    assert proof["replay"] == "exact" and proof["rendering"] == "not claimed"
+                    assert proof["source_sha256"] == hashlib.sha256(scene.read_bytes()).hexdigest()
+                    assert (case / "package/source/bsdf/diffuse.blend").read_bytes() == scene.read_bytes()
+                    assert "package/source/bsdf/diffuse.blend" in (case / "blender.log").read_text()
     print("corpus CLI, metrics and dashboard passed")
 
 

@@ -751,7 +751,7 @@ class Job:
             cmd += ["--" + flag.replace("_", "-"), str(spec[flag])]
         if spec["memory_mib"]:
             cmd += ["--memory-mib", str(spec["memory_mib"])]
-        cmd += ["--" + flag for flag in ("aux", "baseline") if spec[flag]]
+        cmd += ["--" + flag for flag in ("aux", "baseline", "ingest") if spec[flag]]
         self.phase = "waiting in the cpu queue for the corpus scenes"
 
         def started():

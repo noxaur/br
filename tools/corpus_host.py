@@ -39,7 +39,7 @@ SPEC_FIELDS = {"size": (4, 1024), "spp": (1, 65536), "depth": (1, 1024), "seed":
                "reference_spp": (1, 65536), "reference_seed": (0, 2147483647),
                "timeout": (1, 3600), "max_mib": (1, 1024), "memory_mib": (0, 1 << 20),
                "disk_reserve_mib": (64, 1 << 20), "mutation": ("none", "shift", "exposure", "both"),
-               "aux": bool, "baseline": bool}
+               "aux": bool, "baseline": bool, "ingest": bool}
 SCENE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*(?:/[A-Za-z0-9][A-Za-z0-9._+ -]*){1,6}\Z")
 FARM_BACKENDS = ("cpu", "cuda")
 MAX_IDS = 16
@@ -51,6 +51,11 @@ def spec(text):
         data = json.loads(text)
     except (TypeError, ValueError):
         data = None
+    # A controller may retry an earlier snapshot while the local transport has been updated.
+    if isinstance(data, dict):
+        data.setdefault("ingest", False)
+        data.setdefault("reference_seed", data.get("seed"))
+        data.setdefault("reference_spp", data.get("spp"))
     if not isinstance(data, dict) or set(data) != set(SPEC_FIELDS) | {"ids", "backends"}:
         raise ValueError("corpus SPEC must be a JSON object with ids, backends, " + ", ".join(sorted(SPEC_FIELDS)))
     ids, wanted = data["ids"], data["backends"]
