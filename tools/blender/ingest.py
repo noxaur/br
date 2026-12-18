@@ -88,7 +88,7 @@ def main():
         scene = bpy.context.scene
         dependencies = snap.scan_dependencies(paths, diagnostics)
         result["dependencies"] = dependencies
-        result["snapshot"] = snap.snapshot(scene, paths, diagnostics, str(args.out), args.frame)
+        result["snapshot"] = snap.snapshot(scene, paths, diagnostics, str(args.out), args.frame, dependencies)
         result["status"] = "ok"
         if args.mode in ("replay", "export"):
             incomplete = [d["raw"] for d in dependencies if d["status"] in ("missing", "outside_root")]

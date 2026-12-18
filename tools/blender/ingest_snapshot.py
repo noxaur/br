@@ -894,10 +894,18 @@ def write_json(path, value):
         stream.write(canonical(value) + b"\n")
 
 
-def snapshot(scene, paths, diagnostics, folder, frame=None):
+def snapshot(scene, paths, diagnostics, folder, frame, dependencies):
     """Write scene/datablocks.json, scene/evaluated.json and geometry blobs under folder."""
     inspect_safety(scene, diagnostics)
     authored = authored_snapshot(paths, diagnostics)
+    # RNA stores paths, so different texture pixels can leave every property unchanged.
+    hashes = {}
+    for dep in dependencies:
+        for name, path in zip(dep["files"], dep["_abs"], strict=True):
+            if name not in hashes:
+                with open(path, "rb") as stream:
+                    hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    authored["dependency_sha256"] = hashes
     if frame is not None and frame != scene.frame_current:
         scene.frame_set(frame)
     authored_render = {name: getattr(scene.render, name) for name in _RENDER_STATE}
@@ -969,6 +977,9 @@ def compare_snapshots(captured_folder, replayed_folder):
     old, new = load(captured_folder, "evaluated.json"), load(replayed_folder, "evaluated.json")
     result["captured_state_digest"], result["replayed_state_digest"] = digest(old), digest(new)
     authored_old, authored_new = load(captured_folder, "datablocks.json"), load(replayed_folder, "datablocks.json")
+    # Early v1 packages have only the manifest hashes. Preserve their old comparison.
+    if "dependency_sha256" not in authored_old:
+        authored_new.pop("dependency_sha256", None)
     result["captured_authored_digest"], result["replayed_authored_digest"] = digest(authored_old), digest(authored_new)
     if result["captured_state_digest"] == result["replayed_state_digest"] and \
             result["captured_authored_digest"] == result["replayed_authored_digest"]:

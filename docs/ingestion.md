@@ -49,7 +49,7 @@ Options:
 | 7 | Blender is unavailable, failed or cannot read the file. |
 
 A failed `capture` leaves no `PACKAGE`, unless `--allow-incomplete` was given.
-`export` deletes an existing `OUTPUT.br` and report first. A failed `export` leaves neither.
+`export` deletes an existing `OUTPUT.br` and report first. A failed `export` leaves neither, except when `--allow-incomplete` writes both and exits 4.
 Diagnostics go to stderr as `ingest: error: ...` or `ingest: warning: ...`. Capture prints the local path of each missing file there. The manifest never stores it.
 
 ## Package layout
@@ -125,6 +125,8 @@ Diagnostic severities:
 | `unsupported` | br cannot use the feature. It is still in the package. |
 | `blocked` | A script, Python driver or OSL shader was recorded but not run. The evaluated snapshot reflects that. |
 | `incomplete` | A required file is not in the package. |
+
+New snapshots record SHA-256 hashes for external dependencies. Replay detects a replaced texture even if the manifest hashes were updated. Older packages need recapture for this check. Anyone who can rewrite both the snapshot and manifest can change the package. Compare its ID with a trusted copy to verify provenance.
 
 ## Safety
 

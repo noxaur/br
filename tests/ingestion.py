@@ -25,7 +25,7 @@ design, never from the implementation.
   drift       a consistently re-hashed package whose source no longer matches the snapshot never exports
               silently; --allow-drift exports the changed source
   forgery     a dependency renamed inside a consistently re-hashed package never exports; swapped texture
-              bytes at least change the reported package_id
+              bytes must cause replay drift even after the manifest hashes are updated
   cli         usage errors and incomplete packages
   fuzz        seeded corruption of a package: verify and export both reject with exit 3 or 4 and leave
               nothing behind
@@ -345,6 +345,11 @@ class Suite:
                 rejected(self.h.ingest("export", package, br, "--report", report), f"export incomplete {stem}",
                          {INCOMPLETE})
                 no_outputs(br, report)
+                # Opting in exports what is there, still exits 4 and says so in the report.
+                rejected(self.h.ingest("export", package, br, "--report", report, "--allow-incomplete"),
+                         f"export --allow-incomplete {stem}", {INCOMPLETE})
+                if not br.is_file() or json.loads(report.read_text())["ingestion"].get("complete") is not False:
+                    raise Failure(f"export --allow-incomplete {stem}: no .br, or the report does not say incomplete")
             attempt(stem, incomplete)
 
         stray = self.outside / "stray.blend"
@@ -779,13 +784,18 @@ class Suite:
         shutil.copyfile(self.outside / "decoy.png", swapped / checker)
         digest, size = sha256(swapped / checker), (swapped / checker).stat().st_size
         forge(swapped, lambda v: digest if v == old else v, sizes={digest: size})
-        result = self.h.ingest("export", swapped, self.work / "forged-swap.br", "--report",
-                               self.work / "forged-swap.json")
+        accepted(self.h.ingest("verify", swapped), "verify re-hashed texture manifest")
+        rejected(self.h.ingest("verify", swapped, "--replay"), "replay replaced texture", {DRIFT})
+        br, report = self.work / "forged-swap.br", self.work / "forged-swap.json"
+        result = self.h.ingest("export", swapped, br, "--report", report)
         self.evidence["forged_texture_swap_export_exit"] = result[0]
-        if result[0] == OK:
-            report = json.loads((self.work / "forged-swap.json").read_text())
-            if report["ingestion"]["package_id"] == self.manifests["plain"]["package_id"]:
-                raise Failure("a package with swapped texture bytes reports the original package_id")
+        rejected(result, "export replaced texture", {DRIFT})
+        no_outputs(br, report)
+        accepted(self.h.ingest("export", swapped, br, "--report", report, "--allow-drift"),
+                 "explicitly accept replaced texture")
+        info = json.loads(report.read_text())["ingestion"]
+        if info["package_id"] == self.manifests["plain"]["package_id"] or info["replay"]["match"] != "drift":
+            raise Failure("the report must identify the changed package and texture drift")
 
     # ---------------------------------------------------------------- Blender-free snapshot preview
     def snapshot(self):
