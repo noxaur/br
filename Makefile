@@ -110,6 +110,12 @@ blackbox-replay: $(br_build)
 	@test -n $(call shell_quote,$(REPLAY)) || { echo "make blackbox-replay: set REPLAY=PATH/failure.json from $(ARTIFACTS)" >&2; exit 2; }
 	$(PYTHON) tests/blackbox.py $(call shell_quote,$(BR)) --replay $(call shell_quote,$(REPLAY)) $(BLACKBOX_FLAGS)
 
+.PHONY: ingestion
+# Scene packages: capture, verify, replay, refusals and seeded corruption (docs/ingestion.md). Needs Blender 5.3.
+# INGESTION_FLAGS adds tests/ingestion.py options, e.g. --extended, --seed N or --only roundtrip.
+ingestion: $(br_build)
+	$(PYTHON) tests/ingestion.py --br $(call shell_quote,$(BR)) $(INGESTION_FLAGS)
+
 cuda-preflight:
 	@python3 tools/cuda_preflight.py
 

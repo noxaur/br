@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Per William Krogstad-Østensen
+"""Lower an ingestion snapshot to .br without Blender. Used by tools/ingest.py export --snapshot-only.
+
+This is a structural preview. It writes the evaluated meshes, the camera, basic lamps and one flat colour per
+material. It does not read node graphs beyond the colour of the surface shader. Everything it skips is returned
+as a lowering entry, so the report cannot overstate it.
+"""
+import array
+import math
+from pathlib import Path
+import re
+import sys
+
+POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
+CODES = {"<f4": "f", "<i4": "i", "?": "b"}
+
+
+class Unsupported(Exception):
+    pass
+
+
+def f(*values):
+    return " ".join("%.9g" % x for x in values)
+
+
+def safe(name):
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "_"
+
+
+def value(x):
+    """Snapshot numbers are plain, or a tagged non-finite float."""
+    if isinstance(x, dict) and "float" in x:
+        return float(x["float"])
+    return x
+
+
+def read_arrays(package, record):
+    if not record.get("blob"):
+        return {}
+    data = (Path(package) / "geometry" / (record["blob"] + ".bin")).read_bytes()
+    out = {}
+    for entry in record["arrays"]:
+        values = array.array(CODES[entry["dtype"]])
+        values.frombytes(data[entry["offset"]:entry["offset"] + entry["nbytes"]])
+        if sys.byteorder == "big" and entry["dtype"] != "?":
+            values.byteswap()
+        out[(entry["name"], entry["domain"])] = values
+    return out
+
+
+def rows(matrix):
+    return [[float(value(x)) for x in row] for row in matrix]
+
+
+def point(m, p):
+    return tuple(m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3] for i in range(3))
+
+
+def column(m, k):
+    return (m[0][k], m[1][k], m[2][k])
+
+
+def unit(v):
+    length = math.sqrt(sum(x * x for x in v))
+    if not length or not math.isfinite(length):
+        raise Unsupported("degenerate transform")
+    return tuple(x / length for x in v)
+
+
+def determinant(m):
+    return (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+
+
+def node_index(ref):
+    match = re.match(r"nodes\[(\d+)\]", ref.get("ref", "")) if isinstance(ref, dict) else None
+    return int(match.group(1)) if match else None
+
+
+def socket(node, name):
+    for item in node.get("inputs") or []:
+        if item.get("name") == name or item.get("identifier") == name:
+            return item
+    return None
+
+
+def surface_node(tree):
+    """The node linked to the Surface input of the active output, or None."""
+    nodes = tree.get("nodes") or []
+    outputs = [i for i, n in enumerate(nodes) if n.get("is_active_output")]
+    for link in tree.get("links") or []:
+        target = link.get("to_socket", {}).get("ref", "")
+        if node_index(link.get("to_node")) in outputs and target.endswith(".inputs[0]") and not link.get("is_muted"):
+            return nodes[node_index(link["from_node"])]
+    return None
+
+
+def constant(node, name, size):
+    item = socket(node, name)
+    if item is None or item.get("is_linked"):
+        return None
+    default = item.get("default_value")
+    if size == 1:
+        return float(value(default)) if isinstance(default, (int, float, dict)) else None
+    if isinstance(default, list) and len(default) >= size:
+        return [float(value(x)) for x in default[:size]]
+    return None
+
+
+def material_record(block):
+    """Return (record text, status, detail) for one evaluated material."""
+    fallback = [float(value(x)) for x in (block.get("diffuse_color") or [0.8, 0.8, 0.8])[:3]]
+    tree = (block.get("node_tree") or {}).get("embedded")
+    node = surface_node(tree) if tree else None
+    kind = (node or {}).get("bl_idname")
+    if kind == "ShaderNodeBsdfPrincipled":
+        base = constant(node, "Base Color", 3)
+        strength, glow = constant(node, "Emission Strength", 1), constant(node, "Emission Color", 3)
+        text = f(*(base or fallback))
+        if strength and glow and any(glow):
+            text += " emission " + f(*(c * strength for c in glow))
+        linked = sorted(i.get("name", "?") for i in node.get("inputs") or [] if i.get("is_linked"))
+        if linked:
+            return text, "unsupported", ("Principled BSDF inputs driven by nodes are not lowered here: %s. "
+                                         "Constants or the viewport colour are used" % ", ".join(linked))
+        return text, "approximated", ("Principled BSDF lowered to its constant base colour and emission. "
+                                      "Every other input is ignored")
+    if kind == "ShaderNodeBsdfDiffuse":
+        return f(*(constant(node, "Color", 3) or fallback)), "approximated", "Diffuse BSDF lowered to its constant colour"
+    if kind == "ShaderNodeEmission":
+        colour, strength = constant(node, "Color", 3), constant(node, "Strength", 1)
+        if colour is not None and strength is not None:
+            return "0 0 0 emission " + f(*(c * strength for c in colour)), "approximated", "Emission lowered to a constant"
+    return f(*fallback), "unsupported", "The surface graph (%s) is not lowered. The viewport colour is used" % (
+        kind or "no surface shader")
+
+
+def lamp(block, matrix):
+    """Return (record or None, status, detail) for one evaluated light."""
+    kind = block.get("type")
+    energy = float(value(block.get("energy", 0))) * 2 ** float(value(block.get("exposure", 0)))
+    colour = [float(value(c)) for c in block.get("color", [1, 1, 1])[:3]]
+    note = "Constant colour and strength. Visibility flags, linking and lamp graphs are ignored"
+    origin = column(matrix, 3)
+    radius = float(value(block.get("shadow_soft_size", 0)))
+    normalize = block.get("normalize", True)
+    if kind in ("POINT", "SPOT"):
+        e = energy * POINT_W_TO_SR
+        if not normalize:
+            e *= 4 * math.pi * radius * radius if radius > 0 else 4.0
+        tail = ""
+        if radius > 0:
+            tail = " radius " + f(radius) + ("" if block.get("use_soft_falloff", True) else " sphere")
+        if kind == "POINT":
+            return "point " + f(*origin, *(c * e for c in colour)) + tail, "approximated", note
+        z = column(matrix, 2)
+        return ("spot " + f(*origin, *column(matrix, 0), *column(matrix, 1), *(-x for x in z),
+                            min(math.degrees(float(value(block.get("spot_size", math.pi)))), 180),
+                            float(value(block.get("spot_blend", 0))), *(c * e for c in colour)) + tail,
+                "approximated", note)
+    if kind == "SUN":
+        angle = min(float(value(block.get("angle", 0))), math.pi)
+        if not normalize and angle > 0:
+            energy *= math.pi * math.sin(angle / 2) ** 2
+        return "sun " + f(*unit(column(matrix, 2)), angle, *(c * energy for c in colour)), "approximated", note
+    if kind == "AREA" and block.get("shape") in ("SQUARE", "RECTANGLE", "DISK", "ELLIPSE"):
+        size = float(value(block.get("size", 1)))
+        size_y = float(value(block.get("size_y", size))) if block["shape"] in ("RECTANGLE", "ELLIPSE") else size
+        u = [x * size for x in column(matrix, 0)]
+        v = [x * size_y for x in column(matrix, 1)]
+        if determinant(matrix) < 0:
+            u = [-x for x in u]
+        ellipse = block["shape"] in ("DISK", "ELLIPSE")
+        if not normalize:
+            energy *= math.sqrt(sum(x * x for x in u)) * math.sqrt(sum(x * x for x in v)) * (math.pi / 4 if ellipse else 1)
+        return (("ellipse " if ellipse else "area ") + f(*origin, *u, *v, *(c * energy for c in colour)),
+                "approximated", note + ". Spread is 180 degrees")
+    return None, "unsupported", "No br record exists for %s lights" % kind
+
+
+def camera_lines(evaluated):
+    camera = evaluated.get("camera")
+    if not camera or not camera.get("view_frame"):
+        raise Unsupported("the snapshot has no active camera")
+    block = evaluated["datablocks"].get(camera.get("evaluated_data")) or {}
+    kind = block.get("type")
+    if kind not in ("PERSP", "ORTHO"):
+        raise Unsupported("camera type %s needs the Blender exporter" % kind)
+    m = rows(camera["matrix_world"])
+    frame = [[float(value(x)) for x in corner] for corner in camera["view_frame"]]
+    eye = column(m, 3)
+    forward = unit(tuple(-x for x in column(m, 2)))
+    up = unit(column(m, 1))
+    tangent = abs((frame[0][1] - frame[1][1]) / (2 * frame[0][2])) if frame[0][2] else 0.0
+    line = "camera " + f(*eye, *(eye[i] + forward[i] for i in range(3)), *up, math.degrees(2 * math.atan(tangent)))
+    if value(block.get("shift_x", 0)) or value(block.get("shift_y", 0)):
+        width, height = frame[0][0] - frame[3][0], frame[0][1] - frame[1][1]
+        shift = [float(x) + 0.0 for x in f((frame[0][0] + frame[3][0]) / (2 * width),
+                                           (frame[0][1] + frame[1][1]) / (2 * height)).split()]
+        if any(shift):
+            line += " shift " + f(*shift)
+    lines = [line]
+    settings = evaluated["datablocks"].get(evaluated.get("scene_settings")) or {}
+    render = settings.get("render") or {}
+    if render.get("pixel_aspect_x") and render.get("pixel_aspect_y"):
+        aspect = float(value(render["pixel_aspect_x"])) / float(value(render["pixel_aspect_y"]))
+        if aspect != 1:
+            lines.append("pixel_aspect " + f(aspect))
+    if determinant(m) < 0:
+        lines.append("mirror_x")
+    if kind == "ORTHO":
+        lines.append("orthographic " + f(abs(frame[0][1] - frame[1][1])))
+    clip = float(value(block.get("clip_start", 0)))
+    if 0 < clip <= 1e12:
+        lines.append("clip_start " + f(clip))
+    dof = block.get("dof") or {}
+    if dof.get("use_dof"):
+        focus = float(value(dof.get("focus_distance", 0)))
+        target = dof.get("focus_object")
+        if isinstance(target, dict) and "id" in target:
+            other = evaluated["datablocks"].get("OBJECT|%s|%s" % (target["id"][2] or "", target["id"][1])) or {}
+            if other.get("matrix_world"):
+                there = column(rows(other["matrix_world"]), 3)
+                focus = abs(sum((there[i] - eye[i]) * forward[i] for i in range(3)))
+        radius = (0.5 if kind == "ORTHO" else 0.0005 * float(value(block.get("lens", 50)))) / float(value(dof.get("aperture_fstop", 1)))
+        line = "lens " + f(radius, max(1e-6, focus))
+        blades, ratio = dof.get("aperture_blades", 0), float(value(dof.get("aperture_ratio", 1)))
+        if blades or ratio != 1:
+            line += " aperture " + f(blades, float(value(dof.get("aperture_rotation", 0))), ratio)
+        lines.append(line)
+    return lines
+
+
+def world_record(evaluated):
+    block = evaluated["datablocks"].get(evaluated.get("world") or "")
+    if not block:
+        return "world 0 0 0", None
+    tree = (block.get("node_tree") or {}).get("embedded")
+    node = surface_node(tree) if tree else None
+    if node and node.get("bl_idname") == "ShaderNodeBackground":
+        colour, strength = constant(node, "Color", 3), constant(node, "Strength", 1)
+        if colour is not None and strength is not None:
+            return "world " + f(*(c * strength for c in colour)), ("approximated", "Constant background colour")
+    colour = [float(value(x)) for x in (block.get("color") or [0, 0, 0])[:3]]
+    return "world " + f(*colour), ("unsupported", "The world graph is not lowered. The viewport colour is used")
+
+
+def lower(package, evaluated, stream):
+    """Write a .br scene from the snapshot. Returns lowering entries. Raises Unsupported when no image is possible."""
+    entries = []
+
+    def entry(feature, status, detail, **numbers):
+        entries.append(dict(feature=feature, status=status, detail=detail, retained=True, **numbers))
+
+    blocks, geometry = evaluated["datablocks"], evaluated["geometry"]
+    lines = ["# lowered from an ingestion snapshot without Blender: geometry, camera, lamps and flat colours"]
+    lines += camera_lines(evaluated)
+    text, note = world_record(evaluated)
+    lines.append(text)
+    if note:
+        entry("world", *note)
+    names = {}
+
+    def material(name, library):
+        key = (name, library)
+        if key not in names:
+            block = blocks.get("MATERIAL|%s|%s" % (library or "", name)) if name else None
+            label = safe(name or "default")
+            while label in {v for v in names.values()}:
+                label += "_"
+            names[key] = label
+            if block is None:
+                lines.append("mat %s 0.8 0.8 0.8" % label)
+                entry("material." + (name or "default"), "approximated", "No material. Default grey is used")
+            else:
+                record, status, detail = material_record(block)
+                lines.append("mat %s %s" % (label, record))
+                entry("material." + name, status, detail)
+        return names[key]
+
+    curve_like = {"CURVE", "SURFACE", "FONT", "META"}
+    converted = {inst["object"][1] for inst in evaluated["instances"] if inst["type"] in curve_like}
+    triangles = 0
+    body = []
+    cache = {}
+    for inst in evaluated["instances"]:
+        if not inst["show_self"]:
+            continue
+        kind = inst["type"]
+        matrix = rows(inst["matrix_world"])
+        if kind == "LIGHT":
+            block = blocks.get(inst.get("evaluated_data")) or {}
+            record, status, detail = lamp(block, matrix)
+            if record:
+                body.append(record)
+            entry("light." + inst["object"][1], status, detail)
+            continue
+        if kind == "MESH" and inst["is_instance"] and inst["object"][1] in converted:
+            continue  # companion of a curve-family object that is lowered below
+        record = geometry.get(inst["geometry"]) if inst["geometry"] else None
+        if not inst["visibility"].get("visible_camera", True):
+            entry("object." + inst["object"][1], "unsupported",
+                  "Hidden from camera rays. This preview omits it, so its shadows and reflections are missing")
+            continue
+        if inst["hair"]:
+            entry("hair." + inst["object"][1], "unsupported", "Particle hair is kept in the snapshot but not lowered here")
+        if record is None or record["kind"] != "mesh":
+            if record is not None or kind in ("GREASEPENCIL", "GPENCIL"):
+                entry("%s.%s" % (kind.lower(), inst["object"][1]), "unsupported",
+                      "%s geometry is kept in the snapshot but not lowered here" % kind)
+            continue
+        if inst["geometry"] not in cache:
+            arrays = read_arrays(package, record)
+            cache[inst["geometry"]] = (arrays.get(("position", "POINT")), arrays.get((".corner_vert", "CORNER")),
+                                       arrays.get(("face_offsets", "FACE")), arrays.get(("material_index", "FACE")))
+        positions, corners, offsets, indices = cache[inst["geometry"]]
+        if not positions or not corners or not offsets:
+            continue
+        slots = [(s["material"], s.get("library")) for s in inst["material_slots"]]
+        world = [point(matrix, positions[i:i + 3]) for i in range(0, len(positions), 3)]
+        for face in range(len(offsets) - 1):
+            start, end = offsets[face], offsets[face + 1]
+            slot = indices[face] if indices else 0
+            label = material(*(slots[slot] if 0 <= slot < len(slots) else (None, None)))
+            a = world[corners[start]]
+            for k in range(start + 1, end - 1):
+                body.append("tri %s %s" % (label, f(*a, *world[corners[k]], *world[corners[k + 1]])))
+                triangles += 1
+    if not triangles:
+        raise Unsupported("the snapshot has no camera-visible mesh surfaces")
+    entry("geometry.surfaces", "approximated",
+          "Faces are fan-triangulated in world space. Normals, UVs, attributes, displacement and motion are not written",
+          records=triangles)
+    stream.write("\n".join(lines + body) + "\n")
+    return entries

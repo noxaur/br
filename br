@@ -14,6 +14,7 @@
   br cuda [--grouped-lights] --fp64-accum scene.br frame.pfm width height spp depth seed
   br queue [cancel ID]
   br export scene.blend scene.br [--report PATH] [--sample-clamp]
+  br ingest capture|verify|export|inspect ...  (portable scene packages, see docs/ingestion.md)
   br obj model.obj scene.br
   br preview frame.pfm frame.png [exposure]
 
@@ -416,6 +417,8 @@ def main(args):
             sys.exit("usage: br export scene.blend scene.br [--report PATH] [--sample-clamp]")
         os.execvp("blender", ["blender", "-b", args[1], "--python-exit-code", "1",
                               "-P", str(ROOT / "tools/export_blender.py"), "--", *args[2:]])
+    if command == "ingest":
+        os.execv(sys.executable, [sys.executable, str(ROOT / "tools" / "ingest.py"), *args[1:]])
     if command in ("obj", "preview"):
         if command == "preview" and len(args) not in (3, 4):
             sys.exit("usage: br preview frame.pfm frame.png [exposure]")

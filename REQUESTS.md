@@ -96,6 +96,20 @@
 - Keep Omarchy controller-only across farm builds, dispatch and retries.
 - Compare split Mac/pc1–pc5 renders with unsplit output after disconnects.
 
+## Ingestion
+
+- Warn in the exporter when it skips a point cloud, Grease Pencil or light probe object.
+- Export point clouds as spheres.
+- Record which .br records each object instance produced, so the ingestion report can account per instance.
+- Expand volume voxels into the ingestion snapshot.
+- Capture several frames per ingestion package for animation and motion blur.
+- Lower surface graphs from the ingestion snapshot without Blender.
+- Package custom OpenColorIO configurations with the ingestion source.
+- Check ingestion replay between Blender versions and between macOS and Linux.
+- Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
+- Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
+- Make exports of `displacement/dicing_camera.blend` byte-reproducible. Two direct exports differ in the last float digit on 30 triangles.
+
 ## Deferred until performance work resumes
 
 - Recover room CPU performance at matched error while preserving panel variance and dark masks.

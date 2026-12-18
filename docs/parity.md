@@ -7,6 +7,7 @@ Neither gives a universal parity percentage. A shader node can pass one route wh
 
 `./br export scene.blend scene.br --report scene.json` records manual settings, approximations, unsupported features and warnings.
 Inspect the image even with a clean report. The pilot missed visible hair without warning.
+Use an [ingestion package](ingestion.md) to keep the source, its files and a scene snapshot with the export. Its report also lists objects the exporter skipped without a warning.
 
 ## Feature summary
 

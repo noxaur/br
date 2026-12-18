@@ -23,6 +23,7 @@ Use `./br BACKEND SCENE OUTPUT WIDTH HEIGHT SPP DEPTH SEED`. For Metal or CUDA, 
 ```
 
 Check the report for omitted features and manual film settings. See [camera and output](docs/camera-film.md).
+Use `./br ingest capture input.blend PACKAGE --root FOLDER` to keep the scene, its files and a snapshot in a [portable package](docs/ingestion.md) first.
 
 ## Interactive render
 

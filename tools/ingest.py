@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Per William Krogstad-Østensen
+"""Capture a Blender scene into a portable package, verify it and lower it to .br.
+
+  ingest.py capture INPUT.blend PACKAGE [--root ROOT] [--frame N] [--allow-incomplete]
+  ingest.py verify PACKAGE [--replay]
+  ingest.py export PACKAGE OUTPUT.br [--report REPORT.json] [--sample-clamp] [--strict] [--allow-drift]
+                   [--snapshot-only]
+  ingest.py inspect PACKAGE [--json]
+
+The package keeps the exact source bytes and a snapshot of the scene. Lowering to .br is lossy and the
+report says where. See docs/ingestion.md.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / "tools" / "blender" / "ingest.py"
+FORMAT, VERSION = "br-ingest", 1
+OK, INTERNAL, USAGE, INVALID, INCOMPLETE, DRIFT, LOWERING, BLENDER = range(8)
+UNREADABLE = BLENDER
+BLEND_MAGIC = (b"BLENDER", b"\x1f\x8b", b"\x28\xb5\x2f\xfd")
+ROLES = {"main", "dependency", "snapshot", "geometry"}
+STATUSES = {"present", "packed", "embedded_library", "provenance", "blender_builtin", "optional_missing",
+            "missing", "outside_root"}
+UNRESOLVED = {"missing", "outside_root"}
+SEVERITIES = {"retained", "approximated", "unsupported", "blocked", "incomplete", "info"}
+DTYPES = {"<f4": 4, "<i4": 4, "?": 1}
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+CLAIMS = dict(source_bytes="exact copy of the input files",
+              snapshot="one frame of authored and evaluated scene state",
+              rendering="not claimed. Lowering to .br is lossy, see the export report")
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def warn(message):
+    print("ingest: warning: " + message, file=sys.stderr)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def strict_json(data, what):
+    def pairs(items):
+        out = {}
+        for key, value in items:
+            if key in out:
+                raise ValueError("duplicate key %r" % key)
+            out[key] = value
+        return out
+
+    def constant(name):
+        raise ValueError("non-finite number " + name)
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise Failure(INVALID, "%s is not valid JSON: %s" % (what, exc)) from None
+
+
+def safe_path(path):
+    """A package path is relative POSIX with plain components."""
+    if not isinstance(path, str) or not path or "\\" in path or "\x00" in path or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    return all(p not in ("", ".", "..") and p == p.strip() and not re.match(r"^[A-Za-z]:", p) for p in parts)
+
+
+def host_path(raw):
+    """True for an absolute path. Blender writes paths relative to the .blend with a leading //."""
+    return (raw.startswith("/") and not raw.startswith("//")) or bool(re.match(r"^[A-Za-z]:[\\/]", raw)) \
+        or raw.startswith("\\\\")
+
+
+def manifest_text(manifest):
+    """The one accepted spelling of a manifest: sorted keys, two-space indent, ASCII, one trailing newline."""
+    return json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n"
+
+
+def package_id(manifest):
+    body = {k: v for k, v in manifest.items() if k != "package_id"}
+    return "sha256:" + hashlib.sha256(manifest_text(body).encode("ascii")).hexdigest()
+
+
+def need(condition, message):
+    if not condition:
+        raise Failure(INVALID, message)
+
+
+def read_listed(package, entry):
+    """Read one listed file and check its size and digest."""
+    path = package / entry["path"]
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise Failure(INVALID, "listed file is absent: " + entry["path"]) from None
+    need(stat.S_ISREG(info.st_mode), "not a regular file: " + entry["path"])
+    need(info.st_size == entry["size"], "size mismatch: %s" % entry["path"])
+    need(file_digest(path) == entry["sha256"], "digest mismatch: %s" % entry["path"])
+    return path
+
+
+def load_package(package, content=True):
+    """Validate a package. Returns (manifest, evaluated, authored). Raises Failure(INVALID) on any defect."""
+    package = Path(package)
+    need(package.is_dir() and not package.is_symlink(), "not a package directory: %s" % package)
+    manifest_path = package / "manifest.json"
+    need(manifest_path.is_file() and not manifest_path.is_symlink(), "manifest.json is absent")
+    raw = manifest_path.read_bytes()
+    manifest = strict_json(raw, "manifest.json")
+    need(isinstance(manifest, dict), "manifest.json is not an object")
+    need(raw == manifest_text(manifest).encode("ascii"), "manifest.json is not in canonical form")
+    need(manifest.get("format") == FORMAT, "not a %s manifest" % FORMAT)
+    version = manifest.get("version")
+    need(type(version) is int and version == VERSION,
+         "unsupported package version %r. This tool reads version %d" % (version, VERSION))
+    for key, kind in (("package_id", str), ("complete", bool), ("blender", dict), ("source", dict), ("files", list),
+                      ("dependencies", list), ("snapshot", dict), ("diagnostics", list), ("claims", dict)):
+        need(type(manifest.get(key)) is kind, "manifest field %s is missing or has the wrong type" % key)
+    need(manifest["package_id"] == package_id(manifest), "package_id does not match the manifest content")
+    need(manifest["claims"] == CLAIMS, "manifest claims differ from what this format asserts")
+    files, folded = {}, set()
+    for entry in manifest["files"]:
+        need(isinstance(entry, dict) and set(entry) == {"path", "size", "sha256", "role"}, "malformed file entry")
+        path = entry["path"]
+        need(safe_path(path) and path != "manifest.json", "unsafe file path %r" % (path,))
+        need(path not in files and path.casefold() not in folded, "duplicate file path %r" % path)
+        need(entry["role"] in ROLES and type(entry["size"]) is int and entry["size"] >= 0
+             and isinstance(entry["sha256"], str) and HEX64.match(entry["sha256"]), "malformed file entry %r" % path)
+        prefix = {"main": "source/", "dependency": "source/", "snapshot": "scene/", "geometry": "geometry/"}[entry["role"]]
+        need(path.startswith(prefix), "%s file outside %s: %r" % (entry["role"], prefix, path))
+        files[path] = entry
+        folded.add(path.casefold())
+    need(manifest["files"] == sorted(manifest["files"], key=lambda e: e["path"]), "file entries are not sorted")
+    seen = set()
+    for folder, names, leaves in os.walk(package, followlinks=False):
+        for name in names + leaves:
+            path = Path(folder) / name
+            rel = path.relative_to(package).as_posix()
+            info = os.lstat(path)
+            need(not stat.S_ISLNK(info.st_mode), "symbolic link in package: " + rel)
+            if stat.S_ISDIR(info.st_mode):
+                need(any(f.startswith(rel + "/") for f in files), "unlisted directory in package: " + rel)
+            else:
+                need(stat.S_ISREG(info.st_mode), "special file in package: " + rel)
+                need(rel == "manifest.json" or rel in files, "unlisted file in package: " + rel)
+                seen.add(rel)
+    for path, entry in files.items():
+        need(path in seen, "listed file is absent: " + path)
+        if content:
+            read_listed(package, entry)
+    source = manifest["source"]
+    main = files.get(source.get("path"))
+    need(main is not None and main["role"] == "main" and source.get("sha256") == main["sha256"]
+         and source.get("size") == main["size"] and source["path"].lower().endswith(".blend"),
+         "source does not name the packaged .blend")
+    need(sum(e["role"] == "main" for e in files.values()) == 1, "expected exactly one main file")
+    referenced = set()
+    unresolved = False
+    for dep in manifest["dependencies"]:
+        need(isinstance(dep, dict) and dep.get("status") in STATUSES and isinstance(dep.get("files"), list)
+             and isinstance(dep.get("raw"), str) and isinstance(dep.get("users"), list)
+             and isinstance(dep.get("raw_sha256"), str) and HEX64.match(dep["raw_sha256"]), "malformed dependency entry")
+        need(not host_path(dep["raw"]), "dependency records a host path")
+        unresolved |= dep["status"] in UNRESOLVED
+        need((dep["status"] == "present") == bool(dep["files"]), "dependency %r: files do not match status" % dep["raw"])
+        for path in dep["files"]:
+            need(path in files and files[path]["role"] in ("dependency", "main"),
+                 "dependency %r names an unpackaged file" % dep["raw"])
+            referenced.add(path)
+    for path, entry in files.items():
+        need(entry["role"] != "dependency" or path in referenced, "file is not a recorded dependency: " + path)
+    for item in manifest["diagnostics"]:
+        need(isinstance(item, dict) and set(item) == {"code", "severity", "subject", "detail"}
+             and item["severity"] in SEVERITIES and all(isinstance(v, str) for v in item.values()),
+             "malformed diagnostic entry")
+    unverified = any(d["code"] == "closure_unverified" for d in manifest["diagnostics"])
+    need(manifest["complete"] == (not unresolved and not unverified),
+         "manifest says complete=%s but its dependencies say otherwise" % manifest["complete"])
+    snapshot = manifest["snapshot"]
+    evaluated = authored = None
+    for name, key in (("scene/evaluated.json", "state_digest"), ("scene/datablocks.json", "authored_digest")):
+        need(name in files and files[name]["role"] == "snapshot", "snapshot file is absent: " + name)
+        need(isinstance(snapshot.get(key), str) and HEX64.match(snapshot[key]), "snapshot %s is malformed" % key)
+    need(sum(e["role"] == "snapshot" for e in files.values()) == 2, "unexpected snapshot file")
+    if content:
+        evaluated = strict_json((package / "scene/evaluated.json").read_bytes(), "scene/evaluated.json")
+        authored = strict_json((package / "scene/datablocks.json").read_bytes(), "scene/datablocks.json")
+        need(isinstance(evaluated, dict) and isinstance(authored, dict), "snapshot is not an object")
+        need(digest(evaluated) == snapshot["state_digest"], "evaluated snapshot does not match state_digest")
+        need(digest(authored) == snapshot["authored_digest"], "authored snapshot does not match authored_digest")
+        need(evaluated.get("version") == VERSION and authored.get("version") == VERSION, "unsupported snapshot version")
+        check_evaluated(evaluated, files)
+    return manifest, evaluated, authored
+
+
+def check_evaluated(evaluated, files):
+    geometry = evaluated.get("geometry")
+    instances = evaluated.get("instances")
+    need(isinstance(geometry, dict) and isinstance(instances, list) and isinstance(evaluated.get("datablocks"), dict),
+         "evaluated snapshot lacks instances, geometry or datablocks")
+    blobs = set()
+    for key, record in geometry.items():
+        need(isinstance(record, dict) and digest(record) == key, "geometry record does not match its key")
+        arrays, blob = record.get("arrays"), record.get("blob")
+        need(isinstance(arrays, list) and (blob is None) == (not arrays), "geometry record has no array layout")
+        if blob is None:
+            continue
+        path = "geometry/%s.bin" % blob
+        need(isinstance(blob, str) and path in files and files[path]["sha256"] == blob,
+             "geometry data is absent or misnamed: %s" % blob)
+        blobs.add(path)
+        offset = 0
+        for entry in arrays:
+            need(isinstance(entry, dict) and entry.get("dtype") in DTYPES and type(entry.get("count")) is int
+                 and type(entry.get("components")) is int and entry.get("offset") == offset
+                 and entry.get("nbytes") == entry["count"] * entry["components"] * DTYPES[entry["dtype"]],
+                 "geometry array layout is inconsistent in %s" % blob)
+            offset += entry["nbytes"]
+        need(offset == files[path]["size"], "geometry array layout does not cover %s" % blob)
+    for path, entry in files.items():
+        need(entry["role"] != "geometry" or path in blobs, "geometry file is not referenced: " + path)
+    for inst in instances:
+        need(isinstance(inst, dict) and isinstance(inst.get("object"), list) and isinstance(inst.get("hair"), list),
+             "malformed instance record")
+        for key in [inst.get("geometry")] + inst["hair"]:
+            need(key is None or key in geometry, "instance names unknown geometry")
+        for key in (inst.get("evaluated_object"), inst.get("evaluated_data")):
+            need(key is None or key in evaluated["datablocks"], "instance names an unknown data-block")
+
+
+def incomplete_reasons(manifest):
+    reasons = ["%s: %s" % (d["raw"], d["status"].replace("_", " ")) for d in manifest["dependencies"]
+               if d["status"] in UNRESOLVED]
+    reasons += [d["detail"] for d in manifest["diagnostics"] if d["code"] == "closure_unverified"]
+    return reasons
+
+
+# Blender
+
+def find_blender(explicit):
+    name = explicit or os.environ.get("BLENDER") or "blender"
+    found = shutil.which(name)
+    if not found:
+        raise Failure(BLENDER, "Blender is not available (%s). Install Blender 5.3, set BLENDER or pass --blender" % name)
+    return found
+
+
+def run_bridge(blender, mode, source, out, root, extra, timeout, keep=None):
+    """Run the bridge with scripts and network access disabled. Returns its result record."""
+    out = Path(out)
+    home = out / ".home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, HOME=str(home), TMPDIR=str(home), PYTHONNOUSERSITE="1",
+               BLENDER_USER_CONFIG=str(home / "config"), BLENDER_USER_SCRIPTS=str(home / "scripts"))
+    env.pop("PYTHONPATH", None)
+    cmd = [blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "--python-exit-code", "1",
+           "--python", str(BRIDGE), "--", mode, str(source), str(out), "--root", str(root), *map(str, extra)]
+    log = out / "blender.log"
+    try:
+        with open(log, "wb") as stream:
+            code = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                  env=env, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        raise Failure(BLENDER, "Blender exceeded %d seconds" % timeout) from None
+    except OSError as exc:
+        raise Failure(BLENDER, "cannot run Blender: %s" % exc) from None
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    text = log.read_text(errors="replace")
+    if keep:
+        try:
+            shutil.copyfile(log, keep)
+        except OSError as exc:
+            warn("cannot write the Blender log: %s" % exc)
+    result_path = out / "result.json"
+    if not result_path.is_file():
+        raise Failure(BLENDER, "Blender failed with exit status %d%s" % (code, log_tail(text)))
+    result = json.loads(result_path.read_text())
+    if result["status"] == "refused":
+        raise Failure(BLENDER, "the Blender bridge refused to run: " + result["detail"])
+    if result["status"] == "unreadable":
+        raise Failure(UNREADABLE, "Blender cannot read %s: %s" % (Path(source).name, result["detail"]))
+    if result["status"] == "error" or (code != 0 and result["status"] == "ok"):
+        raise Failure(BLENDER, "Blender failed: %s%s" % (result["detail"] or "exit status %d" % code,
+                                                         "" if keep else ". Pass --log PATH to keep its output"))
+    return result
+
+
+def log_tail(text):
+    """The last plain lines of a Blender log, without Python stack frames."""
+    lines = []
+    for line in text.strip().splitlines():
+        if line.startswith("Traceback (most recent call last)") or line.startswith("  ") or not line.strip():
+            continue
+        lines.append(line)
+    return "".join("\n  " + line for line in lines[-6:])
+
+
+def remap_table(dependencies):
+    """Authored absolute paths, by digest, to their place under the package source folder."""
+    table = {}
+    for dep in dependencies:
+        if dep.get("authored") == "absolute" and dep["raw"].startswith("<ROOT>/"):
+            table[dep["raw_sha256"]] = dep["raw"][len("<ROOT>/"):]
+    return table
+
+
+# capture
+
+def copy_exact(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256()
+    size = 0
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            h.update(chunk)
+            dst.write(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def inside(root, path):
+    """Root-relative POSIX path of a regular file whose real location is inside the real root."""
+    real_root, real = os.path.realpath(root), os.path.realpath(path)
+    if real != real_root and not real.startswith(real_root + os.sep):
+        return None
+    for base, candidate in ((os.path.abspath(root), os.path.abspath(path)), (real_root, real)):
+        rel = os.path.relpath(candidate, base)
+        if rel != ".." and not rel.startswith(".." + os.sep):
+            return rel.replace(os.sep, "/")
+    return None
+
+
+def capture(args):
+    source = Path(os.path.abspath(args.input))
+    if not source.is_file() or source.suffix.lower() != ".blend":
+        raise Failure(USAGE, "expected an existing .blend file: %s" % args.input)
+    with open(source, "rb") as stream:
+        if not stream.read(7).startswith(BLEND_MAGIC):
+            raise Failure(USAGE, "not a Blender file: %s" % args.input)
+    root = Path(os.path.abspath(args.root)) if args.root else source.parent
+    if not root.is_dir():
+        raise Failure(USAGE, "root is not a directory: %s" % root)
+    main_rel = inside(root, source)
+    if main_rel is None:
+        raise Failure(USAGE, "%s is not inside the root %s" % (source, root))
+    if not safe_path("source/" + main_rel):
+        raise Failure(USAGE, "file name cannot be stored portably: %s" % main_rel)
+    package = Path(os.path.abspath(args.package))
+    if package.exists() or package.is_symlink():
+        raise Failure(USAGE, "package path already exists: %s" % package)
+    blender = find_blender(args.blender)
+    package.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".%s.tmp-" % package.name, dir=package.parent))
+    try:
+        code = capture_into(args, blender, source, root, main_rel, work, package)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    shutil.rmtree(work, ignore_errors=True)
+    return code
+
+
+def capture_into(args, blender, source, root, main_rel, work, package):
+    stage = work / "package"
+    first_dir = work / "original"
+    frame = ["--frame", args.frame] if args.frame is not None else []
+    before = file_digest(source)
+    first = run_bridge(blender, "snapshot", source, first_dir, root, frame, args.timeout, args.log)
+    diagnostics = {(d["code"], d["subject"]): d for d in first["diagnostics"]}
+    unresolved = [d for d in first["dependencies"] if d["status"] in UNRESOLVED]
+    for dep in unresolved:
+        warn("%s %s (%s) used by %s" % (dep["status"].replace("_", " "), dep.get("_local", dep["raw"]), dep["kind"],
+                                        ", ".join(u[1] for u in dep["users"])))
+    if unresolved and not args.allow_incomplete:
+        raise Failure(INCOMPLETE, "%d required file(s) are missing or outside the root. Nothing was written. "
+                      "Fix the paths, widen --root, or pass --allow-incomplete" % len(unresolved))
+    files = {}
+    sha, size = copy_exact(source, stage / "source" / main_rel)
+    if sha != before or file_digest(source) != before:
+        raise Failure(INTERNAL, "the input changed while it was being captured")
+    files["source/" + main_rel] = dict(sha256=sha, size=size, role="main")
+    dependencies = []
+    for dep in first["dependencies"]:
+        local = dep.pop("_abs", [])
+        dep.pop("_local", None)
+        packaged = []
+        for rel, path in zip(dep["files"], local):
+            name = "source/" + rel
+            if inside(root, path) is None or not os.path.isfile(path):
+                raise Failure(INTERNAL, "dependency left the root during capture: %s" % rel)
+            if not safe_path(name):
+                raise Failure(USAGE, "file name cannot be stored portably: %s" % rel)
+            if name not in files:
+                sha, size = copy_exact(path, stage / "source" / rel)
+                files[name] = dict(sha256=sha, size=size, role="dependency")
+            packaged.append(name)
+        dep["files"] = packaged
+        dependencies.append(dep)
+    table = work / "remap.json"
+    table.write_text(json.dumps(remap_table(dependencies)))
+    # Evaluate again from the package alone. The stored snapshot comes from this run.
+    second = run_bridge(blender, "replay", stage / "source" / main_rel, stage, stage / "source",
+                        ["--expect", first_dir, "--remap", table, "--allow-drift", *frame], args.timeout, args.log)
+    for item in second["diagnostics"]:
+        diagnostics.setdefault((item["code"], item["subject"]), item)
+    replay = second["replay"]
+    def statuses(deps):
+        return sorted({(d["raw"], d["relative_to"] or "", d["status"]) for d in deps})
+
+    closure = None
+    if statuses(second["dependencies"]) != statuses(first["dependencies"]):
+        closure = "the packaged files resolve differently from the originals"
+    elif replay["match"] == "drift":
+        closure = "the package evaluates differently from the original: " + "; ".join(replay["differences"][:4])
+    if closure:
+        if not args.allow_incomplete:
+            raise Failure(INCOMPLETE, "dependency closure is not verified: %s. Nothing was written" % closure)
+        warn("dependency closure is not verified: " + closure)
+        diagnostics[("closure_unverified", "package")] = dict(code="closure_unverified", severity="incomplete",
+                                                              subject="package", detail=closure)
+    for name in ("result.json", "blender.log"):
+        (stage / name).unlink(missing_ok=True)
+    for path in sorted(stage.rglob("*")):
+        rel = path.relative_to(stage).as_posix()
+        if path.is_file() and rel not in files:
+            role = "geometry" if rel.startswith("geometry/") else "snapshot"
+            files[rel] = dict(sha256=file_digest(path), size=path.stat().st_size, role=role)
+    complete = not unresolved and not closure
+    snapshot = dict(second["snapshot"], frame_override=args.frame,
+                    closure="verified by replay from the package" if complete else "not verified",
+                    replay_match=replay["match"])
+    manifest = dict(
+        format=FORMAT, version=VERSION, complete=complete,
+        blender=second["blender"],
+        source=dict(path="source/" + main_rel, sha256=files["source/" + main_rel]["sha256"],
+                    size=files["source/" + main_rel]["size"]),
+        files=[dict(path=path, **files[path]) for path in sorted(files)],
+        dependencies=dependencies, snapshot=snapshot,
+        diagnostics=[diagnostics[key] for key in sorted(diagnostics)], claims=CLAIMS)
+    manifest["package_id"] = package_id(manifest)
+    (stage / "manifest.json").write_text(manifest_text(manifest))
+    try:
+        load_package(stage)
+    except Failure as exc:
+        raise Failure(INTERNAL, "the new package failed its own verification: %s" % exc) from None
+    os.rename(stage, package)
+    counts = snapshot["counts"]
+    print("%s %s %s" % ("ok" if complete else "incomplete", package, manifest["package_id"]))
+    print("  %d files, %d dependencies, %d instances, %d triangles, %d diagnostics" % (
+        len(files), len(dependencies), counts["instances"], counts["triangles"], len(manifest["diagnostics"])))
+    if not complete:
+        print("ingest: error: the package is incomplete: " + "; ".join(incomplete_reasons(manifest)), file=sys.stderr)
+        return INCOMPLETE
+    return OK
+
+
+# verify, inspect
+
+def replay_package(args, package, manifest, mode, out, extra=()):
+    table = Path(out) / "remap.json"
+    Path(out).mkdir(parents=True, exist_ok=True)
+    table.write_text(json.dumps(remap_table(manifest["dependencies"])))
+    frame = manifest["snapshot"].get("frame_override")
+    options = ["--expect", package, "--remap", table, *extra]
+    if frame is not None:
+        options += ["--frame", frame]
+    result = run_bridge(find_blender(args.blender), mode, package / manifest["source"]["path"], out,
+                        package / "source", options, args.timeout, args.log)
+    try:
+        load_package(package)  # Blender must not have touched the package
+    except Failure as exc:
+        raise Failure(INTERNAL, "the package changed during replay: %s" % exc) from None
+    return result
+
+
+def describe_drift(result, manifest):
+    theirs, ours = manifest["blender"], result["blender"]
+    note = ""
+    if (theirs.get("version"), theirs.get("build_hash")) != (ours.get("version"), ours.get("build_hash")):
+        note = " (captured with Blender %s %s, replayed with %s %s)" % (
+            theirs.get("version"), theirs.get("build_hash"), ours.get("version"), ours.get("build_hash"))
+    return "the packaged source no longer evaluates to the captured snapshot%s: %s" % (
+        note, "; ".join(result["replay"]["differences"][:6]) or result["detail"])
+
+
+def verify(args):
+    package = Path(args.package)
+    manifest, _, _ = load_package(package)
+    reasons = incomplete_reasons(manifest)
+    if args.replay and not reasons:
+        with tempfile.TemporaryDirectory(prefix="br-ingest-") as out:
+            result = replay_package(args, package, manifest, "replay", out)
+            if result["status"] == "drift":
+                raise Failure(DRIFT, describe_drift(result, manifest))
+            if result["replay"]["unresolved"]:
+                raise Failure(INCOMPLETE, "replay could not resolve: " + ", ".join(result["replay"]["unresolved"]))
+            print("replay %s" % result["replay"]["match"])
+    if reasons:
+        raise Failure(INCOMPLETE, "the package is intact but incomplete: " + "; ".join(reasons))
+    print("ok %s" % manifest["package_id"])
+    return OK
+
+
+def summary(manifest):
+    snapshot = manifest["snapshot"]
+    severities = {}
+    for item in manifest["diagnostics"]:
+        severities[item["severity"]] = severities.get(item["severity"], 0) + 1
+    statuses = {}
+    for dep in manifest["dependencies"]:
+        statuses[dep["status"]] = statuses.get(dep["status"], 0) + 1
+    return dict(package_id=manifest["package_id"], version=manifest["version"], complete=manifest["complete"],
+                blender=manifest["blender"], source=manifest["source"], scene=snapshot.get("scene"),
+                frame=snapshot.get("frame"), counts=snapshot.get("counts"), render=snapshot.get("render"),
+                files=len(manifest["files"]), bytes=sum(e["size"] for e in manifest["files"]),
+                dependencies=dict(sorted(statuses.items())), diagnostics=dict(sorted(severities.items())),
+                claims=manifest["claims"])
+
+
+def inspect(args):
+    manifest, _, _ = load_package(Path(args.package))
+    info = summary(manifest)
+    if args.json:
+        print(json.dumps(info, indent=2, sort_keys=True))
+    else:
+        counts = info["counts"] or {}
+        print("package   %s" % info["package_id"])
+        print("complete  %s" % ("yes" if info["complete"] else "no"))
+        print("source    %s  sha256:%s  %d bytes" % (info["source"]["path"], info["source"]["sha256"], info["source"]["size"]))
+        print("blender   %s %s" % (info["blender"].get("version"), info["blender"].get("build_hash")))
+        print("scene     %s, frame %s" % (info["scene"], info["frame"]))
+        print("content   %d files, %d bytes" % (info["files"], info["bytes"]))
+        print("evaluated %d instances, %d triangles, %d strands, lights %s" % (
+            counts.get("instances", 0), counts.get("triangles", 0), counts.get("strands", 0),
+            counts.get("lights") or "none"))
+        print("files     " + (", ".join("%d %s" % (n, s) for s, n in info["dependencies"].items()) or "no dependencies"))
+        for item in manifest["diagnostics"]:
+            print("  %-12s %s: %s (%s)" % (item["severity"], item["subject"], item["detail"], item["code"]))
+        print("rendering " + info["claims"]["rendering"])
+    return OK if manifest["complete"] else INCOMPLETE
+
+
+# export
+
+def scene_records(path):
+    """Count the records of a .br scene. A sampled shutter repeats records, so count the first stratum."""
+    counts = {}
+    strata = 0
+    with open(path, encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if line.startswith("emit "):
+                line = line[5:]
+            head = line.split(None, 1)[0] if line.strip() else ""
+            if head == "stratum":
+                strata += 1
+            if not head or head.startswith("#") or strata > 1:
+                continue
+            counts[head] = counts.get(head, 0) + 1
+    counts["_strata"] = strata
+    return counts
+
+
+def tree_of(block):
+    tree = (block or {}).get("node_tree")
+    return tree.get("embedded") if isinstance(tree, dict) else None
+
+
+def reachable_nodes(tree, groups, out, seen):
+    """Collect node types that feed the active outputs of a node tree, through groups."""
+    if not tree or id(tree) in seen:
+        return
+    seen.add(id(tree))
+    nodes = tree.get("nodes") or []
+    index = lambda ref: int(re.match(r"nodes\[(\d+)\]", ref["ref"]).group(1)) if isinstance(ref, dict) and "ref" in ref else None
+    feeds = {}
+    for link in tree.get("links") or []:
+        if not isinstance(link, dict) or link.get("is_muted") or not link.get("is_valid", True):
+            continue
+        a, b = index(link.get("from_node")), index(link.get("to_node"))
+        if a is not None and b is not None:
+            feeds.setdefault(b, set()).add(a)
+    outputs = [i for i, n in enumerate(nodes) if n.get("is_active_output") or n.get("rna") == "NodeGroupOutput"]
+    stack, visited = list(outputs), set()
+    while stack:
+        i = stack.pop()
+        if i in visited:
+            continue
+        visited.add(i)
+        stack.extend(feeds.get(i, ()))
+    for i in sorted(visited):
+        node = nodes[i]
+        kind = node.get("bl_idname") or node.get("rna")
+        out[kind] = out.get(kind, 0) + 1
+        target = node.get("node_tree")
+        if isinstance(target, dict) and "id" in target:
+            reachable_nodes(groups.get((target["id"][1], target["id"][2])), groups, out, seen)
+
+
+def shader_evidence():
+    """Node types with image checks for a limited use, from the shader inventory."""
+    try:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import shader_coverage
+        return set(shader_coverage.PARTIAL)
+    except Exception:
+        return None
+    finally:
+        sys.path.pop(0)
+
+
+def audit(manifest, evaluated, authored, records, exporter):
+    """Compare what the snapshot holds with what reached the .br file."""
+    entries = []
+
+    def entry(feature, status, detail, **numbers):
+        entries.append(dict(feature=feature, status=status, detail=detail, retained=True, **numbers))
+
+    geometry, blocks = evaluated["geometry"], evaluated["datablocks"]
+    sampled = records["_strata"] > 0
+    kinds, lights, materials = {}, {}, set()
+    triangles = strands = 0
+    for inst in evaluated["instances"]:
+        record = geometry.get(inst["geometry"]) if inst["geometry"] else None
+        for key in inst["hair"]:
+            strands += geometry[key]["counts"]["strands"]
+            kinds["PARTICLE_HAIR"] = kinds.get("PARTICLE_HAIR", 0) + 1
+        if not inst["show_self"]:
+            continue
+        kinds[inst["type"]] = kinds.get(inst["type"], 0) + 1
+        materials.update(s["material"] for s in inst["material_slots"] if s["material"])
+        if record:
+            materials.update(m for m in record.get("materials", ()) if m)
+            if record["kind"] == "mesh" and inst["type"] == "MESH":
+                triangles += record["counts"]["triangles"]
+            if record["kind"] == "curves":
+                strands += record["counts"]["curves"]
+        if inst["type"] == "LIGHT":
+            data = blocks.get(inst.get("evaluated_data")) or {}
+            kind = data.get("type", "UNKNOWN")
+            if kind == "AREA":
+                kind = "AREA_ELLIPSE" if data.get("shape") in ("DISK", "ELLIPSE") else "AREA_RECTANGLE"
+            lights[kind] = lights.get(kind, 0) + 1
+    surfaces = records.get("tri", 0) + records.get("patch", 0)
+    meshes = kinds.get("MESH", 0)
+    if meshes:
+        if triangles and not surfaces:
+            entry("geometry.surfaces", "unsupported", "The snapshot has surfaces but no tri or patch record was written",
+                  snapshot_instances=meshes, snapshot_triangles=triangles, records=0)
+        else:
+            entry("geometry.surfaces", "lowered",
+                  "Evaluated meshes are written as triangles and patches. Culling, displacement, glass and "
+                  "volume-only faces change the count", snapshot_instances=meshes, snapshot_triangles=triangles,
+                  records=surfaces, instance_records=records.get("instance", 0))
+    if strands:
+        written = records.get("strand", 0)
+        entry("geometry.strands", "approximated" if written else "unsupported",
+              "Strands are tessellated into segments" if written else
+              "The snapshot has hair or curves but no strand record was written", snapshot_strands=strands, records=written)
+    for kind, name in (("POINTCLOUD", "geometry.point_clouds"), ("GREASEPENCIL", "geometry.grease_pencil"),
+                       ("GPENCIL", "geometry.grease_pencil"), ("LIGHT_PROBE", "light_probes")):
+        if kinds.get(kind):
+            entry(name, "unsupported", "The exporter writes nothing for %s objects and does not warn" % kind,
+                  snapshot_instances=kinds[kind], records=0)
+    if kinds.get("VOLUME"):
+        media = records.get("medium", 0)
+        entry("geometry.volumes", "approximated" if media else "unsupported",
+              "Volume objects are written as density media" if media else
+              "No medium record was written for the volume objects", snapshot_instances=kinds["VOLUME"], records=media)
+    names = {"POINT": "point", "SPOT": "spot", "SUN": "sun", "AREA_RECTANGLE": "area", "AREA_ELLIPSE": "ellipse"}
+    for kind in sorted(lights):
+        written = records.get(names.get(kind, ""), 0)
+        wanted = lights[kind]
+        if kind not in names:
+            entry("lights." + kind.lower(), "unsupported", "No br record exists for this light type",
+                  snapshot_instances=wanted, records=0)
+        elif written >= wanted or (sampled and written):
+            entry("lights." + names[kind], "lowered", "Analytic light records", snapshot_instances=wanted, records=written)
+        else:
+            entry("lights." + names[kind], "unsupported", "%d of %d lights were not written" % (wanted - written, wanted),
+                  snapshot_instances=wanted, records=written)
+    camera = evaluated.get("camera")
+    if camera is None:
+        entry("camera", "unsupported", "The scene has no active camera")
+    else:
+        data = blocks.get(camera.get("evaluated_data")) or {}
+        kind = data.get("type", "UNKNOWN")
+        if kind == "PANO":
+            kind += ":" + str((data.get("panorama_type") or data.get("cycles", {}).get("panorama_type")))
+        entry("camera." + kind.lower(), "lowered" if records.get("camera") else "unsupported",
+              "Camera record written" if records.get("camera") else "No camera record was written")
+    if evaluated.get("world"):
+        entry("world", "lowered" if records.get("world") else "unsupported",
+              "World record written. Spatially varying world graphs can fold to a constant, see warnings")
+    groups = {(g["name"], g["library"]): g["data"] for g in authored["datablocks"].get("node_groups", [])}
+    evidence = shader_evidence()
+    used = {}
+    seen = set()
+    for key, block in sorted(blocks.items()):
+        if key.split("|", 1)[0] in ("MATERIAL", "WORLD", "LIGHT") and block:
+            reachable_nodes(tree_of(block), groups, used, seen)
+    if materials:
+        entry("materials", "lowered" if records.get("mat", 0) else "unsupported",
+              "Material records written. Graph coverage is listed per node type",
+              snapshot_materials=len(materials), records=records.get("mat", 0))
+    for kind in sorted(used):
+        short = kind.removeprefix("ShaderNode")
+        if kind in ("NodeGroupInput", "NodeGroupOutput", "NodeReroute", "NodeFrame"):
+            continue
+        if evidence is None:
+            status, detail = "unverified", "The shader inventory is unavailable"
+        elif short in evidence:
+            status, detail = "limited", "Image checks exist for a limited use of this node. See docs/shader-coverage.md"
+        else:
+            status, detail = "unverified", "No image evidence that br matches Cycles for this node"
+        entry("shader_node." + short, status, detail, uses=used[kind])
+    warnings = list(exporter.get("warnings", []))
+    for item in exporter.get("issues", []):
+        if item.get("status") in ("approximated", "unsupported", "manual"):
+            entry("exporter." + item["feature"], item["status"], item["detail"])
+    for text in warnings:
+        entry("exporter.warning", "warning", text)
+    for item in manifest["diagnostics"]:
+        if item["severity"] in ("retained", "blocked", "approximated", "unsupported"):
+            entry("package." + item["code"], item["severity"], "%s: %s" % (item["subject"], item["detail"]))
+    totals = {}
+    for item in entries:
+        totals[item["status"]] = totals.get(item["status"], 0) + 1
+    return entries, dict(sorted(totals.items()))
+
+
+def export(args):
+    package = Path(args.package)
+    output = Path(os.path.abspath(args.output))
+    report = Path(os.path.abspath(args.report))
+    real_package = os.path.realpath(package)
+    if output == report or os.path.realpath(output) == os.path.realpath(report):
+        raise Failure(USAGE, "the report and the scene need different paths")
+    for path in (output, report):
+        if os.path.realpath(path) == real_package or os.path.realpath(path).startswith(real_package + os.sep):
+            raise Failure(USAGE, "write outputs outside the package: %s" % path)
+        if not path.parent.is_dir():
+            raise Failure(USAGE, "output folder does not exist: %s" % path.parent)
+        if path.is_dir():
+            raise Failure(USAGE, "output path is a directory: %s" % path)
+    # A stale result must never look like the outcome of this run.
+    for path in (output, report):
+        path.unlink(missing_ok=True)
+    manifest, evaluated, authored = load_package(package)
+    reasons = incomplete_reasons(manifest)
+    if reasons and not args.allow_incomplete:
+        raise Failure(INCOMPLETE, "the package is incomplete, nothing was exported: " + "; ".join(reasons))
+    if args.snapshot_only:
+        return export_snapshot(args, package, manifest, evaluated, output, report, reasons)
+    with tempfile.TemporaryDirectory(prefix="br-ingest-") as out:
+        out = Path(out)
+        scene, raw_report = out / "scene.br", out / "report.json"
+        extra = ["--br", scene, "--report", raw_report]
+        if args.sample_clamp:
+            extra.append("--sample-clamp")
+        if args.allow_drift or reasons:
+            extra.append("--allow-drift")
+        result = replay_package(args, package, manifest, "export", out, extra)
+        if result["status"] == "drift":
+            raise Failure(DRIFT, describe_drift(result, manifest) + ". Nothing was exported. Pass --allow-drift to continue")
+        if result["status"] == "export_failed" or not scene.is_file() or not raw_report.is_file():
+            raise Failure(LOWERING, "the exporter rejected the scene: %s" % (result["detail"] or "no output"))
+        exporter = json.loads(raw_report.read_text())
+        entries, totals = audit(manifest, evaluated, authored, scene_records(scene), exporter)
+        replay = result["replay"]
+        exporter["ingestion"] = dict(
+            package_id=manifest["package_id"], format_version=VERSION, source_sha256=manifest["source"]["sha256"],
+            complete=manifest["complete"], incomplete=reasons,
+            replay=dict(matches=replay["match"] != "drift", match=replay["match"], differences=replay["differences"],
+                        captured_state_digest=replay["captured_state_digest"],
+                        replayed_state_digest=replay["replayed_state_digest"],
+                        captured_authored_digest=replay["captured_authored_digest"],
+                        replayed_authored_digest=replay["replayed_authored_digest"],
+                        captured_blender=manifest["blender"], replayed_blender=result["blender"]),
+            diagnostics=manifest["diagnostics"], lowering=entries, lowering_totals=totals,
+            mode="replay", render=render_hint(manifest, output),
+            fidelity=dict(source="exact", rendering="not claimed"))
+        failing = [e for e in entries if e["status"] in ("unsupported", "warning")]
+        if args.strict and failing:
+            for item in failing:
+                print("ingest: %s: %s: %s" % (item["status"], item["feature"], item["detail"]), file=sys.stderr)
+            raise Failure(LOWERING, "--strict: %d feature(s) were not lowered faithfully. Nothing was exported" % len(failing))
+        write_outputs(output, report, scene, exporter)
+    if replay["match"] != "exact":
+        warn("replay differs from the snapshot (%s)" % replay["match"])
+    for item in failing:
+        warn("%s: %s" % (item["feature"], item["detail"]))
+    print("ok %s  replay %s  %s" % (output, replay["match"], ", ".join("%d %s" % (n, s) for s, n in totals.items())))
+    print("  report %s  (rendering fidelity is not claimed)" % report)
+    if reasons:
+        print("ingest: error: exported from an incomplete package: " + "; ".join(reasons), file=sys.stderr)
+        return INCOMPLETE
+    return OK
+
+
+def write_outputs(output, report, scene, document):
+    """Publish the report and the scene together, or neither."""
+    tmp_report, tmp_scene = report.with_name(report.name + ".tmp"), output.with_name(output.name + ".tmp")
+    try:
+        tmp_report.write_text(json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        shutil.copyfile(scene, tmp_scene)
+        os.replace(tmp_report, report)
+        os.replace(tmp_scene, output)
+    except BaseException:
+        report.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp_report.unlink(missing_ok=True)
+        tmp_scene.unlink(missing_ok=True)
+
+
+def render_hint(manifest, output):
+    render = manifest["snapshot"].get("render") or {}
+    hint = None
+    if render.get("width") and render.get("samples") is not None:
+        hint = "./br cpu %s frame.pfm %d %d %d %d %d" % (output.name, render["width"], render["height"],
+                                                         render["samples"], (render.get("max_bounces") or 0) + 1,
+                                                         render.get("seed") or 0)
+    return dict(render, suggested_command=hint)
+
+
+def export_snapshot(args, package, manifest, evaluated, output, report, reasons):
+    """Lower the stored snapshot without Blender. A structural preview, reported as such."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import ingest_lower
+    finally:
+        sys.path.pop(0)
+    with tempfile.TemporaryDirectory(prefix="br-ingest-") as out:
+        scene = Path(out) / "scene.br"
+        try:
+            with open(scene, "w", encoding="utf-8") as stream:
+                entries = ingest_lower.lower(package, evaluated, stream)
+        except ingest_lower.Unsupported as exc:
+            raise Failure(LOWERING, "the snapshot cannot be lowered without Blender: %s" % exc) from None
+        for item in manifest["diagnostics"]:
+            if item["severity"] in ("retained", "blocked", "approximated", "unsupported"):
+                entries.append(dict(feature="package." + item["code"], status=item["severity"], retained=True,
+                                    detail="%s: %s" % (item["subject"], item["detail"])))
+        totals = {}
+        for item in entries:
+            totals[item["status"]] = totals.get(item["status"], 0) + 1
+        totals = dict(sorted(totals.items()))
+        failing = [e for e in entries if e["status"] == "unsupported"]
+        if args.strict and failing:
+            for item in failing:
+                print("ingest: %s: %s: %s" % (item["status"], item["feature"], item["detail"]), file=sys.stderr)
+            raise Failure(LOWERING, "--strict: %d feature(s) were not lowered. Nothing was exported" % len(failing))
+        document = dict(
+            version=1, blender=manifest["blender"].get("version"), scene=manifest["snapshot"].get("scene"),
+            frame=manifest["snapshot"].get("frame"),
+            warnings=["%s: %s" % (e["feature"], e["detail"]) for e in failing], issues=[],
+            ingestion=dict(
+                mode="snapshot-only", package_id=manifest["package_id"], format_version=VERSION,
+                source_sha256=manifest["source"]["sha256"], complete=manifest["complete"], incomplete=reasons,
+                replay=None, diagnostics=manifest["diagnostics"], lowering=entries, lowering_totals=totals,
+                render=render_hint(manifest, output),
+                scope="structural preview: meshes, camera, basic lamps and flat colours",
+                fidelity=dict(source="exact", rendering="not claimed")))
+        write_outputs(output, report, scene, document)
+    print("ok %s  snapshot-only preview  %s" % (output, ", ".join("%d %s" % (n, s) for s, n in totals.items())))
+    print("  report %s  (rendering fidelity is not claimed)" % report)
+    if reasons:
+        print("ingest: error: exported from an incomplete package: " + "; ".join(reasons), file=sys.stderr)
+        return INCOMPLETE
+    return OK
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        raise Failure(USAGE, message)
+
+
+def main(argv=None):
+    parser = Parser(prog="ingest.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", parser_class=Parser)
+
+    def blender_options(p):
+        p.add_argument("--blender", help="Blender executable (default: $BLENDER or blender)")
+        p.add_argument("--timeout", type=int, default=3600, help="seconds allowed for each Blender run")
+        p.add_argument("--log", help="keep the output of the last Blender run in this file")
+
+    p = sub.add_parser("capture")
+    p.add_argument("input")
+    p.add_argument("package")
+    p.add_argument("--root")
+    p.add_argument("--frame", type=int)
+    p.add_argument("--allow-incomplete", action="store_true")
+    blender_options(p)
+    p = sub.add_parser("verify")
+    p.add_argument("package")
+    p.add_argument("--replay", action="store_true")
+    blender_options(p)
+    p = sub.add_parser("export")
+    p.add_argument("package")
+    p.add_argument("output")
+    p.add_argument("--report")
+    p.add_argument("--sample-clamp", action="store_true")
+    p.add_argument("--strict", action="store_true")
+    p.add_argument("--allow-drift", action="store_true")
+    p.add_argument("--allow-incomplete", action="store_true")
+    p.add_argument("--snapshot-only", action="store_true")
+    blender_options(p)
+    p = sub.add_parser("inspect")
+    p.add_argument("package")
+    p.add_argument("--json", action="store_true")
+    try:
+        args = parser.parse_args(argv)
+        if not args.command:
+            parser.print_usage(sys.stderr)
+            raise Failure(USAGE, "expected a command: capture, verify, export or inspect")
+        if args.command == "export" and not args.report:
+            raise Failure(USAGE, "export needs --report REPORT.json. The report lists what the .br file lost")
+        return dict(capture=capture, verify=verify, export=export, inspect=inspect)[args.command](args)
+    except Failure as exc:
+        print("ingest: error: %s" % exc, file=sys.stderr)
+        return exc.code
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:  # never report success after an unexpected failure
+        print("ingest: error: internal failure: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return INTERNAL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

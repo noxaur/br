@@ -6,6 +6,7 @@ Omarchy acts as controller only. Missing Blender, NumPy or hardware can skip che
 - [Black-box checks and replay](blackbox.md) cover CLI behavior.
 - [Workflow tests](../tests/workflow/) cover job dispatch and recovery.
 - [Corpus runs](corpus.md) stay local.
+- `make ingestion` covers [scene packages](ingestion.md): capture, replay, refusals and seeded corruption.
 
 ## Versioned parity matrix
 
