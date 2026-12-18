@@ -14,6 +14,7 @@ kernel (02f0899d78e374b63e7181d9061e1f7ab03419cc) computes in closed form. No ca
 A CONTROL is a contract br meets today; it fails the run when it breaks. An OPEN case is a measured difference
 from Cycles that is not yet corrected: it is reported with the measured and expected values and does not fail the
 run unless --strict is given. An OPEN case that starts matching Cycles prints FIXED: move it to the controls.
+Render and measurement errors always fail, including in OPEN cases.
 A failing run keeps its scenes and commands under build/blackbox-failures/ with a replay line.
 """
 import argparse
@@ -357,20 +358,21 @@ def main():
                 if tol is None:
                     tol = .03 * abs(expected)
                 ok, detail = abs(measured - expected) <= tol, ""
-            except (AssertionError, subprocess.TimeoutExpired, OSError, ValueError) as exc:
-                measured, expected, tol, text, ok, detail = float("nan"), float("nan"), 0., "", False, str(exc)[:160]
-            if backlog is None:
-                status = "ok" if ok else "FAIL"
-                if not ok:
-                    failed.append(name)
+            except (AssertionError, subprocess.TimeoutExpired, OSError, ValueError, struct.error, ArithmeticError) as exc:
+                measured = expected = tol = None
+                text, detail = "", str(exc)[:160] or type(exc).__name__
+                status = "FAIL"
             else:
-                status = "FIXED" if ok else "OPEN"
-                if not ok:
-                    still_open.append(name)
+                status = ("FIXED" if ok else "OPEN") if backlog else ("ok" if ok else "FAIL")
+            if status == "FAIL":
+                failed.append(name)
+            elif status == "OPEN":
+                still_open.append(name)
             results.append(dict(case=name, status=status, backlog=backlog, measured=measured, cycles=expected,
                                 tolerance=tol, contract=text, error=detail))
-            print("%-5s %-19s br %-11.6g cycles %-11.6g %s%s%s" % (
-                status, name, measured, expected, "[%s] " % backlog if backlog else "", text,
+            print("%-5s %-19s br %-11s cycles %-11s %s%s%s" % (
+                status, name, "-" if detail else "%.6g" % measured,
+                "-" if detail else "%.6g" % expected, "[%s] " % backlog if backlog else "", text,
                 " | " + detail if detail else ""), flush=True)
         record = dict(pin=PIN, seed=args.seed, exe=str(args.exe), results=results, commands=cli.log)
         bad = failed or (args.strict and still_open)
@@ -383,7 +385,7 @@ def main():
             shutil.copytree(tmp, keep)
             replay = shlex.join(["python3", "tests/cycles_correctness.py", str(args.exe), "--seed", str(args.seed)]
                                 + (["--strict"] if args.strict else []) + (["--only", args.only] if args.only else []))
-            (keep / "failure.json").write_text(json.dumps(dict(record, replay=replay), indent=1) + "\n")
+            (keep / "failure.json").write_text(json.dumps(dict(record, replay=replay), indent=1, allow_nan=False) + "\n")
             print("saved %s, replay: %s" % (keep, replay), file=sys.stderr)
     fixed = [r["case"] for r in results if r["status"] == "FIXED"]
     print("cycles_correctness %s: %d controls ok, %d failed, %d open, %d fixed, %d CLI calls, seed %d" % (
@@ -393,8 +395,10 @@ def main():
         print("FIXED cases now match Cycles; move them to CONTROLS: " + ", ".join(fixed))
     if bad:
         # A worker relays one line of a failed check: the last that names a failure. Keep it near 300 characters.
-        print("failed br/cycles: " + " ".join("%s=%.3g/%.3g" % (r["case"], r["measured"], r["cycles"])
-                                              for r in results if r["status"] in ("FAIL", "OPEN"))[:300])
+        errors = [r["case"] + "=" + r["error"] if r["error"] else
+                  "%s=%.3g/%.3g" % (r["case"], r["measured"], r["cycles"])
+                  for r in results if r["status"] == "FAIL" or (args.strict and r["status"] == "OPEN")]
+        print("failed br/cycles: " + " ".join(errors)[:300])
     return 1 if bad else 0
 
 
