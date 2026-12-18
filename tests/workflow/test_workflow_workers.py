@@ -12,9 +12,11 @@ test scripts found in the shipped tree, and that the checkout is unchanged. The 
 controller is the same interpreter with platform.system() and platform.node() reporting Linux on
 a host named omarchy, which is all br run's own detection reads.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -132,6 +134,37 @@ with open(os.environ["FAKE_LOG"], "a") as log:
 if marker and ("broken:" + name) in marker.split():
     print("AssertionError: %s found the renderer broken" % name)
     sys.exit(1)
+'''
+
+# tools/corpus.py at its public boundary, as the scene matrix runs one batch: print a new run folder, number
+# the batch's scenes from 0000 and leave a report and a dashboard of its own.
+RUNNER = r'''import json, os, subprocess, sys, tempfile
+from pathlib import Path
+key, backend = sys.argv[2], sys.argv[sys.argv.index("--backend") + 1]
+proof = json.loads(subprocess.check_output([sys.executable, "tools/ingest.py", "index",
+                                            "build/corpus/cache/" + key + ".blend"]))
+digest = proof["files"][0]["sha256"]
+os.makedirs("build/corpus/runs", exist_ok=True)
+folder = Path(tempfile.mkdtemp(prefix="run-", dir="build/corpus/runs")).resolve()
+print(folder)
+(folder / "0000-none").mkdir()
+for name in (backend + ".log", "cycles.png", backend + ".png", backend + ".error.png"):
+    (folder / "0000-none" / name).write_text(name + " of " + key)
+(folder / "index.html").write_text("the batch's own dashboard")
+row = dict(id=key, backend=backend, category="bsdf", area="materials", folder="0000-none", input_sha256=digest,
+           status="pass", replay="python3 tools/corpus.py run " + key,
+           metrics=dict(combined=dict(rmse=0, limit=.02, within_limit=True)))
+if "--ingest" in sys.argv:
+    row["ingestion"] = dict(source_sha256=digest, package_id="sha256:" + digest, replay="exact", serialized=proof)
+(folder / "report.json").write_text(json.dumps(dict(schema=1, planned=1, results=[row])))
+'''
+
+# tools/ingest.py index at its public boundary: every byte of the file accounted for.
+INDEX = r'''import hashlib, json, sys
+raw = open(sys.argv[2], "rb").read()
+print(json.dumps(dict(files=[dict(path=sys.argv[2], sha256=hashlib.sha256(raw).hexdigest(), size=len(raw),
+                                  decoded_bytes=len(raw), covered_bytes=len(raw), typed_blocks=1,
+                                  opaque_blocks=0, unknown_blocks=0)])))
 '''
 
 CHECK = r'''from typing import NamedTuple
@@ -486,12 +519,14 @@ class Workflow(unittest.TestCase):
 
     # ------------------------------------------------------------ unified command
 
-    def fleet_cli(self, *args, controller=True, fail_scenes=False, clean=False, make=False):
+    def fleet_cli(self, *args, controller=True, fail_scenes=False, clean=False, make=False, scenes=False):
         # Use real launcher, local selectors and SSH dispatcher, with tiny public
         # fixture scripts and a scene stage which records its public contract.
+        # With scenes, the real scene matrix runs instead (see scene_corpus).
         for path in ("br", "Makefile", "tools/check.py"):
             shutil.copy(ROOT / path, self.repo / path)
-        self.edit("tools/scene_tests.py", """import json, os, sys
+        if not scenes:
+            self.edit("tools/scene_tests.py", """import json, os, sys
 print("scenes " + json.dumps([sys.argv[1:], os.environ['BR_TEST_BACKENDS'],
       os.environ['BR_TEST_LOCAL_BACKENDS'], os.environ['BR_TEST_REMOTE_BACKENDS']]))
 sys.exit(int(os.environ.get('FAIL_SCENES', '0')))
@@ -634,6 +669,73 @@ if not os.environ.get("FAKE_HOST"):
         self.assertEqual({(r["host"], r["backend"]) for r in self.runs()},
                          {("LOCAL", "metal"), ("LOCAL", "cpu"), ("lab", "cpu"), ("lab", "cuda")}, out)
         self.assertFalse((self.repo / "build/br-cuda").exists())
+
+    def scene_corpus(self):
+        """Two pinned public scenes, already cached, and a corpus runner and indexer that answer at their
+        public boundaries. The first scene is one of the original set, so the two run in separate batches."""
+        ids = ["blender/bsdf/diffuse", "blender/bsdf/glass_furnace"]
+        blobs = {}
+        for key in ids:
+            raw = ("public scene %s\n" % key).encode()
+            path = self.repo / "build/corpus/cache" / (key + ".blend")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            blobs[key.split("/", 1)[1] + ".blend"] = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+        scenes = {key: dict(category="bsdf", path=key.split("/", 1)[1] + ".blend", kind="blend", reference=None)
+                  for key in ids}
+        self.edit("corpus/sources.json", json.dumps(dict(version=1, families=dict(blender=dict(
+            repository="blender/blender", revision="0" * 40, prefix="tests/files/render/", terms="test",
+            metadata="test", scenes=scenes, blobs=blobs)))))
+        self.edit("corpus/expanded.txt", ids[0] + "\n")
+        self.edit("corpus/required.txt", ids[0] + "\n")
+        self.edit("corpus/broad.txt", "\n".join(ids) + "\n")
+        self.edit("tools/corpus.py", RUNNER)
+        self.edit("tools/ingest.py", INDEX)
+        return ids
+
+    def test_fleet_run_is_one_folder_with_its_summary_scene_report_dashboard_and_scene_files(self):
+        self.host("lab")
+        ids = self.scene_corpus()
+        runs = self.repo / "build/test-runs"
+        status, out = self.fleet_cli("--backend", "cuda", scenes=True)
+        self.assertEqual(status, 0, out)
+        folder, = runs.iterdir()
+        self.assertIn("PASS cuda", out)
+        self.assertIn(os.path.relpath(folder, self.tmp), out)
+        names = [key.replace("/", "+") + ".cuda" for key in ids]
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(
+            ["summary.json", "workers.json", "workers.log", "report.json", "index.html", "batches.log", *names]), out)
+        self.assertEqual(json.loads((folder / "summary.json").read_text())["scenes"], "pass")
+        self.assertEqual(json.loads((folder / "workers.json").read_text())["counts"]["cuda"], {"pass": len(CUDA)})
+        report = json.loads((folder / "report.json").read_text())
+        self.assertEqual([(r["id"], r["backend"], r["status"], r["folder"]) for r in report["results"]],
+                         [(key, "cuda", "pass", name) for key, name in zip(ids, names)])
+        self.assertEqual(report["problems"], [])
+        # Each scene ran in a batch of its own that called its folder 0000-none. Here each has its own name.
+        for key, name in zip(ids, names):
+            self.assertEqual(sorted(p.name for p in (folder / name).iterdir()),
+                             ["cuda.error.png", "cuda.log", "cuda.png", "cycles.png"])
+            self.assertEqual((folder / name / "cuda.log").read_text(), "cuda.log of " + key)
+        # The one dashboard links the report and every image, and each link leads to a file of this run.
+        targets = set(re.findall(r'(?:href|src)="([^"]+)"', (folder / "index.html").read_text()))
+        self.assertEqual(targets, {"report.json"} | {"%s/%s.png" % (name, image) for name in names
+                                                     for image in ("cycles", "cuda", "cuda.error")})
+        self.assertEqual([t for t in targets if not (folder / t).is_file()], [])
+        # No batch left a folder, a report or a dashboard beside the run.
+        self.assertEqual(list((self.repo / "build/corpus/runs").iterdir()), [])
+        # A second run takes a folder of its own, names its files, and leaves the first as it was.
+        first = {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+        status, out = self.fleet_cli("--backend", "cuda", "--verbose", scenes=True)
+        self.assertEqual(status, 0, out)
+        second, = set(runs.iterdir()) - {folder}
+        for line in ("Test reports: %s" % second, "Scene dashboard: %s" % (second / "index.html"),
+                     "Scene report: %s" % (second / "report.json")):
+            self.assertIn(line, out)
+        self.assertEqual({str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()},
+                         first)
+        self.assertEqual(sorted(p.name for p in second.iterdir()), sorted(
+            ["summary.json", "workers.json", "report.json", "index.html", "batches.log", *names]), out)
+        self.assertEqual(list((self.repo / "build/corpus/runs").iterdir()), [])
 
     def test_fleet_filter_no_implicit_cpu_on_controller_and_failure_aggregation(self):
         self.host("lab")

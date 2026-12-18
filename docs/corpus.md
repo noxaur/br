@@ -24,7 +24,7 @@ python3 tools/corpus.py run blender/shader/blackbody --aux
 ```
 
 Fetch dependencies with `--dependencies`. Only acquisition and pin updates need the network.
-Open the printed run's `index.html` for logs and replay commands. Use `--mutation both --reduce` to isolate exposure and shift changes.
+Open the printed run's `index.html` for logs and replay commands. The run is a new folder under `build/corpus/runs/` with one numbered folder per scene. A row's replay command runs it again this way. Use `--mutation both --reduce` to isolate exposure and shift changes.
 
 Add `--ingest` to capture and verify each Blender input before opening the packaged source for export and Cycles.
 Capture failures stop that scene. Local packages stay in the run folder. Farm packages stay on the worker for the job and only their replay evidence returns with the usual results.
