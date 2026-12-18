@@ -284,6 +284,7 @@ class Farm:
     def spec(self, indexes):
         a = self.args
         return json.dumps(dict(ids=[self.ids[i] for i in indexes], backends=self.remote, size=a.size, spp=a.spp,
+                               reference_seed=a.reference_seed, reference_spp=a.reference_spp,
                                depth=a.depth, seed=a.seed, timeout=a.timeout, max_mib=a.max_mib,
                                memory_mib=a.memory_mib, disk_reserve_mib=a.disk_reserve_mib, mutation=a.mutation,
                                aux=a.aux, baseline=a.baseline), separators=(",", ":"), sort_keys=True)
@@ -330,7 +331,7 @@ class Farm:
             if not problem and isinstance(meta, dict):
                 if not str(meta.get("blender", "")).startswith(host.SERIES + "."):
                     problem = f"the reference came from Blender {meta.get('blender')!r}, not {host.SERIES}"
-                elif (meta.get("seed"), meta.get("spp")) not in ((None, None), (self.args.seed, self.args.spp)):
+                elif (meta.get("seed"), meta.get("spp")) not in ((None, None), (self.args.reference_seed, self.args.reference_spp)):
                     problem = "the reference used other settings than requested"
             scene = case / "scene.br"
             if not problem and row.get("scene_sha256") and (
@@ -640,6 +641,7 @@ class Farm:
         ids = [self.ids[i] for i in picked]
         settings = returned.get("settings", {})
         wanted = dict(seed=a.seed, size=a.size, spp=a.spp, depth=a.depth, mutation=a.mutation, aux=a.aux,
+                      reference_seed=a.reference_seed, reference_spp=a.reference_spp,
                       baseline=a.baseline, timeout=a.timeout, max_mib=a.max_mib)
         if returned.get("schema") != 1 or any(settings.get(k) != v for k, v in wanted.items()):
             raise ValueError("the returned report used other settings than this job")

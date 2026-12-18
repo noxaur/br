@@ -125,7 +125,8 @@ def configure(scene, args, meta):
     if (c.samples, c.seed, c.max_bounces) != (args.spp, args.seed, args.depth - 1):
         raise Unsupported("requested settings outside Cycles limits")
     # Independent choices allow reduction to either component without changing its value.
-    bits = hashlib.sha256(f"br-mutation-v1/{args.seed}".encode()).digest()
+    mutation_seed = args.seed if args.mutation_seed is None else args.mutation_seed
+    bits = hashlib.sha256(f"br-mutation-v1/{mutation_seed}".encode()).digest()
     if args.mutation in ("exposure", "both"):
         before = c.film_exposure
         c.film_exposure *= (0.5, 1.5)[bits[0] % 2]
@@ -251,6 +252,7 @@ def main():
     parser.add_argument("--spp", type=int, default=8)
     parser.add_argument("--depth", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--mutation-seed", type=int)
     parser.add_argument("--mutation", choices=("none", "exposure", "shift", "both"), default="none")
     parser.add_argument("--aux", action="store_true")
     parser.add_argument("--baseline", type=Path)

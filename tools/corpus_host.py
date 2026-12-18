@@ -36,6 +36,7 @@ MIB_RANGE = (256, 1 << 20)
 
 # A corpus job's SPEC: name -> (low, high) for integers, a tuple of choices for strings, bool for flags.
 SPEC_FIELDS = {"size": (4, 1024), "spp": (1, 65536), "depth": (1, 1024), "seed": (0, 2147483647),
+               "reference_spp": (1, 65536), "reference_seed": (0, 2147483647),
                "timeout": (1, 3600), "max_mib": (1, 1024), "memory_mib": (0, 1 << 20),
                "disk_reserve_mib": (64, 1 << 20), "mutation": ("none", "shift", "exposure", "both"),
                "aux": bool, "baseline": bool}

@@ -228,7 +228,8 @@ def prepare(args, item, folder, mutation):
                     row.setdefault("sidecar_sha256", {})[relative] = digest(target)
         cmd = [blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "-t", "4",
                "--python-exit-code", "1", "--python", BRIDGE, "--", path, folder, "--root", root,
-               "--size", args.size, "--spp", args.spp, "--depth", args.depth, "--seed", args.seed,
+               "--size", args.size, "--spp", args.reference_spp, "--depth", args.depth, "--seed", args.reference_seed,
+               "--mutation-seed", args.seed,
                "--mutation", mutation]
         if args.aux:
             cmd.append("--aux")
@@ -287,6 +288,8 @@ def render(args, folder, base, backend):
               "--size", args.size, "--spp", args.spp, "--seed", args.seed, "--depth", args.depth,
               "--timeout", args.timeout, "--mutation", row["mutation"], "--max-mib", args.max_mib,
               *(["--memory-mib", args.memory_mib] if args.memory_mib else [])]
+    if args.reference_seed != args.seed or args.reference_spp != args.spp:
+        replay.extend(["--reference-seed", args.reference_seed, "--reference-spp", args.reference_spp])
     row["replay"] = shlex.join(list(map(str, replay)) + (["--baseline"] if args.baseline else [])
                                + (["--aux"] if args.aux else []))
     if row["status"] != "ok" or args.action != "run":
@@ -336,7 +339,10 @@ def agree(args):
             raise ValueError(f"{folder}: unknown report schema")
         runs.append((folder, report, {(r["id"], r["mutation"], r["backend"]): r for r in report["results"]}))
     (fa, ra, a), (fb, rb, b) = runs
-    keys = ("seed", "size", "spp", "depth", "mutation", "aux")
+    for report in (ra, rb):
+        for key in ("seed", "spp"):
+            report["settings"].setdefault("reference_" + key, report["settings"].get(key))
+    keys = ("seed", "size", "spp", "depth", "mutation", "aux", "reference_seed", "reference_spp")
     settings = {k: (ra["settings"].get(k), rb["settings"].get(k)) for k in keys
                 if ra["settings"].get(k) != rb["settings"].get(k)}
     pairs = [tuple(p.split(":")) for p in args.pair] or [
@@ -402,6 +408,8 @@ def main():
         selection.add_argument("--expanded", action="store_true", help="run the 104-input compatibility set")
         p.add_argument("--backend", choices=BACKENDS, action="append")
         p.add_argument("--seed", type=int, default=237)
+        p.add_argument("--reference-seed", type=int, help="Cycles only, defaults to --seed")
+        p.add_argument("--reference-spp", type=int, help="Cycles only, defaults to --spp")
         p.add_argument("--size", type=int, default=64)
         p.add_argument("--spp", type=int, default=32)
         p.add_argument("--depth", type=int, default=9)
@@ -434,6 +442,12 @@ def main():
             parser.error(str(exc))
         print(json.dumps(metrics, indent=2))
         return int(not metrics["within_limit"])
+    if args.reference_seed is None:
+        args.reference_seed = args.seed
+    if args.reference_spp is None:
+        args.reference_spp = args.spp
+    if not 0 <= args.reference_seed <= 2147483647 or not 1 <= args.reference_spp <= 65536:
+        parser.error("reference seed must be 0..2147483647 and reference spp must be 1..65536")
     if args.reduce and args.mutation == "none":
         parser.error("--reduce needs a mutation")
     if args.action != "run" and (args.reduce or args.aux or args.baseline or args.backend or args.farm):
@@ -491,6 +505,11 @@ def main():
                   reference="fresh Cycles / linear RGB", criterion="RMSE <= 0.02 + 0.20 * reference RMS",
                   limits=dict(memory_mib=GUARD["memory"] >> 10, memory=GUARD["how"],
                               disk_reserve_mib=args.disk_reserve_mib, host=here()))
+
+    if args.reference_seed != args.seed or args.reference_spp != args.spp:
+        report["reference"] += " (independent settings diagnostic)"
+        print(f"Diagnostic: Cycles {args.reference_spp} spp seed {args.reference_seed}, "
+              f"br {args.spp} spp seed {args.seed}", flush=True)
 
     def trial(i, key, mutation, devices):
         case = folder / f"{i:04}-{mutation}"

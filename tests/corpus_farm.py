@@ -358,6 +358,18 @@ def check_fidelity_and_routing(w):
     refs = agree["references"]
     assert refs["compared"] == refs["identical"] == len(ids) - 1 and refs["worst_rmse"] == 0, refs
     assert not agree["settings_differ"] and not refs["outside_limit"]
+    diagnostic = w.run("run", ids[0], "--farm", "--farm-only", "--backend", "cpu", "--backend", "metal",
+                       "--reference-seed", "0", "--reference-spp", "2048", code=0)
+    diag_folder, diag = w.report(diagnostic)
+    assert "diagnostic" in diag["reference"] and len(diag["results"]) == 2
+    for row in diag["results"]:
+        assert row["metadata"]["seed"] == 0 and row["metadata"]["spp"] == 2048
+        assert "--reference-seed 0 --reference-spp 2048" in row["replay"]
+        assert "--spp 32 --seed 237" in row["replay"] and row["status"] == "pass"
+    diff = json.loads(w.run("agree", folder, diag_folder, "--pair", "cpu:cpu", code=1).stdout)
+    assert diff["settings_differ"] == {"reference_seed": [237, 0], "reference_spp": [32, 2048]}
+    w.run("run", ids[0], "--reference-seed", "-1", code=2)
+    w.run("run", ids[0], "--reference-spp", "65537", code=2)
     other = w.run("run", *ids[:2], "--backend", "cpu", "--seed", "5", code=0)
     w.run("agree", local_folder, w.report(other)[0], code=1)
     w.run("agree", local_folder, w.tmp / "missing", code=2)

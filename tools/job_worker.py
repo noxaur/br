@@ -746,7 +746,8 @@ class Job:
         cmd = [PY, "tools/corpus.py", "run", *spec["ids"]]
         for backend in spec["backends"]:
             cmd += ["--backend", backend]
-        for flag in ("size", "spp", "depth", "seed", "timeout", "max_mib", "mutation", "disk_reserve_mib"):
+        for flag in ("size", "spp", "depth", "seed", "reference_seed", "reference_spp",
+                     "timeout", "max_mib", "mutation", "disk_reserve_mib"):
             cmd += ["--" + flag.replace("_", "-"), str(spec[flag])]
         if spec["memory_mib"]:
             cmd += ["--memory-mib", str(spec["memory_mib"])]

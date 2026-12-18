@@ -92,6 +92,9 @@ a{color:#9cdcff}img{width:96px;vertical-align:middle}small{display:block;color:#
 input{background:#1d2d40;color:white;padding:10px;border:1px solid #506580;width:320px}
 pre{white-space:pre-wrap;max-width:48em;overflow-wrap:anywhere}</style>
 <h1>br / Local conformance</h1><a href="report.json">Versioned evidence</a>''']
+    settings = report["settings"]
+    parts.append(f'<p>{escape(report["reference"])} · Cycles {settings["reference_spp"]} spp '
+                 f'seed {settings["reference_seed"]} · br {settings["spp"]} spp seed {settings["seed"]}</p>')
     parts.append(f'<p>{len(rows)} of {report["planned"]} primary backend cases recorded · '
                  + escape(" · ".join(f"{k} {v}" for k, v in report["summary"]["counts"].items())) + "</p>")
     parts.append("<p>Most frequent blockers · " + escape(" · ".join(

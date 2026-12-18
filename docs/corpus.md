@@ -16,6 +16,9 @@ python3 tools/corpus.py run blender/shader/blackbody --aux
 Fetch dependencies with `--dependencies`. Only acquisition and pin updates need the network.
 Open the printed run's `index.html` for logs and replay commands. Use `--mutation both --reduce` to isolate exposure and shift changes.
 
+Use `--reference-spp 2048 --reference-seed 9631` for a separate Cycles diagnostic, locally or on the farm.
+The candidate and mutations still use `--spp` and `--seed`. Keep these diagnostics separate from the 32-sample score.
+
 ## Farm
 
 ```sh
