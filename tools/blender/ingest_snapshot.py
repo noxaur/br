@@ -5,6 +5,7 @@
 
 Nothing here runs embedded scripts, saves the .blend or writes outside the output folder.
 """
+from collections import Counter
 import glob
 import hashlib
 import json
@@ -170,6 +171,34 @@ def expand(owner, absolute):
     return [], [absolute]
 
 
+def inactive_paths(visited):
+    """Account for each use separately. A shared filename can still be required."""
+    reasons = {}
+    counts = Counter(visited)
+    cache_dir = "//blendcache_" + os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+    for owner in {owner for owner, _ in visited}:
+        if owner.id_type == "SCENE" and owner.sequence_editor and not owner.render.use_sequencer:
+            strips = Counter(strip.directory + element.filename
+                             for strip in owner.sequence_editor.strips_all if strip.type == "IMAGE"
+                             for element in strip.elements)
+            for name, count in strips.items():
+                if counts[owner, name] == count:
+                    reasons[owner, name] = "disabled image strip"
+        elif (owner.id_type == "OBJECT" and not owner.library and owner.particle_systems
+              and all(m.type == "PARTICLE_SYSTEM" for m in owner.modifiers)
+              and all(not (p.point_cache.use_disk_cache or p.point_cache.use_external or
+                           p.point_cache.is_baked or p.use_hair_dynamics) for p in owner.particle_systems)):
+            for name in (cache_dir, cache_dir + "/", cache_dir + "\\"):
+                reasons[owner, name] = "inactive particle cache"
+        elif (owner.id_type == "IMAGE" and owner.source == "FILE" and not owner.use_fake_user
+              and not owner.library and not bpy.data.user_map(subset=[owner])[owner]):
+            # An image can have a UI user without any reference from a data-block.
+            reasons[owner, owner.filepath] = "image without data-block users"
+        elif owner.id_type == "TEXT" and not owner.is_in_memory:
+            reasons[owner, owner.filepath] = "text stored in the blend file"
+    return reasons
+
+
 def scan_dependencies(paths, diagnostics):
     """Describe every external path of the loaded file. Applies paths.remap to absolute paths first."""
     relinked = set()
@@ -195,6 +224,7 @@ def scan_dependencies(paths, diagnostics):
     for owner, raw in visited:
         if (owner, raw) not in strong:
             weak.add((owner, raw))
+    inactive = inactive_paths(visited)
     resources = os.path.realpath(bpy.utils.resource_path("LOCAL"))
     records = {}
     for owner, raw in visited:
@@ -227,13 +257,13 @@ def scan_dependencies(paths, diagnostics):
             status = "provenance"
         elif os.path.realpath(absolute).startswith(resources + os.sep):
             status = "blender_builtin"
-        elif not os.path.isabs(absolute):
-            status = "missing"  # a path from another operating system
+        elif rel is None or not os.path.isabs(absolute):
+            # Never expand a directory or sequence outside the capture root.
+            status = "optional_missing" if (owner, raw) in inactive else "outside_root"
         else:
             files, missing = expand(owner, absolute)
-            optional = owner.id_type in ("TEXT", "OBJECT", "SCENE")
             if missing or not files:
-                status = "optional_missing" if optional else "missing"
+                status = "optional_missing" if (owner, raw) in inactive else "missing"
             elif any(paths.inside(f) is None for f in files):
                 status = "outside_root"
             else:
@@ -243,8 +273,8 @@ def scan_dependencies(paths, diagnostics):
                     if inner not in record["files"]:
                         record["files"].append(inner)
                         record["_abs"].append(os.path.abspath(name))
-            if rel is None and status in ("missing", "optional_missing") and not os.path.exists(absolute):
-                status = "outside_root" if not optional else "optional_missing"
+        if status == "optional_missing":
+            record.setdefault("inactive", []).append(inactive[owner, raw])
         # One path can have several users. A user that needs the file outranks one that carries its own copy.
         order = ["packed", "embedded_library", "blender_builtin", "provenance", "present", "optional_missing",
                  "missing", "outside_root"]
@@ -254,6 +284,8 @@ def scan_dependencies(paths, diagnostics):
     result = []
     for key in sorted(records):
         record = records[key]
+        if "inactive" in record:
+            record["inactive"] = sorted(set(record["inactive"]))
         record["users"].sort(key=lambda u: (u[0], u[1], u[2] or ""))
         pairs = sorted(zip(record["files"], record.pop("_abs")))
         record["files"] = [p[0] for p in pairs]
@@ -266,7 +298,7 @@ def scan_dependencies(paths, diagnostics):
                                                      else "outside the root and is not packaged"))
         elif record["status"] == "optional_missing":
             diagnostics.add("dependency_optional_missing", "retained", record["raw"],
-                            "optional %s is absent. Blender evaluates without it" % record["kind"])
+                            "not packaged: " + ", ".join(record["inactive"]))
     return result
 
 

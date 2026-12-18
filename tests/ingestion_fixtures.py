@@ -58,7 +58,7 @@ def reset():
 
 def save(path, copy=False):
     path.parent.mkdir(parents=True, exist_ok=True)
-    bpy.ops.wm.save_as_mainfile(filepath=str(path), relative_remap=True, compress=False, copy=copy)
+    bpy.ops.wm.save_as_mainfile(filepath=str(path), relative_remap=True, compress=path.name == 'base.blend', copy=copy)
 
 
 def texture(path, w, h, fn):
@@ -362,7 +362,16 @@ mix = mat_b.node_tree.nodes.new("ShaderNodeMixShader")
 mix.name = "RetainedMix"
 mix.inputs["Fac"].default_value = 0.35
 mat_b.node_tree.links.new(bsdf.outputs[0], mix.inputs[1])
-mat_b.node_tree.links.new(hair.outputs[0], mix.inputs[2])
+# Retain the supported Hair branch, and a separate unsupported model to
+# check that --strict still refuses the loss when plain Hair can render.
+huang = mat_b.node_tree.nodes.new("ShaderNodeBsdfHairPrincipled")
+huang.model = "HUANG"
+huang.name = "RetainedHuang"
+pair = mat_b.node_tree.nodes.new("ShaderNodeAddShader")
+pair.name = "RetainedPair"
+mat_b.node_tree.links.new(hair.outputs[0], pair.inputs[0])
+mat_b.node_tree.links.new(huang.outputs[0], pair.inputs[1])
+mat_b.node_tree.links.new(pair.outputs[0], mix.inputs[2])
 mat_b.node_tree.links.new(mix.outputs[0], out.inputs["Surface"])
 payload = f"open({str(SENTINEL)!r}, 'a').write('ran\\n')"
 text = bpy.data.texts.new("autorun.py")
@@ -382,4 +391,33 @@ with bpy.data.libraries.load(str(OUTSIDE / "far.blend"), link=True, relative=Fal
     dst.objects = ["FarProp"]
 col.objects.link(dst.objects[0])
 save(ROOT / "scenes/libescape.blend", copy=True)
+# The same absent paths with and without actual scene users.
+bpy.ops.wm.open_mainfile(filepath=str(ROOT / "scenes/plain.blend"), load_ui=False, use_scripts=False)
+scene = bpy.context.scene
+scene.sequence_editor_create().strips.new_image("Missing", "//strip-missing.png", 1, 1)
+scene.render.use_sequencer = False
+save(ROOT / "scenes/disabled.blend", copy=True)
+scene.render.use_sequencer = True
+save(ROOT / "scenes/enabled.blend", copy=True)
+scene.sequence_editor_clear()
+image = bpy.data.images.new("Unused", 1, 1)
+image.source, image.filepath = "FILE", "//unused.png"
+# A UI user preserves the image ID on save without making it a scene input.
+area = bpy.context.screen.areas[-1]
+area.type = "IMAGE_EDITOR"
+area.spaces.active.image = image
+save(ROOT / "scenes/orphan.blend", copy=True)
+bpy.data.images["checker"].filepath = image.filepath
+save(ROOT / "scenes/shared.blend", copy=True)
+bpy.data.images["checker"].filepath = "//../textures/checker.png"
+bpy.data.images.remove(image)
+particle = next(o for o in scene.objects if o.type == "MESH" and not o.modifiers and not o.library)
+particle.modifiers.new("Particles", "PARTICLE_SYSTEM")
+cache = particle.particle_systems[0].point_cache
+cache.use_disk_cache = False
+save(ROOT / "scenes/memory.blend", copy=True)
+# A writable automatic disk cache can create itself as Blender opens the file.
+cache.use_external = True
+cache.filepath = "//external-cache/"
+save(ROOT / "scenes/disk.blend", copy=True)
 print("ingestion_fixtures: wrote", ROOT)

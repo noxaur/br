@@ -113,8 +113,7 @@ def main():
         traceback.print_exc()
     finally:
         for record in result["dependencies"]:
-            # Host paths go to the caller only, never into the package.
-            record["_abs"] = record.get("_abs", [])
+            record.pop("_abs", None)
         save()
 
 

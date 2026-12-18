@@ -12,6 +12,7 @@ design, never from the implementation.
 
   controls    the traps are live: auto-run prefs make plain Blender write the sentinel; the direct exporter
               warns on the Hair branch and matches live Cycles on plain.blend
+  dependencies    active and inactive images, strips and particle cache paths
   refusals    missing, absolute, symlink, ../ and library escapes exit 4, name the file and leave no
               package; --allow-incomplete keeps outside files out; inputs outside ROOT, non-.blend inputs, an
               existing PACKAGE and an unavailable Blender are refused
@@ -22,6 +23,7 @@ design, never from the implementation.
   paths       non-ASCII paths with spaces, two files named checker.png and two spellings of one file
   render      br images of the ingested and direct exports are identical; plain.blend matches live Cycles
   snapshot    export --snapshot-only with no Blender matches the full export's depth pass; frame 1 must not
+  serialized  complete byte coverage, generic fields, links, raw spans, compressed files and exact restore
   drift       a consistently re-hashed package whose source no longer matches the snapshot never exports
               silently; --allow-drift exports the changed source
   forgery     a dependency renamed inside a consistently re-hashed package never exports; swapped texture
@@ -34,6 +36,7 @@ Failures land in --artifacts/NAME/failure.json with the seed, the mutation, the 
 plus the damaged package for fuzz cases. --replay failure.json reruns that package through verify and export.
 """
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -43,6 +46,7 @@ import re
 import shlex
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -63,7 +67,7 @@ DEPENDENCIES = ["scenes/{}.blend", "libs/props.blend", "libs/nested/base.blend",
                 "textures/checker.png", "textures/lib_tex.png"]
 # Authored names the snapshot must keep, including the decoy scene, both libraries' groups and the Hair branch.
 NAMES = {"main": ["Shot", "Alt", "AltCam", "LocalShared", "SharedGrain", "BaseTone", "RetainedHair", "RetainedMix",
-                  "PillarSet0", "PillarSet1", "PillarTwin", "LibProp", "tint", "wear", "packed_stripes"],
+                  "RetainedHuang", "PillarSet0", "PillarSet1", "PillarTwin", "LibProp", "tint", "wear", "packed_stripes"],
          "plain": ["Shot", "LocalShared", "SharedGrain", "BaseTone", "tint", "wear"],
          "paths": ["Shot", "Card_uni", "Card_dup", "Card_spell", "card_uni", "card_dup", "card_spell"]}
 # Extra designed dependencies of scenes/paths.blend: a non-ASCII path with spaces and a second checker.png.
@@ -302,6 +306,31 @@ class Suite:
                                                                               "seed"))]), f"br render of {name}")
         return read_pfm(pfm, FRAME["width"], FRAME["height"])
 
+    def dependencies(self):
+        self.require_ingest()
+        out_dir = self.work / "dependencies"
+        out_dir.mkdir()
+        for stem, name in (("enabled", "strip-missing.png"), ("disk", "external-cache"), ("shared", "unused.png")):
+            package = out_dir / stem
+            result = self.h.ingest("capture", self.root / f"scenes/{stem}.blend", package, "--root", self.root)
+            rejected(result, f"capture {stem}.blend", {INCOMPLETE})
+            if name not in result[2] or package.exists():
+                raise Failure(f"{stem}: expected refusal naming {name}, no package: {result[2][-400:]!r}")
+        for stem, name in (("disabled", "strip-missing.png"), ("memory", "blendcache_memory"),
+                           ("orphan", "unused.png")):
+            package = out_dir / stem
+            source = self.root / f"scenes/{stem}.blend"
+            accepted(self.h.ingest("capture", source, package, "--root", self.root), f"capture {stem}")
+            manifest = json.loads((package / "manifest.json").read_text())
+            dependencies = [d for d in manifest["dependencies"] if name in d["raw"]]
+            if not manifest["complete"] or sha256(package / manifest["source"]["path"]) != sha256(source):
+                raise Failure(f"{stem}: incomplete package or changed source")
+            if len(dependencies) != 1 or dependencies[0]["status"] != "optional_missing":
+                raise Failure(f"{stem}: missing retained reference to {name}: {dependencies}")
+            if not any(d["severity"] == "retained" and name in d["subject"] for d in manifest["diagnostics"]):
+                raise Failure(f"{stem}: missing diagnostic for {name}")
+            accepted(self.h.ingest("verify", package, "--replay"), f"verify {stem}")
+
     # ---------------------------------------------------------------- refusals
     def refusals(self):
         self.require_ingest()
@@ -444,8 +473,8 @@ class Suite:
                 problems.append(f"manifest.json does not record the sha256 {digest} of {rel}")
         if text not in {canonical(doc, True), canonical(doc, False)}:
             problems.append("manifest.json is not canonical JSON (sorted keys, two-space indent, one newline)")
-        if (doc.get("format"), doc.get("version")) != ("br-ingest", 1):
-            problems.append(f"format/version {doc.get('format')!r}/{doc.get('version')!r}, expected br-ingest/1")
+        if (doc.get("format"), doc.get("version")) != ("br-ingest", 2):
+            problems.append(f"format/version {doc.get('format')!r}/{doc.get('version')!r}, expected br-ingest/2")
         if doc.get("complete") is not True:
             problems.append(f"complete={doc.get('complete')!r} for a scene with every file inside ROOT")
         body = {k: v for k, v in doc.items() if k != "package_id"}
@@ -592,6 +621,8 @@ class Suite:
         for key, value in expected.items():
             if ing.get(key) != value:
                 problems.append(f"ingestion.{key}={ing.get(key)!r}, expected {value!r}")
+        if not ing.get("serialized") or ing["serialized"] != manifest.get("serialized"):
+            problems.append("report does not attest to the packaged serialized index")
         if ing.get("mode") != "replay":
             problems.append(f"ingestion.mode={ing.get('mode')!r}, expected 'replay'")
         replay = ing.get("replay")
@@ -601,8 +632,8 @@ class Suite:
             problems.append("ingestion.diagnostics differ from the package diagnostics")
         if stem == "main":
             text = json.dumps(report)
-            if not re.search(r"Retained(Mix|Hair)", text) or "unsupported" not in text:
-                problems.append("report does not diagnose the retained unsupported Hair BSDF branch")
+            if "RetainedMix" not in text or "RetainedHuang" not in text or "unsupported" not in text:
+                problems.append("report does not diagnose the retained unsupported Huang branch")
         if problems:
             raise Failure(f"report {stem}:\n  " + "\n  ".join(problems))
 
@@ -636,6 +667,114 @@ class Suite:
                           FRAME["seed"])[0] == 0:
             stats = compare_cycles(ours, read_pfm(cycles_main, FRAME["width"], FRAME["height"]))
             self.evidence["ingest_main_vs_cycles_with_unsupported_branch"] = stats
+
+    def serialized(self):
+        """Exercise the public on-disk model with no Blender on PATH."""
+        pkg = self.packages / "main"
+
+        def cli(*argv):
+            result = self.h.ingest(*argv, env=self.h.no_blender)
+            accepted(result, str(argv))
+            return json.loads(result[1])
+
+        coverage = cli("inspect", pkg, "--json")["serialized"]
+        files = {f["path"]: f for f in coverage["files"]}
+        expected = {"source/" + p for p in self.originals["main"] if p.endswith(".blend")}
+        if set(files) != expected or coverage["format"] != "br-blend-index" or coverage["version"] != 1:
+            raise Failure(f"wrong serialized file inventory {coverage}")
+        for name, f in files.items():
+            if f["covered_bytes"] != f["decoded_bytes"] or f["size"] != (pkg / name).stat().st_size:
+                raise Failure(f"incomplete stream coverage {f}")
+            total = (f["header_bytes"] + f["blocks"] * f["block_header_bytes"] + f["typed_bytes"]
+                     + f["opaque_bytes"] + f["schema_bytes"] + f["trailing_bytes"])
+            if (total != f["decoded_bytes"] or f["unknown_blocks"] or not f["schema_complete"]
+                    or not (f["typed_blocks"] and f["opaque_blocks"])):
+                raise Failure(f"serialized categories fail to account for this file: {f}")
+        if files["source/libs/nested/base.blend"]["compression"] != "zstd":
+            raise Failure("indirect library was not saved compressed")
+        if not cli("query", pkg, "--file", "source/libs/nested/base.blend", "--type", "bNodeTree",
+                   "--field", "id.name")["rows"]:
+            raise Failure("no nodes in the compressed library")
+        scenes = cli("query", pkg, "--type", "Scene", "--field", "id.name", "--field", "r.cfra", "--field", "camera")
+        shot = next(r["fields"] for r in scenes["rows"] if r["fields"]["id.name"] == "SCShot")
+        camera, = shot["camera"]["blocks"]
+        row, = cli("query", pkg, "--block", camera, "--field", "id.name", "--field", "loc[0]")["rows"]
+        if shot["r.cfra"] != 7 or row["fields"]["id.name"] != "OBCam" or row["type"] != "Object":
+            raise Failure(f"serialized camera reference or render settings changed: {row}")
+        schema = cli("query", pkg, "--schema", "Scene")
+        if not any(f["declaration"] == "*camera" and f["type"] == "Object" for f in schema["fields"]):
+            raise Failure("file schema does not describe Scene.camera")
+        if not cli("query", pkg, "--type", "FCurve")["total"]:
+            raise Failure("animation is missing from the serialized graph")
+        packed, = cli("query", pkg, "--type", "PackedFile", "--field", "data")["rows"]
+        image, = packed["fields"]["data"]["blocks"]
+        png, = cli("query", pkg, "--block", image, "--raw", 0, 8)["rows"]
+        if png["hex"] != "89504e470d0a1a0a":
+            raise Failure("packed image cannot be recovered via PackedFile.data")
+        keys = cli("query", pkg, "--type", "BezTriple")["rows"]
+        samples = [cli("query", pkg, "--block", k["block"], "--element", 1, "--field", "vec[3]")
+                   ["rows"][0]["fields"]["vec[3]"] for k in keys if k["count"] == 2]
+        if 12 not in samples:
+            raise Failure("missing authored keyframe at frame 12 outside the evaluated frame")
+        restored = self.work / "restored"
+        accepted(self.h.ingest("restore", pkg, restored, env=self.h.no_blender), "restore without Blender")
+        if {name: sha256(f) for name, f in tree(restored).items()} != self.originals["main"]:
+            raise Failure("restored source files differ from original hashes")
+        rejected(self.h.ingest("restore", pkg, restored), "overwrite restored directory", {USAGE})
+        rejected(self.h.ingest("restore", pkg, pkg / "nested"), "restore into own package", {USAGE})
+        rejected(self.h.ingest("query", pkg, "--file", "../main.blend"), "query outside package", {USAGE})
+        rejected(self.h.ingest("query", pkg, "--block", camera, "--field", "loc[9]"), "invalid array index", {USAGE})
+        # A synthetic, future block carrying arbitrary bytes survives even
+        # when Blender could not load it. Nothing opens the scene here.
+        data = (restored / "scenes/main.blend").read_bytes()
+        file = files["source/scenes/main.blend"]
+        offset = len(data) - file["block_header_bytes"]
+        payload = random.Random(self.args.seed).randbytes(48)
+        unknown = struct.pack("<4sIQQQ", b"FUTR", 0x7FFFFFFF, 123, len(payload), 1)
+        raw = data[:offset] + unknown + payload + data[offset:] + b"tail"
+        future = self.work / "future.blend"
+        future.write_bytes(gzip.compress(raw))
+        output = self.work / "serialized.json"
+        indexed, = cli("index", future, "--output", output)["files"]
+        if (indexed["decoded_sha256"] != hashlib.sha256(raw).hexdigest() or indexed["covered_bytes"] != len(raw)
+                or indexed["unknown_blocks"] != 1 or indexed["schema_complete"] or indexed["trailing_bytes"] != 4):
+            raise Failure(f"unrecognized data is missing or was misreported: {indexed}")
+        entry, = cli("query", future, "--code", "FUTR")["rows"]
+        found, = cli("query", future, "--block", entry["block"], "--raw", 0, len(payload))["rows"]
+        if bytes.fromhex(found["hex"]) != payload or not output.is_file():
+            raise Failure("opaque block did not round-trip")
+        future.write_bytes(gzip.compress(raw[:-40]))
+        rejected(self.h.ingest("index", future), "truncated Blender stream", {INVALID})
+        # A novel structure in a classic big-endian 32-bit stream. The
+        # file declares both a pointer and a signed int. No installed bpy
+        # version knows this identifier or can provide the expected values.
+        def record(tag, pointer, sdna, data=b""):
+            return struct.pack(">4sIIII", tag, len(data), pointer, sdna, 1) + data
+
+        dna = (b"SDNANAME" + struct.pack(">I", 2) + b"*p\0abc\0\0"
+               + b"TYPE" + struct.pack(">I", 3) + b"int\0raw\0New\0"
+               + b"TLEN" + struct.pack(">4H", 4, 0, 8, 0)
+               + b"STRC" + struct.pack(">I8H", 2, 1, 0, 2, 2, 2, 0, 0, 1))
+        future.write_bytes(b"BLENDER_V279" + record(b"DATA", 42, 1, struct.pack(">Ii", 42, -576))
+                           + record(b"DNA1", 0, 0, dna) + record(b"ENDB", 0, 0))
+        row, = cli("query", future, "--type", "New", "--field", "p", "--field", "abc")["rows"]
+        if row["fields"]["abc"] != -576 or row["fields"]["p"]["blocks"] != [0]:
+            raise Failure("SDNA-defined big-endian fields or self-reference did not survive")
+        if self.sentinel.exists():
+            raise Failure("serialization ran embedded Python")
+        legacy = self.work / "legacy"
+        shutil.copytree(pkg, legacy)
+        doc = json.loads((legacy / "manifest.json").read_text())
+        doc["version"] = 1
+        del doc["serialized"]
+        doc["files"] = [e for e in doc["files"] if e["path"] != "scene/serialized.json"]
+        (legacy / "scene/serialized.json").unlink()
+        (legacy / "manifest.json").write_text(canonical(doc, True))
+        forge(legacy, lambda v: v)
+        accepted(self.h.ingest("verify", legacy, env=self.h.no_blender), "verify v1")
+        if cli("query", legacy, "--type", "Scene", "--field", "id.name")["total"] != scenes["total"]:
+            raise Failure("v1 serialized view differs")
+        self.evidence["serialized_bytes"] = sum(f["covered_bytes"] for f in files.values())
 
     # ---------------------------------------------------------------- drift
     def drift(self):
@@ -672,6 +811,21 @@ class Suite:
         doc.pop("package_id", None)
         doc["package_id"] = "sha256:" + hashlib.sha256(canonical(doc, True).encode()).hexdigest()
         manifest_path.write_text(canonical(doc, True))
+        # A changed source must first fail against the stale block index.
+        rejected(self.h.ingest("verify", package), "rehash with stale serialized data", {INVALID})
+        # Rebuild the on-disk representation too. Leave the independently
+        # evaluated snapshot stale so we still test replay's semantic check.
+        fresh = self.work / "drift-recaptured"
+        accepted(self.h.ingest("capture", source, fresh, "--root", package / "source"), "recapture drifted source")
+        new_doc = json.loads((fresh / "manifest.json").read_text())
+        doc["serialized"] = new_doc["serialized"]
+        name = "scene/serialized.json"
+        shutil.copyfile(fresh / name, package / name)
+        for entry in doc["files"]:
+            if entry["path"] == name:
+                entry.update(sha256=sha256(package / name), size=(package / name).stat().st_size)
+        manifest_path.write_text(canonical(doc, True))
+        forge(package, lambda v: v)
         verified = self.h.ingest("verify", package)
         accepted(verified, "verify of a consistently re-hashed package (integrity, not meaning)")
         rejected(self.h.ingest("verify", package, "--replay"), "verify --replay of a drifted source", {DRIFT})
@@ -866,8 +1020,10 @@ class Suite:
         self.check("setup", self.setup)
         if self.results[-1][1] != "pass":
             return self.finish()
-        for name, fn in (("controls", self.controls), ("refusals", self.refusals), ("paths", self.paths),
-                         ("roundtrip", self.roundtrip), ("render", self.images), ("snapshot", self.snapshot),
+        for name, fn in (("controls", self.controls), ("refusals", self.refusals), ("dependencies", self.dependencies),
+                         ("paths", self.paths),
+                         ("roundtrip", self.roundtrip), ("serialized", self.serialized),
+                         ("render", self.images), ("snapshot", self.snapshot),
                          ("drift", self.drift), ("forgery", self.forgery), ("cli", self.cli), ("fuzz", self.fuzz)):
             self.check(name, fn)
         return self.finish()
@@ -1082,6 +1238,8 @@ def main():
     INGEST = args.ingest.resolve()
     if args.only:
         args.only |= {"setup"}
+        if args.only & {"serialized", "drift", "forgery", "snapshot", "render", "fuzz"}:
+            args.only.add("roundtrip")
     if args.replay:
         return replay(args)
     return Suite(args).run()
