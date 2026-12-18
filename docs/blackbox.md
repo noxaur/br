@@ -9,6 +9,9 @@ python3 tests/blackbox.py build/br --only texture-lookup --extended --seed 61217
 make blackbox-replay REPLAY=build/blackbox-failures/NAME/failure.json
 ```
 
+`python3 tests/cycles_correctness.py build/br` checks closed forms of the pinned Cycles kernel and lists the [open differences](cycles-correctness.md).
+`python3 tests/corpus_bias.py` checks the two-sweep bias diagnostic on seeded synthetic sweeps.
+
 ## Time limits
 
 Each renderer call must exit within `--timeout` (60 s). The first use of a GPU kernel compiles it, which can take longer.

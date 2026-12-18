@@ -45,6 +45,39 @@
 - Validate photometric IES textures against calibrated Cycles lights.
 - Validate film and dispersion on conductors and stacked glass.
 
+## Cycles correctness
+
+Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
+
+- Apply Reflective and Refractive Caustics to Principled, Glossy, Metallic and coat lobes, and export the switches without glass (B1).
+- Remove the 0.01 alpha floor of the principled lobe on CPU, CUDA and Metal (B2).
+- Clamp every sampled light and volume contribution as `film_clamp_light` does, and export Clamp Direct and Indirect by default (B3).
+- Raise shading normals that reflect below the surface for glossy closures instead of ending the path (B6).
+- Give Glossy BSDF a Fresnel-free lobe and its own anisotropy mapping (B8).
+- Write `--pass depth` as camera z from the first sample and `--pass normal` as the viewer-facing shading normal (B4, B5).
+- Replace the Charlie sheen lobe and its attenuation fit with the Cycles LTC model and albedo table (B13).
+- Export area light Spread, portal lights, Cast Shadow off, camera-visible area and spot lights and light Max Bounces (B11, B15).
+- Match subsurface radius scaling per method and the Skin entry rule (B16).
+- Stop charging portal crossings to the bounce budget (B7).
+- Count Translucent scatter as a transmission bounce with transmission visibility (B17).
+- Apply the bump shadowing term to diffuse closures only (B18).
+- Turn polygonal apertures by π/n and accept 1 or 2 blades as circular (B9, B21).
+- Skip the spot cone for points inside a sphere spot light (B12).
+- Match Specular Tint at grazing angles and the metallic edge tint (B19).
+- Match scalar Map Range with equal From values, the 256-entry Color Ramp table, unnormalized legacy tangent frames and the Bump strength clamp (B20).
+- Run `./br run --fixture cycles_correctness_open --device mac --backend metal` once the Mac bridge is connected.
+- Confirm B6 with a live Cycles render of `tests/cycles_correctness/glossy-normal-55deg.br` and tighten its tolerance.
+- Add Blender-side cases for the exporter findings (B8, B10, B11, B14, B15, B19, B20).
+- Fix the 16-bit and 8-bit `image_texture_limit_byte*` rows: br is 19% and 16% brighter than Cycles on CPU and CUDA (docs/cycles-correctness.md#corpus-mismatches).
+- Reduce each corpus failure labelled `bias-above-limit` in docs/cycles-correctness.md to a controlled scene, starting with `points_volume`, the multires bakes and the shadow catcher rows.
+- Investigate the passing rows with a detected difference: `metallic_beckmann_physical` (−12%), `camera_equirectangular` (+11%) and `openvdb_interpolation` and `openvdb_slice` (−87%).
+- Render 2048 spp references for `sky_single_default` and `image_mipmap_world_sun` to settle whether their +87% and +24% brightness is bias.
+- Decide whether dark corpus images need a relative term in the score: the 0.02 absolute term passes rows that are 87% too dark.
+- Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
+- Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
+- Find why the renderer binary hash differs between worker builds of the same source.
+- Render a set of corpus inputs on two workers to test worker agreement.
+
 ## Glass and portals
 
 - Test linked transmission on nested absorbing shells.
