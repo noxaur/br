@@ -473,14 +473,13 @@ def failure_reason(error):
     return "worker probe failed"
 
 
-def recover(target, relay, kinds, board, fleet, cancel):
+def recover(target, relay, kinds, board, fleet, cancel, deadline):
     name, _ = target
-    deadline = time.monotonic() + 120
     sent = 0
     next_send = 0
     while not cancel.is_set() and time.monotonic() < deadline:
         with board.lock:
-            if not any(board.queues[b] for b in kinds):
+            if not any(board.pending[b] for b in kinds):
                 return None
         if sent < 3 and time.monotonic() >= next_send:
             try:
@@ -488,7 +487,7 @@ def recover(target, relay, kinds, board, fleet, cancel):
                     ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                      "-oClearAllForwardings=yes", "-oForwardAgent=no", "--", relay, "wake " + name],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    timeout=8)
+                    timeout=min(8, max(0.1, deadline - time.monotonic())))
                 acknowledged = result.returncode == 0 and result.stdout.strip() == b"sent"
             except (OSError, subprocess.TimeoutExpired):
                 acknowledged = False
@@ -502,11 +501,11 @@ def recover(target, relay, kinds, board, fleet, cancel):
         info = dispatch.probe_all([target], deadline, lambda _: None, fleet)[target]
         if not isinstance(info, Exception):
             return info
-        if failure_reason(info).startswith("SSH"):
+        if failure_reason(info) in ("SSH authentication failed", "SSH host key rejected"):
             say(f"wake {name}: {failure_reason(info)}", sys.stderr)
             return None
         with board.lock:
-            board.lock.wait_for(lambda: cancel.is_set() or not any(board.queues[b] for b in kinds),
+            board.lock.wait_for(lambda: cancel.is_set() or not any(board.pending[b] for b in kinds),
                                 timeout=min(5, max(0, deadline - time.monotonic())))
     if not cancel.is_set():
         say(f"wake {name}: worker still unavailable", sys.stderr)
@@ -533,7 +532,8 @@ def distribute(selected, slots, fleet, sha, timeout, verbose, results):
 
     start = time.monotonic()
     notice = 30
-    pool = ThreadPoolExecutor(max_workers=16)
+    # The private inventory is bounded. All wake attempts share one boot window.
+    pool = ThreadPoolExecutor(max_workers=max(1, len(results)))
     try:
         start_slots(slots)
         waking = {}
@@ -544,7 +544,7 @@ def distribute(selected, slots, fleet, sha, timeout, verbose, results):
             relay, supported = entry.wake
             kinds = supported.intersection(selected)
             if kinds and failure_reason(info).startswith("timeout"):
-                waking[pool.submit(recover, target, relay, kinds, board, fleet, cancel)] = target
+                waking[pool.submit(recover, target, relay, kinds, board, fleet, cancel, start + 120)] = target
         for future in as_completed(waking):
             target = waking[future]
             info = future.result()
@@ -670,15 +670,10 @@ def main(argv=None):
         env["BR_WORKERS"] = str(LOCAL_WORKERS)  # checked like any workers file: yours, mode 600, no symlink
     try:
         fleet = dispatch.Fleet.load(env)
+        targets = dispatch.remote_workers(env, fleet, opt.device)
     except dispatch.DispatchError as exc:
         say("test_workers: %s" % exc, sys.stderr)
         return exc.status
-    targets = [(d, h) for d, h in dispatch.candidates("auto", env, fleet) if h is not None and d != "omarchy"]
-    if opt.device:
-        if set(opt.device) - {d for d, _ in targets}:
-            say("test_workers: unknown remote worker selection", sys.stderr)
-            return 2
-        targets = [t for t in targets if t[0] in opt.device]
     if not targets:
         evidence["workers"] = {backend: [] for backend in selected}
         report()

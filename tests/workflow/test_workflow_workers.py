@@ -39,6 +39,15 @@ with open(hosts / "ssh.log", "a") as log:
 if host == "relay":
     action, name = remote.split()
     assert action == "wake"
+    if (hosts / "group-wake").exists():
+        import time
+        (hosts / name / "requested").touch()
+        for _ in range(120):
+            if len(list(hosts.glob("*/requested"))) == 17:
+                break
+            time.sleep(.05)
+        else:
+            sys.exit(1)
     if (hosts / "deny").exists():
         sys.exit("private relay diagnostic")
     if (hosts / "wait-for-work").exists():
@@ -54,6 +63,10 @@ if host == "relay":
     sys.exit(0)
 if (box / "sleep").exists():
     print("ssh: connect to host private.example port 22: Connection timed out", file=sys.stderr)
+    sys.exit(255)
+if (box / "booting").exists():
+    (box / "booting").unlink()
+    sys.stderr.write("ssh: Connection refused\n")
     sys.exit(255)
 if not box.is_dir() or (box / "down").exists():
     sys.stderr.write("ssh: connect to host %s port 22: Connection refused\n" % host)
@@ -548,6 +561,34 @@ if not os.environ.get("FAKE_HOST"):
         self.assertEqual(status, 1, out)
         self.assertIn("wake west: relay unavailable", out)
         self.assertNotIn("private relay diagnostic", out)
+
+    def test_wake_large_group_shares_one_boot_window(self):
+        names = [f"node{i}" for i in range(17)]
+        for name in names:
+            self.host(name, sleep=1)
+        (self.hosts / "group-wake").touch()
+        self.workers_file.write_text("".join(f"{name} me@{name} wake=relay/cuda\n" for name in names))
+        status, out = self.run_tool("--backend", "cuda", controller=True)
+        self.assertEqual(status, 0, out)
+        self.assertNotIn("relay unavailable", out)
+        self.assertEqual(sorted(r["test"] for r in self.runs()), sorted(CUDA))
+
+    def test_wake_selected_alias_and_retry_refusal_during_boot(self):
+        self.host("east", sleep=1, booting=1)
+        self.workers_file.write_text("other me@east\neast me@east wake=relay/cuda\n")
+        status, out = self.run_tool("--device", "east", "--backend", "cuda", controller=True)
+        self.assertEqual(status, 0, out)
+        self.assertIn("worker ready: east", out)
+        self.assertEqual(sorted(r["test"] for r in self.runs()), sorted(CUDA))
+
+    def test_wake_in_flight_fixture_can_be_requeued(self):
+        self.host("east", drop_after=1)
+        self.host("west", sleep=1)
+        self.workers_file.write_text("east me@east\nwest me@west wake=relay/cuda\n")
+        status, out = self.run_tool()
+        self.assertEqual(status, 0, out)
+        self.assertIn("WORKER LOST east", out)
+        self.assertEqual({r["host"] for r in self.runs()}, {"west"})
 
     def test_wake_only_worker_joins_without_initial_slot(self):
         self.host("west", sleep=1)
