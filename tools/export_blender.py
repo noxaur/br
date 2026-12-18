@@ -1360,6 +1360,25 @@ class ShaderGraph:
                 value = self.emit(self.unary[op], read(inputs[0]))
             elif op in self.arithmetic or op == "SCALE":
                 value = self.emit(self.arithmetic.get(op, "mul"), read(inputs[0]), read(inputs[1]))
+            elif op == "TRUNC":
+                a = read(inputs[0])
+                value = self.emit("clamp", self.constant(0), self.emit("floor", a), self.emit("ceil", a))
+            elif op in {"LESS_THAN", "GREATER_THAN", "COMPARE"}:
+                a, b = map(read, inputs[:2])
+                delta = self.emit("sub", b, a) if op == "LESS_THAN" else self.emit("sub", a, b)
+                if op == "COMPARE":
+                    distance = self.emit("max", delta, self.emit("sub", self.constant(0), delta))
+                    tolerance = self.emit("max", read(inputs[2]), self.constant(2 ** -23))
+                    outside = self.emit("ceil", self.saturate(self.emit("sub", distance, tolerance)))
+                    value = self.emit("sub", self.constant(1), outside)
+                else:
+                    value = self.emit("ceil", self.saturate(delta))
+            elif op == "PINGPONG":
+                a, scale = map(read, inputs[:2])
+                period = self.emit("add", scale, scale)
+                phase = self.emit("div", self.emit("sub", a, scale), period)
+                wave = self.emit("sub", self.emit("mul", self.emit("fract", phase), period), scale)
+                value = self.emit("max", wave, self.emit("mul", wave, self.constant(-1)))
             elif op == "MULTIPLY_ADD":
                 a, b, c = map(read, inputs)
                 value = self.emit("add", self.emit("mul", a, b), c)

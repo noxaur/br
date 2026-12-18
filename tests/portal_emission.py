@@ -174,6 +174,13 @@ for depth in range(max(g["depths"]) + 1):
         px = list(image.pixels)
         (tmp / f"{depth}.json").write_text(json.dumps([px[i:i+3] for i in range(0,len(px),image.channels)]))
 value.outputs[0].default_value = .5
+bpy.ops.wm.save_as_mainfile(filepath=str(tmp / "fractional.blend"))
+# Keep a genuinely unsupported branch to check the warning and atomic fallback.
+tree = decoy.id_data
+bad = tree.nodes.new("ShaderNodeMath")
+bad.operation = "SINH"
+tree.links.new(path.outputs["Transmission Depth"], bad.inputs[0])
+tree.links.new(bad.outputs[0], decoy.inputs["Color"])
 bpy.ops.wm.save_as_mainfile(filepath=str(tmp / "unsupported.blend"))
 '''
 
@@ -189,6 +196,13 @@ def live(render, blender, args, g, tmp):
         if code or not path.is_file() or warnings:
             raise AssertionError(f"export failed or warned: {warnings or log[-800:]}")
         check(g, depth, render.file(path, SIZE, SIZE, 4, 8, args.seed), "export")
+    path = tmp / "fractional.br"
+    code, log, warnings = export(blender, args.exporter, tmp / "fractional.blend", path)
+    if code or not path.is_file() or warnings:
+        raise AssertionError(f"fractional emission failed or warned: {warnings or log[-800:]}")
+    # The decoy reads zero transmission depth after portal crossings.
+    pixels = render.file(path, SIZE, SIZE, 4, 8, args.seed)
+    check(dict(g, multiplier=g["multiplier"] * .5), max(DEPTHS), pixels, "fractional")
     path = tmp / "unsupported.br"
     code, log, warnings = export(blender, args.exporter, tmp / "unsupported.blend", path)
     if code or not path.is_file() or not any("lamp" in w and "emission" in w.lower() for w in warnings):

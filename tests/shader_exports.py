@@ -26,8 +26,9 @@ def math_cases():
         yield "POWER", vector, (-2, -2, -2), (3, .5, -3)
         yield "POWER", vector, (0, 0, -2), (-1, 0, 1.9999999)
         yield "POWER", vector, (-1, -2, -2), (-.5, 2.00001, 3.000001)
-    for op in ("SQRT", "FLOORED_MODULO"):
+    for op in ("SQRT", "FLOORED_MODULO", "PINGPONG", "TRUNC", "LESS_THAN", "GREATER_THAN"):
         yield op, False, a, b
+    yield "COMPARE", False, (1, 2, 0), (1, 2.25, 2 ** -24)
     for op in ("LENGTH", "DISTANCE", "NORMALIZE"):
         yield op, True, a, b
 
@@ -40,12 +41,12 @@ def create_math(folder):
     for obj in list(scene.objects):
         if obj != scene.camera:
             bpy.data.objects.remove(obj, do_unlink=True)
-    # Each material covers the center of a 3x3 tile in a five-by-five grid.
-    scene.camera.location = (0, 0, 5)
+    # Each material covers the center of a 3x3 tile in a six-by-six grid.
+    scene.camera.location = (0, 0, 6)
     scene.camera.rotation_euler = (0, 0, 0)
     scene.camera.data.lens = scene.camera.data.sensor_width = 36
     for index, (op, vector, a, b) in enumerate(math_cases()):
-        bpy.ops.mesh.primitive_plane_add(size=.9, location=(index % 5 - 2, index // 5 - 2, 0))
+        bpy.ops.mesh.primitive_plane_add(size=.9, location=(index % 6 - 2.5, index // 6 - 2.5, 0))
         mat = bpy.data.materials.new(f"Probe{index}")
         mat.use_nodes = True
         bpy.context.object.data.materials.append(mat)
@@ -75,6 +76,8 @@ def create_math(folder):
                 scalar.operation = op
                 link(source.outputs[0], scalar.inputs[0])
                 scalar.inputs[1].default_value = b[i]
+                if op == "COMPARE":
+                    scalar.inputs[2].default_value = 0
                 link(scalar.outputs[0], node.inputs[i])
         bias = new("ShaderNodeVectorMath")
         bias.operation = "ADD"
@@ -85,7 +88,7 @@ def create_math(folder):
         link(lamp.outputs[0], new("ShaderNodeOutputMaterial").inputs[0])
     r = scene.render
     r.engine = "CYCLES"
-    r.resolution_x = r.resolution_y = 15
+    r.resolution_x = r.resolution_y = 18
     r.resolution_percentage = 100
     r.image_settings.file_format = "OPEN_EXR"
     r.image_settings.color_depth = "32"
@@ -98,7 +101,7 @@ def create_math(folder):
     bpy.ops.render.render(write_still=True)
     image = bpy.data.images.load(r.filepath, check_existing=False)
     rgb = [v for i, v in enumerate(image.pixels[:]) if i % 4 != 3]
-    (folder / "math.rgb").write_bytes(struct.pack("<675f", *rgb))
+    (folder / "math.rgb").write_bytes(struct.pack("<972f", *rgb))
 
 
 def create(folder):
@@ -251,12 +254,12 @@ def check(args, folder):
                               "--", scene])
     assert "material Probe" not in err, err
     frame = folder / "math.pfm"
-    run("math-candidate", [args.exe, scene, frame, "15", "15", "1", "1", str(SEED)])
-    pixels = read_pfm(frame, 15, 15)
-    target = struct.unpack("<675f", (folder / "math.rgb").read_bytes())
+    run("math-candidate", [args.exe, scene, frame, "18", "18", "1", "1", str(SEED)])
+    pixels = read_pfm(frame, 18, 18)
+    target = struct.unpack("<972f", (folder / "math.rgb").read_bytes())
     for i, case in enumerate(math_cases()):
         # Compare the center pixel of each 3x3 tile, away from silhouette jitter.
-        n = (i // 5 * 3 + 1) * 15 + i % 5 * 3 + 1
+        n = (i // 6 * 3 + 1) * 18 + i % 6 * 3 + 1
         want = target[3*n:3*n+3]
         assert min(want) > 1 and max(abs(a-b) for a, b in zip(pixels[n], want)) < 2e-5, (
             case, pixels[n], want)
