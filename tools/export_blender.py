@@ -504,9 +504,12 @@ class ShaderGraph:
         if node.type == "SUBSURFACE_SCATTERING":
             return subsurface(read(inputs["Color"]), "", node.falloff)
         if node.type == "BSDF_PRINCIPLED":
-            for key in ("Thin Wall", "Diffuse Roughness"):
-                if active(key):
-                    raise ValueError("unsupported Principled %s on %s" % (key, node.name))
+            thin = active("Thin Wall")
+            if thin and (inputs["Thin Wall"].is_linked or medium or active("Anisotropic") or
+                         active("Transmission Dispersion Scale") or active("Subsurface Weight")):
+                raise ValueError("Thin Wall needs a constant switch, isotropic transmission and no volume or SSS")
+            if active("Diffuse Roughness"):
+                raise ValueError("unsupported Principled Diffuse Roughness on %s" % node.name)
             base, metallic, rough = (read(inputs[k]) for k in ("Base Color", "Metallic", "Roughness"))
             level = inputs["Specular IOR Level"]
             custom = custom_specular(node)
@@ -539,8 +542,12 @@ class ShaderGraph:
                 else:
                     result = leaf("diffuse", base, *normal) if not level.default_value else opaque(self.constant(0))
                 if active("Transmission Weight"):
-                    glass = leaf("transmission" + medium, base, read(inputs["IOR"]), rough, *normal,
-                                 *optics("Anisotropic", "Anisotropic Rotation"))
+                    if thin:
+                        glass = leaf("sheet", base, read(inputs["IOR"]), rough, read(inputs["Specular Tint"]),
+                                     read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), *normal)
+                    else:
+                        glass = leaf("transmission" + medium, base, read(inputs["IOR"]), rough, *normal,
+                                     *optics("Anisotropic", "Anisotropic Rotation"))
                     result = mix(read(inputs["Transmission Weight"]), result, glass)
                 if active("Metallic"):
                     result = mix(metallic, result, opaque(self.constant(1)))
@@ -5181,7 +5188,7 @@ def has_glass(mats, tris):
     # Unsupported open meshes can leave unused glass materials. Check the actual faces.
     glass = {n for n, record in mats.items() if " glass " in record}
     glass.update(line.split()[1] for line in tris if line.startswith("node ") and
-                 line.split()[3].startswith(("closure_glass", "closure_transmission")))
+                 line.split()[3].startswith(("closure_glass", "closure_transmission", "closure_sheet")))
     return bool(glass) and any(line.split(None, 2)[1] in glass for line in tris if line.startswith("tri "))
 
 

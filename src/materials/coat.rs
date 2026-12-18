@@ -82,6 +82,40 @@ pub fn iridescence(c: f64, film: Vec3, metal: Option<Vec3>) -> Vec3 {
     )
 }
 
+/// Sum all internal round trips in a parallel, zero-thickness sheet. The ray
+/// exits in the same medium. Entry and exit films see different index ratios.
+pub fn sheet_terms(c: f64, base: Vec3, spec: Vec3, film: Vec3) -> (Vec3, Vec3) {
+    let c = c.clamp(0., 1.);
+    let eta = film.2;
+    let u2 = 1. - (1. - c * c) / (eta * eta);
+    if u2 <= 0. {
+        (Vec3::splat(1.), Vec3::ZERO)
+    } else {
+        let u = u2.sqrt();
+        let a = base.map(|x| x.powf(u.recip()));
+        let one = Vec3::splat(1.);
+        let (f, g) = if film.0 > 0. {
+            (
+                iridescence(c, film, None),
+                iridescence(u, Vec3(film.0, film.1 / eta, eta.recip()), None),
+            )
+        } else {
+            let f0 = ((eta - 1.) / (eta + 1.)).powi(2);
+            let h = (fresnel(c, eta) - f0) / (1. - f0);
+            let f = spec * (f0 * (1. - h)) + Vec3::splat(h);
+            (f, f)
+        };
+        let ag = a * g;
+        let t = a * (one - f) * (one - g) * (one - ag * ag).map(|x| x.max(1e-12).recip());
+        (f + t * ag, t)
+    }
+}
+
+pub fn sheet_alpha(alpha: f64, eta: f64) -> f64 {
+    let width = (3.4 * alpha * (eta - 1.) * (eta - 0.5).powi(2) / eta.powi(3)).clamp(0., 1.);
+    if width * width <= 2e-10 { 0. } else { width }
+}
+
 // As in tools/ggx_energy.py, integrate ED/E over the GGX half-vector
 // distribution. Fold the azimuth about the view plane. Both integrals use
 // identical midpoint samples so no normalization constant is needed.

@@ -7,6 +7,7 @@ struct GlassFilter {
     bool principled, allowReflect, allowRefract;
     BR_VEC tangent, film;
     float aspect;
+    int sheet; // +1 reflection, -1 transmission, zero ordinary glass
 };
 BR_FN float dispersedIndex(float ior,float inverseAbbe,int channel) {
     float wave=channel==0 ? .610f : channel==1 ? .545f : .450f;
@@ -54,6 +55,62 @@ BR_FN float glassFresnel(float c, float eta) {
     float a = (c-t)/(c+t), b = (p-t)/(p+t);
     return .5f*(a*a+b*b);
 }
+// See sample_sheet in render.rs. Select one of two GGX lobes before both
+// direct lighting and continuation so the MIS densities stay conditional.
+struct SheetEvent { BR_VEC tint; float alpha; bool mirror; };
+BR_FN float sheetChannel(float a, float f, float g) {
+    float ag=a*g, den=1-ag*ag;
+    return den>0 ? a*(1-f)*(1-g)/den : 0.f;
+}
+struct SheetTerms { BR_VEC r,t; };
+BR_FN SheetTerms sheetTerms(float c,BR_VEC base,BR_VEC spec,BR_VEC film) {
+    BR_VEC one={1,1,1}, r=one, t={};
+    c=c>1 ? 1.f : c;
+    float eta=film.z, u2=1-(1-c*c)/(eta*eta);
+    if(u2>0) {
+        float u=sqrt(u2);
+        BR_VEC a={pow(base.x,1/u),pow(base.y,1/u),pow(base.z,1/u)};
+        BR_VEC f,g;
+        if(film.x>0) {
+            f=filmFresnel(c,film);
+            g=filmFresnel(u,BR_VEC{film.x,film.y/eta,1/eta});
+        } else {
+            float q=(eta-1)/(eta+1), f0=q*q;
+            float h=(glassFresnel(c,eta)-f0)/(1-f0);
+            f=spec*(f0*(1-h))+one*h;
+            g=f;
+        }
+        t=BR_VEC{sheetChannel(a.x,f.x,g.x),sheetChannel(a.y,f.y,g.y),sheetChannel(a.z,f.z,g.z)};
+        r=f+t*g*a;
+    }
+    return SheetTerms{r,t};
+}
+BR_FN float sheetAlpha(float alpha,float eta) {
+    alpha*=3.4f*(eta-1)*(eta-.5f)*(eta-.5f)/(eta*eta*eta);
+    return alpha>1 ? 1.f : alpha>0 && alpha*alpha>2e-10f ? alpha : 0.f;
+}
+BR_FN SheetEvent sampleSheet(BR_FRAME lut,float c,BR_VEC base,BR_VEC spec,BR_VEC film,float alpha,float pick,bool secondary) {
+    SheetTerms terms=sheetTerms(c,base,spec,film);
+    BR_VEC one={1,1,1}, r=terms.r, t=terms.t;
+    float width=sheetAlpha(alpha,film.z);
+    if(secondary && width==0) t=BR_VEC{};
+    float sum=filmMean(r+t);
+    float pr=sum>0 ? filmMean(r)/sum : 0.f;
+    SheetEvent ev={};
+    ev.mirror=pick<pr;
+    if(ev.mirror) ev.tint=r*(1/pr);
+    else {
+        ev.tint=t*(pr<1 ? 1/(1-pr) : 0.f);
+        alpha=width;
+        spec=one;
+    }
+    if(alpha*alpha>2e-10f) {
+        ev.alpha=alpha;
+        // Undo the conductor's 1/21 Schlick average for a constant lobe.
+        ev.tint=ev.tint*principledEnergy(lut,(spec*21-one)*.05f,sqrt(alpha),c,true).conductor;
+    }
+    return ev;
+}
 BR_FN float glassLambda(GlassFilter g, float c,BR_VEC w) {
     float tan2 = g.aspect>0 && g.aspect!=1 ? principledEllipse(g.n,w,g.tangent,1/g.aspect)/(c*c) : 1/(c*c)-1;
     return .5f*(sqrt(1 + g.alpha*g.alpha*tan2)-1);
@@ -78,6 +135,17 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
     Principled e = {};
     float nv = dot(g.n,g.view), nl = dot(g.n,l);
     if (nv <= 0 || nl == 0) return e;
+    if(g.sheet!=0) {
+        bool mirror=g.sheet>0;
+        if((nl>0)!=mirror || (mirror ? !g.allowReflect || (hidden&1) : !g.allowRefract || (hidden&2))) return e;
+        if(!mirror) l=l-g.n*(2*nl);
+        BR_VEC h=BR_NORM(g.view+l);
+        float common=.25f*coatD(g.alpha*g.alpha,g.n,h,dot(g.n,h))/nv;
+        float mask=1+glassLambda(g,nv,g.view);
+        e.f=g.tint*(common/(mask+glassLambda(g,nl,l)));
+        e.pdf=common/mask;
+        return e;
+    }
     float t = g.transmission, tint = (g.tint.x+g.tint.y+g.tint.z)/3;
     BR_VEC weights = glassWeights(g);
     float lambert = nl > 0 ? nl*.318309886f : 0.f;
@@ -122,7 +190,7 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     GlassSample s = {};
     float nv = dot(g.n,g.view);
     if (!(nv > 0)) return s;
-    BR_VEC weights = glassWeights(g);
+    BR_VEC weights = g.sheet!=0 ? BR_VEC{0,1,0} : glassWeights(g);
     if (pick < weights.x) {
         s.l = directionAbout(g.n,sqrt(1-v),u);
         s.reflect = s.diffuse = s.valid = true;
@@ -142,6 +210,11 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     float nl = dot(g.n,s.l);
     if ((nl>0) != s.reflect || nl==0) return s;
     s.valid = true;
+    if(g.sheet<0) {
+        s.reflect=false;
+        s.l=s.l-g.n*(2*nl);
+        return s;
+    }
     // Near index matching Cycles samples the microfacet but makes
     // refraction singular (see GlassFilter::sample in render.rs).
     if (!g.principled && !s.reflect && fabs(eta-1)<1e-4f) s.singularPdf = (1-f)*1e6f;

@@ -173,6 +173,7 @@ struct ShaderSurface {
     float aspect, coatIor, sheen, walkG, walkIor, walkRough;
     bool walk;
     int glassFlags;
+    BR_VEC sheetTint;
     float boundary;
     bool translucent, toon;
     float size, refraction;
@@ -394,6 +395,19 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 weights[i] = w*spec*amount;
                 if (scatter) total += higher(weights[i].x,higher(weights[i].y,weights[i].z));
             } else if (kind >= 4 || (kind == 1 && arg.w != 0)) {
+                if (kind==5 && (int(arg.z)&8) && ctx.path.depth>0) {
+                    float eta=lower(higher(r[int(arg.x)],1e-5f),1e5f), rough=shaderUnit(r[int(arg.y)]);
+                    if (sheetAlpha(rough*rough,eta)==0) {
+                        auto extra=nodes[3*i+2];
+                        BR_VEC n=shaderNormal(arg.w,r);
+                        if(dot(n,n)==0) n=ctx.normal;
+                        BR_VEC color={shaderUnit(r[int(leaf.y)]),shaderUnit(r[int(leaf.z)]),shaderUnit(r[int(leaf.w)])};
+                        BR_VEC spec=shaderTriple(extra.x,r);
+                        spec=BR_VEC{shaderUnit(spec.x),shaderUnit(spec.y),shaderUnit(spec.z)};
+                        BR_VEC film={r[int(extra.z)],r[int(extra.w)],eta};
+                        tint=tint+w*sheetTerms(shaderUnit(dot(n,ctx.incoming)),color,spec,film).t;
+                    }
+                }
                 if (scatter) total += magnitude;
             } else {
                 BR_VEC rgb = {higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
@@ -455,7 +469,11 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 else if (kind == 5) {
                     result.ior = lower(higher(r[int(arg.x)],1e-5f),1e5f);
                     result.glassFlags = int(arg.z)&255;
-                    if(extra.z!=0) {
+                    if(result.glassFlags&8) {
+                        BR_VEC spec=shaderTriple(extra.x,r);
+                        result.sheetTint=BR_VEC{shaderUnit(spec.x),shaderUnit(spec.y),shaderUnit(spec.z)};
+                        result.film=BR_VEC{r[int(extra.z)],r[int(extra.w)],result.ior};
+                    } else if(extra.z!=0) {
                         result.film=shaderTriple(extra.z,r);
                         result.invAbbe=shaderUnit(result.film.z);
                         result.film.z=0;
@@ -495,7 +513,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                     result.radius = BR_VEC{lower(higher(radius.x,0),1e6f),lower(higher(radius.y,0),1e6f),
                                            lower(higher(radius.z,0),1e6f)};
                 }
-                if (kind==11 || (kind==5 && extra.z!=0)) {
+                if (kind==11 || (kind==5 && !(result.glassFlags&8) && extra.z!=0)) {
                         BR_VEC n = dot(result.normal,result.normal)>0 ? result.normal : ctx.normal;
                         BR_VEC axis = shaderNormal(kind==11 ? extra.z : extra.w,r);
                         if (dot(axis,axis)==0) axis=ctx.tangent;

@@ -93,6 +93,7 @@ fn direction_about(axis: V, z: f64, v: f64) -> V {
 /// GGX glass with an optional Filter Glossy lower bound on alpha. The opaque
 /// Principled layer still uses the original Fresnel to attenuate diffuse.
 struct GlassFilter {
+    sheet_reflection: Option<bool>,
     tangent: V,
     aspect: f64,
     film: V,
@@ -116,6 +117,38 @@ fn glass_fresnel(c: f64, eta: f64) -> f64 {
     let t = t2.sqrt();
     let p = eta * eta * c;
     0.5 * (((c - t) / (c + t)).powi(2) + ((p - t) / (p + t)).powi(2))
+}
+
+fn sample_sheet(
+    c: f64,
+    base: V,
+    spec: V,
+    film: V,
+    alpha: f64,
+    pick: f64,
+    secondary: bool,
+) -> (bool, V, f64) {
+    let (r, mut t) = br::coat::sheet_terms(c, base, spec, film);
+    let width = br::coat::sheet_alpha(alpha, film.2);
+    // The closure interpreter already allocated this part to transparent traversal.
+    if secondary && width == 0. {
+        t = V::ZERO;
+    }
+    let mean = V::splat(1. / 3.);
+    let pr = r.dot(mean) / (r + t).dot(mean).max(1e-12);
+    let reflect = pick < pr;
+    let (mut tint, alpha) = if reflect {
+        (r * pr.recip(), alpha)
+    } else {
+        (t * (1. - pr).max(1e-12).recip(), width)
+    };
+    if alpha * alpha <= 2e-10 {
+        return (reflect, tint, 0.);
+    }
+    let (e, avg, _) = br::ggx_energy::lookup(alpha.sqrt(), c);
+    let color = if reflect { spec } else { V::splat(1.) };
+    tint = tint * color.map(|x| 1. + (1. - e) / e * x * avg / (1. - x * (1. - avg)));
+    (reflect, tint, alpha)
 }
 
 impl GlassFilter {
@@ -172,6 +205,29 @@ impl GlassFilter {
         let nl = self.n.dot(l);
         if nv <= 0. || nl == 0. {
             return (V::ZERO, 0.);
+        }
+        if let Some(reflect) = self.sheet_reflection {
+            if (nl > 0.) != reflect
+                || !(if reflect {
+                    glossy && self.reflect
+                } else {
+                    transmission && self.refract
+                })
+            {
+                return (V::ZERO, 0.);
+            }
+            // Fold outgoing transmission onto the reflected hemisphere.
+            // Mirroring preserves the solid-angle measure.
+            let l = if reflect { l } else { l - self.n * (2. * nl) };
+            let h = (self.view + l).unit();
+            let a2 = self.alpha.powi(2);
+            let den = 1. + self.n.dot(h).powi(2) * (a2 - 1.);
+            let common = 0.25 * a2 / (PI * nv * den.powi(2));
+            let mask = 1. + self.lambda(nv, self.view);
+            return (
+                self.tint * (common / (mask + self.lambda(nl, l))),
+                common / mask,
+            );
         }
         let [wd, wr, wt] = self.weights();
         let t = self.transmission;
@@ -269,7 +325,11 @@ impl GlassFilter {
         if nv <= 0. {
             return None;
         }
-        let [wd, wr, _] = self.weights();
+        let [wd, wr, _] = if self.sheet_reflection.is_some() {
+            [0., 1., 0.]
+        } else {
+            self.weights()
+        };
         if pick < wd {
             return Some((hemisphere(n, TAU * u, v), true, 0.));
         }
@@ -305,6 +365,9 @@ impl GlassFilter {
         let nl = n.dot(l);
         if (nl > 0.) != reflect || nl == 0. {
             return None;
+        }
+        if self.sheet_reflection == Some(false) {
+            return Some((l - n * (2. * nl), false, 0.));
         }
         // As eta approaches one the refractive half-vector degenerates.
         // Cycles keeps the sampled direction but treats the transmission
@@ -2098,18 +2161,48 @@ impl World<'_> {
                     let ns = graph_normal
                         .unwrap_or_else(|| self.glass_normal(h, ng, p, (dp + h.t * spread) as f32));
                     let mut film = graph_lobe.map_or(V::ZERO, |l| l.film);
-                    film.2 = eta.recip();
-                    if tri.normal.dot(d) >= 0. {
+                    let sheet = graph_lobe.and_then(|l| l.sheet_tint);
+                    film.2 = if sheet.is_some() {
+                        ior as f64
+                    } else {
+                        eta.recip()
+                    };
+                    if sheet.is_none() && tri.normal.dot(d) >= 0. {
                         film.1 *= film.2;
                     }
                     // A rough closure samples its own microfacet below. Do not
                     // choose its normal based on a hypothetical smooth event.
-                    let (out, reflected, n) = if alpha > 0. {
+                    let mut sheet_reflection = None;
+                    let mut tint = color;
+                    let mut alpha = alpha;
+                    let (out, reflected, n) = if let Some(spec) = sheet {
+                        let mut n = if ns.dot(d) < 0. { ns } else { ng };
+                        if (d - n * (2. * d.dot(n))).dot(ng) <= 0. {
+                            n = ng;
+                        }
+                        let (reflect, weight, width) = sample_sheet(
+                            -n.dot(d),
+                            color,
+                            spec,
+                            film,
+                            alpha as f64,
+                            u,
+                            path.depth > 0,
+                        );
+                        alpha = width as f32;
+                        tint = weight;
+                        film = V::ZERO;
+                        sheet_reflection = Some(reflect);
+                        (
+                            if reflect { d - n * (2. * d.dot(n)) } else { d },
+                            reflect,
+                            n,
+                        )
+                    } else if alpha > 0. {
                         (d, false, if ns.dot(d) < 0. { ns } else { ng })
                     } else {
                         Self::glass(d, eta, u, ns, ng, film)
                     };
-                    let tint = color;
                     let [reflect, refract] = if state.path.from_diffuse {
                         s.glass_caustics.unwrap_or([true; 2])
                     } else {
@@ -2125,6 +2218,7 @@ impl World<'_> {
                             table.compensate(tint, n.dot(-d), tri.normal.dot(d) < 0., refract)
                         });
                     let filter = GlassFilter {
+                        sheet_reflection,
                         film,
                         tangent: graph_lobe.map_or(V::ZERO, |g| g.tangent),
                         aspect: graph_lobe.map_or(0., |g| g.aspect),
@@ -2132,7 +2226,7 @@ impl World<'_> {
                         refract,
                         n,
                         view: -d,
-                        alpha: if ior == 1. {
+                        alpha: if ior == 1. && sheet.is_none() {
                             0.
                         } else {
                             alpha_floor.max(alpha as f64)

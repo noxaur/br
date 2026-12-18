@@ -41,6 +41,7 @@ pub(super) struct GlassFlags {
     pub multi: bool,
     pub medium: bool,
     pub principled: bool,
+    pub sheet: Option<([u8; 3], u8, u8)>,
 }
 
 use Closure::*;
@@ -112,6 +113,11 @@ impl Closure {
             Glass(c, ior, r, _, flags) => {
                 extra[0] = glass_offset;
                 extra[1] = f32::from(boundary);
+                if let Some((spec, thickness, index)) = flags.sheet {
+                    extra[0] = super::pack_normal(Some(spec));
+                    extra[2] = f32::from(thickness);
+                    extra[3] = f32::from(index);
+                }
                 if let Some(optics) = flags.optics {
                     extra[2] = super::pack_normal(Some(optics.film_dispersion));
                     extra[3] = super::pack_normal(Some(optics.tangent));
@@ -124,7 +130,8 @@ impl Closure {
                     r,
                     u8::from(flags.multi)
                         | (u8::from(flags.medium) << 1)
-                        | (u8::from(flags.principled) << 2),
+                        | (u8::from(flags.principled) << 2)
+                        | (u8::from(flags.sheet.is_some()) << 3),
                 )
             }
             Anisotropic(c, m, r, flags, _, a, rot, tangent) => {
@@ -177,6 +184,7 @@ pub struct Scattering {
     pub attenuation: Vec3,
     pub medium: bool,
     pub transmission: bool,
+    pub sheet_tint: Option<Vec3>,
     pub coat_ior: f64,
     pub sheen: bool,
     pub tangent: Vec3,
@@ -289,6 +297,29 @@ pub(super) fn interpret(
                     for j in 0..3 {
                         diffuse[j] += w[j] * unit(c[j]);
                     }
+                }
+            }
+            Glass(c, ior, roughness, normal, flags)
+                if flags.sheet.is_some() && ctx.path.depth > 0 =>
+            {
+                let eta = read(ior).clamp(1e-5, 1e5) as f64;
+                let alpha = unit(roughness).powi(2) as f64;
+                if crate::coat::sheet_alpha(alpha, eta) == 0. {
+                    let (spec, thickness, index) = flags.sheet.unwrap();
+                    let n = super::read_normal(normal, registers).unwrap_or(ctx.normal);
+                    let film = Vec3(read(thickness) as f64, read(index) as f64, eta);
+                    let (_, t) = crate::coat::sheet_terms(
+                        n.dot(ctx.incoming),
+                        c.map(unit).into(),
+                        spec.map(unit).into(),
+                        film,
+                    );
+                    for (j, x) in t.array().into_iter().enumerate() {
+                        transparent[j] += w[j] * x as f32;
+                    }
+                }
+                if scatter {
+                    total += magnitude;
                 }
             }
             Diffuse(_, Some(_))
@@ -406,6 +437,10 @@ pub(super) fn interpret(
                             let a = read(o.amount).clamp(-0.99, 0.99) as f64;
                             selected.aspect = if a < 0. { 1. + a } else { (1. - a).recip() };
                         }
+                    }
+                    if let Some((spec, thickness, index)) = flags.sheet {
+                        selected.sheet_tint = Some(spec.map(unit).into());
+                        selected.film = [read(thickness), read(index), read(ior)].into();
                     }
                     selected.medium = flags.medium;
                     selected.transmission = flags.principled;

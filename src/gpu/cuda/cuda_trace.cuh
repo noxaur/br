@@ -1324,7 +1324,18 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         bool reflect = false;
         float alpha = composed ? lobe.roughness*lobe.roughness : corners[3 * (-sk - 1) + 2].y;
         if (alpha*alpha <= 2e-10f) alpha = 0;
-        for (int pass = 0; alpha == 0 && pass < 2; ++pass) {
+        bool sheet=(lobe.glassFlags&8)!=0;
+        SheetEvent se={};
+        if(sheet) {
+          if(dot(d-n*(2*dot(d,n)),ng)<=0) n=ng;
+          se=sampleSheet(data+__float_as_int(data[0].w)-289,-dot(d,n),lobe.base,
+                         lobe.sheetTint,lobe.film,alpha,r1,path.depth>0);
+          reflect=se.mirror;
+          wi=reflect ? d-n*(2*dot(d,n)) : d;
+          alpha=se.alpha;
+          film={};
+        }
+        for (int pass = 0; !sheet && alpha == 0 && pass < 2; ++pass) {
           float ci = -dot(d, n);
           if (ior == 1.0f && film.x<=0) {  // index matched: exactly straight, grazing included
             wi = d;
@@ -1347,7 +1358,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         gf = {n, d*(-1.f), composed ? lobe.base : mk(tri[4*h+3]), ior == 1 ? 0.f : fmaxf(alpha, alphaFloor), ior, enter ? ior : 1/ior,
               sp.y < 0 ? 1.f : sp.y, sp.y >= 0,
               !path.fromDiffuse || !(worldFlags & 256), !path.fromDiffuse || !(worldFlags & 512),
-              lobe.tangent, film, lobe.aspect};
+              lobe.tangent, film, lobe.aspect, sheet ? (reflect ? 1 : -1) : 0};
+        if(sheet) { gf.tint=se.tint; gf.alpha=fmaxf(alpha,alphaFloor); }
         if (!composed) gf.tint = glassCompensate(gf, corners + 3 * (-sk - 1), enter);
         if (gf.alpha > 0) {
           int nsun = job.sun_offset ? int(data[job.sun_offset].x) : 0;

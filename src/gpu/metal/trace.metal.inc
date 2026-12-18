@@ -1474,7 +1474,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!enter) film.y*=film.z;
                     float alpha=composed ? lobe.roughness*lobe.roughness : corners[3*(-special-1)+2].y;
                     if(alpha*alpha<=2e-10f) alpha=0;
-                    if(alpha>0) {
+                    bool sheet=(lobe.glassFlags&8)!=0;
+                    if(sheet) {
+                        if(!(dot(d,n)<0) || dot(d-2*dot(d,n)*n,ng)<=0) n=ng;
+                        SheetEvent se=sampleSheet(data+as_type<int>(data[0].w)-289,-dot(d,n),lobe.base,
+                                                  lobe.sheetTint,lobe.film,alpha,az,path.depth>0);
+                        mirror=se.mirror;
+                        w=mirror ? d-2*dot(d,n)*n : d;
+                        tint=se.tint;
+                        alpha=se.alpha;
+                        film=0;
+                    } else if(alpha>0) {
                         if(!(dot(d,n)<0)) n=ng;
                     } else if(ior!=1 || film.x>0) {
                         // Shading normal first; if the incident or outgoing direction lands on the wrong side of
@@ -1507,7 +1517,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     gf={n,-d,composed ? lobe.base : tri[3].xyz,ior==1 ? 0.f : max(alpha,alphaFloor),ior,enter ? ior : 1/ior,
                         sp.y<0 ? 1.f : sp.y,sp.y>=0,
                         !path.fromDiffuse || !(worldFlags&256),!path.fromDiffuse || !(worldFlags&512),
-                        lobe.tangent,film,lobe.aspect};
+                        lobe.tangent,film,lobe.aspect,sheet ? (mirror ? 1 : -1) : 0};
+                    if(sheet) { gf.tint=tint; gf.alpha=max(alpha,alphaFloor); }
                     if(!composed) gf.tint=glassCompensate(gf,corners+3*(-special-1),enter);
                     if(gf.alpha>0) {
                         int nsun=j.sun_offset ? int(data[j.sun_offset].x) : 0;

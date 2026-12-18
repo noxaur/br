@@ -343,7 +343,7 @@ impl Builder {
                 )
                 | ("coat" | "specular", [_, _, _, _, _, n])
                 | ("sheen", [_, _, _, _, n])
-                | ("anisotropic" | "anisotropic_multi", [_, _, _, _, _, _, n]) => {
+                | ("sheet" | "anisotropic" | "anisotropic_multi", [_, _, _, _, _, _, n]) => {
                     (&args[..args.len() - 1], Some(color(n)?))
                 }
                 _ => (args, None),
@@ -380,6 +380,20 @@ impl Builder {
                         multi: kind.contains("_multi"),
                         medium: kind.ends_with("_medium"),
                         principled: kind.starts_with("transmission"),
+                        sheet: None,
+                    },
+                ),
+                ("sheet", [c, ior, r, spec, thickness, index]) => Closure::Glass(
+                    color(c)?,
+                    scalar(ior)?,
+                    scalar(r)?,
+                    normal,
+                    closure::GlassFlags {
+                        optics: None,
+                        multi: false,
+                        medium: false,
+                        principled: false,
+                        sheet: Some((color(spec)?, scalar(thickness)?, scalar(index)?)),
                     },
                 ),
                 ("anisotropic" | "anisotropic_multi", [c, m, r, a, rot, t]) => {
@@ -745,10 +759,10 @@ impl Program {
 
     pub fn binds_transparent(&self) -> bool {
         self.transparent.is_some()
-            || self
-                .surface
-                .iter()
-                .any(|c| matches!(c, Closure::Transparent(_)))
+            || self.surface.iter().any(|c| {
+                matches!(c, Closure::Transparent(_))
+                    || matches!(c, Closure::Glass(_,_,_,_,f) if f.sheet.is_some())
+            })
     }
     pub fn binds_emission(&self) -> bool {
         self.surface

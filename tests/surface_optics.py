@@ -13,7 +13,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 N = 12
-CASES = ("shell", "curved", "film", "film-glass", "uv-layers", "abbe", "glass-axis")
+CASES = ("shell", "curved", "film", "film-glass", "uv-layers", "abbe", "glass-axis",
+         "sheet", "sheet-back", "sheet-film", "sheet-coat", "sheet-spec", "sheet-rough", "sheet-light",
+         "sheet-shadow", "sheet-edge")
 
 
 def public(render, folder, seed):
@@ -26,6 +28,44 @@ def public(render, folder, seed):
         return mean(render.file(path, 8, 8, samples, 6, seed))
 
     rng = random.Random(seed)
+    # A Thin Wall sums internal reflections but never bends the transmitted
+    # ray. Separate glossy and transmission worlds expose each side.
+    for i, angle in enumerate((0, rng.uniform(38, 69))):
+        mu = math.cos(math.radians(angle))
+        eta = rng.uniform(1.3, 1.75)
+        ct = math.sqrt(1-(1-mu*mu)/eta**2)
+        f = .5*(((mu-eta*ct)/(mu+eta*ct))**2+((eta*mu-ct)/(eta*mu+ct))**2)
+        tint = tuple(x**(1/ct) for x in (.25, .5, .75))
+        through = tuple(x*(1-f)**2/(1-(f*x)**2) for x in tint)
+        reflected = tuple(f+f*x*y for x,y in zip(tint,through))
+        cam = f"camera {-math.tan(math.radians(angle))} 0 1 0 0 0 0 1 0 .01\n"
+        for side, hidden, expected in (("r", "notransmission", reflected), ("t", "noglossy", through)):
+            got = run(f"sheet-{i}-{side}", "sheet base i zero white zero one", cam=cam,
+                      nodes=f"node m i value {eta}\n", lights=f"world 1 1 1 {hidden}\n", samples=1024)
+            compare(f"sheet-{i}-{side}", got, expected, .0015)
+    sheet = "sheet white eta r white zero one"
+    compare("sheet rough furnace", run("sheet-furnace", sheet, samples=1024), (1,1,1), .004)
+    for side, flag in ((1, "noglossy"), (-1, "notransmission")):
+        lamp = f"sun 0 0 {side} 0 1 1 1"
+        if min(run(f"sheet-lit-{side}", sheet, lights=lamp+"\n")) < .02:
+            raise AssertionError(f"sheet direct light missing on side {side}")
+        compare(f"sheet light visibility {side}",
+                run(f"sheet-hidden-{side}", sheet, lights=f"{lamp} {flag}\n"), (0,0,0), 1e-7)
+    # A smooth sheet keeps the glossy event on a secondary path and also
+    # transmits a direct shadow. Use one bounce to exclude internal returns.
+    clear = BASE+"node m i value 1.5\nnode m root closure_sheet white i zero white zero one\nbind m surface root\n"
+    cover = "\n".join(plane("m", 3))+"\n"
+    for name, material, lights in (
+        ("shadow", "mat floor 1 1 1", "sun 0 0 1 0 3.14159265 3.14159265 3.14159265"),
+        ("mirror", "mat floor 1 1 1 principled 1 0 multiscatter", "world 1 1 1 notransmission"),
+    ):
+        scene = CAM+clear+cover+material+"\n"+PLANE.replace("tri m ", "tri floor ")+lights+"\n"
+        for budget in (0, 1):
+            path = folder / f"sheet-{name}-{budget}.br"
+            path.write_text(scene+f"transparent_bounces {budget}\n")
+            compare(f"sheet {name} budget {budget}", mean(render.file(path, 8, 8, 256, 1, seed)),
+                    (budget*12/13,)*3, .001)
+    rng = random.Random(seed)  # Preserve the existing slab sweep.
     # A light on the other side of a closed slab cannot reach the entry
     # normal. The zero-collision contribution has a Beer lower bound.
     back = "sun 0 0 -1 0 3.14159265 3.14159265 3.14159265\n"
@@ -79,7 +119,8 @@ def public(render, folder, seed):
     if not values[1][0] > values[0][0]*4 > 0:
         raise AssertionError(f"missing dielectric anisotropy {values}")
     compare("signed anisotropy", values[1], values[2], .0001)
-    for i, op in enumerate(("subsurface base r white walk white", "glass white eta r optics zero eta r zero zero",
+    for i, op in enumerate(("sheet base eta zero one zero one", "sheet white eta r white zero",
+                            "subsurface base r white walk white", "glass white eta r optics zero eta r zero zero",
                             "principled white zero r film eta white zero")):
         text = CAM+BASE+"node m fail closure_"+op+"\nbind m surface fail\n"+PLANE
         (folder / f"reject-{i}.br").write_text(text)
@@ -104,7 +145,8 @@ def create(folder, seed):
         sc.cycles.blur_glossy = 0
         sc.world = bpy.data.worlds.new("World")
         sc.world.use_nodes = True
-        sky = 1 if name in {"film", "film-glass", "uv-layers"} else 0
+        sky = 1 if name in {"film", "film-glass", "uv-layers"} or (
+            name.startswith("sheet") and name not in {"sheet-light", "sheet-shadow", "sheet-edge"}) else 0
         sc.world.node_tree.nodes["Background"].inputs["Color"].default_value = (sky, sky, sky, 1)
         bpy.ops.object.camera_add(location=(0, 0, 3))
         sc.camera = bpy.context.object
@@ -112,7 +154,7 @@ def create(folder, seed):
         if name == "curved":
             bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
             bpy.context.object.scale = (.72, .72, .055)
-        elif name in {"film", "film-glass", "glass-axis", "abbe"}:
+        elif name.startswith("sheet") or name in {"film", "film-glass", "glass-axis", "abbe"}:
             bpy.ops.mesh.primitive_plane_add(size=10)
         else:
             bpy.ops.mesh.primitive_cube_add()
@@ -127,6 +169,59 @@ def create(folder, seed):
         s = bsdf.inputs
         s["Base Color"].default_value = (.65, .48, .3, 1)
         s["Roughness"].default_value = .3
+        if name.startswith("sheet"):
+            angle = math.radians(0 if name in {"sheet-light", "sheet-shadow"} else 54)
+            sc.camera.location = (3*math.sin(angle), 0, 3*math.cos(angle))
+            sc.camera.rotation_euler = (0, angle, 0)
+            sc.camera.data.type = "ORTHO"
+            sc.camera.data.ortho_scale = .1
+            s["Thin Wall"].default_value = True
+            s["Transmission Weight"].default_value = 1
+            s["Roughness"].default_value = 0
+            sc.world.cycles_visibility.glossy = name in {"sheet-film", "sheet-spec"}
+            sc.world.cycles_visibility.transmission = not sc.world.cycles_visibility.glossy
+            if name == "sheet-back":
+                obj.rotation_euler.x = math.pi
+            if name == "sheet-film":
+                s["Thin Film Thickness"].default_value = 500
+                s["Thin Film IOR"].default_value = 1.33
+            if name == "sheet-spec":
+                s["Specular Tint"].default_value = (.26, .48, .91, 1)
+            if name == "sheet-coat":
+                s["Coat Weight"].default_value = .72
+                s["Coat Roughness"].default_value = 0
+                s["Coat Tint"].default_value = (.26, .65, .94, 1)
+            if name == "sheet-rough":
+                s["Roughness"].default_value = .62
+            if name == "sheet-shadow":
+                obj.location.z = 4
+                bpy.ops.mesh.primitive_plane_add(size=10)
+                floor = bpy.data.materials.new("White diffuse")
+                floor.use_nodes = True
+                diffuse = floor.node_tree.nodes.new("ShaderNodeBsdfDiffuse")
+                diffuse.inputs[0].default_value = (1, 1, 1, 1)
+                floor.node_tree.links.new(diffuse.outputs[0], floor.node_tree.nodes["Material Output"].inputs[0])
+                bpy.context.object.data.materials.append(floor)
+                sc.cycles.max_bounces = 1
+                bpy.ops.object.light_add(type="SUN", location=(0, 0, 6))
+                bpy.context.object.data.angle = 0
+                bpy.context.object.data.energy = math.pi
+            if name == "sheet-edge":
+                # The straight ray reaches x = -tan(54°) behind the sheet.
+                # A ray bent by an ordinary glass boundary misses the panel.
+                bpy.ops.mesh.primitive_plane_add(size=.55, location=(-math.tan(angle), 0, -1))
+                lamp = bpy.data.materials.new("Narrow panel")
+                lamp.use_nodes = True
+                emission = lamp.node_tree.nodes.new("ShaderNodeEmission")
+                lamp.node_tree.links.new(emission.outputs[0], lamp.node_tree.nodes["Material Output"].inputs[0])
+                bpy.context.object.data.materials.append(lamp)
+            if name == "sheet-light":
+                s["Roughness"].default_value = .55
+                bpy.ops.object.light_add(type="SUN", location=(0, 0, -3))
+                sun = bpy.context.object
+                sun.rotation_euler = (math.pi, .18, 0)
+                sun.data.angle = 0
+                sun.data.energy = .03
         if name in {"shell", "curved"}:
             s["Subsurface Weight"].default_value = 1
             s["Subsurface Radius"].default_value = (.3, .26, .19)
@@ -220,7 +315,7 @@ def live(render, folder, args):
             failures.append(f"{name} failed export {warnings or log[-500:]}")
             continue
         ref = json.loads((folder / f"{name}.json").read_text())
-        got = render.file(path, N, N, 2048, 10, args.seed)
+        got = render.file(path, N, N, 2048, 2 if name == "sheet-shadow" else 10, args.seed)
         delta = max(abs(a-b) for a, b in zip(mean(got), mean(ref)))
         rmse = math.sqrt(sum((x-y)**2 for a, b in zip(got, ref, strict=True)
                              for x, y in zip(a, b, strict=True)) / (N*N*3))
