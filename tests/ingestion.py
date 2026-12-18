@@ -12,6 +12,7 @@ design, never from the implementation.
 
   controls    the traps are live: auto-run prefs make plain Blender write the sentinel; the direct exporter
               warns on the Hair branch and matches live Cycles on plain.blend
+  edges       edge renumbering, edge attributes and connectivity
   dependencies    active and inactive images, strips and particle cache paths
   refusals    missing, absolute, symlink, ../ and library escapes exit 4, name the file and leave no
               package; --allow-incomplete keeps outside files out; inputs outside ROOT, non-.blend inputs, an
@@ -305,6 +306,23 @@ class Suite:
         accepted(self.h.run([self.args.br, scene, pfm, *(FRAME[k] for k in ("width", "height", "spp", "depth",
                                                                               "seed"))]), f"br render of {name}")
         return read_pfm(pfm, FRAME["width"], FRAME["height"])
+
+    def edges(self):
+        self.require_ingest()
+        states = {}
+        for variant in ("base", "renumbered", "attribute", "topology"):
+            source = self.root / f"scenes/edges_{variant}.blend"
+            package = self.work / f"edges-{variant}"
+            accepted(self.h.ingest("capture", source, package), f"capture {variant}")
+            accepted(self.h.ingest("verify", package, "--replay"), f"replay {variant}")
+            manifest = json.loads((package / "manifest.json").read_text())
+            if sha256(package / manifest["source"]["path"]) != sha256(source):
+                raise Failure(f"{variant}: source bytes changed")
+            states[variant] = manifest["snapshot"]["state_digest"]
+        if states["base"] != states["renumbered"]:
+            raise Failure("renumbering edges changed the evaluated scene")
+        if len(set(states.values())) != 3:
+            raise Failure("a changed edge attribute or connectivity went undetected")
 
     def dependencies(self):
         self.require_ingest()
@@ -1026,7 +1044,7 @@ class Suite:
         if self.results[-1][1] != "pass":
             return self.finish()
         for name, fn in (("controls", self.controls), ("refusals", self.refusals), ("dependencies", self.dependencies),
-                         ("paths", self.paths),
+                         ("edges", self.edges), ("paths", self.paths),
                          ("roundtrip", self.roundtrip), ("serialized", self.serialized),
                          ("render", self.images), ("snapshot", self.snapshot),
                          ("drift", self.drift), ("forgery", self.forgery), ("cli", self.cli), ("fuzz", self.fuzz)):

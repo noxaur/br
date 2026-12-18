@@ -436,4 +436,29 @@ save(ROOT / "scenes/memory.blend", copy=True)
 cache.use_external = True
 cache.filepath = "//external-cache/"
 save(ROOT / "scenes/disk.blend", copy=True)
+# Two topologically identical edge enumerations and two actual changes.
+edges = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4)]
+shift = rng.randrange(1, len(edges))
+for variant in ("base", "renumbered", "attribute", "topology"):
+    reset()
+    scene = bpy.context.scene
+    scene.camera = bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera"))
+    scene.collection.objects.link(scene.camera)
+    mesh = bpy.data.meshes.new("Patch")
+    rows = edges if variant == "base" else edges[shift:] + edges[:shift]
+    if variant == "topology":
+        rows = [(1, 4) if edge == (0, 4) else edge for edge in rows]
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, -1, 0)], rows, [(0, 1, 2, 3)])
+    scene.collection.objects.link(bpy.data.objects.new("Patch", mesh))
+    mesh.attributes.new("direction", "FLOAT_VECTOR", "EDGE")
+    mesh.attributes.new("label", "STRING", "EDGE")
+    for edge in mesh.edges:
+        a, b = edge.vertices
+        # Preserve the same attribute values when only the loose edge moves.
+        if variant == "topology" and b == 4:
+            a = 0
+        mesh.attributes["direction"].data[edge.index].vector = (a, b, SEED % 101)
+        tag = "changed" if variant == "attribute" and a == 0 and b == 1 else f"{a}-{b}"
+        mesh.attributes["label"].data[edge.index].value = tag.encode()
+    save(ROOT / f"scenes/edges_{variant}.blend")
 print("ingestion_fixtures: wrote", ROOT)

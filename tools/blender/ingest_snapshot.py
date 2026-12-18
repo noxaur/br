@@ -700,16 +700,44 @@ def hair_geometry(ob, depsgraph, diagnostics):
     return systems
 
 
+def order_mesh_edges(record, arrays):
+    """Stabilize generated edge IDs without changing endpoints, orientation or incidence."""
+    count = record["counts"]["edges"]
+    if not count:
+        return
+    # Exact Boolean can enumerate intersections differently on each file load.
+    # Sort the evaluated edge table only. Authored indices stay in the original .blend.
+    edges = next(values for entry, values in arrays
+                 if entry["domain"] == "EDGE" and entry["name"] == ".edge_verts").reshape(count, 2)
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    inverse = np.empty(count, dtype="<i4")
+    inverse[order] = np.arange(count, dtype="<i4")
+    for entry, values in arrays:
+        if entry["domain"] == "EDGE":
+            rows = values.reshape(count, entry["components"])
+            rows[:] = rows[order]
+        elif entry["domain"] == "CORNER" and entry["name"] == ".corner_edge":
+            if np.any(values < 0) or np.any(values >= count):
+                raise ValueError("corner refers to an invalid edge")
+            values[:] = inverse[values]
+    for attribute in record["strings"].values():
+        if attribute["domain"] == "EDGE":
+            attribute["values"] = [attribute["values"][i] for i in order]
+
+
 class Geometry:
     """Content-addressed store for evaluated geometry."""
 
-    def __init__(self, folder, diagnostics):
+    def __init__(self, folder, diagnostics, order_edges):
+        self.order_edges = order_edges
         self.folder = folder
         self.diagnostics = diagnostics
         self.records = {}
         self.by_pointer = {}
 
     def store(self, record, arrays):
+        if self.order_edges and record["kind"] == "mesh":
+            order_mesh_edges(record, arrays)
         data, layout = blob(arrays)
         record["arrays"] = layout
         record["blob"] = hashlib.sha256(data).hexdigest() if arrays else None
@@ -780,11 +808,11 @@ def material_names(data):
     return [m.name if m else None for m in getattr(data, "materials", ())]
 
 
-def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render=None):
+def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, order_edges):
     """Instances, geometry and evaluated data-blocks of one dependency graph."""
     scene = depsgraph.scene_eval
     walker = Walker(paths, diagnostics)
-    geometry = Geometry(os.path.join(folder, "geometry"), diagnostics)
+    geometry = Geometry(os.path.join(folder, "geometry"), diagnostics, order_edges)
     blocks = {}
 
     def block(value):
@@ -847,6 +875,8 @@ def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render=No
                     max_bounces=getattr(getattr(scene, "cycles", None), "max_bounces", None),
                     seed=getattr(getattr(scene, "cycles", None), "seed", None)),
         instances=instances, geometry=geometry.records, datablocks=blocks)
+    if order_edges:
+        result["mesh_edge_order"] = "oriented_endpoints"
     # The temporary engine and crop border are ours. Record what the file asked for.
     settings = blocks.get(result["scene_settings"]) or {}
     for name, value in (authored_render or {}).items():
@@ -950,7 +980,7 @@ def write_json(path, value):
         stream.write(canonical(value) + b"\n")
 
 
-def snapshot(scene, paths, diagnostics, folder, frame, dependencies):
+def snapshot(scene, paths, diagnostics, folder, frame, dependencies, expected=None):
     """Write scene/datablocks.json, scene/evaluated.json and geometry blobs under folder."""
     inspect_safety(scene, diagnostics)
     authored = authored_snapshot(paths, diagnostics)
@@ -965,8 +995,13 @@ def snapshot(scene, paths, diagnostics, folder, frame, dependencies):
     if frame is not None and frame != scene.frame_current:
         scene.frame_set(frame)
     authored_render = {name: getattr(scene.render, name) for name in _RENDER_STATE}
-    evaluated = evaluate(scene, lambda dg: evaluated_snapshot(dg, paths, diagnostics, folder, authored_render),
-                         diagnostics)
+    # Packages captured before canonicalization must replay in Blender's native order.
+    order_edges = True
+    if expected is not None:
+        with open(os.path.join(expected, "scene", "evaluated.json"), "rb") as stream:
+            order_edges = "mesh_edge_order" in json.load(stream)
+    evaluated = evaluate(scene, lambda dg: evaluated_snapshot(dg, paths, diagnostics, folder, authored_render,
+                                                             order_edges), diagnostics)
     write_json(os.path.join(folder, "scene", "datablocks.json"), authored)
     write_json(os.path.join(folder, "scene", "evaluated.json"), evaluated)
     return dict(scene=scene.name, frame=evaluated["frame"], subframe=evaluated["subframe"], mode=evaluated["mode"],
