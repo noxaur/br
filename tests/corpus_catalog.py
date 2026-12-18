@@ -28,6 +28,8 @@ def run(script, *args, error=None):
 def main():
     ids = json.loads(run(CLI, "list", "--json"))
     regression = [i for i in ids if i["family"] == "blender"]
+    instance, = (i for i in regression if i["id"] == "blender/instancing/instance_types")
+    assert "openvdb/smoke.vdb" in instance["dependencies"]
     lux = [i for i in ids if i["family"] == "luxcore"]
     assert len(regression) == 840 and sum(bool(i["reference"]) for i in regression) == 803
     assert len({i["id"] for i in ids}) == len(ids)

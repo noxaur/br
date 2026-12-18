@@ -49,16 +49,35 @@ bpy.data.objects["Cube"].data.materials.append(dst.materials[0])
 save("both")
 bpy.data.images.remove(image)
 save("embedded")
+scene = bpy.context.scene
+strip = scene.sequence_editor_create().strips.new_image("Missing", str(root / "missing.png"), 1, 1)
+scene.render.use_sequencer = False
+save("disabled")
+scene.render.use_sequencer = True
+save("enabled")
+scene.sequence_editor_clear()
+cube = bpy.data.objects["Cube"]
+cube.modifiers.new("Particles", "PARTICLE_SYSTEM")
+cache = cube.particle_systems[0].point_cache
+cache.use_disk_cache = False
+save("memory")
+cache.use_disk_cache = True
+save("disk")
+
 """)
     subprocess.run([*base, "-P", fixture], check=True, stdout=subprocess.DEVNULL, timeout=60)
     (root / "copybuffer.blend").unlink()
-    for name in ("embedded", "both", "image"):
+    for name in ("embedded", "both", "image", "disabled", "enabled", "memory", "disk"):
         out = root / name
         subprocess.run([*base, "-P", ROOT / "tools/blender/corpus.py", "--",
                         assets / (name + ".blend"), out, "--root", assets, "--preflight"],
                        check=True, stdout=subprocess.DEVNULL, timeout=60)
         meta = json.loads((out / "metadata.json").read_text())
-        if name == "embedded":
+        if name in ("memory", "disabled"):
+            assert meta["status"] == "ok", meta
+        elif name == "disk":
+            assert meta["status"] == "missing_dependency", meta
+        elif name == "embedded":
             assert meta["status"] == "ok" and "copybuffer.blend" in meta["provenance"], meta
         else:
             assert meta["status"] == "unsupported" and "escapes" in meta["detail"], meta

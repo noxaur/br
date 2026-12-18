@@ -3577,6 +3577,7 @@
           "reference": "instancing/cycles_renders/instance_bvh2_split_displace.png"
         },
         "blender/instancing/instance_types": {
+          "sidecars": ["openvdb/smoke.vdb"],
           "category": "instancing",
           "kind": "blend",
           "path": "instancing/instance_types.blend",

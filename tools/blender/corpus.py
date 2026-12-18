@@ -61,11 +61,39 @@ def inspect_scene(scene, root, meta):
             embedded = getattr(owner, "is_linked_packed", False) and not owner.is_missing
         if not embedded:
             archives.difference_update(paths)
+    # Only discount paths when every owner is accounted for. Never open a strip
+    # or probe the filesystem outside the root to decide if it is needed.
+    inactive = {}
+    def ignore(owner, name, reason):
+        if all(other == owner or name not in files for other, files in owners.items()):
+            inactive[name] = reason
+
+    if scene.sequence_editor and not render.use_sequencer:
+        strips = Counter(strip.directory + element.filename
+                         for strip in scene.sequence_editor.strips_all if strip.type == "IMAGE"
+                         for element in strip.elements)
+        for name, count in strips.items():
+            if name in owners.get(scene, ()) and counts[name] == count:
+                ignore(scene, name, "disabled image strip")
+    cache_name = "//blendcache_" + Path(bpy.data.filepath).stem + "/"
+    for owner, paths in owners.items():
+        if (isinstance(owner, bpy.types.Object) and cache_name in paths and owner.particle_systems
+                and all(m.type == "PARTICLE_SYSTEM" for m in owner.modifiers)
+                and all(not (p.point_cache.use_disk_cache or p.point_cache.use_external or
+                             p.point_cache.is_baked or p.use_hair_dynamics) for p in owner.particle_systems)):
+            ignore(owner, cache_name, "inactive particle cache")
+        if (isinstance(owner, bpy.types.Image) and not owner.use_fake_user and not owner.library
+                and owner.source == "FILE" and not bpy.data.user_map(subset=[owner])[owner]):
+            for name in paths:
+                if counts[name] == 1 and name not in weak:
+                    ignore(owner, name, "image without data-block users")
     required = set()
     for name, raw in zip(names, absolute, strict=True):
         if not raw:
             continue
-        if name in archives and counts[name] == sum(lib.filepath == name for lib in bpy.data.libraries):
+        if name in inactive:
+            meta.setdefault("inactive_paths", {})[Path(name).name] = inactive[name]
+        elif name in archives and counts[name] == sum(lib.filepath == name for lib in bpy.data.libraries):
             meta.setdefault("embedded_libraries", []).append(Path(name).name)
         elif name not in strong and weak[name] == counts[name]:
             meta.setdefault("provenance", []).append(Path(raw).name)

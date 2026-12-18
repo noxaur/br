@@ -52,6 +52,9 @@ def catalog():
             assets = []
             if family == "blender":
                 for name in sidecars:
+                    if name in item.get("sidecars", ()):
+                        assets.append(name)
+                        continue
                     if not name.startswith(item["category"] + "/"):
                         continue
                     folder = name.split("/")[1]
