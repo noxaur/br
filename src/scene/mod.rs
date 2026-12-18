@@ -219,6 +219,8 @@ pub enum Shape {
 /// common factor that makes the longest axis unit length.
 #[derive(Clone)]
 pub struct Light {
+    /// Quadratic Light Falloff smoothing in squared scene units, area lights only.
+    pub falloff: f64,
     /// Radiant intensity of a finite point as seen directly by camera rays.
     pub camera_power: V,
     pub blocker: u32,
@@ -297,6 +299,14 @@ pub const MAX_INTERIOR_MEDIA: usize = 32;
 /// Smoothing factor for a zero blend. Stays finite in float after multiplying by a difference of cosines.
 pub const SPOT_HARD: f64 = 1e30;
 impl Light {
+    pub fn area_power(&self, d2: f64) -> V {
+        if self.falloff > 0. {
+            self.power * (d2 / (d2 + self.falloff))
+        } else {
+            self.power
+        }
+    }
+
     /// Cycles spot_attenuation for a ray leaving the light: smoothstep of the
     /// local cone cosine, without an extra cosine factor.
     pub fn spot(&self, ray: V) -> f64 {
@@ -1673,10 +1683,20 @@ impl Parser {
                 } else {
                     V::ZERO
                 };
+                let falloff = if shape != Shape::Point && f.flag("falloff") {
+                    let value = f.number();
+                    if f.bad || !(0. ..=1e30).contains(&value) {
+                        return Err(error("invalid area light falloff"));
+                    }
+                    value
+                } else {
+                    0.
+                };
                 let diffuse = !f.flag("nodiffuse");
                 let glossy = !f.flag("noglossy");
                 let transmission = !f.flag("notransmission");
                 s.lights.push(Light {
+                    falloff,
                     camera_power,
                     position,
                     power,
@@ -1991,6 +2011,7 @@ impl Parser {
                     v: axes[1],
                     back: axes[2],
                     shape: Shape::Spot,
+                    falloff: 0.,
                     cone,
                     smooth,
                     diffuse: !f.flag("nodiffuse"),

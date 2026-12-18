@@ -59,6 +59,7 @@ class Case:
     blocker_edge: float
     blocker_z: float
     seed: int
+    smooth: float = 0.0
 
     def axes(self):
         """Full edge vectors, with U cross V pointing away from the floor."""
@@ -134,7 +135,7 @@ def integral(case, blocked):
                             lx, ly, lz = vx + u[0] * t - x, vy + u[1] * t - y, cz + u[2] * t
                             r2 = lx * lx + ly * ly + lz * lz
                             irradiance += (wx * wy / 4 * wu * wv * half *
-                                           source_cosine_numerator * lz / (r2 * r2))
+                                           source_cosine_numerator * lz / (r2 * (r2 + case.smooth)))
             pixels.append(tuple(irradiance * channel for channel in rgb))
     return pixels
 
@@ -155,7 +156,8 @@ def scene_text(case, variant):
         lines.extend((record(f"tri {material}", *a, *b, *c), record(f"tri {material}", *a, *c, *d)))
     u, v = case.axes()
     power = case.watts * (POWER_FACTOR if variant == "boosted" else 1)
-    lines.append(record("area", *case.center, *u, *v, *(power * c for c in LAMP_COLOR)))
+    lines.append(record("area", *case.center, *u, *v, *(power * c for c in LAMP_COLOR))
+                 + (f" falloff {case.smooth}" if case.smooth else ""))
     return "\n".join(lines) + "\n"
 
 
@@ -210,6 +212,14 @@ def blender_scene(case, variant, directory):
     lamp.energy = case.watts * (POWER_FACTOR if variant == "boosted" else 1)
     lamp.color = LAMP_COLOR
     lamp.normalize = True
+    if case.smooth:
+        lamp.use_nodes = True
+        tree = lamp.node_tree
+        emission = next(n for n in tree.nodes if n.type == "EMISSION")
+        falloff = tree.nodes.new("ShaderNodeLightFalloff")
+        falloff.inputs["Strength"].default_value = 1
+        falloff.inputs["Smooth"].default_value = case.smooth
+        tree.links.new(falloff.outputs["Quadratic"], emission.inputs["Strength"])
     light = bpy.data.objects.new("Rectangle", lamp)
     scene.collection.objects.link(light)
     light.location = case.center
@@ -326,6 +336,8 @@ def verify(label, frames, reference, masks, limits):
 
 def check_case(args, index, directory):
     case = make_case(args.seed, index)
+    if args.smooth:
+        case = replace(case, smooth=2.75)
     (directory / "case.json").write_text(json.dumps(dict(seed=args.seed, index=index, geometry=asdict(case)), indent=2))
     clear, blocked = integral(case, False), integral(case, True)
     reference = dict(open=clear, blocked=blocked, boosted=scaled(blocked, POWER_FACTOR))
@@ -382,6 +394,7 @@ def main():
     parser.add_argument("renderer", type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--blender", default=os.environ.get("BLENDER", "blender"), help="Blender executable or 'none'")
     parser.add_argument("--seed", type=int, default=57283)
+    parser.add_argument("--smooth", action="store_true", help="exercise quadratic Light Falloff smoothing")
     parser.add_argument("--cases", type=int, default=3)
     parser.add_argument("--case-index", type=int, help="replay a single generated case")
     args = parser.parse_args()
@@ -394,13 +407,17 @@ def main():
             directory = Path(path)
             try:
                 check_case(args, index, directory)
+                if index == 0 and not args.smooth:
+                    args.smooth = True
+                    check_case(args, index, directory)
+                    args.smooth = False
             except (AssertionError, OSError, subprocess.TimeoutExpired) as failure:
                 failures = Path(os.environ.get("ARTIFACTS") or REPO / "build/blackbox-failures")
                 failures.mkdir(parents=True, exist_ok=True)
                 destination = Path(tempfile.mkdtemp(prefix=f"rectangle-{args.seed}-{index}-", dir=failures))
                 shutil.copytree(directory, destination, dirs_exist_ok=True)
                 replay = shlex.join([sys.executable, str(SCRIPT), str(args.renderer), "--blender", args.blender,
-                                     "--seed", str(args.seed), "--case-index", str(index)])
+                                     "--seed", str(args.seed), "--case-index", str(index)] + (["--smooth"] if args.smooth else []))
                 (destination / "failure.txt").write_text(f"{failure}\n{replay}\n")
                 print(f"FAIL case {index}: {failure}\nArtifacts: {destination}\nReplay: {replay}", file=sys.stderr)
                 return 1

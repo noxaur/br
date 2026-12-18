@@ -1,6 +1,10 @@
 // Shared local-light proposal for surface, transmission and volume vertices.
 // A point with radius samples the projected disk facing the shading point.
 BR_SHADER(
+BR_FN float areaFalloff(BR_FRAME light, float d2) {
+    float smoothing = light[1].w;
+    return smoothing > 0 ? d2/(d2+smoothing) : 1.f;
+}
 struct LampTarget { BR_VEC w; float projection, ratio; };
 BR_FN float diskRadius(BR_FRAME light) { return fabs(light[4].w); }
 BR_FN bool sphereLight(BR_FRAME light) { return light[4].w<0; }
@@ -133,6 +137,7 @@ BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v
         float size = sqrt(dot(normal,normal))*(light[0].w==2 ? .785398163397f : 1.f);
         if (scale>0 && target.ratio>0) scale=target.ratio*r2;
         s.invPdf = size*scale/r2;
+        scale *= areaFalloff(light,r2);
     } else {
         float radius2 = diskRadius(light)*diskRadius(light);
         scale = target.projection;

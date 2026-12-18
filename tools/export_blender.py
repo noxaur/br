@@ -4043,7 +4043,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if frozen is not None and not getattr(ob.cycles, "use_motion_blur", True):
             mw = frozen.setdefault(("transform", instance_key(inst)), mw.copy())
         if ob.type == "LIGHT":
-            lamp_color = lamp_rgb(ob, False if ob.data.type == "POINT" else None)
+            falloff = area_falloff(ob.data) if ob.data.type == "AREA" else None
+            lamp_color = lamp_rgb(ob, False if ob.data.type == "POINT" else None, falloff)
             links = getattr(ob.original, "light_linking", None)
             group = groups.get(links.receiver_collection) if links else None
             linked = " link %d" % group[0] if group else ""
@@ -4149,6 +4150,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     warn("area light %s approximated with 180 degree spread" % ob.name)
                 record = "ellipse " if ellipse else "area "
                 record += f(*mw.translation, *u, *v, *(c * power for c in lamp_color))
+                if falloff and falloff[1] > 0:
+                    record += " falloff " + f(falloff[1])
                 lights.append(record + visibility + novolume + linked)
             else:
                 warn("light %s (%s) ignored" % (ob.name, ob.data.type))
@@ -4520,11 +4523,36 @@ def lamp_emission(tree, camera=None):
         raise ValueError("unsupported light graph (%s)" % error) from error
 
 
-def lamp_rgb(ob, camera=None):
+def area_falloff(light):
+    tree = light.node_tree if getattr(light, "use_nodes", False) else None
+    output = tree.get_output_node("CYCLES") if tree else None
+    if not output or not output.inputs["Surface"].is_linked:
+        return None
+    shader = active_link(output.inputs["Surface"]).from_node
+    if shader.type != "EMISSION" or shader.mute or not shader.inputs["Strength"].is_linked:
+        return None
+    link = active_link(shader.inputs["Strength"])
+    node = link.from_node
+    if node.type != "LIGHT_FALLOFF" or node.mute or link.from_socket.name != "Quadratic":
+        return None
+    try:
+        graph = EvaluatedGraph()
+        strength = float(graph.read(node.inputs["Strength"])[0])
+        smooth = float(graph.read(node.inputs["Smooth"])[0])
+        rgb = tuple(float(v)*strength for v in graph.read(shader.inputs["Color"]))
+        if len(rgb) == 3 and min(rgb) >= 0 and 0 <= smooth <= 1e30:
+            return rgb, smooth
+    except ValueError:
+        pass
+    return None
+
+
+def lamp_rgb(ob, camera=None, falloff=None):
     light = ob.data
     temperature = light.temperature_color if getattr(light, "use_temperature", False) else (1.,) * 3
     try:
-        emission = lamp_emission(light.node_tree, camera) if getattr(light, "use_nodes", False) else (1.,) * 3
+        emission = falloff[0] if falloff else (
+            lamp_emission(light.node_tree, camera) if getattr(light, "use_nodes", False) else (1.,) * 3)
     except ValueError as error:
         warn("light %s: %s, using lamp power without nodes" % (ob.name, error))
         emission = (1.,) * 3

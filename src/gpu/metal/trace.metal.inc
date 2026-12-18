@@ -611,7 +611,7 @@ bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,floa
     float r2=dot(l,l);
     r=sqrt(r2);
     l/=r;
-    float g=area ? max(0.f,dot(light[4].xyz,l)) : spot ? target.projection*spotAttenuation(light,-l) : target.projection;
+    float g=area ? max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAttenuation(light,-l) : target.projection;
     if(!(r2>0 && finiteBits(r2) && g>0)) return false;
     // Angular factor: 0 the phase of m, 1 a diffuse receiver, 2 none (the caller sums its media).
     q=g*(angular==2 ? 1.f : angular ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l)))/r2;
@@ -1299,7 +1299,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float x=dot(cross(p,ay),nrm)/nn,y=dot(cross(ax,p),nrm)/nn;
                     if(ellipse ? x*x+y*y>.25f : (abs(x)>.5f || abs(y)>.5f)) continue;
                     float area=sqrt(nn)*(ellipse ? M_PI_F/4 : 1.f);
-                    float3 le=light[1].xyz/area;
+                    float3 le=light[1].xyz/area*areaFalloff(light,t*t);
                     if(hitPdf>0) le*=misPower(hitPdf*(lightEvent==8 ? area*dn/(t*t) : glassAreaInvPdf(light,o,area,dn,t)),1.f);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t, inside));
@@ -1938,6 +1938,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     l/=r;
                     float cosine=dot(n,l)*target.projection;
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
+                    if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                     if(int(light[3].w)&excluded) continue;
                     if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
@@ -2063,6 +2064,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // The estimate is f L cos_n omega: only the emitter's facing test, no 1/r^2 or emitter cosine.
                     if(!(dot(light[4].xyz,l)>0)) continue;
                 } else if(area) cosine*=max(0.f,dot(light[4].xyz,l));
+                if(area) cosine*=areaFalloff(light,r*r);
                 if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                 if(int(light[3].w)&excluded) continue;
                 if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);

@@ -483,6 +483,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 center[3] = if l.shape == Shape::Ellipse { 2. } else { 1. };
                 back = unit(cross(u, v))?;
                 power = scale(power, std::f32::consts::FRAC_1_PI);
+                power[3] = l.falloff as f32;
             }
         }
         // The spot uses power.w for its cone so store disk radius here.

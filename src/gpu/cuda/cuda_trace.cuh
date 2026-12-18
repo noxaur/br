@@ -582,7 +582,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     float d2 = dot(tl, tl);
     dist = sqrtf(d2);
     wl = tl * (1.0f / dist);
-    float g = area ? fmaxf(0.0f, dot(mk(light[4]), wl)) : spot ? target.projection*spotOnce(light, wl * -1.0f) : target.projection;
+    float g = area ? fmaxf(0.0f, dot(mk(light[4]), wl))*areaFalloff(light,d2) : spot ? target.projection*spotOnce(light, wl * -1.0f) : target.projection;
     if (!(d2 > 0.0f && isfinite(d2) && g > 0.0f)) return false;
     q = g * angular(dot(d, wl)) / d2;
     f = mk(light[1]) * q;
@@ -926,7 +926,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
     bool onLight = kind == 2.0f ? x * x + y * y <= .25f : fabsf(x) <= .5f && fabsf(y) <= .5f;
     if (!onLight) continue;
     float area = sqrtf(nn2) * (kind == 2.0f ? .785398163397f : 1.0f);
-    P3 le = mk(light[1]) * (1.0f / area);
+    P3 le = mk(light[1]) * (areaFalloff(light,t*t) / area);
     if (pdf > 0) le = le * misPower(pdf * (event == 8 ? area*cd/(t*t) : glassAreaInvPdf(light, o, area, cd, t)), 1.f);
     if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside));
     sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
@@ -1031,6 +1031,7 @@ __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng,
   wl = tl * (1.0f / dist);
   c = dot(n, wl) * target.projection;
   if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+  if (area) c *= areaFalloff(light,d2);
   if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
   if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) return false;
   if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) return false;
@@ -1744,6 +1745,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           // The estimate is f L cos_n omega: only the emitter's facing test, no 1/d2 or emitter cosine.
           if (!(dot(mk(light[4]), wl) > 0.0f)) continue;
         } else if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
+        if (area) c *= areaFalloff(light,d2);
         if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;

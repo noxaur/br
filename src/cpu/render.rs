@@ -976,7 +976,7 @@ impl World<'_> {
                 };
                 let LampTarget { w, projection, .. } = lamp_target(l, x, u, v, false);
                 let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
-                    l.power * PI.recip()
+                    l.area_power(w.dot(w)) * PI.recip()
                 } else {
                     l.power
                 };
@@ -1468,7 +1468,11 @@ impl World<'_> {
             } else {
                 area * facing / (t * t)
             };
-            sum = sum + attenuate(l.power * (PI * area).recip() * ray.weight(inv_pdf), t);
+            sum = sum
+                + attenuate(
+                    l.area_power(t * t) * (PI * area).recip() * ray.weight(inv_pdf),
+                    t,
+                );
         }
         sum
     }
@@ -2305,7 +2309,7 @@ impl World<'_> {
                                 projection,
                                 solid,
                             } = lamp_target(lamp, p, a, b, true);
-                            let mut power = lamp.power;
+                            let mut power = lamp.area_power(w.dot(w));
                             let mut inv_pdf = 0.;
                             match lamp.shape {
                                 Shape::Rectangle | Shape::Ellipse => {
@@ -2776,7 +2780,7 @@ impl World<'_> {
                     solid,
                 } = lamp_target(l, o, u, v, bsdf.is_none());
                 let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
-                    l.power * PI.recip()
+                    l.area_power(w.dot(w)) * PI.recip()
                 } else {
                     l.power
                 };
