@@ -123,6 +123,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_NORM normalize
 #include "normal.inc"
 #include "spot.inc"
+#include "hair.inc"
 #include "principled.inc"
 #define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
@@ -207,6 +208,7 @@ float3 worldRadiance(device const float4 *data,float3 d) {
     }
     float u=.5f-precise::atan2(d.y,d.x)/(2*M_PI_F);
     float v=.5f+precise::atan2(d.z,length(d.xy))/M_PI_F;
+    if(int(data[5].z)&8192) { float rows=pixels[-2].z; v=clamp(v,.5f/rows,1-.5f/rows); }
     return data[4].xyz*sampleImage(pixels,pixels-3,float2(u,v));
 }
 
@@ -873,7 +875,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
             if(HIT(x,l,limit,true)<0) {
                 float3 tr=transmittance(media,nmOut,x,l,3.4e38f);
                 WATER_PASS(tr,x,l,3.4e38f);
-                sum+=sun[1].xyz*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l))));
+                sum+=sun[1].xyz*sunTint(data+j.sun_offset,k,l)*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l))));
             }
         }
     }
@@ -1333,7 +1335,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     device const float4 *sun=data+j.sun_offset+1+3*k;
                     float ha=.5f*sun[0].w;
                     if((int(sun[1].w)&(lightEvent|previousExcluded)) || !(ha>0) || dot(d,sun[0].xyz)<cos(ha)) continue;
-                    float3 le=sun[1].xyz/(M_PI_F*sin(ha)*sin(ha));
+                    float3 le=sun[1].xyz*sunTint(data+j.sun_offset,k,d)/(M_PI_F*sin(ha)*sin(ha));
                     if(hitPdf>0) le*=misPower(hitPdf*(2*M_PI_F*(1-cos(ha))),1.f);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,3.4e38f, inside));
@@ -1373,7 +1375,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 for(int k=0,nsun=bounce==0 && j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
                     device const float4 *sun=data+j.sun_offset+1+3*k;
                     float ha=.5f*sun[0].w;
-                    if(sun[2].y!=0 && ha>0 && dot(d,sun[0].xyz)>=cos(ha)) sky+=sun[1].xyz/(M_PI_F*sin(ha)*sin(ha));
+                    if(sun[2].y!=0 && ha>0 && dot(d,sun[0].xyz)>=cos(ha)) sky+=sun[1].xyz*sunTint(data+j.sun_offset,k,d)/(M_PI_F*sin(ha)*sin(ha));
                 }
                 sum+=capHit(weight*sky,cap); break;
             }
@@ -1566,6 +1568,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                                 a=lightDraw.x; b=lightDraw.y;
                             }
                             GlassLight src=glassLight(lamp,sun,x,a,b,cyclesBoxMode);
+                            if(sun) src.power*=sunTint(data+j.sun_offset,idx,src.l);
                             if(!(src.dist>0)) continue;
                             float3 origin=x+ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
                             float limit=src.dist*(1-1e-4f);
@@ -1764,6 +1767,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float metallic=-1,a2=0;
             bool mirror=false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
             PrincipledMs ms={};
+            Hair hairLobe={};
+#define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe,wo,dir) : principledEval(albedo,metallic,a2,n,wo,dir,ms))
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
                 if(composed) {
@@ -1830,6 +1835,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             alpha=rough*rough;
                         }
                         if(ms.sheen>0) { mirror=false; alpha=1; }
+                        if(lobe.glassFlags>>8) {
+                            hairLobe=hairSetup(lobe.glassFlags>>8,albedo,lobe.tangent,lobe.sheetTint.x,lobe.sheetTint.y,
+                                               lobe.sheetTint.z,lobe.walkG,lobe.walkIor,n,ng,-d,tri[1].xyz-tri[0].xyz,
+                                               tri[2].xyz-tri[0].xyz,tri[1].w==2.f,uv.y,alphaFloor);
+                            if(!hairLobe.kind) break;
+                            // Lights hidden from one ray type treat hair as glossy.
+                            ms.graphIor=1;
+                        }
                     }
                     if(coat) {
                         device const float4 *pixels=data+as_type<int>(data[4].w);
@@ -1974,18 +1987,18 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float r=length(l);
                     if(r<=1e-5f) continue;
                     l/=r;
-                    float cosine=dot(n,l)*target.projection;
+                    float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
                     if(int(light[3].w)&excluded) continue;
                     if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
-                        cosine*=localLightWeight(light,target.projection,l,r,principledEval(albedo,metallic,a2,n,wo,l,ms).pdf);
+                        cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
                     if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0))) continue;
                     // f=a*power*geo, the same products as the exhaustive loop.
-                    float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
+                    float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
                     float geo=principled ? cosine/(r*r) : cosine/(M_PI_F*r*r);
                     float3 f=a*light[1].xyz*geo;
                     gf[m]=f; gl[m]=l; gr[m]=r;
@@ -2103,7 +2116,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
-                float cosine=dot(n,l)*target.projection;
+                float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
                 if(pair) cosine/=pointP[k];
                 if(ratio>0) {
                     // The estimate is f L cos_n omega: only the emitter's facing test, no 1/r^2 or emitter cosine.
@@ -2114,7 +2127,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(int(light[3].w)&excluded) continue;
                 if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))
-                    cosine*=localLightWeight(light,target.projection,l,r,principledEval(albedo,metallic,a2,n,wo,l,ms).pdf);
+                    cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
                 if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
                 if(cosine>0 && !principled && sphereMis)
                     cosine*=localLightWeight(light,target.projection,l,r,dot(n,l)*M_1_PI_F);
@@ -2145,16 +2158,16 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // of a term only before attenuation).
                     float3 tr=transmittance(media,nmOut,o,l,r);
                     if(untouched(tr)) {
-                        if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                        if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*light[1].xyz*(cosine/(r*r));
                         else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
                         else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
                     } else if(!sealed(tr)) {
-                        float3 a=principled ? weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f : weight;
+                        float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
                         sum+=exactProduct(a,light[1].xyz,principled ? cosine/(r*r) : ratio>0 ? cosine*ratio/M_PI_F :
                                           cosine/(M_PI_F*r*r),tr);
                     }
 #else
-                    if(principled) sum+=weight*principledEval(albedo,metallic,a2,n,wo,l,ms).f*light[1].xyz*(cosine/(r*r));
+                    if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*light[1].xyz*(cosine/(r*r));
                     else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
                     else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
 #endif
@@ -2171,14 +2184,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 strata(key,mask,uint(s),0x70000000u+(uint(k)<<16)+uint(bounce),su,sv);
                 float3 l=sunDirection(sun[0].xyz,sun[0].w,su,sv);
                 if(int(sun[1].w)&excluded) continue;
-                float cosine=max(0.f,dot(n,l))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                float cosine=(hairLobe.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0)) {
                     float limit=3.4e38f;
                     if(HIT(o,l,limit,true)<0) {
                         float c=cos(.5f*sun[0].w);
                         float3 f=!principled ? float3(1.f/M_PI_F) : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
-                            : principledEval(albedo,metallic,a2,n,wo,l,ms).f;
-                        float3 direct=weight*f*sun[1].xyz*(2.f/(1.f+c)*cosine);
+                            : BR_SURFACE_EVAL(l).f;
+                        float3 direct=weight*f*sun[1].xyz*sunTint(data+j.sun_offset,k,l)*(2.f/(1.f+c)*cosine);
                         if(mapped) direct*=bumpShadowing(ns,n,l);
 #ifdef BR_MEDIA
                         if(nmOut) direct*=transmittance(media,nmOut,o,l,3.4e38f);
@@ -2202,7 +2215,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 l/=r;
                 float3 e=li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
-                    float facing=abs(dot(triNormal(lt),l)),cosine=dot(n,l);
+                    float facing=abs(dot(triNormal(lt),l)),cosine=hairLobe.kind ? 1.f : dot(n,l);
                     float shadow=mapped && cosine>0 ? bumpShadowing(ns,n,l) : 1.f;
                     // Visible when the closest hit up to just past the sample is the sampled triangle itself,
                     // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
@@ -2217,7 +2230,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float3 f;
                         float bp;
                         if(principled) {
-                            Principled pe=principledEval(albedo,metallic,a2,n,wo,l,ms);
+                            Principled pe=BR_SURFACE_EVAL(l);
                             f=pe.f;
                             bp=pe.pdf;
                         } else {
@@ -2244,6 +2257,22 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             strata(key,mask,uint(s),(special<0 ? 0x48000000u : 1u)+uint(bounce),az,u);
             PrincipledPick pick=principledPick(metallic,a2,ms,az);
             bool diffuseLobe=!principled || pick.diffuse;
+            bool hairReflect=true;
+            if(hairLobe.kind) {
+                // Hair draws its lobe from a third number and may leave through the strand.
+                float third,unusedHair;
+                strata(key,mask,uint(s),0x5b000000u+uint(bounce+crossings),third,unusedHair);
+                HairSample hs=hairSample(hairLobe,wo,az,u,third);
+                if(!(hs.pdf>0)) break;
+                d=hs.wo;
+                weight*=hs.weight;
+                if(!(max(weight.x,max(weight.y,weight.z))>0)) break;
+                if(dot(ng,d)<0) o=o-ng*2e-4f;
+                hairReflect=hs.reflected;
+                diffuseLobe=false;
+                worldMask=worldVisibility(worldFlags,hairReflect ? 64 : 128);
+                bsdfPdf=hs.pdf;
+            } else
             // Continue the exact reflection to the next surface or escaping disk.
             if(!diffuseLobe && pick.a2==0) {
                 float co=dot(n,wo);
@@ -2286,8 +2315,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 lightRay=8;
                 lightPdf=bsdfPdf;
             }
-            path=advancePath(path,diffuseLobe,true);
-            path.transmitted=lobe.translucent;
+            path=advancePath(path,diffuseLobe,hairReflect);
+            path.transmitted=lobe.translucent || !hairReflect;
             path.singular=lightRay==1;
         }
         if(camera.w>=4) sum=initialSum+guide;

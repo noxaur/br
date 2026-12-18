@@ -121,6 +121,33 @@ BR_FN float glassAreaInvPdf(BR_FRAME light, BR_VEC p, float area, float cosine, 
     if (light[0].w == 1 && rectSolidAngle(light,p,.5f,.5f,offset,ratio)) return area*ratio;
     return area*cosine/(dist*dist);
 }
+// RGB factor on the uniform radiance of Sun k toward unit d inside its disk (scene Sun::tint):
+// the Cycles sky Sun gradient between its bottom and top, limb darkening and horizon cut.
+// table is the Sun header frame.
+BR_FN BR_VEC sunTint(BR_FRAME table, int k, BR_VEC d) {
+    BR_FRAME sun = table+1+3*k;
+    BR_VEC axis = BR_GET(sun[0]);
+    BR_VEC rgb = axis;
+    rgb.x = 1; rgb.y = 1; rgb.z = 1;
+    if (table[0].z == 0) return rgb;
+    BR_FRAME disc = table+1+3*int(table[0].x)+2*k;
+    if (disc[1].w == 0) return rgb;
+    float dz = d.z < -1.f ? -1.f : d.z > 1.f ? 1.f : d.z;
+    float az = axis.z < -1.f ? -1.f : axis.z > 1.f ? 1.f : axis.z;
+    float elevation = asin(dz);
+    if (!(elevation > disc[0].w)) return rgb*0.f;
+    BR_VEC chord = d-axis;
+    float span = .5f*sqrt(dot(chord,chord));
+    float x = 2*asin(span > 1.f ? 1.f : span)/(.5f*sun[0].w);
+    float limb = 1-.6f*(1-sqrt(x < 1.f ? 1-x*x : 0.f));
+    float y = (elevation-asin(az))/sun[0].w+.5f;
+    BR_VEC bottom = BR_GET(disc[0]);
+    rgb = bottom+(BR_GET(disc[1])-bottom)*y;
+    rgb.x = rgb.x > 0 ? rgb.x*limb : 0.f;
+    rgb.y = rgb.y > 0 ? rgb.y*limb : 0.f;
+    rgb.z = rgb.z > 0 ? rgb.z*limb : 0.f;
+    return rgb;
+}
 BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v, bool cycles) {
     GlassLight s = {};
     if (sun) {

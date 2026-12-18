@@ -29,6 +29,8 @@ struct CoatLobe {
 }
 
 pub struct Bsdf {
+    /// Replaces every other lobe. Values include the cosine, over the whole sphere.
+    pub hair: Option<crate::hair::Hair>,
     tangent: V,
     film: V,
     aspect: f64,
@@ -69,6 +71,7 @@ impl Bsdf {
     pub fn new(base: V, metallic: f64, roughness: f64) -> Self {
         let alpha = (roughness * roughness).max(0.01);
         Self {
+            hair: None,
             tangent: V::ZERO,
             film: V::ZERO,
             aspect: 1.,
@@ -143,6 +146,9 @@ impl Bsdf {
     }
     /// Cycles blurs the closures after layering and energy compensation.
     pub fn filtered(mut self, floor: f64) -> Self {
+        if self.hair.is_some() {
+            return self;
+        }
         let a2 = floor * floor;
         if a2 > 2e-10 {
             self.singular = false;
@@ -265,7 +271,8 @@ impl Bsdf {
     /// materials without a finite solar disk keep their legacy GGX floor
     /// for other light types, but must still omit the singular Sun lobe.
     pub fn sun(&self, n: V, v: V, l: V) -> V {
-        if self.coat.is_none()
+        if self.hair.is_none()
+            && self.coat.is_none()
             && let Some((_, diffuse)) = self.mirror(n, v)
         {
             return diffuse;
@@ -273,7 +280,7 @@ impl Bsdf {
         self.eval(n, v, l).0
     }
     pub fn delta(&self) -> bool {
-        self.a2 == 0. || self.coat.as_ref().is_some_and(|c| c.a2 == 0.)
+        self.hair.is_none() && self.a2 == 0. || self.coat.as_ref().is_some_and(|c| c.a2 == 0.)
     }
     fn spec_probability(&self) -> f64 {
         if self.coat_ior > 0. {
@@ -294,6 +301,9 @@ impl Bsdf {
     /// BRDF value f(v, l) and the mixture PDF of sampling l. Zero for
     /// directions below n or a degenerate half vector.
     pub fn eval(&self, n: V, v: V, l: V) -> (V, f64) {
+        if let Some(hair) = &self.hair {
+            return hair.eval(v, l);
+        }
         let (f, pdf) = self.eval_base(n, v, l);
         let Some(c) = &self.coat else { return (f, pdf) };
         let f = f * c.transmission;
@@ -388,7 +398,7 @@ impl Bsdf {
     /// and its GGX sampler uses visible normals (D G1(v) / (4 n.v)).
     /// This split affects world visibility only, never our mixture PDF.
     pub fn diffuse_share(&self, n: V, v: V, l: V) -> f64 {
-        if self.coat_ior > 0. {
+        if self.coat_ior > 0. || self.hair.is_some() {
             return 0.;
         }
         if self.sheen.is_some() {

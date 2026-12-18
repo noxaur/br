@@ -721,6 +721,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
     // environment texture present, environment transform present, world
     // hidden from diffuse, glossy and transmission rays respectively.
     // Bits 8 and 9 disable glass reflection and refraction after diffuse scattering.
+    // Bit 13 stops environment latitude filtering at the pole rows.
     let [reflect, refract] = scene.glass_caustics.unwrap_or([true; 2]);
     data[5][2] = (u16::from(image_emission || volume_emission)
         | (u16::from(scene.world_no_camera) << 1)
@@ -734,7 +735,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         | (u16::from(!refract) << 9)
         | (u16::from(shaders) << 10)
         | (u16::from(local_mis) << 11)
-        | (u16::from(!scene.exclusions.is_empty()) << 12)) as f32;
+        | (u16::from(!scene.exclusions.is_empty()) << 12)
+        | (u16::from(scene.environment_poles) << 13)) as f32;
     let surface = pack_emitters(&mut data, &emitters)?;
     data[2][3] = surface;
     if !emitters.is_empty() && !scene.media.is_empty() {
@@ -758,11 +760,18 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         };
         data.push([direct as f32, indirect as f32, mode, 0.]);
     }
-    // Suns: {count, has powered disk} then {direction, angle}, {irradiance, glass mask}, {volume, camera} each.
+    // Suns: {count, has powered disk, has a disc profile} then {direction, angle}, {irradiance, glass mask},
+    // {volume, camera} each. With a profile, {bottom, horizon}, {top, present} per Sun follow the last Sun.
     // The mask matches the light table's: 1 noglossy, 2 notransmission.
     if !scene.suns.is_empty() {
         job.sun_offset = count(data.len())?;
-        data.push([scene.suns.len() as f32, has_sun_disk as u8 as f32, 0., 0.]);
+        let profiled = scene.suns.iter().any(|sun| sun.disc.is_some());
+        data.push([
+            scene.suns.len() as f32,
+            has_sun_disk as u8 as f32,
+            profiled as u8 as f32,
+            0.,
+        ]);
         for sun in &scene.suns {
             let mut direction = frame(sun.direction);
             direction[3] = sun.angle as f32;
@@ -773,6 +782,18 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 + (sun.link << 4) as f32;
             let flags = [sun.volume as u8 as f32, sun.camera as u8 as f32, 0., 0.];
             data.extend([direction, irradiance, flags]);
+        }
+        for sun in scene.suns.iter().filter(|_| profiled) {
+            let disc = sun.disc.unwrap_or(br::SunDisc {
+                bottom: br::Vec3::ZERO,
+                top: br::Vec3::ZERO,
+                horizon: 0.,
+            });
+            let mut bottom = frame(disc.bottom);
+            bottom[3] = disc.horizon as f32;
+            let mut top = frame(disc.top);
+            top[3] = sun.disc.is_some() as u8 as f32;
+            data.extend([bottom, top]);
         }
     }
     // Camera extension, separate from the fixed triangle and light tables.

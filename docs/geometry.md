@@ -29,6 +29,21 @@ Ribbons face the camera, not each ray. Systems above 65,536 render segments use 
 Above 262,144 segments export keeps each path as a straight taper and warns.
 The dense reflection scene has 800,000 segments. Its 6.4 million triangles exceed the corpus 4 GB guard.
 Curves Info reads zero on mesh geometry, as in Cycles. The emitter of a hair system often shares its material.
+Hair BSDF and Principled Hair (Chiang) export as closures on ribbons. On tubes they follow triangle edges and warn.
+The Huang model and linked Color, Melanin or Tint keep the fallback material and warn.
+
+## Curves and point clouds
+
+Curves objects export their control points as Catmull-Rom tubes, or ribbons when Curves Shape is Rounded Ribbons.
+Every curve uses the first material slot, as in Cycles. Small objects get 32-sided tubes with eight pieces per segment.
+Point clouds export as triangulated spheres with the area of the true sphere, also using the first slot.
+Both stop refining near one million triangles per object.
+
+Generated coordinates are object coordinates on both, not the bounding box.
+Intercept and Thickness are linear between control points even though the tube follows the spline.
+Point Info and point attributes are constant over each sphere. Named attributes on Curves are not exported.
+Light linking, shadow linking and ray visibility apply to both.
+Check [emitter geometry](../tests/emitter_geometry.py) against Cycles before changing any of this.
 
 ## Displacement
 
@@ -36,6 +51,10 @@ Blender evaluates supported height and vector fields on the render mesh using te
 Tangent displacement uses the render UVs and falls back to a face edge without UVs.
 Combined displacement and bump subtracts interpolated vertex height to avoid counting the slope twice.
 
-Adaptive subdivision chooses a power-of-two level from the dicing camera or object-space target.
-It estimates at most 262,144 subdivided quads per mesh and warns when capped.
-Local coarsening handles quad patches with propagated fields. Triangle edges still differ from Cycles in the two dicing wireframe scenes.
+Adaptive subdivision follows Cycles' DiagSplit and EdgeDice, so both renderers draw the same triangle edges.
+The exporter dices the limit surface of a trailing subdivision modifier, displaced or not. It supports perspective and orthographic dicing cameras, the offscreen scale, object-space edge length, n-gons and earlier modifiers.
+Displacement follows the limit normal. Generated coordinates follow the undeformed limit surface. Undisplaced smooth faces keep the limit normals.
+Run `python3 tests/dicing.py build/br` for [live Cycles checks](../tests/dicing.py) with a rejected control per case.
+
+A panoramic dicing camera, a particle or simulation modifier, more than 1,048,576 triangles or a base mesh above 262,144 corners falls back with a warning.
+The fallback uses one power-of-two level for displaced meshes, capped at 262,144 quads, and the modifier's render level otherwise.

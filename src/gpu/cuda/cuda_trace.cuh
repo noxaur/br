@@ -136,6 +136,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_NORM norm
 #include "normal.inc"
 #include "spot.inc"
+#include "hair.inc"
 #include "principled.inc"
 #define BR_BITS(x) __float_as_int(x)
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit);
@@ -234,6 +235,7 @@ __device__ __forceinline__ P3 worldRadiance(const V* data, P3 d) {
   }
   float u = .5f - atan2f(d.y, d.x) / 6.28318530718f;
   float v = .5f + atan2f(d.z, sqrtf(d.x*d.x + d.y*d.y)) / 3.14159265359f;
+  if (int(data[5].z) & 8192) { float rows = pixels[-2].z; v = fminf(1.f - .5f/rows, fmaxf(.5f/rows, v)); }
   return mk(data[4]) * sampleImage(pixels, pixels - 3, make_float2(u, v));
 }
 
@@ -703,7 +705,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       if (!occluded(scene, x, l, INFINITY)) {
         P3 tr = transmittance(media, nmOut, x, l, INFINITY);
         if (passOn) tr = tr * pass(x, l, INFINITY);
-        sum = sum + mk(sun[1]) * tr * (2.0f / (1.0f + cosf(0.5f * sun[0].w)) * angular(dot(d, l)));
+        sum = sum + mk(sun[1]) * sunTint(data + job.sun_offset, k, l) * tr * (2.0f / (1.0f + cosf(0.5f * sun[0].w)) * angular(dot(d, l)));
       }
     }
   }
@@ -1038,7 +1040,7 @@ static __device__ __noinline__ void treePmf(const V* lit, int nlight, P3 p, P3 n
 // otherwise the unit direction wl, distance, squared distance and every geometric factor in c
 // (n.wl, emitter facing, spot cone, bump shadowing).
 __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng, P3 ns, int index, bool mapped,
-                                              unsigned key, unsigned mask, int s, unsigned& dim, P3& wl,
+                                              bool sphere, unsigned key, unsigned mask, int s, unsigned& dim, P3& wl,
                                               float& dist, float& d2, float& c) {
   bool spot = light[0].w == 3, area = light[0].w && !spot;
   float u = 0, v = 0;
@@ -1050,7 +1052,7 @@ __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng,
   P3 tl = target.w;
   d2 = dot(tl, tl), dist = sqrtf(d2);
   wl = tl * (1.0f / dist);
-  c = dot(n, wl) * target.projection;
+  c = (sphere ? 1.0f : dot(n, wl)) * target.projection;
   if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
   if (area) c *= areaFalloff(light,d2);
   if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
@@ -1190,7 +1192,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         const V* sun = data + job.sun_offset + 1 + 3 * k;
         float ha = 0.5f * sun[0].w;
         if ((int(sun[1].w) & (lightRay|previousExcluded)) || !(ha > 0.0f) || dot(d, mk(sun[0])) < cosf(ha)) continue;
-        P3 le = mk(sun[1]) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
+        P3 le = mk(sun[1]) * sunTint(data + job.sun_offset, k, d) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
         if (lightPdf > 0) le = le * misPower(lightPdf * (6.28318530718f*(1-cosf(ha))), 1.f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, INFINITY, inside));
         hits = hits + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
@@ -1219,7 +1221,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         const V* sun = data + job.sun_offset + 1 + 3 * k;
         float ha = 0.5f * sun[0].w;
         if (sun[2].y != 0.0f && ha > 0.0f && dot(d, mk(sun[0])) >= cosf(ha))
-          sky = sky + mk(sun[1]) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
+          sky = sky + mk(sun[1]) * sunTint(data + job.sun_offset, k, d) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
       }
       L = L + capHit(T * sky, cap); break;
     }  // escape, incl. the ray after the last bounce
@@ -1420,6 +1422,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               u = lightDraw.x; v = lightDraw.y;
             }
             GlassLight src = glassLight(lamp, sun, o + d*t, u, v, cyclesBoxMode);
+            if (sun) src.power = src.power * sunTint(data + job.sun_offset, idx, src.l);
             if (!(src.dist > 0)) continue;
             P3 origin = o + d*t + ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
             float limit = src.dist*(1-1e-4f);
@@ -1589,6 +1592,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float metallic = -1, a2 = 0;
     bool mirror = false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
     PrincipledMs ms = {};
+    Hair hairLobe = {};
+#define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe, wo, dir) : principledEval(alb, metallic, a2, n, wo, dir, ms))
     if (int po = __float_as_int(data[0].w)) {
       V pr = data[po + h];
       if (composed) {
@@ -1655,6 +1660,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                 alpha=rough*rough;
             }
             if(ms.sheen>0) { mirror=false; alpha=1; }
+            if(lobe.glassFlags>>8) {
+                hairLobe=hairSetup(lobe.glassFlags>>8,alb,lobe.tangent,lobe.sheetTint.x,lobe.sheetTint.y,
+                                   lobe.sheetTint.z,lobe.walkG,lobe.walkIor,n,ng,d*-1.0f,mk(tri[4*h+1])-mk(tri[4*h]),
+                                   mk(tri[4*h+2])-mk(tri[4*h]),tri[4*h+1].w==2.f,uv.y,alphaFloor);
+                if(!hairLobe.kind) break;
+                // Lights hidden from one ray type treat hair as glossy.
+                ms.graphIor=1;
+            }
         }
         if (coat) {
           const V* pixels = data + __float_as_int(data[4].w);
@@ -1796,7 +1809,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float ratio = target.ratio;
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
-        float c = dot(n, wl) * target.projection, ts;
+        float c = (hairLobe.kind ? 1.0f : dot(n, wl)) * target.projection, ts;
         if (pair) c /= l ? pmf1 : pmf0;
         if (ratio > 0.0f) {
           // The estimate is f L cos_n omega: only the emitter's facing test, no 1/d2 or emitter cosine.
@@ -1809,7 +1822,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (int(light[3].w)&excluded) continue;
         c *= toonWeight(lobe,dot(n,wl)) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl, ms);
         if (principled && (worldFlags & 2048))
-          c *= localLightWeight(light, target.projection, wl, dist, principledEval(alb, metallic, a2, n, wo, wl, ms).pdf);
+          c *= localLightWeight(light, target.projection, wl, dist, BR_SURFACE_EVAL(wl).pdf);
         if (!principled && sphereMis)
           c *= localLightWeight(light, target.projection, wl, dist, dot(n,wl)*invPi);
         float lightCap = 0.0f;
@@ -1827,14 +1840,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (sglass || (inside && nmAll > nmOut)) power = power * lightPass(scene, job.ntri, crossings, tri, corners, media, nmAll, nmOut, p, wl, dist * (1.0f - 1e-4f), inside,0,nullptr,-1,false,path,shadowGroup(light));
         // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
         if (lightCap > 0.0f) L = L + capHit(T * alb * power * (c * invPi / d2), lightCap);
-        else if (principled) L = L + T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * power * (c / d2);
+        else if (principled) L = L + T * BR_SURFACE_EVAL(wl).f * power * (c / d2);
         else if (ratio > 0.0f) L = L + T * alb * power * (c * ratio * invPi);
         else L = L + T * alb * power * (c * invPi / d2);
       }
     } else {
       // Unoccluded contribution of a light that passed lightGeometry, as accumulated above.
       auto unoccluded = [&](const V* light, P3 wl, float c, float d2) {
-        return principled ? T * principledEval(alb, metallic, a2, n, wo, wl, ms).f * mk(light[1]) * (c / d2)
+        return principled ? T * BR_SURFACE_EVAL(wl).f * mk(light[1]) * (c / d2)
                           : T * alb * mk(light[1]) * (c * invPi / d2);
       };
       unsigned bkey = hash(hash(hash((unsigned)job.seed ^ 0x9e3779b9u) ^ (unsigned)pix) ^ hash((unsigned)s ^ 0x85ebca6bu));
@@ -1851,13 +1864,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (l >= job.nlight) continue;
           const V* light = lit + 5 * l;
           float d2, c, ts;
-          if (!lightGeometry(light, p, n, ng, ns, index, mapped, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
+          if (!lightGeometry(light, p, n, ng, ns, index, mapped, hairLobe.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
           if (int(light[3].w)&excluded) continue;
           c *= toonWeight(lobe,dot(n,wl[j])) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl[j], ms);
           if (principled && (worldFlags & 2048)) {
             P3 center = mk(light[0]) - p;
             float projection = sqrtf(dot(center, center)) / dist[j];
-            c *= localLightWeight(light, projection, wl[j], dist[j], principledEval(alb, metallic, a2, n, wo, wl[j], ms).pdf);
+            c *= localLightWeight(light, projection, wl[j], dist[j], BR_SURFACE_EVAL(wl[j]).pdf);
           }
           f[j] = unoccluded(light, wl[j], c, d2);
           if (hugeTerm(f[j])) {
@@ -1865,7 +1878,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             // does, and keep it out of the pick. Its contribution is the exact product of its factors
             // (and T with media), so it is finite whenever the light it adds is.
             if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-              P3 a = principled ? T * principledEval(alb, metallic, a2, n, wo, wl[j], ms).f : T * alb;
+              P3 a = principled ? T * BR_SURFACE_EVAL(wl[j]).f : T * alb;
               P3 tr = nmOut ? transmittance(media, nmOut, p, wl[j], dist[j]) : mk(1, 1, 1);
               if (sglass || (inside && nmAll > nmOut)) tr = tr * pass(p, wl[j], dist[j] * (1.0f - 1e-4f));
               L = L + exactProduct(a, mk(light[1]), principled ? c / d2 : c * invPi / d2, tr);
@@ -1916,7 +1929,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       sobol2(key, mask, (unsigned)s, 0x70000000u + ((unsigned)k << 16) + (unsigned)b, su, sv);
       P3 wl = sunDirection(mk(sun[0]), sun[0].w, su, sv);
       if (int(sun[1].w)&excluded) continue;
-      float cosine = fmaxf(0.0f, dot(n, wl)) * toonWeight(lobe,dot(n,wl)) * lampVisibility(int(sun[1].w), principled, alb, metallic, a2, n, wo, wl, ms);
+      float cosine = (hairLobe.kind ? 1.0f : fmaxf(0.0f, dot(n, wl))) * toonWeight(lobe,dot(n,wl)) * lampVisibility(int(sun[1].w), principled, alb, metallic, a2, n, wo, wl, ms);
       if (cosine > 0.0f && (!(index || mapped) || dot(ng, wl) > 0.0f)) {
         float ts;
         // From the offset hit point p: o is still the previous vertex until the bounce ends.
@@ -1924,8 +1937,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           float c = cosf(0.5f * sun[0].w);
           P3 f = !principled ? alb * invPi
                  : mirror && ms.coatScale == 0 ? alb * ((1 - metallic) * ms.diffuse * invPi)
-                             : principledEval(alb, metallic, a2, n, wo, wl, ms).f;
-          P3 direct = T * f * mk(sun[1]) * (2.0f / (1.0f + c) * cosine);
+                             : BR_SURFACE_EVAL(wl).f;
+          P3 direct = T * f * mk(sun[1]) * sunTint(data + job.sun_offset, k, wl) * (2.0f / (1.0f + c) * cosine);
           if (mapped) direct = direct * bumpShadowingOnce(ns, n, wl);
           if (nmOut) direct = direct * transmittance(media, nmOut, p, wl, INFINITY);
           if (sglass || (inside && nmAll > nmOut)) direct = direct * pass(p, wl, INFINITY);
@@ -1947,7 +1960,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 wl = tl * (1.0f / dist);
       P3 e = li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
       if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
-        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = dot(n, wl);
+        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = hairLobe.kind ? 1.0f : dot(n, wl);
         float shadow = mapped && c > 0.0f ? bumpShadowingOnce(ns, n, wl) : 1.0f, ts;
         float2 suv;
         // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
@@ -1961,7 +1974,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           P3 f;
           float bp;
           if (principled) {
-            Principled pe = principledEval(alb, metallic, a2, n, wo, wl, ms);
+            Principled pe = BR_SURFACE_EVAL(wl);
             f = pe.f;
             bp = pe.pdf;
           } else {
@@ -1986,6 +1999,22 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 tu = norm(cross(aux, n)), tv = cross(n, tu);
     PrincipledPick pick = principledPick(metallic, a2, ms, r1);
     bool diffuse = !principled || pick.diffuse;
+    bool hairReflect = true;
+    if (hairLobe.kind) {
+      // Hair draws its lobe from a third number and may leave through the strand.
+      float third, unusedHair;
+      sobol2(key, mask, (unsigned)s, 0x5b000000u + (unsigned)(b + crossings), third, unusedHair);
+      HairSample hs = hairSample(hairLobe, wo, r1, r2, third);
+      if (!(hs.pdf > 0.0f)) break;
+      d = hs.wo;
+      T = T * hs.weight;
+      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+      if (dot(ng, d) < 0) p = p - ng * 2e-4f;
+      hairReflect = hs.reflected;
+      diffuse = false;
+      worldMask = worldVisibility(worldFlags, hairReflect ? 64 : 128);
+      bsdfPdf = hs.pdf;
+    } else
     // Continue the exact reflection to the next surface or escaping disk, just
     // like a glass reflection. Divide by the probability of choosing this lobe.
     if (!diffuse && pick.a2 == 0.f) {
@@ -2029,8 +2058,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       lightRay = 8;
       lightPdf = bsdfPdf;
     }
-    path = advancePath(path, diffuse, true);
-    path.transmitted=lobe.translucent;
+    path = advancePath(path, diffuse, hairReflect);
+    path.transmitted=lobe.translucent || !hairReflect;
     path.singular=lightRay==1;
   }
   if (camera.w>=4) L=guide;

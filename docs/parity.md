@@ -23,6 +23,7 @@ Use an [ingestion package](ingestion.md) to keep the source, its files and a sce
 - Compare scene-linear images across independent seeds. CPU and GPU sampling precision differs. Byte equality is useful for unchanged paths on the same backend.
 - Keep the original glass slab and a shifted control. The Cycles dark line moved with the face diagonal and persisted at 16,384 samples. Disabling slab shadows cut peak blue error from 0.00423 to 0.0000302 at zero bounces. More samples cannot resolve that discrepancy. See [direct-light controls](../tests/transmission_blender.py).
 - Match per-ray bounce limits and Filter Glossy before changing Fresnel. Both affected the same low-transmission slab. The [transmission suite](../tests/transmission.py) isolates them.
+- A Sky Texture world is exported as radiance per direction, never as a camera image. Cycles renders the world alone, without its Sun, into an equirectangular texture, and the Sun becomes a `sun ... disc` record with the kernel's gradient, limb darkening and horizon. The [sky test](../tests/sky.py) compares views, a lit floor and both public sky_single scenes with live Cycles.
 - A Sun hidden from camera rays can still appear in glass. Blender 5.3 creates Suns with camera visibility off. Keep visibility tests independent.
 
 ## Pixel Jitter

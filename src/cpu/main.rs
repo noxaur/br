@@ -1,6 +1,7 @@
 mod bvh;
 mod camera;
 mod cycles_sampling;
+mod hair;
 mod principled;
 mod render;
 mod sampling;

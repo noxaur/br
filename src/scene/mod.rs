@@ -270,6 +270,39 @@ pub struct Sun {
     pub transmission: bool,
     /// False for `novolume`: no in-scattering in media.
     pub volume: bool,
+    /// `disc`: the radiance varies over the disk as the Cycles sky Sun does.
+    pub disc: Option<SunDisc>,
+}
+/// Sky Sun profile of a `sun ... disc` record. It multiplies the uniform disk radiance
+/// E / (pi sin^2(angle / 2)) toward unit direction d by
+/// max(0, bottom + (top - bottom) y) (1 - 0.6 (1 - sqrt(1 - (a / half)^2)))
+/// where a is the angle from the axis, half = angle / 2 and
+/// y = (elevation(d) - elevation(axis)) / angle + 1/2, with elevation measured from the
+/// world XY plane. Directions at or below elevation `horizon` see nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SunDisc {
+    pub bottom: V,
+    pub top: V,
+    pub horizon: f64,
+}
+impl Sun {
+    /// RGB factor on the uniform disk radiance toward unit `d` inside the disk.
+    pub fn tint(&self, d: V) -> V {
+        let Some(disc) = self.disc else {
+            return V(1., 1., 1.);
+        };
+        let elevation = d.2.clamp(-1., 1.).asin();
+        if elevation <= disc.horizon {
+            return V::ZERO;
+        }
+        let half = 0.5 * self.angle;
+        let chord = d - self.direction;
+        let a = 2. * (0.5 * chord.dot(chord).sqrt()).min(1.).asin();
+        let x = (a / half).min(1.);
+        let limb = 1. - 0.6 * (1. - (1. - x * x).sqrt());
+        let y = (elevation - self.direction.2.clamp(-1., 1.).asin()) / self.angle + 0.5;
+        (disc.bottom + (disc.top - disc.bottom) * y).map(|c| c.max(0.) * limb)
+    }
 }
 /// The most `sun` records a scene may hold; each takes its own sample dimensions.
 pub const MAX_SUNS: usize = 64;
@@ -367,6 +400,8 @@ pub struct Scene {
     pub environment: Option<Image>,
     /// Row-major affine transform of world direction before equirectangular projection.
     pub environment_mapping: Option<[[f64; 4]; 3]>,
+    /// `poles`: latitude filtering stops at the first and last rows instead of wrapping.
+    pub environment_poles: bool,
     /// World visibility by the event producing the escaping ray.
     pub world_no_camera: bool,
     pub world_no_diffuse: bool,
@@ -1281,6 +1316,7 @@ impl Parser {
                 } else {
                     None
                 };
+                s.environment_poles = s.environment.is_some() && f.flag("poles");
                 if self.gpu && s.world.smallest() < 0. {
                     return Err("negative background".into());
                 }
@@ -1631,6 +1667,11 @@ impl Parser {
                 let direction = f.vec();
                 let angle = f.number();
                 let irradiance = f.vec();
+                let disc = f.flag("disc").then(|| SunDisc {
+                    bottom: f.vec(),
+                    top: f.vec(),
+                    horizon: f.number(),
+                });
                 // Fixed order: [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume].
                 let camera = !f.flag("nocamera");
                 let diffuse = !f.flag("nodiffuse");
@@ -1644,6 +1685,12 @@ impl Parser {
                     || !(0. ..=std::f64::consts::PI).contains(&angle)
                     || irradiance.smallest() < 0.
                     || !irradiance.largest().is_finite()
+                    || disc.is_some_and(|d| {
+                        angle == 0.
+                            || !(d.bottom.smallest().min(d.top.smallest()) >= -1e12
+                                && d.bottom.largest().max(d.top.largest()) <= 1e12)
+                            || !(-2. ..=2.).contains(&d.horizon)
+                    })
                 {
                     return Err(error("invalid sun"));
                 }
@@ -1660,6 +1707,7 @@ impl Parser {
                     glossy,
                     transmission,
                     volume,
+                    disc,
                 });
             }
             "point" | "area" | "ellipse" => {

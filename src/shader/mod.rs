@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 mod closure;
 use closure::Closure;
+pub use closure::HairLobe;
 mod context;
 pub use context::{Context, PathState};
 use context::{Field, shader_facing, shader_fresnel};
@@ -442,6 +443,28 @@ impl Builder {
                     color(radius)?,
                     normal,
                     Some([scalar(g)?, scalar(ior)?, scalar(r)?]),
+                ),
+                ("hair_reflection" | "hair_transmission", [c, offset, u, v, tangent @ ..])
+                    if tangent.len() <= 1 =>
+                {
+                    Closure::Hair(
+                        u8::from(kind == "hair_transmission"),
+                        color(c)?,
+                        [scalar(offset)?, scalar(u)?, scalar(v)?, 0, 0],
+                        tangent.first().map(|t| color(t)).transpose()?,
+                    )
+                }
+                ("hair_chiang", [sigma, r, radial, coat, ior, offset]) => Closure::Hair(
+                    2,
+                    color(sigma)?,
+                    [
+                        scalar(r)?,
+                        scalar(radial)?,
+                        scalar(coat)?,
+                        scalar(ior)?,
+                        scalar(offset)?,
+                    ],
+                    None,
                 ),
                 ("mix", [f, a, b]) => Closure::Mix(self.closure(a)?, self.closure(b)?, scalar(f)?),
                 ("add", [a, b]) => Closure::Add(self.closure(a)?, self.closure(b)?),

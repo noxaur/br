@@ -39,6 +39,7 @@ Check exporter warnings before debugging transport.
 - Linear HSV/HSL ramps use a 257-entry lookup. Check narrow transitions against Cycles.
 - Camera-visible point lights evaluate Is Camera Ray as false in Blender 5.3. Treating them like mesh emitters inverted the red/green [control](../tests/transport.py).
 - Translucent scatters into the opposite hemisphere. Diffuse Toon uses a cone with angular falloff. Beckmann Refraction samples only transmission and omits explicit lamp sampling.
+- Hair BSDF and Chiang Principled Hair scatter around the strand in every direction, so no hemisphere is culled. Keep Cycles' Coat sampling: it draws the primary lobe with Roughness and gains energy under broad light. Filter Glossy widens Chiang only. See [hair checks](../tests/hair.py).
 - Ambient Occlusion is baked at vertices. Small occluders between vertices can disappear.
 - Preserve branch normals when mixing closures. A single averaged normal changes both highlights. Second derivatives through nested bump heights remain approximate.
 - Clamp individual diffuse colors before adding them. Clamping the sum loses valid energy. The double-diffuse Cycles control returns red 1.75.

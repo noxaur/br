@@ -862,7 +862,8 @@ impl World<'_> {
         let dir = w * r.recip();
         // Two-sided emitter: either face counts.
         let facing = t.normal.dot(dir).abs();
-        let cosine = at.n.dot(dir);
+        let spherical = bsdf.is_some_and(|b| b.hair.is_some());
+        let cosine = if spherical { 1. } else { at.n.dot(dir) };
         if facing <= 0. || cosine <= 0. || at.smooth && at.ng.dot(dir) <= 0. {
             return V::ZERO;
         }
@@ -1064,7 +1065,11 @@ impl World<'_> {
                 ) {
                     let c = (0.5 * sun.angle).cos();
                     let trans = medium::transmittance(self.media(0), x, dir, f64::INFINITY) * pass;
-                    sum = sum + sun.irradiance * trans * (2. / (1. + c) * angular(d.dot(dir)));
+                    sum = sum
+                        + sun.irradiance
+                            * sun.tint(dir)
+                            * trans
+                            * (2. / (1. + c) * angular(d.dot(dir)));
                 }
             }
             // Phase rays collect volume emission and world light only. A surface emitter therefore
@@ -1529,6 +1534,7 @@ impl World<'_> {
                 continue;
             }
             let mut le = sun.irradiance
+                * sun.tint(d)
                 * (PI * half.sin().powi(2)).recip()
                 * ray.weight(TAU * (1. - half.cos()));
             if MEDIA {
@@ -2023,7 +2029,8 @@ impl World<'_> {
                     for sun in &s.suns {
                         let half = 0.5 * sun.angle;
                         if sun.camera && half > 0. && d.dot(sun.direction) >= half.cos() {
-                            sky = sky + sun.irradiance * (PI * half.sin().powi(2)).recip();
+                            sky = sky
+                                + sun.irradiance * sun.tint(d) * (PI * half.sin().powi(2)).recip();
                         }
                     }
                 }
@@ -2417,12 +2424,13 @@ impl World<'_> {
                             let (a, b) =
                                 st.light(si, 0x7000_0000 + ((k as u64) << 16) + bounce as u64);
                             let cos = (0.5 * sun.angle).cos();
+                            let toward = sun_direction(sun.direction, sun.angle, a, b);
                             light = light
                                 + throughput
                                     * direct(
-                                        sun_direction(sun.direction, sun.angle, a, b),
+                                        toward,
                                         f64::INFINITY,
-                                        sun.irradiance * (2. / (1. + cos)),
+                                        sun.irradiance * sun.tint(toward) * (2. / (1. + cos)),
                                         sun.diffuse,
                                         sun.glossy,
                                         sun.transmission,
@@ -2732,6 +2740,25 @@ impl World<'_> {
             });
             let bsdf = bsdf.map(|b| b.filtered(alpha_floor));
             let view = -d;
+            // Hair scatters around the strand in every direction. Its values
+            // include the cosine, so no hemisphere of n or ng is culled.
+            let hair = graph_lobe.and_then(|g| g.hair).map(|lobe| {
+                let axis = [tri.e1, if tri.is_ribbon() { tri.e1 } else { tri.e2 }];
+                let across = tri.is_ribbon().then_some(h.v);
+                crate::hair::Hair::new(&lobe, albedo, n, ng, view, axis, across, alpha_floor)
+            });
+            let spherical = hair.is_some();
+            let (hair, bsdf) = match hair {
+                Some(None) => break,
+                Some(lobe) => (
+                    lobe,
+                    bsdf.map(|mut b| {
+                        b.hair = lobe;
+                        b
+                    }),
+                ),
+                None => (None, bsdf),
+            };
             let mut mapped =
                 tri.normal_map.is_some() || tri.bump.is_some() || graph_normal.is_some();
             let mut smooth = mapped || tri.smooth.is_some();
@@ -2862,7 +2889,7 @@ impl World<'_> {
                 };
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
-                let mut cosine = n.dot(w) / r;
+                let mut cosine = if spherical { 1. } else { n.dot(w) / r };
                 match l.shape {
                     Shape::Point => cosine *= projection,
                     Shape::Spot => cosine *= projection * l.spot(-w),
@@ -2973,7 +3000,7 @@ impl World<'_> {
                 }
                 let (u, v) = st.light(si, 0x7000_0000 + ((k as u64) << 16) + bounce as u64);
                 let l = sun_direction(sun.direction, sun.angle, u, v);
-                let cosine = n.dot(l).max(0.)
+                let cosine = if spherical { 1. } else { n.dot(l).max(0.) }
                     * visibility(l, sun.diffuse, sun.glossy)
                     * toon_weight(toon, n.dot(l));
                 let pass = if cosine > 0. && (!smooth || ng.dot(l) > 0.) {
@@ -2995,7 +3022,7 @@ impl World<'_> {
                 if let Some(pass) = pass {
                     let c = (0.5 * sun.angle).cos();
                     // Uniform solid angle sampling of the solar disk: L/pdf = 2E/(1+cos r).
-                    let le = sun.irradiance * (2. / (1. + c));
+                    let le = sun.irradiance * sun.tint(l) * (2. / (1. + c));
                     let f = match &bsdf {
                         Some(b) => b.sun(n, view, l),
                         None => V(1. / PI, 1. / PI, 1. / PI),
@@ -3048,6 +3075,31 @@ impl World<'_> {
             } else {
                 st.get(si, bounce + 1)
             };
+            if let Some(hair) = &hair {
+                let third = st.light(si, 0x5b00_0000 + step as u64).0;
+                let Some((l, w, pdf, reflected)) = hair.sample(view, [phi, r2, third]) else {
+                    break;
+                };
+                d = l;
+                throughput = throughput * w;
+                if ng.dot(d) < 0. {
+                    o = p - ng * (1e-7 * p.map(f64::abs).largest().max(1.));
+                }
+                state.mesh_pdf = Some(pdf);
+                state.scatter(s, false, reflected);
+                if self.local_mis {
+                    state.analytic = Some(LightRay {
+                        excluded,
+                        local_mis: true,
+                        diffuse: false,
+                        reflected,
+                        pdf,
+                    });
+                }
+                state.min_pdf = state.min_pdf.min(pdf);
+                spread = spread.max(1.);
+                continue;
+            }
             if let Some(b) = &bsdf {
                 let Some((l, w, pdf, diffuse)) = b.sample_lobe(n, view, phi, r2, hemisphere) else {
                     break;

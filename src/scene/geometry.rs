@@ -250,6 +250,16 @@ impl Parser {
                 } else {
                     None
                 };
+                // Per-instance attributes are constant across the whole asset.
+                // Append to its corner slots so sharing never mutates the source.
+                let mut attrs = Vec::new();
+                while attrs.len() < 8 && f.flag("instance_attr") {
+                    let mut value = [0.; 4];
+                    for channel in &mut value {
+                        *channel = f.bounded(1e30, "invalid instance attribute")?;
+                    }
+                    attrs.push([value; 3]);
+                }
                 let start = s.triangles.len();
                 if start + asset.len() > 16_777_216 {
                     return Err("too many instanced triangles".into());
@@ -257,6 +267,10 @@ impl Parser {
                 for face in asset.iter() {
                     let mut t = face.clone();
                     t.object = self.object;
+                    if t.graph_attrs.len() + attrs.len() > 8 {
+                        return Err("too many instance attributes".into());
+                    }
+                    t.graph_attrs.extend_from_slice(&attrs);
                     if let Some(material) = boundary {
                         t.material = material;
                     }

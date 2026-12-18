@@ -466,6 +466,21 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                     result.toon=true;
                     result.size=shaderUnit(r[int(arg.x)]);
                 } else if (kind==14) result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
+                else if (kind==15) {
+                    // Hair borrows fields that only glass sheets, random walks and
+                    // anisotropy read, so this struct keeps its size. glassFlags>>8 is
+                    // the hair kind plus one, sheetTint and walkG, walkIor its five
+                    // parameters and tangent the linked Tangent. See hair.inc.
+                    result.metallic = 0;
+                    result.roughness = 1;
+                    result.glassFlags = 256*(int(extra.w)+1);
+                    // An absorption coefficient is unbounded, unlike a color.
+                    if (int(extra.w)==2) result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
+                    result.sheetTint = BR_VEC{r[int(arg.x)],r[int(arg.y)],r[int(arg.z)]};
+                    result.walkG = r[int(extra.x)];
+                    result.walkIor = r[int(extra.y)];
+                    result.tangent = shaderTriple(extra.z,r);
+                }
                 else if (kind == 5) {
                     result.ior = lower(higher(r[int(arg.x)],1e-5f),1e5f);
                     result.glassFlags = int(arg.z)&255;

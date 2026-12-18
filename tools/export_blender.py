@@ -22,16 +22,22 @@ Format (whitespace separated, one record per line, '#' comments):
   film_transparent
   film_exposure gain
   world r g b [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
-      [environment texture [mapping (x y z offset)*3]]
-      (Camera and Volume Scatter visibility, optionally multiply RGB by a preceding equirectangular texture)
+      [environment texture [mapping (x y z offset)*3] [poles]]
+      (Camera and Volume Scatter visibility, optionally multiply RGB by a preceding equirectangular texture;
+       poles stops latitude filtering at the first and last rows instead of wrapping, for a baked Sky Texture)
   hit_clamp direct indirect [uniform|tree]  (only with --sample-clamp and a nonzero Cycles Clamp Direct or Indirect;
       without a suffix it limits ray hits and world escape only; uniform (Light Tree off) or tree (Light Tree on,
       at most two lights) also limits each sampled point light at its selection probability times the limit. The
       suffix is written only when sample_clamp_issues finds nothing; otherwise the plain record and a warning)
-  sun dx dy dz angle Er Eg Eb [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]  (one per Blender Sun; direction
+  sun dx dy dz angle Er Eg Eb [disc (bottom rgb) (top rgb) horizon] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
+      (one per Blender Sun; direction
       toward the source; angle in [0, pi] is the full angular diameter in radians; RGB is perpendicular irradiance,
       Strength x Color, times pi sin^2(angle/2) when Normalize is off; a finite disk has radiance
-      E / (pi sin^2(angle/2)) for camera rays and rays leaving glass unless hidden from them)
+      E / (pi sin^2(angle/2)) for camera rays and rays leaving glass unless hidden from them.
+      disc is the Sun of a Sky Texture world: toward a direction at angle a from the axis and elevation e above
+      the world XY plane the disk radiance is multiplied by max(0, bottom + (top - bottom) y) x
+      (1 - 0.6 (1 - sqrt(1 - (2a / angle)^2))), y = (e - axis elevation) / angle + 1/2, and is zero for
+      e <= horizon radians. The sky around it is the world's environment texture)
   mat name r g b [principled metallic roughness [multiscatter] [coat weight roughness ior r g b [nospecular]]] [emission Er Eg Eb [blue from_min from_max to_min
       to_max clamp] [novolume]] [noshadow]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled
       BSDF distribution is Multiscatter GGX, absent for GGX; emission is two-sided radiance Color x Strength, or with
@@ -45,7 +51,7 @@ Format (whitespace separated, one record per line, '#' comments):
       Each gain is high when Portal Depth > threshold and low otherwise. Requires uv. Hit only, no light sampling.
   tex name width height encoding (follow with height rows of hex RGB32F)
   asset name                     (start reusable local geometry, end with an endasset record)
-  instance name (m00 m01 m02 tx m10 m11 m12 ty m20 m21 m22 tz) [motion (closing transform)]
+  instance name (m00 m01 m02 tx m10 m11 m12 ty m20 m21 m22 tz) [motion (closing transform)] [instance_attr r g b a]...
   strand mat sides point_count (x y z radius)*point_count
   patch mat level (x y z)*4 [displace h0 h1 h2 h3]
   tri mat ax ay az bx by bz cx cy cz [graph_attr (r g b a)*3]... [graph_uv au av bu bv cu cv] [n nax nay naz nbx nby nbz ncx ncy ncz]
@@ -110,7 +116,7 @@ Specular IOR Level scales normal-incidence reflectance and Specular Tint colors 
 Unsupported Metallic/Roughness links warn and use the socket values. An
 Emission Surface exports base 0 0 0 and Color x Strength. A Principled Surface adds Emission Color x Emission
 Strength, or a Map Range of the blue channel of its Metallic/Roughness texture as the strength. Both emission
-inputs accept value graphs. Mix and Add Shader can compose Diffuse, Translucent, diffuse Toon, Beckmann Refraction, Emission, Transparent, Glossy,
+inputs accept value graphs. Mix and Add Shader can compose Diffuse, Translucent, diffuse Toon, Beckmann Refraction, Hair, Chiang Principled Hair, Emission, Transparent, Glossy,
 Sheen, Subsurface Scattering, Glass and layered Principled nodes, including nested groups with linked factors. Add Shader preserves diffuse weights above one.
 Unsupported emission links warn and drop the emission. Units: Blender units, linear RGB.
 Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted. When the object is a closed
@@ -283,6 +289,8 @@ Surface = namedtuple("Surface", "id emission", defaults=(False,))
 
 
 GENERATED_POSITION = object()
+# Point Info on a point cloud: the world center with the world radius as alpha, and the per-point random number.
+POINT_CENTER, POINT_RANDOM = object(), object()
 
 
 class ShaderGraph:
@@ -305,6 +313,8 @@ class ShaderGraph:
         self.particle_index = 0
         self.strand_random = False
         self.strand_channels = []
+        # Modern Curves keep the Cycles per-key Intercept, which follows chord length rather than the key index.
+        self.curve_keys = False
         self.render_mesh = None
         self.displaced_normal = None
         self.uv_layer = None
@@ -384,6 +394,64 @@ class ShaderGraph:
         x, y, z = (self.emit(axis, value) for axis in "xyz")
         return self.emit("add", self.emit("add", x, y), z)
 
+    def principled_hair(self, node, path):
+        """Chiang arguments: absorption, roughness, radial roughness, coat, IOR, offset."""
+        inputs = node.inputs
+        if node.model != "CHIANG":
+            raise ValueError("%s uses the Huang model" % node.name)
+
+        def fixed(name):
+            socket = inputs[name]
+            if socket.is_linked:
+                raise ValueError("%s requires constant %s" % (node.name, name))
+            value = socket.default_value
+            return value if isinstance(value, float) else tuple(value)[:3]
+
+        def scalar(name):
+            return self.input(inputs[name], path)
+
+        # Cycles reads the per-curve random number unless Random is linked.
+        # It is zero on geometry without that attribute.
+        def varied(name, amount):
+            if not inputs[amount].is_linked and not inputs[amount].default_value:
+                return scalar(name)
+            if inputs["Random"].is_linked:
+                random = scalar("Random")
+            elif self.particle_path:
+                self.strand_random = True
+                random = self.emit("x", self.emit("uv"))
+            else:
+                random = self.constant(0)
+            spread = self.emit("mul", self.emit("sub", random, self.constant(.5)), self.constant(2))
+            factor = self.emit("add", self.constant(1), self.emit("mul", spread, scalar(amount)))
+            return self.emit("mul", scalar(name), factor)
+
+        def reflectance(color, radial):
+            x = radial
+            scale = (((((.245*x) + 5.574)*x - 10.73)*x + 2.532)*x - .215)*x + 5.969
+            return [(math.log(max(c, 1e-38)) / scale) ** 2 for c in color]
+
+        if node.parametrization == "ABSORPTION":
+            sigma = self.input(inputs["Absorption Coefficient"], path)
+        else:
+            # Either mapping needs a logarithm, which value graphs lack.
+            if inputs["Random Roughness"].is_linked or inputs["Random Roughness"].default_value:
+                raise ValueError("%s requires zero Random Roughness for its color" % node.name)
+            radial = fixed("Radial Roughness")
+            if node.parametrization == "COLOR":
+                sigma = reflectance(fixed("Color"), radial)
+            else:
+                if inputs["Random Color"].is_linked or inputs["Random Color"].default_value:
+                    raise ValueError("%s requires zero Random Color" % node.name)
+                melanin = -math.log(max(1 - fixed("Melanin"), .0001))
+                redness = fixed("Melanin Redness")
+                tint = reflectance(fixed("Tint"), radial)
+                sigma = [melanin * ((1-redness)*e + redness*q) + t
+                         for e, q, t in zip((.506, .841, 1.653), (.343, .733, 1.924), tint)]
+            sigma = self.constant(sigma)
+        return (sigma, varied("Roughness", "Random Roughness"), varied("Radial Roughness", "Random Roughness"),
+                scalar("Coat"), scalar("IOR"), scalar("Offset"))
+
     def compose(self, node, path):
         """Preserve closure identity until the hit point and path state are known."""
         inputs = node.inputs
@@ -410,6 +478,13 @@ class ShaderGraph:
                 normal = (read(inputs["Normal"]),)
             except ValueError as reason:
                 raise ValueError("unsupported Normal on %s (%s)" % (node.name, reason)) from reason
+        if node.type == "BSDF_HAIR":
+            # Cycles follows the curve, or dPdv of a triangle, without a Tangent link.
+            tangent = (read(inputs["Tangent"]),) if inputs["Tangent"].is_linked else ()
+            return leaf("hair_" + node.component.lower(), read(inputs["Color"]), read(inputs["Offset"]),
+                        read(inputs["RoughnessU"]), read(inputs["RoughnessV"]), *tangent)
+        if node.type == "BSDF_HAIR_PRINCIPLED":
+            return leaf("hair_chiang", *self.principled_hair(node, path))
         if node.type == "BSDF_TRANSLUCENT":
             return leaf("translucent", read(inputs["Color"]), *normal)
         if node.type == "BSDF_TOON" and node.component == "DIFFUSE":
@@ -573,6 +648,11 @@ class ShaderGraph:
                 result = mix(read(inputs["Alpha"]), leaf("transparent", self.constant((1, 1, 1))), result)
             return result
         if node.type == "EMISSION":
+            # POINT/FLOAT_COLOR can contain signed data (e.g. local positions).
+            # Cycles preserves these channels even on an explicit emission node.
+            if self.ob and self.ob.type == "POINTCLOUD" and emits(node):
+                radiance = self.emit("mul", read(inputs["Color"]), read(inputs["Strength"]))
+                return Surface(self.emit("closure_radiance", radiance), True)
             return leaf("emission", read(inputs["Color"]), read(inputs["Strength"])) if emits(node) else leaf("empty")
         if node.type == "MIX_SHADER":
             branch = selected_branch(node)
@@ -794,7 +874,8 @@ class ShaderGraph:
         x, y, z = (self.emit("mul", self.emit(axis, point), self.constant(column))
                    for axis, column in zip("xyz", inv.to_3x3().col))
         local = self.emit("add", self.emit("add", x, y), z)
-        if not generated:
+        if not generated or self.ob.type in {"CURVES", "POINTCLOUD"}:
+            # Cycles stores no Generated attribute on Curves and point clouds and reads object coordinates.
             return local
         ob = self.ob
         if (ob.type not in {"MESH", "CURVE", "FONT", "SURF"} or ob.modifiers or ob.data.shape_keys or getattr(ob.data, "texco_mesh", None)):
@@ -989,7 +1070,8 @@ class ShaderGraph:
     def attribute(self, node, socket):
         self.per_instance = True
         mesh = self.ob.data
-        if self.ob.type != "MESH":
+        cloud = self.ob.type == "POINTCLOUD"
+        if self.ob.type != "MESH" and not cloud:
             raise ValueError("attributes require a mesh")
         if node.type == "VERTEX_COLOR":
             name = node.layer_name
@@ -1001,7 +1083,7 @@ class ShaderGraph:
             name = node.attribute_name
         attr = mesh.attributes.get(name)
         if not attr:
-            warn("mesh %s: missing shader attribute %r, using zero" % (mesh.name, name))
+            warn("%s %s: missing shader attribute %r, using zero" % ("point cloud" if cloud else "mesh", mesh.name, name))
             return self.constant(0 if socket.type == "VALUE" else (0, 0, 0))
         if attr.domain not in {"CORNER", "POINT", "FACE"} or attr.data_type not in {
                 "FLOAT", "INT", "BOOLEAN", "FLOAT_COLOR", "BYTE_COLOR", "FLOAT_VECTOR", "FLOAT2", "QUATERNION"}:
@@ -1050,6 +1132,8 @@ class ShaderGraph:
     def attribute_slot(self, name):
         if self.particle_path:
             raise ValueError("mesh attributes unavailable on particle paths")
+        if self.ob.type == "POINTCLOUD" and not (isinstance(name, str) or name in (POINT_CENTER, POINT_RANDOM)):
+            raise ValueError("mesh attributes unavailable on point clouds")
         if name not in self.attributes:
             if len(self.attributes) >= 8:
                 raise ValueError("more than 8 shader attributes")
@@ -1098,16 +1182,7 @@ class ShaderGraph:
                        "FACE": (triangle.polygon_index,) * 3}[attr.domain]
             values = []
             for index in indices:
-                item = attr.data[index]
-                if attr.data_type in {"FLOAT_COLOR", "BYTE_COLOR"}:
-                    values.extend(item.color)
-                elif attr.data_type == "QUATERNION":
-                    q = item.value
-                    values.extend(q)
-                elif attr.data_type in {"FLOAT_VECTOR", "FLOAT2"}:
-                    values.extend((*item.vector, *([0] * (3-len(item.vector))), 1))
-                else:
-                    values.extend((float(item.value),) * 3 + (1,))
+                values.extend(attribute_value(attr, index))
             if not all(abs(x) <= COORD_MAX for x in values):
                 warn("mesh %s: invalid attribute %s, using zero on affected face" % (mesh.name, name))
                 values = [0] * 12
@@ -1346,6 +1421,19 @@ class ShaderGraph:
         if kind == "HAIR_INFO" and self.particle_path and socket.identifier == "Random":
             self.strand_random = True
             return self.emit("x", self.emit("uv"))
+        if kind == "POINT_INFO":
+            if self.ob.type != "POINTCLOUD":
+                # Cycles reads point attributes as zero on any other geometry.
+                return self.constant((0, 0, 0) if socket.identifier == "Position" else 0)
+            self.per_instance = True
+            if socket.identifier == "Random":
+                return self.emit("x", self.emit("attribute", self.attribute_slot(POINT_RANDOM)))
+            slot = self.attribute_slot(POINT_CENTER)
+            return self.emit("attribute" if socket.identifier == "Position" else "attribute_alpha", slot)
+        if kind == "HAIR_INFO" and self.curve_keys and socket.identifier == "Intercept":
+            if "intercept" not in self.strand_channels:
+                self.strand_channels.append("intercept")
+            return self.emit("x", self.emit("attribute", str(self.strand_channels.index("intercept"))))
         if kind == "HAIR_INFO" and self.particle_path and socket.identifier == "Intercept":
             # Strand geometry reserves V for the normalized path parameter.
             return self.emit("y", self.emit("uv"))
@@ -1598,6 +1686,18 @@ def view_layer_value(name, output):
             return alpha
         return sum(rgb)/3 if output == "Fac" else rgb
     raise ValueError("missing numeric View Layer attribute %r" % name)
+
+
+def attribute_value(attr, index):
+    """One attribute element as the four numbers of a graph_attr corner."""
+    item = attr.data[index]
+    if attr.data_type in {"FLOAT_COLOR", "BYTE_COLOR"}:
+        return tuple(item.color)
+    if attr.data_type == "QUATERNION":
+        return tuple(item.value)
+    if attr.data_type in {"FLOAT_VECTOR", "FLOAT2"}:
+        return (*item.vector, *([0] * (3-len(item.vector))), 1)
+    return (float(item.value),) * 3 + (1,)
 
 
 def object_random(inst):
@@ -2314,7 +2414,10 @@ def emission_params(shader, surface, mr, graph=None):
     try:
         if active_link(surface).from_node != shader:
             return suffix, notes
-        graph.bind_all(((color, "emission_color"), (strength, "emission_strength")))
+        if not principled and graph.ob and graph.ob.type == "POINTCLOUD":
+            graph.bind(surface, "surface")
+        else:
+            graph.bind_all(((color, "emission_color"), (strength, "emission_strength")))
     except ValueError as reason:
         return "", ["%s (%s)" % (notes[0], reason)]
     # The suffix also marks emitting materials for object visibility and volume export.
@@ -3113,7 +3216,7 @@ def material_params(mat, images, special_warned=False, graph=None):
                 ((shader.inputs["Coat Weight"].default_value or shader.inputs["Coat Weight"].is_linked) and
                  (emits(shader) or any(shader.inputs[k].is_linked for k in ("Coat Tint", "Coat IOR", "Coat Normal")))))
             if graph and not special_warned and (layered or shader.type in {
-                    "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION",
+                    "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
                     "BSDF_GLASS", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
                 try:
                     composed = graph.bind(surface, "surface")
@@ -3263,6 +3366,194 @@ def environment_mapping(node):
     return " mapping " + f(*rows)
 
 
+SKY_SIZE = 1024, 512
+SKY_SUN_SIZE = 96
+SKY_SAMPLES = 16
+# Sun record of the last exported Sky Texture world, for write_scene.
+WORLD_SUNS = []
+
+
+def sky_render(world, size, longitude, latitude):
+    """Cycles radiance of `world` alone through an equirectangular camera: row 0 is the lowest latitude and
+    column 0 the world azimuth -longitude[0]. Each pixel is the box average of its solid angle. No object,
+    view transform or scene setting takes part, so the result depends only on the world."""
+    import numpy as np
+    import tempfile
+
+    width, height = size
+    scene = bpy.data.scenes.new("br sky")
+    camera = bpy.data.cameras.new("br sky")
+    ob = bpy.data.objects.new("br sky", camera)
+    folder = tempfile.mkdtemp(prefix="br-sky-")
+    path = os.path.join(folder, "sky.exr")
+    image = None
+    try:
+        scene.collection.objects.link(ob)
+        scene.camera = ob
+        scene.world = world
+        # Looking along +X with +Z up, the layout of an Environment Texture.
+        ob.rotation_euler = (math.pi / 2, 0, -math.pi / 2)
+        camera.type, camera.panorama_type = "PANO", "EQUIRECTANGULAR"
+        camera.longitude_min, camera.longitude_max = longitude
+        camera.latitude_min, camera.latitude_max = latitude
+        r, c = scene.render, scene.cycles
+        r.engine = "CYCLES"
+        c.device = "CPU"
+        c.samples, c.seed = SKY_SAMPLES, 0
+        c.use_adaptive_sampling = c.use_denoising = False
+        c.pixel_filter_type = "BOX"
+        c.sample_clamp_direct = c.sample_clamp_indirect = 0
+        c.film_exposure = 1
+        r.film_transparent = False
+        r.resolution_x, r.resolution_y, r.resolution_percentage = width, height, 100
+        r.use_border = r.use_compositing = r.use_sequencer = False
+        r.image_settings.file_format = "OPEN_EXR"
+        r.image_settings.color_mode, r.image_settings.color_depth = "RGB", "32"
+        r.filepath = path
+        if "FINISHED" not in bpy.ops.render.render(write_still=True, scene=scene.name):
+            raise ValueError("sky render failed")
+        image = bpy.data.images.load(path)
+        if tuple(image.size) != (width, height) or image.channels != 4:
+            raise ValueError("sky render unreadable")
+        rgba = np.empty((height, width, 4), dtype=np.float32)
+        image.pixels.foreach_get(rgba.ravel())
+    except RuntimeError as error:
+        raise ValueError("sky render failed (%s)" % error) from error
+    finally:
+        if image:
+            bpy.data.images.remove(image)
+        bpy.data.objects.remove(ob)
+        bpy.data.cameras.remove(camera)
+        bpy.data.scenes.remove(scene)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+    rgb = rgba[:, :, :3].astype(np.float64)
+    if not np.isfinite(rgb).all():
+        raise ValueError("non-finite sky")
+    return rgb
+
+
+def sky_sun(world, node, strength):
+    """Measure the Sky Texture Sun from Cycles: direction, angular diameter, the radiance factors
+    of the kernel's bottom-to-top gradient and the elevation below which the Earth hides it."""
+    import numpy as np
+
+    size, elevation, rotation = node.sun_size, node.sun_elevation, node.sun_rotation
+    if not (getattr(node, "sun_disc", False) and size > 0 and node.sun_intensity > 0 and strength > 0):
+        return None
+    if not (size <= math.pi and abs(elevation) <= math.pi / 2):
+        raise ValueError("unsupported Sky Texture Sun size or elevation")
+    half = 0.5 * size
+    axis = (math.cos(elevation) * math.sin(rotation), math.cos(elevation) * math.cos(rotation), math.sin(elevation))
+    azimuth = math.atan2(axis[1], axis[0])
+    margin = 1.25 * half
+    bottom, top = max(elevation - margin, -math.pi / 2), min(elevation + margin, math.pi / 2)
+    widest = math.cos(min(max(abs(bottom), abs(top)), math.pi / 2))
+    spread = min(math.pi, margin / widest) if widest > margin / math.pi else math.pi
+    n = SKY_SUN_SIZE
+    window = (n, n), (-azimuth - spread, -azimuth + spread), (bottom, top)
+    lit = sky_render(world, *window)
+    node.sun_disc = False
+    try:
+        lit -= sky_render(world, *window)
+    finally:
+        node.sun_disc = True
+    lit *= strength
+    step = (top - bottom) / n
+    latitude = bottom + (np.arange(n) + 0.5) * step
+    longitude = azimuth + spread - (np.arange(n) + 0.5) * (2 * spread / n)
+    lat, lon = np.meshgrid(latitude, longitude, indexing="ij")
+    cosine = (np.cos(lat) * np.cos(lon) * axis[0] + np.cos(lat) * np.sin(lon) * axis[1] + np.sin(lat) * axis[2])
+    angle = np.arccos(np.clip(cosine, -1, 1))
+    pixel = max(step, 2 * spread / n * math.cos(elevation))
+    inside = angle < half - 2 * pixel
+    limb = 1 - 0.6 * (1 - np.sqrt(np.clip(1 - (angle / half) ** 2, 0, 1)))
+    y = (lat - elevation) / size + 0.5
+    total = lit.sum(axis=2)
+    bright = total > 0
+    solid = bright.copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            solid &= np.roll(np.roll(bright, dy, 0), dx, 1)
+    solid[[0, -1], :] = False
+    solid[:, [0, -1]] = False
+    solid &= inside
+    if not bright.any():
+        return None  # entirely below the horizon
+    if solid.sum() < 16:
+        raise ValueError("Sky Texture Sun is too thin to measure")
+    design = np.stack([limb[solid] * (1 - y[solid]), limb[solid] * y[solid]], axis=1)
+    fit = np.linalg.lstsq(design, lit[solid], rcond=None)[0]
+    residual = design @ fit - lit[solid]
+    error = math.sqrt((residual ** 2).sum() / (lit[solid] ** 2).sum())
+    if not error < 0.02:
+        raise ValueError("Sky Texture Sun does not follow the Cycles disc profile (residual %.3g)" % error)
+    model = (limb * (1 - y))[:, :, None] * fit[0] + (limb * y)[:, :, None] * fit[1]
+    expected = np.where(inside, np.clip(model, 0, None).sum(axis=2), 0).sum(axis=1)
+    seen = np.where(inside, total, 0).sum(axis=1)
+    rows = expected > 0
+    coverage = np.clip(seen[rows] / expected[rows], 0, 1)
+    horizon = -2.0
+    if coverage.min() < 0.98:
+        # The hidden part is the lowest one. Its height is the summed dark fraction of the rows.
+        low = bottom + step * int(np.flatnonzero(rows)[0])
+        dark = np.flatnonzero(coverage < 0.98)[-1] + 1
+        horizon = low + step * float((1 - coverage[:dark]).sum())
+    scale = float(fit.max())
+    if not (scale > 0 and math.isfinite(scale)):
+        return None
+    energy = scale * math.pi * math.sin(half) ** 2
+    return "sun " + f(*axis, size, energy, energy, energy) + " disc " + f(*(fit / scale).ravel(), horizon)
+
+
+def sky_world(scene, node, strength, images):
+    """Sky Texture world as radiance per direction: an equirectangular texture of the sky without its Sun,
+    rendered by Cycles from the world alone, and an analytic `sun ... disc` record for the Sun."""
+    import numpy as np
+
+    WORLD_SUNS.clear()
+    if images is None:
+        raise ValueError("Sky Texture requires image export")
+    if any(socket.is_linked for socket in node.inputs) or not default_mapping(node) or node.mute:
+        raise ValueError("Sky Texture with a custom Vector or mapping")
+    if not (math.isfinite(strength) and strength >= 0):
+        raise ValueError("unsupported Sky Texture strength")
+    if strength == 0:
+        return (0., 0., 0.)
+    world = scene.world.copy()
+    try:
+        tree = world.node_tree
+        copy = tree.nodes[node.name]
+        output = tree.get_output_node("CYCLES")
+        for link in list(output.inputs["Surface"].links) + list(output.inputs["Volume"].links):
+            tree.links.remove(link)
+        tree.links.new(copy.outputs["Color"], output.inputs["Surface"])
+        for kind in ("camera", "diffuse", "glossy", "transmission", "scatter"):
+            setattr(world.cycles_visibility, kind, True)
+        disc = getattr(copy, "sun_disc", False)
+        sun = sky_sun(world, copy, strength)
+        if disc:
+            copy.sun_disc = False
+        sky = sky_render(world, SKY_SIZE, (-math.pi, math.pi), (-math.pi / 2, math.pi / 2))
+    finally:
+        bpy.data.worlds.remove(world)
+    peak = float(sky.max())
+    if sun:
+        visibility = scene.world.cycles_visibility
+        WORLD_SUNS.append(sun + "".join(" no" + kind for kind in ("camera", "diffuse", "glossy", "transmission")
+                                        if not getattr(visibility, kind)) + ("" if visibility.scatter else " novolume"))
+    if not peak > 0:
+        return (0., 0., 0.)
+    images.append(("sky", ("linear", (sky / peak).clip(0, 1).astype(">f4")), " poles"))
+    return (strength * peak,) * 3
+
+
 def environment_pixels(socket):
     link = active_link(socket)
     node = link.from_node
@@ -3290,6 +3581,8 @@ def world_rgb(scene, images=None):
             if not output.inputs["Surface"].is_linked:
                 return (0., 0., 0.)
             background = active_link(output.inputs["Surface"]).from_node
+            if background.type == "TEX_SKY":
+                return sky_world(scene, background, 1.0, images)
             if background.type != "BACKGROUND":
                 return tuple(map(float, EvaluatedGraph().read(output.inputs["Surface"])))
         except ValueError as error:
@@ -3308,7 +3601,12 @@ def world_rgb(scene, images=None):
         # disabled background. It contributes exactly zero on every ray.
         if s == 0:
             return (0., 0., 0.)
-        if color.is_linked:
+        if color.is_linked and color.links[0].from_node.type == "TEX_SKY":
+            try:
+                return sky_world(scene, active_link(color).from_node, s, images)
+            except ValueError as error:
+                warn("world color is linked, using default value (%s)" % error)
+        elif color.is_linked:
             try:
                 rgb = tuple(float(c)*s for c in graph.read(color))
                 if min(rgb) < 0:
@@ -3588,11 +3886,888 @@ def dicing_target(scene, modifier, world):
 
 
 def adaptive_modifier(ob):
-    return next((m for m in reversed(ob.modifiers) if m.type == "SUBSURF" and m.show_render
-                 and getattr(m, "use_adaptive_subdivision", False)), None)
+    # Cycles dices only for a render-enabled subdivision modifier at the end of the stack.
+    own = _field_groups.get(ob.original)
+    stack = [m for m in ob.modifiers
+             if not (own and m.type == "NODES" and m.node_group and m.node_group.original == own)]
+    last = stack[-1] if stack else None
+    if last and last.type == "SUBSURF" and last.show_render and getattr(last, "use_adaptive_subdivision", False):
+        return last
 
 
-def prepare_dicing(scene, ob, mod, cleanup):
+def dicing_footprint(scene):
+    """Return Cycles' pixel width at a world point for the dicing camera (Camera::world_to_raster_size)."""
+    camera = scene.cycles.dicing_camera or scene.camera
+    if not camera or camera.type != "CAMERA" or camera.data.type not in {"PERSP", "ORTHO"}:
+        raise ValueError("unsupported dicing camera")
+    r = scene.render
+    width = max(1, r.resolution_x * r.resolution_percentage // 100)
+    height = max(1, r.resolution_y * r.resolution_percentage // 100)
+    frame = camera.data.view_frame(scene=scene)
+    left, right = min(v.x for v in frame), max(v.x for v in frame)
+    bottom, top = min(v.y for v in frame), max(v.y for v in frame)
+    rows = [tuple(row) for row in camera.matrix_world.normalized().inverted()][:3]
+    extra = scene.cycles.offscreen_dicing_scale - 1
+    px, py = (right-left) / width, (top-bottom) / height
+
+    def local(p):  # Cycles cameras look along +Z.
+        x, y, z = (m[0]*p[0] + m[1]*p[1] + m[2]*p[2] + m[3] for m in rows)
+        return x, y, -z
+
+    if camera.data.type == "ORTHO":
+        pixel = min(px, py)
+        corners = [math.sqrt((x*x + y*y) * .5) for x, y in ((right, top), (left, bottom))]
+
+        def size(p):
+            if extra <= 0:
+                return pixel
+            x, y, z = local(p)
+            off = math.dist((x, y, z), (max(left, min(right, x)), max(bottom, min(top, y)), max(0., z)))
+            return pixel + pixel * off / corners[0] * extra if off > 0 and corners[0] else pixel
+
+        return size
+
+    depth = -frame[0].z
+    center = Vector(((left+right) * .5, (bottom+top) * .5, depth))
+    forward = center.normalized()
+    step = Vector((px, 0, 0)) if px*px < py*py else Vector((0, py, 0))
+    turn = (center+step).normalized() - forward
+    angle = (turn - turn.dot(forward) * forward).length
+    planes = [Vector((depth, 0, -right)).normalized(), Vector((-depth, 0, left)).normalized(),
+              Vector((0, depth, -top)).normalized(), Vector((0, -depth, bottom)).normalized()]
+    along = [(-planes[0].z, 0, planes[0].x), (planes[1].z, 0, -planes[1].x),
+             (0, -planes[2].z, planes[2].y), (0, planes[3].z, -planes[3].y)]
+
+    def size(p):
+        x, y, z = local(p)
+        distance = math.sqrt(x*x + y*y + z*z)
+        result = distance * angle
+        if extra <= 0:
+            return result
+        outside = [n.x*x + n.y*y + n.z*z for n in planes]
+        if all(d <= 0 for d in outside):
+            return result
+        if all(d > 0 for d in outside):
+            off = distance
+        else:
+            off, behind = 0., False
+            for d, a in zip(outside, along):
+                if d > 0:
+                    if a[0]*x + a[1]*y + a[2]*z >= 0:
+                        off = max(off, d)
+                    else:
+                        behind = True
+            if behind:
+                off = min(off, distance) if off > 0 else distance
+        return result + angle * off * extra if off > 0 else result
+
+    return size
+
+
+# Adaptive subdivision. The split and dice steps follow Cycles' subd/split.cpp, subd/dice.cpp and
+# subd/subpatch.h (Blender 5.3, Apache-2.0) so that both renderers draw the same triangle edges.
+DSPLIT_NON_UNIFORM, DSPLIT_MAX_DEPTH, DSPLIT_MAX_SEGMENTS = -1, 16, 8
+DICING_TRIANGLES = 1 << 20
+DICING_NORMAL = "br_dicing_normal"  # Cycles' undisplaced smooth normal at each diced vertex.
+# These depend on the original vertices or on a cache, so the diced mesh cannot replace their input.
+DICING_UNSUPPORTED = {"PARTICLE_SYSTEM", "PARTICLE_INSTANCE", "CLOTH", "SOFT_BODY", "FLUID", "DYNAMIC_PAINT", "EXPLODE"}
+
+
+class SubEdge:
+    __slots__ = ("start", "end", "mid", "T", "length", "second", "depth")
+
+    def __init__(self, start, end, depth):
+        self.start, self.end, self.depth = start, end, depth
+        self.mid = self.second = -1
+        self.T, self.length = 0, 0.
+
+    def along(self, n):
+        return self.start if n == 0 else self.end if n == self.T else self.second + n - 1
+
+
+class PatchSide:
+    __slots__ = ("edge", "reversed", "own_vertex", "own_edge")
+
+    def __init__(self, edge=None, flipped=False, own_vertex=False, own_edge=False):
+        self.edge, self.reversed, self.own_vertex, self.own_edge = edge, flipped, own_vertex, own_edge
+
+    def copy(self, owned=True):
+        return PatchSide(self.edge, self.reversed, owned and self.own_vertex, owned and self.own_edge)
+
+    def first(self):
+        return self.edge.end if self.reversed else self.edge.start
+
+    def last(self):
+        return self.edge.start if self.reversed else self.edge.end
+
+    def along(self, n):
+        return self.edge.along(self.edge.T - n if self.reversed else n)
+
+
+class SubPatch:
+    __slots__ = ("patch", "triangle", "inner", "uvs", "sides")
+
+    def __init__(self, patch, uvs=((0., 0.), (1., 0.), (1., 1.), (0., 1.)), sides=None, triangle=False):
+        self.patch, self.triangle, self.inner = patch, triangle, 0
+        self.uvs = list(uvs)
+        self.sides = sides or [PatchSide() for _ in range(4)]
+
+    def unowned(self, triangle=False):
+        return SubPatch(self.patch, self.uvs, [s.copy(False) for s in self.sides], triangle or self.triangle)
+
+    def factors(self):
+        return [s.edge.T for s in self.sides[:3 if self.triangle else 4]]
+
+    def inner_count(self):
+        t = self.factors()
+        if self.triangle:
+            m = max(t)
+            return 0 if m <= 2 else m * (m-1) // 2
+        return (max(t[0], t[2]) - 1) * (max(t[3], t[1]) - 1)
+
+    def triangle_count(self):
+        t = self.factors()
+        if self.triangle:
+            m = max(t)
+            return 1 if m == 1 else sum(t) - 2 if m == 2 else (m-2)**2 + sum(t) + (m-2)*3
+        mu, mv = max(t[0], t[2]), max(t[3], t[1])
+        if mu == 1:
+            return t[3] + t[1]
+        if mv == 1:
+            return t[0] + t[2]
+        return (mu-2) * (mv-2) * 2 + sum(t) + (mu-2)*2 + (mv-2)*2
+
+    def grid(self, i, j):
+        return self.inner + j * (j+1) // 2 + i
+
+    def along_grid(self, side, n):
+        t = self.factors()
+        if self.triangle:
+            m = max(t) - 2
+            return self.grid(n, n) if side == 0 else self.grid(m-n, m) if side == 1 else self.grid(0, m-n)
+        mu, mv = max(t[0], t[2]), max(t[3], t[1])
+        if side == 0:
+            return self.inner + n
+        if side == 1:
+            return self.inner + (mu-2) + n * (mu-1)
+        if side == 2:
+            return self.inner + (mu-1) * (mv-2) + (mu-2) - n
+        return self.inner + ((mv-2) - n) * (mu-1)
+
+    def map_uv(self, u, v):
+        a, b, c, d = self.uvs
+        if self.triangle:
+            w = 1 - u - v
+            x, y = w*a[0] + u*b[0] + v*c[0], w*a[1] + u*b[1] + v*c[1]
+        else:
+            x = ((1-u) * ((1-v)*a[0] + v*d[0]) + u * ((1-v)*b[0] + v*c[0]))
+            y = ((1-u) * ((1-v)*a[1] + v*d[1]) + u * ((1-v)*b[1] + v*c[1]))
+        return min(1., max(0., x)), min(1., max(0., y))
+
+
+class DiagSplit:
+    """Split patches until every edge has a uniform factor. point(patch, u, v) is the dicing-space position."""
+
+    def __init__(self, point, footprint, rate, max_level, from_ngon, base_verts):
+        import numpy as np
+        self.f32 = np.float32
+        self.point, self.footprint, self.rate = point, footprint, np.float32(rate)
+        self.max_level, self.from_ngon = max_level, from_ngon
+        self.edges, self.subpatches = {}, []
+        self.verts, self.triangles = base_verts, 0
+        self.owned = [False] * base_verts
+
+    def alloc_verts(self, count):
+        self.verts += count
+        return self.verts - count
+
+    def edge(self, start, end, depth):
+        key = (start, end) if start < end else (end, start)
+        found = self.edges.get(key)
+        if found is None:
+            found = self.edges[key] = SubEdge(start, end, depth)
+            return found, True
+        return found, False
+
+    def side(self, v0, v1, depth, own_edge, own_vertex):
+        edge, missing = self.edge(*((v0, v1) if v0 < v1 else (v1, v0)), depth)
+        side = PatchSide(edge, edge.start != v0, False, missing and own_edge)
+        if own_vertex:
+            if v0 >= len(self.owned):
+                side.own_vertex = True
+            elif not self.owned[v0]:
+                self.owned[v0] = side.own_vertex = True
+        return side
+
+    def add(self, sub):
+        sub.inner = self.alloc_verts(sub.inner_count())
+        self.triangles += sub.triangle_count()
+        if self.triangles > DICING_TRIANGLES:
+            raise ValueError("more than %d triangles" % DICING_TRIANGLES)
+        self.subpatches.append(sub)
+
+    def factor(self, patch, a, b, depth, recursive, level=0):
+        f32 = self.f32
+        if b[0] < a[0] or b[1] < a[1]:
+            a, b = b, a
+        total = longest = world = f32(0)
+        last = self.point(patch, a[0], a[1])
+        for t in (.5, 1.):
+            p = self.point(patch, a[0] + t * (b[0]-a[0]), a[1] + t * (b[1]-a[1]))
+            length = f32(math.dist(p, last))
+            world += length
+            if self.footprint:
+                pixel = f32(self.footprint(((p[0]+last[0]) * .5, (p[1]+last[1]) * .5, (p[2]+last[2]) * .5)))
+                if not pixel > 0:
+                    raise ValueError("the dicing camera touches the surface")
+                length = f32(length / pixel)
+            total += length
+            longest = max(longest, length)
+            last = p
+        if not math.isfinite(total):
+            raise ValueError("non-finite edge length")
+        low, high = math.ceil(total / self.rate), math.ceil(f32(2) * longest / self.rate)
+        result = max(high, 1)
+        if high - low > 1:
+            if not recursive:
+                result = DSPLIT_NON_UNIFORM
+            elif level < 24:
+                middle = ((a[0]+b[0]) * .5, (a[1]+b[1]) * .5)
+                first = self.factor(patch, a, middle, depth, True, level+1)
+                second = self.factor(patch, middle, b, depth, True, level+1)
+                result, world = first[0] + second[0], f32(first[1] + second[1])
+        if not recursive and result > DSPLIT_MAX_SEGMENTS:
+            result = DSPLIT_NON_UNIFORM
+        limit = int(f32(1 << self.max_level) * f32(math.dist(a, b)))
+        if self.from_ngon[patch]:
+            limit >>= 1  # The first n-gon split halves the edge.
+        result = 1 if limit <= 1 else min(result, limit)
+        if depth >= DSPLIT_MAX_DEPTH - 3 and result == DSPLIT_NON_UNIFORM:
+            result = DSPLIT_MAX_SEGMENTS
+        return result, float(world)
+
+    def assign(self, edge, patch, a, b, recursive=False):
+        edge.T, edge.length = self.factor(patch, a, b, edge.depth, recursive)
+        if edge.depth == -1 and edge.T == 1:
+            edge.T = 2  # A quad must always be able to split once.
+        if edge.T > 0:
+            edge.second = self.alloc_verts(edge.T - 1)
+
+    def resolve(self, sub):
+        count = 3 if sub.triangle else 4
+        for i in range(count):
+            edge = sub.sides[i].edge
+            if edge.T == 0:
+                self.assign(edge, sub.patch, sub.uvs[i], sub.uvs[(i+1) % count], True)
+
+    def split_edge(self, patch, side, a, b):
+        """Return the two halves of a side, in its direction, and the patch UV between them."""
+        if side.reversed:
+            a, b = b, a
+        edge = side.edge
+        if edge.T == DSPLIT_NON_UNIFORM:
+            uv = ((a[0]+b[0]) * .5, (a[1]+b[1]) * .5)
+            if edge.mid == -1:
+                edge.mid = self.alloc_verts(1)
+                self.assign(self.edge(edge.start, edge.mid, edge.depth+1)[0], patch, a, uv)
+                self.assign(self.edge(edge.mid, edge.end, edge.depth+1)[0], patch, uv, b)
+        else:
+            # The factor is final. A neighbour may keep this edge whole, so reuse its vertices.
+            middle = edge.T // 2
+            if edge.mid == -1:
+                edge.mid = edge.second - 1 + middle
+                first = self.edge(edge.start, edge.mid, edge.depth+1)[0]
+                second = self.edge(edge.mid, edge.end, edge.depth+1)[0]
+                first.T, second.T = middle, edge.T - middle
+                first.second, second.second = edge.second, edge.second + middle
+            t = middle / edge.T
+            uv = ((1-t)*a[0] + t*b[0], (1-t)*a[1] + t*b[1])
+        first = self.side(side.first(), edge.mid, edge.depth+1, False, False)
+        second = self.side(edge.mid, side.last(), edge.depth+1, False, False)
+        first.own_edge = second.own_edge = second.own_vertex = side.own_edge
+        first.own_vertex = side.own_vertex
+        return first, second, uv
+
+    def split_quad(self, sub):
+        self.resolve(sub)
+        s, uvs = sub.sides, sub.uvs
+        t = [side.edge.T for side in s]
+        low_u, high_u = min(t[0], t[2]), max(t[0], t[2])
+        low_v, high_v = min(t[3], t[1]), max(t[3], t[1])
+        split_u = (t[0] == DSPLIT_NON_UNIFORM or t[2] == DSPLIT_NON_UNIFORM or
+                   (low_u >= 2 and low_v > DSPLIT_MAX_SEGMENTS and high_v // low_v > 1.5))
+        split_v = (t[3] == DSPLIT_NON_UNIFORM or t[1] == DSPLIT_NON_UNIFORM or
+                   (low_v >= 2 and low_u > DSPLIT_MAX_SEGMENTS and high_u // low_u > 1.5))
+        if split_u and split_v:
+            # Cycles biases square quads towards U for a stable choice.
+            f32 = self.f32
+            split_u = (f32(f32(s[0].edge.length) + f32(s[2].edge.length)) * f32(1.00012345)
+                       >= f32(f32(s[1].edge.length) + f32(s[3].edge.length)))
+            split_v = not split_u
+        if not split_u and not split_v:
+            return self.add(sub)
+        if (t[0] == 1 or t[2] == 1) if split_u else (t[1] == 1 or t[3] == 1):
+            return self.split_quad_into_triangles(sub)
+        a, b = sub.unowned(), sub.unowned()
+        if split_u:
+            a.sides[3], b.sides[1] = s[3].copy(), s[1].copy()
+            a.sides[0], b.sides[0], uv0 = self.split_edge(sub.patch, s[0], uvs[0], uvs[1])
+            b.sides[2], a.sides[2], uv1 = self.split_edge(sub.patch, s[2], uvs[2], uvs[3])
+            a.uvs[1] = b.uvs[0] = uv0
+            a.uvs[2] = b.uvs[3] = uv1
+            depth = max(s[1].edge.depth, s[3].edge.depth)
+            a.sides[1] = self.side(s[0].edge.mid, s[2].edge.mid, depth, True, False)
+            b.sides[3] = self.side(s[2].edge.mid, s[0].edge.mid, depth, True, False)
+            cut = a.sides[1]
+        else:
+            a.sides[2], b.sides[0] = s[2].copy(), s[0].copy()
+            a.sides[3], b.sides[3], uv0 = self.split_edge(sub.patch, s[3], uvs[3], uvs[0])
+            b.sides[1], a.sides[1], uv1 = self.split_edge(sub.patch, s[1], uvs[1], uvs[2])
+            a.uvs[0] = b.uvs[3] = uv0
+            a.uvs[1] = b.uvs[2] = uv1
+            depth = max(s[0].edge.depth, s[2].edge.depth)
+            a.sides[0] = self.side(s[3].edge.mid, s[1].edge.mid, depth, True, False)
+            b.sides[2] = self.side(s[1].edge.mid, s[3].edge.mid, depth, True, False)
+            cut = a.sides[0]
+        self.assign(cut.edge, sub.patch, uv0, uv1)
+        self.split_quad(a)
+        self.split_quad(b)
+
+    def split_quad_into_triangles(self, sub):
+        s, uvs = sub.sides, sub.uvs
+        a, b = sub.unowned(True), sub.unowned(True)
+        depth = max(side.edge.depth for side in s)
+        a.sides[0], a.sides[1] = s[0].copy(), s[1].copy()
+        a.uvs[:3] = uvs[0], uvs[1], uvs[2]
+        a.sides[2] = self.side(s[2].first(), s[0].first(), depth, True, False)
+        b.sides[1], b.sides[2] = s[2].copy(), s[3].copy()
+        b.uvs[:3] = uvs[0], uvs[2], uvs[3]
+        b.sides[0] = self.side(s[0].first(), s[2].first(), depth, True, False)
+        self.assign(b.sides[0].edge, sub.patch, uvs[0], uvs[2])
+        self.split_triangle(a)
+        self.split_triangle(b)
+
+    def split_triangle(self, sub):
+        self.resolve(sub)
+        s, uvs = sub.sides, sub.uvs
+        # Split the longest edge that needs it. The bias keeps equal edges stable.
+        i0, longest = -1, 0.
+        for i in range(3):
+            edge = s[i].edge
+            if edge.T == DSPLIT_NON_UNIFORM and (i0 == -1 or self.f32(edge.length) > longest):
+                i0, longest = i, self.f32(edge.length) * self.f32(1.00012345)
+        if i0 == -1:
+            return self.add(sub)
+        i1, i2 = (i0+1) % 3, (i0+2) % 3
+        a, b = sub.unowned(), sub.unowned()
+        a.sides[2], b.sides[1] = s[i2].copy(), s[i1].copy()
+        a.sides[0], b.sides[0], uv = self.split_edge(sub.patch, s[i0], uvs[i0], uvs[i1])
+        a.uvs[:3] = uvs[i0], uv, uvs[i2]
+        b.uvs[:3] = uv, uvs[i1], uvs[i2]
+        middle, opposite, depth = s[i0].edge.mid, s[i2].first(), s[i0].edge.depth + 1
+        a.sides[1] = self.side(middle, opposite, depth, True, False)
+        b.sides[2] = self.side(opposite, middle, depth, True, False)
+        self.assign(a.sides[1].edge, sub.patch, uv, uvs[i2])
+        self.split_triangle(a)
+        self.split_triangle(b)
+
+    def split_face(self, corners, patch):
+        if len(corners) == 4:
+            sub = SubPatch(patch)
+            for i in range(4):
+                sub.sides[i] = self.side(corners[i], corners[(i+1) % 4], -1, True, True)
+                sub.sides[i].edge.T = DSPLIT_NON_UNIFORM  # Match the first split of an n-gon.
+            return self.split_quad(sub)
+        count = len(corners)
+        center = self.alloc_verts(1)
+        outer = []
+        for i in range(count):
+            side = self.side(corners[i], corners[(i+1) % count], 0, True, True)
+            if side.edge.mid == -1:
+                side.edge.mid = self.alloc_verts(1)
+            outer.append(side)
+        for i in range(count):
+            before, after = outer[i-1], outer[i]
+            v0, v1, v3 = after.first(), after.edge.mid, before.edge.mid
+            sub = SubPatch(patch + i)
+            sub.sides = [self.side(v0, v1, 0, False, False), self.side(v1, center, 0, True, False),
+                         self.side(center, v3, 0, True, i == 0), self.side(v3, v0, 0, False, False)]
+            sub.sides[0].own_edge, sub.sides[0].own_vertex = after.own_edge, after.own_vertex
+            sub.sides[3].own_edge = sub.sides[3].own_vertex = before.own_edge
+            self.split_quad(sub)
+
+
+def dice_subpatches(split, position):
+    """Return each vertex's (patch, u, v) and the triangles as (vertices, patch, corner UVs).
+
+    position(patches, uvs) evaluates undisplaced points in bulk. Stitching picks the shorter diagonal.
+    """
+    import numpy as np
+    owner = np.full(split.verts, -1, dtype=np.int64)
+    where = np.zeros((split.verts, 2))
+
+    def place(sub, index, uv):
+        owner[index] = sub.patch
+        where[index] = uv
+
+    for sub in split.subpatches:
+        count = 3 if sub.triangle else 4
+        for k in range(count):
+            side = sub.sides[k]
+            t = side.edge.T
+            for i in range(0 if side.own_vertex else 1, t if side.own_edge else 1):
+                f = i / t
+                uv = (((f, 0.), (1-f, f), (0., 1-f)) if sub.triangle else
+                      ((f, 0.), (1., f), (1-f, 1.), (0., 1-f)))[k]
+                place(sub, side.along(i), sub.map_uv(*uv))
+        t = sub.factors()
+        if sub.triangle:
+            m = max(t)
+            d = 1 / (m+1)
+            for j in range(m-1 if m > 2 else 0):
+                for i in range(j+1):
+                    place(sub, sub.grid(i, j), sub.map_uv(d + i*d, d + (j-i)*d))
+        else:
+            mu, mv = max(t[0], t[2]), max(t[3], t[1])
+            if mu > 1 and mv > 1:
+                for j in range(1, mv):
+                    for i in range(1, mu):
+                        place(sub, sub.inner + (i-1) + (j-1) * (mu-1), sub.map_uv(i / mu, j / mv))
+    used = owner >= 0
+    points = np.zeros((split.verts, 3), dtype=np.float32)
+    points[used] = position(owner[used], where[used])
+    triangles, patches, corners = [], [], []
+
+    def emit(sub, v0, v1, v2, uv0, uv1, uv2):
+        triangles.append((v0, v1, v2))
+        patches.append(sub.patch)
+        corners.append((uv0, uv1, uv2))
+
+    def shorter(a, b, c, d):
+        p, q = points[a] - points[b], points[c] - points[d]
+        return np.float32(p.dot(p)) < np.float32(q.dot(q))
+
+    def stitch(sub, near, far, near_count, far_count, near_uv, far_uv, near_step, far_step):
+        i = j = 0
+        while i < near_count or j < far_count:
+            v0, v1 = near(i), far(j)
+            uv0, uv1 = sub.map_uv(*near_uv), sub.map_uv(*far_uv)
+            if j == far_count or (i != near_count and not shorter(v0, far(j+1), v1, near(i+1))):
+                i += 1
+                near_uv = (near_uv[0] + near_step[0], near_uv[1] + near_step[1])
+                v2, uv2 = near(i), sub.map_uv(*near_uv)
+            else:
+                j += 1
+                far_uv = (far_uv[0] + far_step[0], far_uv[1] + far_step[1])
+                v2, uv2 = far(j), sub.map_uv(*far_uv)
+            emit(sub, v0, v1, v2, uv0, uv1, uv2)
+
+    for sub in split.subpatches:
+        s, t = sub.sides, sub.factors()
+        if sub.triangle:
+            m = max(t)
+            v = [s[0].first(), s[1].first(), s[2].first()]
+            uv = [sub.map_uv(0., 0.), sub.map_uv(1., 0.), sub.map_uv(0., 1.)]
+            if m == 1:
+                emit(sub, *v, *uv)
+            elif m == 2:
+                mid = [s[i].along(1) for i in range(3)]
+                mid_uv = [sub.map_uv(.5, 0.), sub.map_uv(.5, .5), sub.map_uv(0., .5)]
+                halves = [i for i in range(3) if t[i] == 2]
+                if len(halves) == 3:
+                    emit(sub, v[0], mid[0], mid[2], uv[0], mid_uv[0], mid_uv[2])
+                    emit(sub, v[1], mid[1], mid[0], uv[1], mid_uv[1], mid_uv[0])
+                    emit(sub, v[2], mid[2], mid[1], uv[2], mid_uv[2], mid_uv[1])
+                    emit(sub, mid[0], mid[1], mid[2], mid_uv[0], mid_uv[1], mid_uv[2])
+                    continue
+                i0 = 2 if halves[0] == 0 and t[2] == 2 else halves[0]
+                i1, i2 = (i0+1) % 3, (i0+2) % 3
+                emit(sub, v[i0], mid[i0], v[i2], uv[i0], mid_uv[i0], uv[i2])
+                if len(halves) == 1:
+                    emit(sub, mid[i0], v[i1], v[i2], mid_uv[i0], uv[i1], uv[i2])
+                else:
+                    emit(sub, mid[i0], v[i1], mid[i1], mid_uv[i0], uv[i1], mid_uv[i1])
+                    emit(sub, mid[i0], mid[i1], v[i2], mid_uv[i0], mid_uv[i1], uv[i2])
+            else:
+                inner, d = m - 2, 1 / (m+1)
+                for j in range(inner):
+                    for i in range(j+1):
+                        v0, v1, v2 = sub.grid(i, j), sub.grid(i+1, j+1), sub.grid(i, j+1)
+                        uv0 = sub.map_uv(d + i*d, d + (j-i)*d)
+                        uv1 = sub.map_uv(d + (i+1)*d, d + (j-i)*d)
+                        uv2 = sub.map_uv(d + i*d, d + (j+1-i)*d)
+                        emit(sub, v0, v1, v2, uv0, uv1, uv2)
+                        if i < j:
+                            emit(sub, v0, sub.grid(i+1, j), v1, uv0, sub.map_uv(d + (i+1)*d, d + (j-i-1)*d), uv1)
+                starts = [((d, d), (0., 0.), (d, 0.), (1., 0.)),
+                          ((1 - 2*d, d), (1., 0.), (-d, d), (-1., 1.)),
+                          ((d, 1 - 2*d), (0., 1.), (0., -d), (0., -1.))]
+                for k in range(3):
+                    near_uv, far_uv, near_step, far = starts[k]
+                    stitch(sub, lambda n, k=k: sub.along_grid(k, n), s[k].along, inner, t[k],
+                           near_uv, far_uv, near_step, (far[0] / t[k], far[1] / t[k]))
+            continue
+        mu, mv = max(t[0], t[2]), max(t[3], t[1])
+        if mv == 1 or mu == 1:
+            # No inner grid: a strip between two opposite sides.
+            left, right = (2, 0) if mv == 1 else (3, 1)
+            lt, rt = t[left], t[right]
+            if right == 0:
+                args = ((0., 1.), (0., 0.), (1 / lt, 0.), (1 / rt, 0.))
+            else:
+                args = ((0., 0.), (1., 0.), (0., 1 / lt), (0., 1 / rt))
+            stitch(sub, lambda n, e=s[left]: e.along(e.edge.T - n), s[right].along, lt, rt, *args)
+            continue
+        du, dv = 1 / mu, 1 / mv
+        for j in range(1, mv-1):
+            for i in range(1, mu-1):
+                i1 = sub.inner + (i-1) + (j-1) * (mu-1)
+                i2, i3, i4 = i1 + 1, i1 + mu, i1 + mu - 1
+                u, v = i*du, j*dv
+                uv1, uv2 = sub.map_uv(u, v), sub.map_uv(u+du, v)
+                uv3, uv4 = sub.map_uv(u+du, v+dv), sub.map_uv(u, v+dv)
+                emit(sub, i1, i2, i3, uv1, uv2, uv3)
+                emit(sub, i1, i3, i4, uv1, uv3, uv4)
+        starts = [((du, dv), (0., 0.), (du, 0.), (1., 0.)), ((1-du, dv), (1., 0.), (0., dv), (0., 1.)),
+                  ((1-du, 1-dv), (1., 1.), (-du, 0.), (-1., 0.)), ((du, 1-dv), (0., 1.), (0., -dv), (0., -1.))]
+        for k in range(4):
+            near_uv, far_uv, near_step, far = starts[k]
+            stitch(sub, lambda n, k=k: sub.along_grid(k, n), s[k].along, (mv if k % 2 else mu) - 2, t[k],
+                   near_uv, far_uv, near_step, (far[0] / t[k], far[1] / t[k]))
+    return owner, where, triangles, patches, corners
+
+
+ATTRIBUTE_VALUES = {"FLOAT": ("value", 1, "f4"), "INT": ("value", 1, "i4"), "INT8": ("value", 1, "i1"),
+                    "BOOLEAN": ("value", 1, "?"), "FLOAT2": ("vector", 2, "f4"), "FLOAT_VECTOR": ("vector", 3, "f4"),
+                    "FLOAT_COLOR": ("color", 4, "f4"), "BYTE_COLOR": ("color", 4, "f4")}
+
+
+def dice_mesh(scene, ob, mod, displaced):
+    """Return a triangle mesh diced like Cycles from the limit surface of the last modifier.
+
+    Blender evaluates the surface on a fine grid, tagged with each base face's patch coordinates.
+    Cubic interpolation of that grid reproduces a regular bicubic patch exactly.
+    """
+    import numpy as np
+    linear = mod.subdivision_type != "CATMULL_CLARK"
+    pixels = mod.adaptive_space != "OBJECT"
+    if pixels:
+        footprint = dicing_footprint(scene)
+        rate = max(.1, mod.adaptive_pixel_size * scene.cycles.dicing_rate)
+    else:
+        footprint, rate = None, mod.adaptive_object_edge_length * scene.cycles.dicing_rate
+    if not rate > 0:
+        raise ValueError("zero dicing rate")
+    if any(m.type in DICING_UNSUPPORTED for m in ob.modifiers):
+        raise ValueError("a particle or simulation modifier precedes it")
+    made = []
+    try:
+        if len(ob.modifiers) > 1:
+            probe = ob.copy()
+            made.append(probe)
+            scene.collection.objects.link(probe)
+            probe.modifiers.remove(probe.modifiers[-1])
+            probe.hide_viewport = False
+            for m in probe.modifiers:
+                m.show_viewport = m.show_render
+                if hasattr(m, "render_levels") and hasattr(m, "levels"):
+                    m.levels = m.render_levels
+            dg = bpy.context.evaluated_depsgraph_get()
+            base = bpy.data.meshes.new_from_object(probe.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        else:
+            base = ob.data.copy()
+        made.append(base)
+        faces = len(base.polygons)
+        if not faces:
+            raise ValueError("no faces")
+        sizes = np.empty(faces, dtype=np.int32)
+        base.polygons.foreach_get("loop_total", sizes)
+        base_corners = loop_indices(base)
+        level = 1 if linear else next((n for n in (5, 4, 3, 2) if int(sizes.sum()) * 4**(n-1) <= 1 << 20), 0)
+        if not level:
+            raise ValueError("the base mesh is too dense")
+        # Tag every corner with its patch coordinates. Vector corner data is interpolated linearly.
+        quad = sizes == 4
+        turn = 2 * np.pi / np.repeat(sizes, sizes)
+        slot = np.arange(len(base_corners)) - np.repeat(np.cumsum(sizes) - sizes, sizes)
+        tags = np.stack([np.cos(slot * turn), np.sin(slot * turn), np.zeros(len(slot))], axis=1)
+        tags[np.repeat(quad, sizes)] = np.tile([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], (int(quad.sum()), 1))
+        base.attributes.new("br_patch", "FLOAT_VECTOR", "CORNER").data.foreach_set("vector", tags.astype("f4").ravel())
+        base.attributes.new("br_face", "INT", "FACE").data.foreach_set("value", np.arange(faces, dtype=np.int32))
+        normals = np.empty(len(base.vertices) * 3, dtype=np.float32)
+        base.vertices.foreach_get("normal", normals)
+        base.attributes.new(DICING_NORMAL, "FLOAT_VECTOR", "POINT").data.foreach_set("vector", normals)
+        probe = bpy.data.objects.new("br dicing", base)
+        made.append(probe)
+        scene.collection.objects.link(probe)
+        refine = probe.modifiers.new("br dicing", "SUBSURF")
+        for name in ("subdivision_type", "boundary_smooth", "uv_smooth", "use_creases"):
+            setattr(refine, name, getattr(mod, name))
+        refine.levels = refine.render_levels = level
+        refine.use_limit_surface, refine.quality, refine.use_adaptive_subdivision = True, 3, False
+        # Generated coordinates follow the undeformed surface. After a deforming modifier, subdivide that too.
+        rest_corners = None
+        rest = base.attributes.get("rest_position")
+        if not linear and rest and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR":
+            undeformed, deformed = (np.empty(len(base.vertices) * 3, dtype=np.float32) for _ in range(2))
+            rest.data.foreach_get("vector", undeformed)
+            base.vertices.foreach_get("co", deformed)
+            if not np.array_equal(undeformed, deformed):
+                base.vertices.foreach_set("co", undeformed)
+                base.update()
+                evaluated = probe.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                fine = evaluated.to_mesh()
+                points = np.empty(len(fine.vertices) * 3, dtype=np.float32)
+                fine.vertices.foreach_get("co", points)
+                rest_corners = points.reshape(-1, 3).astype(np.float64)[loop_indices(fine)]
+                evaluated.to_mesh_clear()
+                base.vertices.foreach_set("co", deformed)
+                base.update()
+        evaluated = probe.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        fine = evaluated.to_mesh()
+        try:
+            return dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, footprint, rate, displaced,
+                                rest_corners)
+        finally:
+            evaluated.to_mesh_clear()
+    finally:
+        for block in reversed(made):
+            (bpy.data.objects if isinstance(block, bpy.types.Object) else bpy.data.meshes).remove(block)
+
+
+def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, footprint, rate, displaced, rest_corners):
+    import numpy as np
+    faces, quad = len(sizes), sizes == 4
+    fine_faces = len(fine.polygons)
+    starts = np.empty(fine_faces, dtype=np.int32)
+    fine.polygons.foreach_get("loop_start", starts)
+    if (fine_faces != int(sizes.sum()) * 4**(level-1) or len(fine.loops) != 4 * fine_faces
+            or not np.array_equal(starts, np.arange(fine_faces) * 4)):
+        raise ValueError("unexpected subdivision topology")
+
+    def read(mesh, attr):
+        key, width, kind = ATTRIBUTE_VALUES[attr.data_type]
+        values = np.empty(len(attr.data) * width, dtype=kind)
+        attr.data.foreach_get(key, values)
+        return values.reshape(-1, width)
+
+    fine_corners = loop_indices(fine)
+    tags = read(fine, fine.attributes["br_patch"]).astype(np.float64)
+    fine_base = read(fine, fine.attributes["br_face"])[:, 0]
+    first_patch = np.cumsum(np.where(quad, 1, sizes)) - np.where(quad, 1, sizes)
+    from_ngon = np.repeat(~quad, np.where(quad, 1, sizes))
+    corner_face = np.repeat(fine_base, 4)
+    regular = quad[corner_face]
+    cells = np.where(regular, 1 << level, 1 << (level-1))
+    # N-gon corners carry points of a regular polygon. Each fine face lies in one corner's sector,
+    # where the tag is bilinear between the corner, its two edge midpoints and the centre.
+    count = sizes[corner_face]
+    step = 2 * np.pi / count
+    centre = tags.reshape(-1, 4, 3).mean(axis=1)
+    sector = np.repeat(np.rint(np.arctan2(centre[:, 1], centre[:, 0]) / step[::4]), 4) % count
+    c, s = np.cos(-sector * step), np.sin(-sector * step)
+    x, y = tags[:, 0]*c - tags[:, 1]*s, tags[:, 0]*s + tags[:, 1]*c
+    difference = 2 * y / np.sin(step)
+    a, b = np.cos(step) / 4, (1 - np.cos(step)) / 2
+    total = -2 * (x - 1 - np.cos(step) * difference**2 / 4) / (b + np.sqrt(np.maximum(0, b*b - 4*a*(
+        x - 1 - np.cos(step) * difference**2 / 4))))
+    u = np.where(regular, tags[:, 0], (total+difference) * .5) * cells
+    v = np.where(regular, tags[:, 1], (total-difference) * .5) * cells
+    iu, iv = np.rint(u).astype(np.int64), np.rint(v).astype(np.int64)
+    if max(np.abs(u-iu).max(), np.abs(v-iv).max()) > 1e-3 or min(iu.min(), iv.min()) < 0 or (
+            np.maximum(iu, iv) > cells).any():
+        raise ValueError("patch coordinates were not preserved")
+    patch = first_patch[corner_face] + np.where(regular, 0, sector).astype(np.int64)
+    patches = len(from_ngon)
+    rank = np.where(from_ngon, np.cumsum(from_ngon) - 1, np.cumsum(~from_ngon) - 1)
+    # One node table per grid size: quads and the corners of n-gons.
+    tables = []
+    for ngon in (False, True):
+        n = (1 << (level - ngon)) + 1
+        total_patches = int((from_ngon == ngon).sum())
+        table = np.full((total_patches, n, n), -1, dtype=np.int64)
+        chosen = from_ngon[patch] == ngon
+        table[rank[patch[chosen]], iu[chosen], iv[chosen]] = np.nonzero(chosen)[0]
+        if (table < 0).any():
+            raise ValueError("incomplete patch grid")
+        tables.append((n, table))
+
+    def weights(n, t, width, slope):
+        width = min(width, n)
+        g = t * (n-1)
+        first = np.clip(np.floor(g).astype(np.int64) - (width-1) // 2, 0, n - width)
+        local = g - first
+        result = np.zeros((len(t), width)) if slope else np.ones((len(t), width))
+        for i in range(width):
+            for j in range(width):
+                if i == j:
+                    continue
+                if not slope:
+                    result[:, i] *= (local - j) / (i - j)
+                    continue
+                term = np.full(len(t), 1 / (i - j))
+                for k in range(width):
+                    if k != i and k != j:
+                        term *= (local - k) / (i - k)
+                result[:, i] += term
+        return first, result
+
+    def sample(values, which, uv, width=4, slope=(False, False)):
+        """Interpolate fine corner values at patch coordinates. width 1 picks the nearest node.
+
+        slope selects the derivative along U or V, up to the grid spacing.
+        """
+        which, uv = np.asarray(which), np.asarray(uv, dtype=np.float64).reshape(-1, 2)
+        result = np.zeros((len(which), values.shape[1]))
+        for ngon, (n, table) in enumerate(tables):
+            chosen = np.nonzero(from_ngon[which] == bool(ngon))[0]
+            if not len(chosen):
+                continue
+            rows = rank[which[chosen]]
+            if width == 1:
+                near = np.rint(uv[chosen] * (n-1)).astype(np.int64)
+                result[chosen] = values[table[rows, near[:, 0], near[:, 1]]]
+                continue
+            (i0, wu), (j0, wv) = weights(n, uv[chosen, 0], width, slope[0]), weights(n, uv[chosen, 1], width, slope[1])
+            for i in range(wu.shape[1]):
+                for j in range(wv.shape[1]):
+                    result[chosen] += (wu[:, i] * wv[:, j])[:, None] * values[table[rows, i0+i, j0+j]]
+        return result
+
+    positions = np.empty(len(fine.vertices) * 3, dtype=np.float32)
+    fine.vertices.foreach_get("co", positions)
+    corner_positions = positions.reshape(-1, 3).astype(np.float64)[fine_corners]
+    stencil = 2 if linear else 4
+    world = [tuple(row) for row in ob.matrix_world][:3] if footprint else None
+    cache = {}
+
+    def point(which, u, v):
+        key = (which, u, v)
+        found = cache.get(key)
+        if found is None:
+            p = sample(corner_positions, [which], [(u, v)], stencil)[0]
+            p = np.float32(p)  # Cycles evaluates patches in single precision.
+            if world:
+                p = [m[0]*p[0] + m[1]*p[1] + m[2]*p[2] + m[3] for m in world]
+            found = cache[key] = (float(p[0]), float(p[1]), float(p[2]))
+        return found
+
+    split = DiagSplit(point, footprint, rate, scene.cycles.max_subdivisions, from_ngon, len(base.vertices))
+    offset = 0
+    for face in range(faces):
+        split.split_face([int(i) for i in base_corners[offset:offset + sizes[face]]], int(first_patch[face]))
+        offset += sizes[face]
+    owner, where, triangles, tri_patch, tri_uv = dice_subpatches(
+        split, lambda which, uv: sample(corner_positions, which, uv, stencil))
+    if not triangles:
+        raise ValueError("no triangles")
+    used = owner >= 0
+    points = np.zeros((split.verts, 3), dtype=np.float32)
+    base.vertices.foreach_get("co", points[:len(base.vertices)].ravel())
+    points[used] = sample(corner_positions, owner[used], where[used], stencil)
+    tri_patch, tri_uv = np.array(tri_patch), np.array(tri_uv).reshape(-1, 2)
+    patch_face = np.repeat(np.arange(faces), np.where(quad, 1, sizes))
+    first_fine = np.full(faces, -1, dtype=np.int64)
+    first_fine[fine_base[::-1]] = np.arange(fine_faces)[::-1]
+
+    mesh = bpy.data.meshes.new(ob.data.name)
+    try:
+        mesh.from_pydata(points.tolist(), [], triangles)
+        mesh.update(calc_edges=True)
+        for material in base.materials:
+            mesh.materials.append(material)
+        for attr in fine.attributes:
+            if (attr.name.startswith(".") or attr.name in {"position", "rest_position", "br_patch", "br_face",
+                                                           DICING_NORMAL}
+                    or attr.data_type not in ATTRIBUTE_VALUES or attr.domain not in {"POINT", "CORNER", "FACE"}):
+                continue
+            values = read(fine, attr)
+            key, width, kind = ATTRIBUTE_VALUES[attr.data_type]
+            smooth = 4 if kind == "f4" else 1
+            if attr.domain == "FACE":
+                values = values[first_fine[patch_face[tri_patch]]]
+            elif attr.domain == "CORNER":
+                values = sample(values, np.repeat(tri_patch, 3), tri_uv, smooth)
+            else:
+                moved = np.zeros((split.verts, width))
+                moved[used] = sample(values[fine_corners], owner[used], where[used], smooth)
+                values = moved
+            if attr.data_type == "FLOAT2" and attr.domain == "CORNER":
+                mesh.uv_layers.new(name=attr.name, do_init=False)
+                target = mesh.attributes[attr.name]
+            else:
+                target = mesh.attributes.get(attr.name) or mesh.attributes.new(attr.name, attr.data_type, attr.domain)
+            target.data.foreach_set(key, np.ascontiguousarray(values, dtype=kind).ravel())
+        # Store the undeformed positions explicitly. Blender's own rest positions would be the diced ones.
+        if rest_corners is None:
+            rest = fine.attributes.get("rest_position")
+            rest_corners = (read(fine, rest)[fine_corners] if rest and rest.domain == "POINT"
+                            and rest.data_type == "FLOAT_VECTOR" else corner_positions)
+        moved = points.astype(np.float64)
+        moved[used] = sample(rest_corners, owner[used], where[used], stencil)
+        mesh.attributes.new("rest_position", "FLOAT_VECTOR", "POINT").data.foreach_set(
+            "vector", moved.astype(np.float32).ravel())
+        # Cycles displaces along the limit normal, or along interpolated base normals for linear patches.
+        if linear:
+            normals = sample(read(fine, fine.attributes[DICING_NORMAL])[fine_corners], owner[used], where[used], 2)
+        else:
+            normals = np.cross(sample(corner_positions, owner[used], where[used], 4, (True, False)),
+                               sample(corner_positions, owner[used], where[used], 4, (False, True)))
+        length = np.linalg.norm(normals, axis=1, keepdims=True)
+        moved = np.zeros((split.verts, 3))
+        moved[used] = np.where(length > 1e-12, normals / np.maximum(length, 1e-30), (0, 0, 1))
+        mesh.attributes.new(DICING_NORMAL, "FLOAT_VECTOR", "POINT").data.foreach_set(
+            "vector", moved.astype(np.float32).ravel())
+        if not displaced:
+            # Cycles shades smooth faces with these normals. It recomputes them only after displacement.
+            mesh.normals_split_custom_set_from_vertices(moved.tolist())
+        for layer in mesh.uv_layers:
+            layer.active_render = fine.uv_layers[layer.name].active_render
+        if fine.uv_layers.active and fine.uv_layers.active.name in mesh.uv_layers:
+            mesh.uv_layers.active = mesh.uv_layers[fine.uv_layers.active.name]
+        for name in ("active_color_name", "default_color_name"):
+            if getattr(fine.attributes, name, "") in mesh.attributes:
+                setattr(mesh.attributes, name, getattr(fine.attributes, name))
+        # Generated coordinates keep the base mesh's texture space, as in Cycles.
+        location, size = ob.data.texspace_location.copy(), ob.data.texspace_size.copy()
+        mesh.use_auto_texspace = False
+        mesh.texspace_location, mesh.texspace_size = location, size
+        mesh.texco_mesh = ob.data.texco_mesh
+        mesh.update()
+    except Exception:
+        bpy.data.meshes.remove(mesh)
+        raise
+    return mesh
+
+
+def prepare_dicing(scene, ob, mod, cleanup, displaced, requested):
+    """Replace the adaptive modifier with Cycles' diced mesh for this evaluation.
+
+    requested lists the objects whose rest positions the caller asked Blender for and will switch off again.
+    """
+    try:
+        mesh = dice_mesh(scene, ob, mod, displaced)
+    except (ValueError, RuntimeError) as exc:  # Blender reports failed evaluations as RuntimeError.
+        warn("object %s: adaptive subdivision uses one uniform level (%s)" % (ob.name, exc))
+        if any(displacement_output(s.material) for s in ob.material_slots):
+            uniform_dicing(scene, ob, mod, cleanup)
+        return
+    cleanup.callback(bpy.data.meshes.remove, mesh)
+    cleanup.callback(setattr, ob, "data", ob.data)
+    ob.data = mesh
+    # The mesh carries its own rest positions.
+    if ob in requested:
+        requested.remove(ob)
+    else:
+        cleanup.callback(setattr, ob, "add_rest_position_attribute", True)
+    ob.add_rest_position_attribute = False
+    # The diced mesh already includes every modifier of the stack.
+    for m in ob.modifiers:
+        cleanup.callback(setattr, m, "show_render", m.show_render)
+        m.show_render = False
+
+
+def uniform_dicing(scene, ob, mod, cleanup):
     # Sample the middle as well as the corners. Large patches may straddle
     # the dicing camera even when all corners are outside its frustum.
     mesh = ob.data
@@ -3765,9 +4940,14 @@ def displacement_offsets(ob, mesh, matrix, index, mat, socket):
                 offsets.setdefault(i, []).append(t*x + n*y + n.cross(t).normalized()*(z*sign))
         return {i: sum(v, Vector()) / len(v) for i, v in offsets.items()}
     result = {}
+    diced = mesh.attributes.get(DICING_NORMAL)
+    if diced and (diced.domain != "POINT" or diced.data_type != "FLOAT_VECTOR" or len(diced.data) != len(mesh.vertices)):
+        diced = None
     for i in {i for face in faces for i in face.vertices}:
         if scalar:
             n = mesh.vertices[i].normal
+            if diced and diced.data[i].vector.length_squared:
+                n = diced.data[i].vector.copy()
             if inverse is not None:
                 n = (inverse.transposed() @ n).normalized()
             delta = n * float(values[i, 0])
@@ -3831,13 +5011,15 @@ def displacement_bump(graph, mat):
                                         graph.constant(.1), graph.emit("normal"))
 
 
-def hair_material(ob, mat, mats, images, graph=None):
-    name = "hair%d" % len(mats)
+def hair_material(ob, mat, mats, images, graph=None, kind="hair"):
+    name = "%s%d" % (kind, len(mats))
     color, mapping, normal, bump, bsdf, emission = material_params(mat, images, graph=graph)
     record = f(*color)
-    if ((graph and (graph.attributes or graph.uv_layer is not None)) or mapping or normal
+    # Point cloud instances carry their own shader attributes.
+    attributes = graph and graph.attributes and ob.type != "POINTCLOUD"
+    if (attributes or (graph and graph.uv_layer is not None) or mapping or normal
             or bump or (bsdf and (bsdf[1] or bsdf[3][0]))):
-        warn("hair %s: mesh attributes or texture parameters unavailable" % ob.name)
+        warn("%s %s: mesh attributes or texture parameters unavailable" % (kind, ob.name))
     if bsdf:
         record += " principled " + f(*bsdf[0]) + (" multiscatter" if bsdf[2] else "")
     if not getattr(ob, "visible_shadow", True):
@@ -3895,6 +5077,8 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
         graph.particle_path = True
         name = hair_material(ob, mat, mats, images, graph)
         graphs[name] = graph
+        if not ribbon and any(key[0].startswith("closure_hair_") for key in graph.nodes):
+            warn("hair %s: hair closures on tessellated tubes follow triangle edges, not the strand" % ob.name)
         CLAMP_FACTS["surfaces"][name] = "particle hair on " + ob.name
         divisions = 1 << min(scene.cycles_curves.subdivisions, 10)
         if dense or steps * divisions * (end - first) > 65536:
@@ -3942,37 +5126,190 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
             warn("hair %s: no renderable particle paths" % ob.name)
 
 
-def hair_geometry(ob, mats, tris, images, ribbon):
-    # Blender's modern Curves data is not a Mesh. Preserve per-point radii
-    # and curve-domain material indices, using the same strand primitive as
-    # hand-authored scenes. Legacy beveled Curve objects still use to_mesh.
+def spline_keys(keys, divisions):
+    """Sample Catmull-Rom keys as Cycles evaluates 3D curves: every component together, with the end keys repeated."""
+    last = len(keys) - 1
+    out = []
+    for i in range(last):
+        quads = list(zip(keys[max(i-1, 0)], keys[i], keys[i+1], keys[min(i+2, last)]))
+        for j in range(divisions):
+            t = j / divisions
+            out.append(tuple(.5 * (2*b + (c-a)*t + (2*a - 5*b + 4*c - d)*t*t + (3*b - a - 3*c + d)*t*t*t)
+                             for a, b, c, d in quads))
+    out.append(tuple(keys[-1]))
+    return out
+
+
+# Refinement stops near this many triangles per Curves or point cloud object.
+MODERN_TRIANGLES = 1 << 20
+
+
+def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
+    # Blender's modern Curves data is not a Mesh. Cycles reads its control points as Catmull-Rom keys with
+    # per-point radii and shades every curve with the first material slot (blender/curves.cpp). Legacy beveled
+    # Curve objects still use to_mesh.
+    ob = inst.object
     data = ob.data
-    slots = []
-    for slot in ob.material_slots:
-        mat = slot.material
-        name = hair_material(ob, mat, mats, images)
-        slots.append(name)
-    if not slots:
-        mats.setdefault("default", f(.8, .8, .8))
-        slots.append("default")
-    indices = data.attributes.get("material_index")
+    ribbon = scene.cycles_curves.shape == "RIBBONS"
+    smooth = scene.cycles_curves.shape in {"RIBBONS", "THICK"}
+    mat = ob.material_slots[0].material if ob.material_slots else None
+    graph = ShaderGraph(images, ob, mw, mat)
+    graph.random = object_random(inst)
+    graph.particle_path = graph.curve_keys = True
+    name = hair_material(ob, mat, mats, images, graph)
+    graphs[name] = graph
+    CLAMP_FACTS["surfaces"][name] = "curves on " + ob.name
     radii = data.attributes.get("radius")
+    segments = sum(max(c.points_length - 1, 0) for c in data.curves)
+    if ribbon:
+        # Cycles splits each ribbon segment into this many straight pieces.
+        sides, divisions = 8, 1 << min(scene.cycles_curves.subdivisions, 4)
+        while divisions > 1 and segments * divisions > MODERN_TRIANGLES:
+            divisions >>= 1
+    else:
+        # Cycles intersects the smooth tube itself, so refine while the object stays small.
+        sides, divisions = next((c for c in ((32, 8), (16, 8), (16, 4), (8, 4), (8, 2))
+                                 if 2 * c[0] * c[1] * segments <= MODERN_TRIANGLES), (8, 1))
+    if not smooth:
+        divisions = 1
+    # A regular polygon of this radius has the circumference of the round tube, which keeps its mean width.
+    inflate = 1 if ribbon else (math.pi / sides) / math.sin(math.pi / sides)
+    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
+    start = len(tris)
     for curve in data.curves:
-        slot = indices.data[curve.index].value if indices else 0
-        name = slots[max(0, min(slot, len(slots) - 1))]
-        points = []
+        keys, lengths = [], []
         for p in curve.points:
-            pos = tuple(p.position)
-            radius = p.radius if radii else .01
-            if not points or points[-1][:3] != pos:
-                points.append((*pos, radius))
-        if len(points) < 2 or not any(p[3] > 0 for p in points):
+            key = (*p.position, p.radius if radii else .005)
+            if not keys:
+                lengths.append(0.)
+            elif keys[-1][:3] != key[:3]:
+                lengths.append(lengths[-1] + (Vector(key[:3]) - Vector(keys[-1][:3])).length)
+            else:
+                continue
+            keys.append(key)
+        if len(keys) < 2 or not any(k[3] > 0 for k in keys):
             continue
-        if len(points) > 65536 or any(not 0 <= p[3] <= 1e9 for p in points):
+        steps = divisions
+        while steps > 1 and (len(keys) - 1) * steps >= 65536:
+            steps >>= 1
+        if (len(keys) > 65536 or not 0 < lengths[-1] < math.inf
+                or any(not (0 <= k[3] <= 1e9 and all(abs(x) <= COORD_MAX for x in k[:3])) for k in keys)):
             warn("hair %s: invalid strand omitted" % ob.name)
             continue
-        tris.append("strand %s 8 %d " % (name, len(points)) + f(*(x for p in points for x in p))
-                    + (" ribbon" if ribbon else ""))
+        # Cycles interpolates Intercept and Thickness linearly between keys, unlike the tube itself.
+        points, intercepts, widths = [], [], []
+        for j, key in enumerate(spline_keys(keys, steps) if steps > 1 else keys):
+            if points and points[-1][:3] == key[:3]:
+                continue
+            a, t = divmod(j, steps)
+            b = min(a + 1, len(keys) - 1)
+            points.append((*key[:3], min(max(key[3], 0.), 1e9)))
+            intercepts.append((lengths[a] + (lengths[b] - lengths[a]) * t / steps) / lengths[-1])
+            widths.append(2 * scale * (keys[a][3] + (keys[b][3] - keys[a][3]) * t / steps))
+        if len(points) < 2 or any(a[:3] == b[:3] for a, b in zip(points, points[2:])):
+            continue
+        channels = []
+        for field in graph.strand_channels:
+            if field == "dimensions":
+                channels.append([(lengths[-1], width, 0, 1) for width in widths])
+            elif field == "intercept":
+                channels.append([(v, v, v, 1) for v in intercepts])
+            else:
+                channels.append([(*(mw.to_3x3() @ (Vector(points[min(j+1, len(points)-1)][:3]) -
+                                                     Vector(points[max(0, j-1)][:3]))).normalized(), 1)
+                                 for j in range(len(points))])
+        tris.append("strand %s %d %d " % (name, sides, len(points))
+                    + f(*(x for p in points for x in (*p[:3], p[3] * inflate)))
+                    + (" ribbon" if ribbon else "")
+                    + (" strand_u " + f(index_random(curve.index)) if graph.strand_random else "")
+                    + "".join(" strand_attr " + f(*(x for row in channel for x in row)) for channel in channels))
+    if len(data.curves) and len(tris) == start:
+        warn("hair %s: no renderable curves" % ob.name)
+
+
+def unit_sphere(level, cache={}):
+    """Triangles of an icosphere whose surface area equals the unit sphere, so emitted power and mean silhouette match."""
+    if level not in cache:
+        g = (1 + math.sqrt(5)) / 2
+        verts = [Vector(v).normalized() for v in (
+            (-1, g, 0), (1, g, 0), (-1, -g, 0), (1, -g, 0), (0, -1, g), (0, 1, g),
+            (0, -1, -g), (0, 1, -g), (g, 0, -1), (g, 0, 1), (-g, 0, -1), (-g, 0, 1))]
+        faces = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4), (11, 10, 2),
+                 (10, 7, 6), (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5),
+                 (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1)]
+        faces = [tuple(verts[i] for i in face) for face in faces]
+        for _ in range(level):
+            split = []
+            for a, b, c in faces:
+                ab, bc, ca = ((a+b).normalized(), (b+c).normalized(), (c+a).normalized())
+                split += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
+            faces = split
+        area = sum((b-a).cross(c-a).length / 2 for a, b, c in faces)
+        cache[level] = faces, math.sqrt(4 * math.pi / area)
+    return cache[level]
+
+
+def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options):
+    # Cycles renders each point of a point cloud as a sphere shaded by the first material slot.
+    ob = inst.object
+    cloud = ob.data
+    spheres = []
+    for i, p in enumerate(cloud.points):
+        if not (all(abs(x) <= COORD_MAX for x in p.co) and 0 <= p.radius <= 1e9):
+            warn("point cloud %s: invalid point omitted" % ob.name)
+        elif p.radius > 0:
+            spheres.append((i, Vector(p.co), p.radius))
+    if not spheres:
+        return objects
+    level = next((n for n in (3, 2, 1) if len(spheres) * 20 * 4**n <= MODERN_TRIANGLES), 0)
+    if len(spheres) * 20 > 16777216:
+        warn("point cloud %s: %d points exceed the triangle limit, object omitted" % (ob.name, len(spheres)))
+        return objects
+    mat = ob.material_slots[0].material if ob.material_slots else None
+    graph = ShaderGraph(images, ob, mw, mat)
+    graph.random = object_random(inst)
+    name = hair_material(ob, mat, mats, images, graph, "points")
+    graphs[name] = graph
+    CLAMP_FACTS["surfaces"][name] = "point cloud " + ob.name
+    faces, grow = unit_sphere(level)
+    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
+    # Keep animated points in object space: interpolating their world-space
+    # endpoints would change the trajectory when the cloud rotates.
+    start = len(tris)
+    if not motion:
+        tris.append("asset " + name)
+        for face in faces:
+            tris.append("tri %s %s n %s" % (name, f(*(x for v in face for x in v * grow)),
+                                            f(*(x for v in face for x in v))))
+        tris.append("endasset")
+        if options:
+            tris.append("object %d" % objects + options)
+    for i, center, radius in spheres:
+        suffix = ""
+        for key in graph.attributes:
+            if key is POINT_CENTER:
+                values = (*(mw @ center), radius * scale)
+            elif key is POINT_RANDOM:
+                values = (index_random(i),) * 3 + (1,)
+            else:
+                values = attribute_value(cloud.attributes[key], i)
+            if not all(abs(x) <= COORD_MAX for x in values):
+                warn("point cloud %s: invalid shader attribute, using zero on affected point" % ob.name)
+                values = (0,) * 4
+            suffix += (" graph_attr " + f(*values * 3) if motion else " instance_attr " + f(*values))
+        if motion:
+            for face in faces:
+                tris.append("tri %s %s%s n %s" % (name, f(*(x for v in face for x in center + v * (radius * grow))),
+                                                 suffix, f(*(x for v in face for x in v))))
+        else:
+            transform = mw @ Matrix.Translation(center) @ Matrix.Scale(radius, 4)
+            tris.append("instance %s " % name + affine(transform) + suffix)
+    if motion:
+        return linked_instance(tris, start, assets, mw, motion, objects, options)
+    if options:
+        tris.append("object -1")
+        objects += 1
+    return objects
 
 
 def outside_render(scene, ob, matrix):
@@ -4026,6 +5363,34 @@ def receiver_groups(dg, shadows=False):
             (exclude if entry.light_linking.link_state == "EXCLUDE" else include).update(child.all_objects)
         groups[c] = len(groups)+1, include, exclude
     return groups
+
+
+def link_options(ob, groups, shadows):
+    """The object record suffix for light linking, shadow linking and ray visibility; empty when nothing applies."""
+    excluded = sum(1 << (i-1) for i, include, exclude in groups.values()
+                   if ob.original in exclude or (include and ob.original not in include))
+    unblock = sum(1 << (i-1) for i, include, exclude in shadows.values()
+                  if ob.original in exclude or (include and ob.original not in include))
+    links = getattr(ob.original, "light_linking", None)
+    blocker = shadows.get(links.blocker_collection) if links else None
+    options = (" exclude %d" % excluded if excluded else "") + (" unblock %d" % unblock if unblock else "")
+    if blocker:
+        options += " blocker %d" % blocker[0]
+    # A hidden ray type passes through the object. Shadow rays use noshadow materials.
+    for kind in ("camera", "diffuse", "glossy", "transmission"):
+        if not getattr(ob, "visible_" + kind, True):
+            options += " no" + kind
+    return options
+
+
+def linked_instance(tris, start, assets, matrix, motion, objects, options):
+    """write_instance, with the instance in its own object record when it has link options. Returns the next object id."""
+    write_instance(tris, start, assets, matrix, motion)
+    if len(tris) == start or not options:
+        return objects
+    tris.insert(len(tris) - 1, "object %d" % objects + options)
+    tris.append("object -1")
+    return objects + 1
 
 
 def collect(dg, poses=None, frozen=None, motion_keys=None):
@@ -4205,8 +5570,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "CURVES":
             start = len(tris)
-            hair_geometry(ob, mats, tris, images, dg.scene_eval.cycles_curves.shape == "RIBBONS")
-            write_instance(tris, start, assets, mw, motion)
+            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs)
+            objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows))
+            continue
+        if ob.type == "POINTCLOUD":
+            objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
+                                     link_options(ob, groups, shadows))
             continue
         if ob.type not in {"MESH", "CURVE", "SURF", "META", "FONT"}:
             continue
@@ -4214,6 +5583,11 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         me = ob.to_mesh()
         if me is None:
+            continue
+        # Geometry Nodes can leave an empty companion mesh next to the
+        # point cloud. Its unused materials have no mesh attributes to read.
+        if not me.polygons:
+            ob.to_mesh_clear()
             continue
         if frozen is not None and (not getattr(ob.cycles, "use_motion_blur", True)
                                    or not getattr(ob.cycles, "use_deform_motion", True)):
@@ -4388,19 +5762,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         tagged = any(layers[n][4] for n in names if n in layers) or any(
             op == "closure_subsurface" and "walk" in args
             for n in names if n in graphs for op, *args in graphs[n].nodes)
-        excluded = sum(1 << (i-1) for i, include, exclude in groups.values()
-                       if ob.original in exclude or (include and ob.original not in include))
-        unblock = sum(1 << (i-1) for i, include, exclude in shadows.values()
-                      if ob.original in exclude or (include and ob.original not in include))
-        links = getattr(ob.original, "light_linking", None)
-        blocker = shadows.get(links.blocker_collection) if links else None
-        options = (" exclude %d" % excluded if excluded else "") + (" unblock %d" % unblock if unblock else "")
-        if blocker:
-            options += " blocker %d" % blocker[0]
-        # A hidden ray type passes through the object. Shadow rays use noshadow materials.
-        for kind in ("camera", "diffuse", "glossy", "transmission"):
-            if not getattr(ob, "visible_" + kind, True):
-                options += " no" + kind
+        options = link_options(ob, groups, shadows)
         tagged = tagged or bool(options)
         if tagged:
             tris.append("object %d" % objects + options)
@@ -5185,8 +6547,8 @@ def prepare_render(scene, extract, cleanup):
             _rest_sources.add(ob)
             if ob.is_editable:
                 mod = adaptive_modifier(ob)
-                if mod and any(displacement_output(s.material) for s in ob.material_slots):
-                    prepare_dicing(scene, ob, mod, cleanup)
+                if mod:
+                    prepare_dicing(scene, ob, mod, cleanup, bool(fields), changed)
                 if fields:
                     prepare_displacement(ob, fields, cleanup)
         return _evaluate_render(scene, extract)
@@ -5265,7 +6627,12 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     else:
         mats, tris, lights, images = evaluate_render(scene, lambda dg: collect(dg, frozen=frozen, motion_keys=motion_keys))
     environment = []
+    WORLD_SUNS.clear()
     world = world_rgb(scene, environment)
+    if WORLD_SUNS and sum(r.startswith("sun ") for r in lights) >= SUN_MAX:
+        warn("Sky Texture Sun omitted: only %d suns are supported" % SUN_MAX)
+    else:
+        lights.extend(WORLD_SUNS)
     visibility = getattr(scene.world, "cycles_visibility", None)
     world_flags = "".join(" no" + kind for kind in ("camera", "diffuse", "glossy", "transmission")
                           if not getattr(visibility, kind, True))

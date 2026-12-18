@@ -24,7 +24,10 @@ pub fn environment(scene: &Scene, d: V) -> V {
     let u = 0.5 - d.1.atan2(d.0) / std::f64::consts::TAU;
     let v = 0.5 + d.2.atan2(d.0.hypot(d.1)) / std::f64::consts::PI;
     let x = u * im.width as f64 - 0.5;
-    let y = v * im.height as f64 - 0.5;
+    let mut y = v * im.height as f64 - 0.5;
+    if scene.environment_poles {
+        y = y.clamp(0., (im.height - 1) as f64);
+    }
     scene.world * filtered(&scene.pixels, im, x, y, false)
 }
 

@@ -17,6 +17,10 @@ pub(super) enum Closure {
     // Child, tint, weight, roughness, optional coat IOR (None for sheen), normal.
     Layer(u8, [u8; 3], u8, u8, Option<u8>, Normal, bool),
     Subsurface([u8; 3], u8, [u8; 3], Normal, Option<[u8; 3]>),
+    // Kind (0 reflection, 1 transmission, 2 Chiang), color or absorption,
+    // parameters and optional tangent. Legacy: offset, roughness U, roughness V.
+    // Chiang: roughness, radial roughness, coat, IOR, offset.
+    Hair(u8, [u8; 3], [u8; 5], Normal),
     Add(u8, u8),
     Mix(u8, u8, u8),
 }
@@ -148,6 +152,15 @@ impl Closure {
                 extra[0] = ior.unwrap_or_default().into();
                 (if ior.is_some() { 8 } else { 9 }, c, a, r, w)
             }
+            Hair(kind, c, p, tangent) => {
+                extra = [
+                    p[3].into(),
+                    p[4].into(),
+                    super::pack_normal(tangent),
+                    kind.into(),
+                ];
+                (15, c, p[0], p[1], p[2])
+            }
             Subsurface(c, scale, radius, _, walk) => {
                 extra[1] = super::pack_normal(walk);
                 extra[0] = super::pack_normal(Some(radius));
@@ -194,6 +207,17 @@ pub struct Scattering {
     /// Thickness in nm, film index, substrate index (opaque only).
     pub film: Vec3,
     pub inv_abbe: f64,
+    pub hair: Option<HairLobe>,
+}
+
+/// Cycles Hair BSDF (kind 0 reflection, 1 transmission: offset, roughness U,
+/// roughness V) or Chiang Principled Hair (kind 2: roughness, radial
+/// roughness, coat, IOR, offset). `tangent` is zero without a Tangent link.
+#[derive(Clone, Copy)]
+pub struct HairLobe {
+    pub kind: u8,
+    pub params: [f32; 5],
+    pub tangent: Vec3,
 }
 
 pub(super) fn interpret(
@@ -329,6 +353,7 @@ pub(super) fn interpret(
             | Glass(..)
             | Principled(..)
             | Anisotropic(..)
+            | Hair(..)
             | Subsurface(..) => {
                 if scatter {
                     total += magnitude;
@@ -403,6 +428,21 @@ pub(super) fn interpret(
                         selected.sheen = true;
                         selected.color = c.map(unit).into();
                     }
+                }
+                Hair(kind, c, p, tangent) => {
+                    // The absorption coefficient is unbounded, unlike a color.
+                    selected.color = if kind == 2 {
+                        c.map(|id| read(id).max(0.)).into()
+                    } else {
+                        c.map(unit).into()
+                    };
+                    selected.metallic = Some(0.);
+                    selected.roughness = 1.;
+                    selected.hair = Some(HairLobe {
+                        kind,
+                        params: p.map(read),
+                        tangent: Vec3::from(tangent.unwrap_or_default().map(read)),
+                    });
                 }
                 Subsurface(c, scale, radius, n, walk) => {
                     selected.walk = walk.map(|ids| Vec3::from(ids.map(read)));

@@ -219,6 +219,16 @@ BR_FN float principledEllipse(BR_VEC n, BR_VEC w, BR_VEC t, float aspect) {
     float x=dot(t,w)*aspect, y=dot(cross(n,t),w)/aspect;
     return x*x+y*y;
 }
+// Hair replaces every other lobe. Its f includes the cosine. Keep Hair out
+// of PrincipledMs and ShaderSurface: on Metal, members added to either were
+// lost once the struct was passed by value.
+BR_FN Principled hairPrincipled(Hair hair, BR_VEC wo, BR_VEC wi) {
+    HairValue value = hairEval(hair,wo,wi);
+    Principled r;
+    r.f = value.f;
+    r.pdf = value.pdf;
+    return r;
+}
 // f (without the cosine) and the mixture pdf of wi. pdf 0 marks an invalid wi.
 BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, PrincipledMs ms) {
     Principled r;
