@@ -87,9 +87,9 @@ def batch(out, keys, devices, flags, ingest, log, verbose):
     print("$", shlex.join(cmd), file=log, flush=True)
     offset = log.tell()
     first = ""
-    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=None if verbose else log,
-                          text=True, errors="replace") as proc:
-        try:
+    try:
+        with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=None if verbose else log,
+                              text=True, errors="replace") as proc:
             first = proc.stdout.readline().strip()
             print(first, file=log, flush=True)
             if verbose:
@@ -98,21 +98,22 @@ def batch(out, keys, devices, flags, ingest, log, verbose):
                 print(line, file=log, end="", flush=True)
                 if verbose:
                     print(line, end="", flush=True)
-        except KeyboardInterrupt:
-            if first:
-                print("Interrupted batch files kept:", first, file=log, flush=True)
-                print("Interrupted batch files kept:", first, file=sys.stderr, flush=True)
-            raise
-    folder = Path(first)
-    if folder.parent != RUNS or not folder.name.startswith("run-") or folder.resolve() != folder:
-        raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(tail(log, offset))}")
-    try:
-        if proc.returncode not in (0, 1):
+        folder = Path(first)
+        if folder.parent != RUNS or not folder.name.startswith("run-") or folder.resolve() != folder:
             raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(tail(log, offset))}")
-        return adopt(out, folder, keys, devices, log)
-    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
-        # A batch that is not accepted keeps its folder as the runner left it.
-        raise ValueError(f"{exc}; its files are in {folder}") from exc
+        try:
+            if proc.returncode not in (0, 1):
+                raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(tail(log, offset))}")
+            return adopt(out, folder, keys, devices, log, proc.returncode)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            # A batch that is not accepted keeps its folder as the runner left it.
+            raise ValueError(f"{exc}; its files are in {folder}") from exc
+    except KeyboardInterrupt:
+        # Moves already made are undone before this, so the batch folder is whole.
+        if first:
+            print("Interrupted batch files kept:", first, file=log, flush=True)
+            print("Interrupted batch files kept:", first, file=sys.stderr, flush=True)
+        raise
 
 
 def tail(log, offset):
@@ -122,7 +123,7 @@ def tail(log, offset):
         return check.excerpt(stream.read().decode(errors="replace"))
 
 
-def adopt(out, folder, keys, devices, log):
+def adopt(out, folder, keys, devices, log, status):
     """Check one finished batch, move its scene folders into the matrix folder out and return its rows.
 
     The runner numbers scene folders within a batch, so every batch has a 0000-none. In out each scene's
@@ -133,6 +134,9 @@ def adopt(out, folder, keys, devices, log):
     expected = {(key, b) for key in keys for b in devices}
     if len(rows) != len(expected) or {(r["id"], r["backend"]) for r in rows} != expected:
         raise ValueError("missing, extra or duplicate scene results")
+    # tools/corpus.py exits 1 only when a row did not pass. With every row passing, 1 is a crash after them.
+    if status and all(row.get("status") == "pass" for row in rows):
+        raise ValueError("corpus runner failed (1) after recording every scene")
     sources = {key: folder / f"{i:04}-none" for i, key in enumerate(keys)}
     names = {key: key.replace("/", "+") + "." + "-".join(devices) for key in keys}
     for row in rows:
@@ -151,21 +155,32 @@ def adopt(out, folder, keys, devices, log):
             raise ValueError(f"invalid ingestion evidence for {row['id']}")
         if row.get("folder") != sources[row["id"]].name:
             raise ValueError(f"unexpected scene folder for {row['id']}")
+        if status in ("pass", "fail", "omission") and not sources[row["id"]].is_dir():
+            raise ValueError(f"no scene folder for the comparison of {row['id']}")
     # A "+" in an ID could make two names equal, a link could lead out of the batch and a folder already in
     # out belongs to someone else.
     if (not all(re.fullmatch(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*", key) and ".." not in key for key in keys)
             or any(source.is_symlink() or (source.exists() and not source.is_dir()) for source in sources.values())
             or any(os.path.lexists(out / name) for name in names.values())):
         raise ValueError("unsafe or repeated scene folder")
-    moved = []
+    moved, claimed = [], []
     try:
         for key, source in sources.items():
             if source.is_dir() and any(source.iterdir()):
-                os.rename(source, out / names[key])  # never a copy, and never onto an existing folder
+                # Claim the name first: mkdir fails on anything already there, and the rename then replaces
+                # only the empty folder made here. A rename never copies.
+                os.mkdir(out / names[key])
+                claimed.append(out / names[key])
+                os.rename(source, out / names[key])
                 moved.append(key)
-    except OSError:
+    except BaseException:  # including Ctrl-C between two renames
         for key in reversed(moved):
             os.rename(out / names[key], sources[key])
+        for path in claimed:
+            try:
+                path.rmdir()
+            except OSError:
+                pass  # moved back already, or someone else's files went in
         raise
     for row in rows:
         row["folder"] = names[row["id"]]
@@ -174,7 +189,8 @@ def adopt(out, folder, keys, devices, log):
             source.rmdir()  # a scene that stopped before Blender has rows and no files
     # The batch's own report and dashboard now describe folders that moved. Anything else stays, and is named.
     for name in ("report.json", "index.html"):
-        (folder / name).unlink(missing_ok=True)
+        if (folder / name).is_file() and not (folder / name).is_symlink():
+            (folder / name).unlink()
     try:
         folder.rmdir()
     except OSError:
@@ -215,6 +231,16 @@ def run(args):
         if (not out.is_absolute() or out.resolve() != out or out.parent != ROOT / "build/test-runs"
                 or not out.is_dir()):
             raise ValueError("unsafe test report directory")
+        # An earlier run's scene report, or its scenes.json pointer to one elsewhere.
+        if any(os.path.lexists(out / name) for name in ("report.json", "scenes.json")):
+            raise ValueError(f"{out} already has a scene report")
+        # Nothing this writes may already be there, not even a link that would lead elsewhere.
+        if any(os.path.lexists(out / name) for name in ("report.tmp", "index.html", "batches.log")):
+            raise ValueError(f"{out} already has scene output")
+        # Scene folders move by rename, which cannot cross filesystems. Say so before any batch runs.
+        RUNS.mkdir(parents=True, exist_ok=True)
+        if os.stat(RUNS).st_dev != os.stat(out).st_dev:
+            raise ValueError(f"{out} and {RUNS} are on different filesystems")
     else:
         RUNS.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="matrix-", dir=RUNS))
@@ -240,7 +266,7 @@ def run(args):
                 f"{len(report['results'])}/{report['planned']} results, {len(report['problems'])} problems")
 
     try:
-        with (out / "batches.log").open("a") as log, check.progress(describe):
+        with (out / "batches.log").open("x") as log, check.progress(describe):
             return matrix(args, ids, groups, core, out, report, blends, log)
     except KeyboardInterrupt:
         # The report holds every batch filed so far. A batch that was running said where its files are.

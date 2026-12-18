@@ -130,6 +130,14 @@ if "--ingest" in sys.argv:
         sys.exit(3)
     elif mode == "stray":  # an unexpected file beside the scenes
         (folder / "stray.txt").write_text("stray")
+    elif mode == "odd-dashboard":  # something unexpected where the batch's dashboard goes
+        (folder / "index.html").unlink()
+        (folder / "index.html").mkdir()
+        (folder / "index.html/keep.txt").write_text("keep")
+    elif mode == "no-folder":  # a compared row without the images it was measured from
+        for path in sorted(case.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink()
+        case.rmdir()
     elif mode == "skipped":  # stopped before Blender: a row, an empty folder and no evidence
         row = dict({k: v for k, v in row.items() if k not in ("metrics", "ingestion")}, status="skipped",
                    detail="offline cache miss")
@@ -141,13 +149,16 @@ rows = [row]
 if mode == "duplicate" and "--ingest" in sys.argv:
     rows.append(row)
 (folder / "report.json").write_text(json.dumps(dict(schema=1, planned=1, results=rows)))
+if mode == "late-crash" and "--ingest" in sys.argv:  # every row recorded, then a crash
+    sys.exit(1)
 """)
     for mode, strict, status in (("pass", False, 0), ("unsupported", False, 0), ("unsupported", True, 1),
                                  ("missing", False, 1), ("changed", False, 1), ("wrong", False, 1),
                                  ("duplicate", False, 1), ("unmeasured", False, 1), ("unknown", False, 1),
                                  ("false-pass", False, 1), ("malformed", False, 1), ("null", False, 1),
                                  ("no-images", False, 1), ("skipped", False, 0), ("crash", False, 1),
-                                 ("stray", False, 0)):
+                                 ("stray", False, 0), ("odd-dashboard", False, 0), ("no-folder", False, 1),
+                                 ("late-crash", False, 1)):
         parent = root / "build/test-runs" / f"{mode}-{strict}"
         parent.mkdir(parents=True)
         (parent / "summary.json").write_text("this run's summary")
@@ -161,7 +172,8 @@ if mode == "duplicate" and "--ingest" in sys.argv:
         assert "scene progress 843" in batch_log and "batch warning" in batch_log
         # One br test run is one folder: its summary, the scene report, one dashboard, the batch log and a
         # folder per scene. The two scenes ran in two batches that both numbered their scene 0000-none.
-        refused = mode in ("duplicate", "unmeasured", "unknown", "false-pass", "null", "crash")
+        refused = mode in ("duplicate", "unmeasured", "unknown", "false-pass", "null", "crash", "no-folder",
+                           "late-crash")
         filed = [key for key in ids if key == ids[0] or not (refused or mode == "skipped")]
         assert sorted(p.name for p in parent.iterdir()) == sorted(
             ["index.html", "report.json", "summary.json", "batches.log", *(names[key] for key in filed)]), (
@@ -186,14 +198,18 @@ if mode == "duplicate" and "--ingest" in sys.argv:
             folder, = left
             assert f"its files are in {folder}" in report["problems"][0], report["problems"]
             assert f"its files are in {folder}" in batch_log
-            assert sorted(p.name for p in folder.iterdir()) == ["0000-none", "index.html"] + [
-                "report.json"] * (mode != "crash")
-            assert (folder / "0000-none/cpu.log").read_text() == "cpu.log of " + ids[1]
+            assert sorted(p.name for p in folder.iterdir()) == ["0000-none"] * (mode != "no-folder") + [
+                "index.html"] + ["report.json"] * (mode != "crash")
+            if mode != "no-folder":
+                assert (folder / "0000-none/cpu.log").read_text() == "cpu.log of " + ids[1]
             assert (mode == "crash") == ("corpus runner failed (3): fatal: renderer crashed" in report["problems"][0])
-        elif mode == "stray":
+            assert (mode == "late-crash") == ("failed (1) after recording every scene" in report["problems"][0])
+            assert (mode == "no-folder") == ("no scene folder for the comparison" in report["problems"][0])
+        elif mode in ("stray", "odd-dashboard"):
             # Accepted scenes move. What the matrix did not expect stays where it was, and the report names it.
             folder, = left
-            assert sorted(p.name for p in folder.iterdir()) == ["stray.txt"]
+            leftover = "index.html" if mode == "odd-dashboard" else "stray.txt"
+            assert sorted(p.name for p in folder.iterdir()) == [leftover]
             assert report["kept"] == [str(folder)] and f"Batch files kept: {folder}" in batch_log
         else:
             assert not left, "a finished batch left files beside the run: %s" % left
@@ -238,6 +254,19 @@ if mode == "duplicate" and "--ingest" in sys.argv:
         assert "unsafe test report directory" in log, (bad, log)
     assert tree(done) == saved and not (root / "elsewhere").exists() and not (root / "build/test-runs/none").exists()
     assert set(runs.iterdir()) == before
+    # A run folder from before this layout points at its scene report with scenes.json. It takes no other.
+    log = run(root, "--backend", "cpu", "--offline", *ids, status=2,
+              extra=dict(local, BR_TEST_REPORT_DIR=str(root / "build/test-runs/run-old")))
+    assert "already has a scene report" in log and not (root / "build/test-runs/run-old/report.json").exists()
+    # Output that is already there, even a link that would lead elsewhere, is not this run's to write.
+    for name in ("report.tmp", "index.html", "batches.log"):
+        linked = root / "build/test-runs" / ("linked-" + name)
+        linked.mkdir()
+        (linked / name).symlink_to(done / "report.json")
+        log = run(root, "--backend", "cpu", "--offline", *ids, status=2,
+                  extra=dict(local, BR_TEST_REPORT_DIR=str(linked)))
+        assert "already has scene output" in log and tree(done) == saved, log
+        assert sorted(p.name for p in linked.iterdir()) == [name]
     # A scene folder that is already there is not this run's: it is neither replaced nor added to, and its
     # batch stays whole where the runner left it.
     taken = root / "build/test-runs/taken"
