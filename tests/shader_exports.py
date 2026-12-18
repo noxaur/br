@@ -211,8 +211,10 @@ def create(folder):
         tree.nodes.clear()
         shader = tree.nodes.new("ShaderNode" + kind)
         shader.name = "Custom surface"
+        if kind == "BsdfHairPrincipled":
+            shader.model = "HUANG"
         if kind in {"BsdfTransparent", "BsdfAnisotropic", "BsdfSheen", "SubsurfaceScattering",
-                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction"}:
+                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair"}:
             # Unsupported live tint must still fall back once per shared material.
             ray = tree.nodes.new("ShaderNodeLightPath")
             unsupported = tree.nodes.new("ShaderNodeMath")
@@ -315,7 +317,7 @@ def check(args, folder):
         warnings = [line for line in err.splitlines() if f"warning: material {name}:" in line]
         assert len(warnings) == 1, (kind, warnings)
         if kind in {"BsdfTransparent", "BsdfAnisotropic", "BsdfSheen", "SubsurfaceScattering",
-                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction"}:
+                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair"}:
             assert "SINH" in warnings[0], warnings
         if kind == "BsdfRayPortal":
             # The specialized exporter already explains this fallback.
