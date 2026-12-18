@@ -143,7 +143,7 @@ def configure(scene, args, meta):
     if min(width, height) < 4:
         raise Unsupported("short edge below Blender's four pixel minimum")
     r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage = "CYCLES", width, height, 100
-    r.use_compositing = r.use_sequencer = r.use_freestyle = r.use_stamp = False
+    r.use_compositing = r.use_sequencer = r.use_stamp = False
     r.use_render_cache = r.use_border = r.use_crop_to_border = False
     r.use_auto_generate_texture_cache = r.use_texture_cache = False
     r.threads_mode, r.threads = "FIXED", 2
@@ -324,6 +324,8 @@ def main():
             if not args.export_only:
                 meta["stage"] = "cycles"
                 save()
+                # Keep the authored switch visible to the exporter and its omission report.
+                scene.render.use_freestyle = False
                 cycles(scene, args, meta)
                 if args.baseline:
                     try:

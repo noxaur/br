@@ -12,6 +12,7 @@ design, never from the implementation.
 
   controls    the traps are live: auto-run prefs make plain Blender write the sentinel; the direct exporter
               warns on the Hair branch and matches live Cycles on plain.blend
+  freestyle   capture and replay stroke settings, report omitted strokes, reject strict export
   edges       edge renumbering, edge attributes and connectivity
   dependencies    active and inactive images, strips and particle cache paths
   refusals    missing, absolute, symlink, ../ and library escapes exit 4, name the file and leave no
@@ -324,6 +325,20 @@ class Suite:
         if len(set(states.values())) != 3:
             raise Failure("a changed edge attribute or connectivity went undetected")
 
+    def freestyle(self):
+        self.require_ingest()
+        package = self.work / "outlines"
+        source = self.root / "scenes/freestyle.blend"
+        accepted(self.h.ingest("capture", source, package, "--root", self.root), "capture Freestyle")
+        manifest = json.loads((package / "manifest.json").read_text())
+        if not manifest["complete"] or sha256(package / manifest["source"]["path"]) != sha256(source):
+            raise Failure("Freestyle source was not preserved")
+        report = self.export(package, "outlines")["report"]
+        if report["ingestion"]["replay"]["match"] != "exact" or not any(
+                item["feature"] == "freestyle" and item["status"] == "unsupported" for item in report["issues"]):
+            raise Failure("Freestyle must replay exactly and disclose unsupported strokes")
+        self.export(package, "strict-outlines", "--strict", expect=STRICT)
+
     def dependencies(self):
         self.require_ingest()
         out_dir = self.work / "dependencies"
@@ -333,14 +348,14 @@ class Suite:
                  "capture empty Curves")
         accepted(self.h.ingest("verify", package, "--replay"), "replay empty Curves")
         for stem, name in (("enabled", "strip-missing.png"), ("disk", "external-cache"),
-                           ("shared", "unused.png"), ("consumed", "unused.png")):
+                           ("shared", "unused.png"), ("consumed", "unused.png"), ("shards_disk", "shards-external")):
             package = out_dir / stem
             result = self.h.ingest("capture", self.root / f"scenes/{stem}.blend", package, "--root", self.root)
             rejected(result, f"capture {stem}.blend", {INCOMPLETE})
             if name not in result[2] or package.exists():
                 raise Failure(f"{stem}: expected refusal naming {name}, no package: {result[2][-400:]!r}")
         for stem, name in (("disabled", "strip-missing.png"), ("memory", "blendcache_memory"),
-                           ("orphan", "unused.png"), ("target", "unused.png")):
+                           ("orphan", "unused.png"), ("target", "unused.png"), ("shards", "blendcache_shards")):
             package = out_dir / stem
             source = self.root / f"scenes/{stem}.blend"
             accepted(self.h.ingest("capture", source, package, "--root", self.root), f"capture {stem}")
@@ -1044,7 +1059,7 @@ class Suite:
         if self.results[-1][1] != "pass":
             return self.finish()
         for name, fn in (("controls", self.controls), ("refusals", self.refusals), ("dependencies", self.dependencies),
-                         ("edges", self.edges), ("paths", self.paths),
+                         ("edges", self.edges), ("freestyle", self.freestyle), ("paths", self.paths),
                          ("roundtrip", self.roundtrip), ("serialized", self.serialized),
                          ("render", self.images), ("snapshot", self.snapshot),
                          ("drift", self.drift), ("forgery", self.forgery), ("cli", self.cli), ("fuzz", self.fuzz)):

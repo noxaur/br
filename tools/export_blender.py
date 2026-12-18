@@ -2507,7 +2507,7 @@ def volume_only(mat):
     if not (mat and mat.use_nodes and mat.node_tree):
         return False
     output = mat.node_tree.get_output_node("CYCLES")
-    if not output or output.inputs["Surface"].is_linked:
+    if not output or "Volume" not in output.inputs or output.inputs["Surface"].is_linked:
         return False
     volume = output.inputs["Volume"]
     try:
@@ -2521,7 +2521,7 @@ def cycles_volume(mat):
     if not (mat and mat.use_nodes and mat.node_tree):
         return None
     output = mat.node_tree.get_output_node("CYCLES")
-    if not output or not output.inputs["Volume"].is_linked:
+    if not output or "Volume" not in output.inputs or not output.inputs["Volume"].is_linked:
         return None
     try:
         return active_link(output.inputs["Volume"])
@@ -3784,8 +3784,9 @@ _field_groups = {}
 def displacement_output(mat):
     if mat and mat.use_nodes and mat.node_tree:
         out = mat.node_tree.get_output_node("CYCLES")
-        if out and out.inputs["Displacement"].is_linked:
-            return out.inputs["Displacement"]
+        socket = out.inputs.get("Displacement") if out else None
+        if socket and socket.is_linked:
+            return socket
 
 
 def vertex_field(group, ob, socket):
@@ -5393,6 +5394,13 @@ def linked_instance(tris, start, assets, matrix, motion, objects, options):
     return objects + 1
 
 
+def motion_transform(a, b, t):
+    # Matrix.lerp decomposes and recomposes even identical transforms. Keep
+    # stationary endpoints exact so shutter samples can reuse the base mesh.
+    # Matrix.__eq__ is approximate and could discard a small real movement.
+    return a.copy() if tuple(map(tuple, a)) == tuple(map(tuple, b)) else a.lerp(b, t)
+
+
 def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
@@ -5430,7 +5438,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         sample = motion_keys.interval(inst) if motion_keys is not None else None
         if sample:
             a, b, t = sample
-            mw = a[0].lerp(b[0], t)
+            mw = motion_transform(a[0], b[0], t)
         if frozen is not None and not getattr(ob.cycles, "use_motion_blur", True):
             mw = frozen.setdefault(("transform", instance_key(inst)), mw.copy())
         if ob.type == "LIGHT":
@@ -5573,6 +5581,11 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs)
             objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows))
             continue
+        if ob.type in {"GREASEPENCIL", "GPENCIL"}:
+            message = "object %s: Grease Pencil strokes are not exported" % ob.name
+            if message not in EXPORT_WARNINGS:
+                warn(message)
+            continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
                                      link_options(ob, groups, shadows))
@@ -5608,9 +5621,14 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             import numpy as np
             if (len(a[1]) == len(b[1]) == 3 * len(me.vertices)
                     and np.array_equal(a[2], b[2]) and np.array_equal(a[2], loop_indices(me))):
-                coords = a[1] * (1 - t) + b[1] * t
-                me.vertices.foreach_set("co", coords)
-                me.update()
+                # A weighted sum can perturb even an unchanged float32 value.
+                # Avoid invalidating authored normals on an unchanged mesh.
+                coords = np.where(a[1] == b[1], a[1], a[1] * (1 - t) + b[1] * t)
+                current = np.empty_like(coords)
+                me.vertices.foreach_get("co", current)
+                if not np.array_equal(current, coords):
+                    me.vertices.foreach_set("co", coords)
+                    me.update()
         if ob.type == "MESH" and ob.original in _displacement_fields:
             coarsen_patches(dg.scene_eval, ob, me, mw)
         apply_displacement(ob, me, mw)
@@ -6016,7 +6034,7 @@ def surface_clamp_issue(mt):
     rough = shader.inputs["Roughness"]
     if rough.is_linked or rough.default_value != 0:
         return "material %s Diffuse BSDF has nonzero Roughness (Oren-Nayar)" % mt.name
-    if shader.inputs["Normal"].is_linked or output.inputs["Displacement"].is_linked:
+    if shader.inputs["Normal"].is_linked or displacement_output(mt) is not None:
         return "material %s has a normal map, bump or displacement" % mt.name
     return None
 
@@ -6497,7 +6515,7 @@ class _CollectEngine(bpy.types.RenderEngine):
         pass
 
 
-_RENDER_STATE = ("engine", "use_compositing", "use_sequencer", "use_border", "use_crop_to_border", "border_min_x", "border_min_y", "border_max_x", "border_max_y")
+_RENDER_STATE = ("engine", "use_compositing", "use_sequencer", "use_freestyle", "use_border", "use_crop_to_border", "border_min_x", "border_min_y", "border_max_x", "border_max_y")
 
 
 def collect_for_render(scene, frozen=None):
@@ -6576,7 +6594,8 @@ def _evaluate_render(scene, extract):
         registered = True
         r = scene.render
         r.engine = _CollectEngine.bl_idname
-        r.use_compositing = r.use_sequencer = False
+        # Freestyle cannot postprocess an empty result from the collection engine.
+        r.use_compositing = r.use_sequencer = r.use_freestyle = False
         r.use_border, r.use_crop_to_border = True, True
         r.border_min_x = r.border_min_y = 0.0
         # border is a fraction of the frame; size it from the final pixel counts so any percentage keeps >= 2 px
@@ -6824,7 +6843,7 @@ class MotionKeys:
         camera = bpy.context.scene.camera
         if a[0] != b[0] or a[0] != camera.name_full:
             return camera.matrix_world.copy()
-        return a[1].lerp(b[1], t)
+        return motion_transform(a[1], b[1], t)
 
     def interval(self, inst):
         key = instance_key(inst)
@@ -6898,6 +6917,8 @@ def compatibility_report(path, scene_path):
         issue("adaptive_sampling", "manual", "Use --adaptive with a relative error target")
     if scene.view_settings.view_transform != "Raw":
         issue("view_transform", "manual", "Linear by default. --view agx uses the base sRGB display without a look")
+    if scene.render.use_freestyle:
+        issue("freestyle", "unsupported", "Freestyle strokes are not exported")
     if scene.render.use_compositing and scene.use_nodes and getattr(scene, "compositing_node_group", None):
         issue("compositor", "unsupported", "Compositor nodes are not exported")
     zero_nodes = set()

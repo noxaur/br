@@ -111,6 +111,22 @@ def create(folder, seed):
             data = bpy.data.images.load(r.filepath, check_existing=False).pixels[:]
             (folder / (name + ".json")).write_text(json.dumps([data[i:i+3] for i in range(0, len(data), 4)]))
 
+    # A stationary, rotated mesh must not flicker due to interpolation. A
+    # subdivided mesh exercises both transform and deformation motion keys.
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=8, radius=.63)
+    sphere = bpy.context.object
+    sphere.rotation_euler = (.2721, .8167, random.Random(seed).uniform(.3, 1.2))
+    sphere.scale = (.8534, 1.215, .7611)
+    sphere.location = (.0834, -.0471, .1149)
+    sphere.modifiers.new("smooth", "SUBSURF").render_levels = 1
+    mat = bpy.data.materials.new("Still")
+    mat.use_nodes = True
+    mat.node_tree.nodes["Principled BSDF"].inputs["Emission Color"].default_value = (.7, .3, .1, 1.)
+    mat.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value = 1.
+    sphere.data.materials.append(mat)
+    save("still", False)
+    bpy.data.objects.remove(sphere, do_unlink=True)
+
     bpy.ops.mesh.primitive_plane_add(size=.72, location=(-.47, .35, 0))
     panel = bpy.context.object
     panel.cycles.motion_steps = 2
@@ -223,6 +239,14 @@ def live(args, folder, render):
         if proc.returncode or (not warnings and "export_blender: warning:" in log):
             raise AssertionError(log[-1600:])
     run("cycles", "-P", __file__, "--", folder, str(args.seed))
+    scene = folder / "still.br"
+    run("still", scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene)
+    text = scene.read_text()
+    base, *samples = text.split("\nstratum ")
+    assert len(samples) == 16 and base.count("\ntri ") > 100
+    assert "emit tri " not in text, "stationary geometry drifted during exposure"
+    frame = render.file(scene, N, N, 16, 2, args.seed)
+    assert max(map(max, frame)) > .6, "stationary mesh disappeared"
     for name in ("fold", "armature", "generated", "optics"):
         scene = folder / (name + ".br")
         run(name, scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene)

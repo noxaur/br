@@ -205,7 +205,7 @@ def inactive_paths(visited):
                 if counts[owner, name] == count:
                     reasons[owner, name] = "disabled image strip"
         elif (owner.id_type == "OBJECT" and not owner.library and owner.particle_systems
-              and all(m.type == "PARTICLE_SYSTEM" for m in owner.modifiers)
+              and all(m.type in ("PARTICLE_SYSTEM", "EXPLODE") for m in owner.modifiers)
               and all(not (p.point_cache.use_disk_cache or p.point_cache.use_external or
                            p.point_cache.is_baked or p.use_hair_dynamics) for p in owner.particle_systems)):
             for name in (cache_dir, cache_dir + "/", cache_dir + "\\"):
@@ -518,6 +518,9 @@ def authored_snapshot(paths, diagnostics):
 
 def inspect_safety(scene, diagnostics):
     """Report content that Blender did not run, and data that only Blender can evaluate again."""
+    if scene.render.use_freestyle:
+        diagnostics.add("freestyle", "retained", scene.name,
+                        "Freestyle settings are stored. Stroke rendering is disabled during geometry evaluation")
     if bpy.app.autoexec_fail:
         diagnostics.add("scripts_blocked", "blocked", "file",
                         "Blender blocked a script or Python driver in this file")
@@ -906,7 +909,7 @@ class _SnapshotEngine(bpy.types.RenderEngine):
         pass
 
 
-_RENDER_STATE = ("engine", "use_compositing", "use_sequencer", "use_border", "use_crop_to_border",
+_RENDER_STATE = ("engine", "use_compositing", "use_sequencer", "use_freestyle", "use_border", "use_crop_to_border",
                  "border_min_x", "border_min_y", "border_max_x", "border_max_y")
 
 
@@ -924,7 +927,8 @@ def evaluate(scene, extract, diagnostics):
         bpy.utils.register_class(_SnapshotEngine)
         registered = True
         render.engine = _SnapshotEngine.bl_idname
-        render.use_compositing = render.use_sequencer = False
+        # Freestyle expects a rendered result. This engine only extracts the dependency graph.
+        render.use_compositing = render.use_sequencer = render.use_freestyle = False
         render.use_border = render.use_crop_to_border = True
         render.border_min_x = render.border_min_y = 0.0
         px = max(render.resolution_x * render.resolution_percentage / 100.0, 1.0)

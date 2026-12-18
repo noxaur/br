@@ -400,6 +400,12 @@ save(ROOT / "scenes/disabled.blend", copy=True)
 scene.render.use_sequencer = True
 save(ROOT / "scenes/enabled.blend", copy=True)
 scene.sequence_editor_clear()
+scene.render.use_freestyle = True
+lines = scene.view_layers[0].freestyle_settings.linesets
+if not lines:
+    lines.new("Test outlines")
+save(ROOT / "scenes/freestyle.blend", copy=True)
+scene.render.use_freestyle = False
 # Blender exposes a terminal curve offset even when the evaluated buffer is empty.
 empty = bpy.data.objects.new("EmptyStrands", bpy.data.hair_curves.new("EmptyStrands"))
 scene.collection.objects.link(empty)
@@ -436,6 +442,17 @@ save(ROOT / "scenes/memory.blend", copy=True)
 cache.use_external = True
 cache.filepath = "//external-cache/"
 save(ROOT / "scenes/disk.blend", copy=True)
+# Explode consumes the emitter's particles and has no cache of its own.
+bpy.ops.wm.read_factory_settings(use_empty=False)
+emitter = bpy.data.objects["Cube"]
+emitter.modifiers.new("Particles", "PARTICLE_SYSTEM")
+emitter.modifiers.new("Shards", "EXPLODE")
+cache = emitter.particle_systems[0].point_cache
+cache.use_disk_cache = False
+save(ROOT / "scenes/shards.blend", copy=True)
+cache.use_external = True
+cache.filepath = "//shards-external/"
+save(ROOT / "scenes/shards_disk.blend", copy=True)
 # Two topologically identical edge enumerations and two actual changes.
 edges = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4)]
 shift = rng.randrange(1, len(edges))
