@@ -6,7 +6,8 @@
 
 A sweep is a scene matrix folder (build/corpus/runs/matrix-*, whose report lists its runs), a single run folder, or
 a text file naming run folders one per line. The two sweeps must use different candidate seeds and different
-reference seeds and otherwise equal settings. Kept images are enough, so --compact runs work.
+reference seeds and otherwise equal render settings. Each scene/backend must appear once per sweep at most.
+Mutations depend on the seed and cannot be paired. Kept images are enough, so --compact runs work.
 
 For a scene and backend with images in both sweeps, d1 = candidate1 - reference1 and d2 = candidate2 - reference2
 share no sampling noise, so the mean of d1 d2 over the image estimates the squared error that more samples would
@@ -57,9 +58,14 @@ def sweep(path):
         report = json.loads((run / "report.json").read_text())
         s = report["settings"]
         settings.add((s["seed"], s.get("reference_seed", s["seed"]), s["spp"], s.get("reference_spp", s["spp"]),
-                      s["size"], s["depth"]))
+                      s["size"], s["depth"], s.get("aux", False)))
         for row in report["results"]:
-            rows[row["id"], row["backend"]] = (row, run / row["folder"].split("/")[-1])
+            if row.get("mutation", s.get("mutation", "none")) != "none":
+                raise ValueError(f"{run}: seed-dependent mutations cannot be paired")
+            key = row["id"], row["backend"]
+            if key in rows:
+                raise ValueError(f"{run}: duplicate scene/backend {key}")
+            rows[key] = (row, run / row["folder"].split("/")[-1])
     if len(settings) != 1:
         raise ValueError(f"{path}: runs with different settings: {sorted(settings)}")
     return rows, settings.pop()

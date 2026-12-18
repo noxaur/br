@@ -48,7 +48,7 @@ class Case:
         self.values[sweep, name] = values if values is not None else [
             v + offset + (self.rng.gauss(0., noise) if noise else 0.) for v in base]
 
-    def run(self, *args, code=0):
+    def run(self, *args, code=0, duplicate=False):
         for sweep in (0, 1):
             case = self.folder / ("sweep%d" % sweep) / "0000-none"
             case.mkdir(parents=True, exist_ok=True)
@@ -56,7 +56,7 @@ class Case:
                 if (sweep, name) in self.values:
                     pfm(case / (name + ".pfm"), *self.sizes[sweep, name], self.values[sweep, name])
             (case.parent / "report.json").write_text(json.dumps(dict(settings=self.settings[sweep],
-                                                                     results=[self.rows[sweep]])))
+                                                                     results=[self.rows[sweep]] * (2 if duplicate else 1))))
         out = self.folder / "out.json"
         result = subprocess.run([sys.executable, str(CLI), str(self.folder / "sweep0"), str(self.folder / "sweep1"),
                                  "--json", str(out), *args], capture_output=True, text=True, timeout=60)
@@ -174,10 +174,17 @@ def cases(root, rng):
         for key, value, text in (("seed", 237, "candidate seed and the reference seed"),
                                  ("reference_seed", 237, "candidate seed and the reference seed"),
                                  ("spp", 64, "settings differ"), ("reference_spp", 2048, "settings differ"),
-                                 ("size", 128, "settings differ"), ("depth", 4, "settings differ")):
+                                 ("size", 128, "settings differ"), ("depth", 4, "settings differ"),
+                                 ("aux", True, "settings differ")):
             case = new("refuse-" + key).noisy()
             case.settings[1][key] = value
             assert text in case.run(code=2), key
+        case = new("duplicate").noisy()
+        assert "duplicate scene/backend" in case.run(code=2, duplicate=True)
+        case = new("mutation").noisy()
+        for row in case.rows:
+            row["mutation"] = "camera"
+        assert "mutations" in case.run(code=2)
         case = new("refuse-flag").noisy()
         assert "positive" in case.run("--z", "0", code=2)
         assert "positive" in case.run("--relative", "nan", code=2)
