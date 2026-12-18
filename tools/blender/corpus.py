@@ -12,6 +12,9 @@ import sys
 import bpy
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ingest_snapshot import inactive_paths  # noqa: E402
+
 
 class Unsupported(Exception):
     pass
@@ -61,36 +64,22 @@ def inspect_scene(scene, root, meta):
             embedded = getattr(owner, "is_linked_packed", False) and not owner.is_missing
         if not embedded:
             archives.difference_update(paths)
-    # Only discount paths when every owner is accounted for. Never open a strip
-    # or probe the filesystem outside the root to decide if it is needed.
-    inactive = {}
-    def ignore(owner, name, reason):
-        if all(other == owner or name not in files for other, files in owners.items()):
-            inactive[name] = reason
-
-    if scene.sequence_editor and not render.use_sequencer:
-        strips = Counter(strip.directory + element.filename
-                         for strip in scene.sequence_editor.strips_all if strip.type == "IMAGE"
-                         for element in strip.elements)
-        for name, count in strips.items():
-            if name in owners.get(scene, ()) and counts[name] == count:
-                ignore(scene, name, "disabled image strip")
-    cache_dir = "//blendcache_" + Path(bpy.data.filepath).stem
-    for owner, paths in owners.items():
-        if (isinstance(owner, bpy.types.Object) and owner.particle_systems
-                and all(m.type == "PARTICLE_SYSTEM" for m in owner.modifiers)
-                and all(not (p.point_cache.use_disk_cache or p.point_cache.use_external or
-                             p.point_cache.is_baked or p.use_hair_dynamics) for p in owner.particle_systems)):
-            for name in paths:
-                # Blender on Windows uses native separators for the directory suffix.
-                if name.replace("\\", "/") in (cache_dir, cache_dir + "/"):
-                    ignore(owner, name, "inactive particle cache")
-        if (isinstance(owner, bpy.types.Image) and not owner.use_fake_user and not owner.library
-                and owner.source == "FILE" and not bpy.data.user_map(subset=[owner])[owner]):
-            for name in paths:
-                if counts[name] == 1 and name not in weak:
-                    ignore(owner, name, "image without data-block users")
-    required = set()
+    # One automatic cache directory can belong to many particle systems.
+    # Every occurrence must be inactive, including duplicate uses by one owner.
+    visited = []
+    bpy.data.file_path_foreach(lambda owner, raw, meta: visited.append((owner, raw)) and None, flags=set())
+    reasons = inactive_paths(visited)
+    uses = Counter(name for _, name in visited)
+    inactive = {name: reasons[owner, name] for owner, name in visited if (owner, name) in reasons
+                and uses[name] == counts[name]}
+    for owner, name in visited:
+        if (owner, name) not in reasons:
+            inactive.pop(name, None)
+    # A fluid domain references a populated directory, not a single file.
+    domains = Counter(name for owner, name in visited if owner.id_type == "OBJECT" and any(
+        m.type == "FLUID" and m.domain_settings and m.domain_settings.cache_directory == name
+        for m in owner.modifiers))
+    required = {}
     for name, raw in zip(names, absolute, strict=True):
         if not raw:
             continue
@@ -101,13 +90,23 @@ def inspect_scene(scene, root, meta):
         elif name not in strong and weak[name] == counts[name]:
             meta.setdefault("provenance", []).append(Path(raw).name)
         else:
-            required.add(raw)
+            directory = domains[name] == uses[name] == counts[name]
+            required[raw] = required.get(raw, True) and directory
     for raw in sorted(required):
         path = Path(raw).resolve()
         if path.parent == brushes and path.match("essentials_brushes-*.blend") and path.is_file():
             meta["dependencies"].append(dict(path=path.name, status="blender_builtin"))
         elif not path.is_relative_to(root):
             meta["dependencies"].append(dict(path=raw, status="outside_root"))
+        elif required[raw]:
+            files = 0
+            if path.is_dir():
+                for entry in path.rglob("*"):
+                    if entry.is_symlink() or not entry.resolve().is_relative_to(root):
+                        raise Unsupported("external path escapes the asset root")
+                    files += entry.is_file()
+            meta["dependencies"].append(dict(path=str(path.relative_to(root)), files=files,
+                                             status="present" if files else "missing"))
         elif not path.is_file():
             meta["dependencies"].append(dict(path=str(path.relative_to(root)), status="missing"))
         else:

@@ -171,6 +171,26 @@ def expand(owner, absolute):
     return [], [absolute]
 
 
+def inactive_image_reason(image):
+    """Only file images with no consumers or exclusively unwired texture outputs."""
+    if image.source != "FILE" or image.use_fake_user or image.library:
+        return None
+    users = bpy.data.user_map(subset=[image])[image]
+    if not users:
+        # The image editor can retain a UI user without a data-block reference.
+        return "image without data-block users"
+    for user in users:
+        if user.id_type != "MATERIAL" or not user.node_tree:
+            return None
+        # Bake destinations are commonly stored as disconnected image nodes.
+        # Check every use, even when a second node in the same material reads it.
+        nodes = [node for node in user.node_tree.nodes if getattr(node, "image", None) == image]
+        if not nodes or any(node.type != "TEX_IMAGE" or any(output.is_linked for output in node.outputs)
+                            for node in nodes):
+            return None
+    return "image texture with no connected outputs"
+
+
 def inactive_paths(visited):
     """Account for each use separately. A shared filename can still be required."""
     reasons = {}
@@ -190,10 +210,10 @@ def inactive_paths(visited):
                            p.point_cache.is_baked or p.use_hair_dynamics) for p in owner.particle_systems)):
             for name in (cache_dir, cache_dir + "/", cache_dir + "\\"):
                 reasons[owner, name] = "inactive particle cache"
-        elif (owner.id_type == "IMAGE" and owner.source == "FILE" and not owner.use_fake_user
-              and not owner.library and not bpy.data.user_map(subset=[owner])[owner]):
-            # An image can have a UI user without any reference from a data-block.
-            reasons[owner, owner.filepath] = "image without data-block users"
+        elif owner.id_type == "IMAGE":
+            reason = inactive_image_reason(owner)
+            if reason:
+                reasons[owner, owner.filepath] = reason
         elif owner.id_type == "TEXT" and not owner.is_in_memory:
             reasons[owner, owner.filepath] = "text stored in the blend file"
     return reasons
@@ -614,7 +634,9 @@ def mesh_geometry(mesh, diagnostics, subject):
 
 def curves_geometry(curves, diagnostics, subject):
     strings = {}
-    offsets = fetch(curves.curve_offset_data, "value", "<i4", 1)
+    # Empty Curves expose one offset in RNA but have no allocated offset buffer.
+    offsets = (np.zeros(1, dtype="<i4") if not len(curves.curves) and not len(curves.points)
+               else fetch(curves.curve_offset_data, "value", "<i4", 1))
     arrays = [(dict(name="curve_offsets", role="topology", domain="CURVE", data_type="INT", dtype="<i4",
                     components=1, count=len(offsets)), offsets)]
     arrays += attribute_arrays(curves, strings, diagnostics, subject)

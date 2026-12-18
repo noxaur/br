@@ -310,14 +310,19 @@ class Suite:
         self.require_ingest()
         out_dir = self.work / "dependencies"
         out_dir.mkdir()
-        for stem, name in (("enabled", "strip-missing.png"), ("disk", "external-cache"), ("shared", "unused.png")):
+        package = out_dir / "empty_curves"
+        accepted(self.h.ingest("capture", self.root / "scenes/empty_curves.blend", package, "--root", self.root),
+                 "capture empty Curves")
+        accepted(self.h.ingest("verify", package, "--replay"), "replay empty Curves")
+        for stem, name in (("enabled", "strip-missing.png"), ("disk", "external-cache"),
+                           ("shared", "unused.png"), ("consumed", "unused.png")):
             package = out_dir / stem
             result = self.h.ingest("capture", self.root / f"scenes/{stem}.blend", package, "--root", self.root)
             rejected(result, f"capture {stem}.blend", {INCOMPLETE})
             if name not in result[2] or package.exists():
                 raise Failure(f"{stem}: expected refusal naming {name}, no package: {result[2][-400:]!r}")
         for stem, name in (("disabled", "strip-missing.png"), ("memory", "blendcache_memory"),
-                           ("orphan", "unused.png")):
+                           ("orphan", "unused.png"), ("target", "unused.png")):
             package = out_dir / stem
             source = self.root / f"scenes/{stem}.blend"
             accepted(self.h.ingest("capture", source, package, "--root", self.root), f"capture {stem}")

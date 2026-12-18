@@ -5,7 +5,7 @@ The default `./br test` prepares [844 pinned inputs](../corpus/broad.txt) and us
 
 The runner indexes every Blender source before rendering. The original 104 retain their direct export protocol. The additional 740 use ingestion packages with exact replay. Batches discard temporary packages and exported scenes after scoring. Reports retain source hashes, byte coverage, previews and replay commands.
 
-The [79 clean inputs at 260dd7b](../corpus/required.txt) are regression checks on every selected backend. Other image mismatches, omissions and unsupported features remain visible in the coverage totals. Missing pinned inputs, invalid package evidence, timeouts, execution errors and incomplete runs fail the test. `./br test --strict` requires every scene to pass.
+The [86 clean inputs at 8b61716](../corpus/required.txt) are regression checks on every selected backend. Other image mismatches, omissions and unsupported features remain visible in the coverage totals. Missing pinned inputs, invalid package evidence, timeouts, execution errors and incomplete runs fail the test. `./br test --strict` requires every scene to pass.
 
 ```sh
 python3 tools/corpus_catalog.py prepare --offline
@@ -72,9 +72,9 @@ The row's detail gives the measured use, the limit and the host's memory. `pytho
 After caching inputs, use `python3 tools/corpus.py run --expanded --backend cpu --backend metal`.
 Add `--aux` only when checking data passes. Missing EXR depth channels previously prevented valid RGB comparisons.
 
-At `260dd7b`, CPU, Metal and CUDA agreed on all 104 inputs at 64 px, 32 spp, depth 9 and seed 237.
-Each recorded **79 clean passes**, 11 omissions, eight image failures, five unsupported and one skipped.
-Later CPU and Metal checks passed both dicing wireframes and three hair scenes. These await a full recount.
+At `8b61716`, CPU, Metal and CUDA agreed on all 104 inputs at 64 px, 32 spp, depth 9 and seed 237.
+Each recorded **86 clean passes**, six omissions, seven image failures and five unsupported inputs.
+The seven gains since `260dd7b` cover two dicing scenes, three hair scenes, linked emitters and the enlarged Sun disc.
 
 ### Check the reference noise first
 

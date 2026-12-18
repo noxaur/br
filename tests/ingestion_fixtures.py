@@ -400,6 +400,11 @@ save(ROOT / "scenes/disabled.blend", copy=True)
 scene.render.use_sequencer = True
 save(ROOT / "scenes/enabled.blend", copy=True)
 scene.sequence_editor_clear()
+# Blender exposes a terminal curve offset even when the evaluated buffer is empty.
+empty = bpy.data.objects.new("EmptyStrands", bpy.data.hair_curves.new("EmptyStrands"))
+scene.collection.objects.link(empty)
+save(ROOT / "scenes/empty_curves.blend", copy=True)
+bpy.data.objects.remove(empty, do_unlink=True)
 image = bpy.data.images.new("Unused", 1, 1)
 image.source, image.filepath = "FILE", "//unused.png"
 # A UI user preserves the image ID on save without making it a scene input.
@@ -410,6 +415,17 @@ save(ROOT / "scenes/orphan.blend", copy=True)
 bpy.data.images["checker"].filepath = image.filepath
 save(ROOT / "scenes/shared.blend", copy=True)
 bpy.data.images["checker"].filepath = "//../textures/checker.png"
+tree = bpy.data.materials["PillarMat"].node_tree
+target = tree.nodes.new("ShaderNodeTexImage")
+target.image = image
+save(ROOT / "scenes/target.blend", copy=True)
+consumer = tree.nodes.new("ShaderNodeTexImage")
+consumer.image = image
+bsdf = next(node for node in tree.nodes if node.type == "BSDF_PRINCIPLED")
+tree.links.new(consumer.outputs["Alpha"], bsdf.inputs["Roughness"])
+save(ROOT / "scenes/consumed.blend", copy=True)
+tree.nodes.remove(consumer)
+tree.nodes.remove(target)
 bpy.data.images.remove(image)
 particle = next(o for o in scene.objects if o.type == "MESH" and not o.modifiers and not o.library)
 particle.modifiers.new("Particles", "PARTICLE_SYSTEM")

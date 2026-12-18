@@ -64,19 +64,52 @@ cache.use_disk_cache = False
 save("memory")
 cache.use_disk_cache = True
 save("disk")
+cache.use_disk_cache = False
+other = cube.copy()
+scene.collection.objects.link(other)
+other.particle_systems[0].point_cache.use_disk_cache = False
+save("shared_memory")
+cache.use_disk_cache = True
+save("mixed_cache")
+cache.use_disk_cache = False
+tree = bpy.data.materials.new("BakeTarget")
+tree.use_nodes = True
+cube.data.materials.append(tree)
+nodes = tree.node_tree.nodes
+target = nodes.new("ShaderNodeTexImage")
+target.image = bpy.data.images.new("Target", 1, 1)
+target.image.source, target.image.filepath = "FILE", "//missing-target.png"
+save("unwired")
+consumer = nodes.new("ShaderNodeTexImage")
+consumer.image = target.image
+tree.node_tree.links.new(consumer.outputs["Color"], nodes.get("Principled BSDF").inputs["Base Color"])
+save("wired")
+bpy.ops.wm.read_factory_settings(use_empty=False)
+domain = bpy.data.objects["Cube"].modifiers.new("Domain", "FLUID")
+domain.fluid_type = "DOMAIN"
+domain.domain_settings.cache_type = "MODULAR"
+for name in ("cache_present", "cache_empty", "cache_escape"):
+    domain.domain_settings.cache_directory = "//" + name
+    save(name)
 
 """)
     subprocess.run([*base, "-P", fixture], check=True, stdout=subprocess.DEVNULL, timeout=60)
     (root / "copybuffer.blend").unlink()
-    for name in ("embedded", "both", "image", "disabled", "enabled", "memory", "disk"):
+    for cache in ("cache_present", "cache_empty", "cache_escape"):
+        (assets / cache).mkdir(exist_ok=True)
+    (assets / "cache_present" / "data").mkdir(exist_ok=True)
+    (assets / "cache_present" / "data/density_0001.uni").write_bytes(b"discovery only")
+    (assets / "cache_escape" / "outside").symlink_to(fixture)
+    for name in ("embedded", "both", "image", "disabled", "enabled", "memory", "disk",
+                 "shared_memory", "mixed_cache", "unwired", "wired", "cache_present", "cache_empty", "cache_escape"):
         out = root / name
         subprocess.run([*base, "-P", ROOT / "tools/blender/corpus.py", "--",
                         assets / (name + ".blend"), out, "--root", assets, "--preflight"],
                        check=True, stdout=subprocess.DEVNULL, timeout=60)
         meta = json.loads((out / "metadata.json").read_text())
-        if name in ("memory", "disabled"):
+        if name in ("memory", "disabled", "shared_memory", "unwired", "cache_present"):
             assert meta["status"] == "ok", meta
-        elif name == "disk":
+        elif name in ("disk", "mixed_cache", "wired", "cache_empty"):
             assert meta["status"] == "missing_dependency", meta
         elif name == "embedded":
             assert meta["status"] == "ok" and "copybuffer.blend" in meta["provenance"], meta
