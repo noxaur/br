@@ -77,8 +77,17 @@ float3 triNormal(device const float4 *t) {
     return normalize(cross(t[1].xyz-t[0].xyz,t[2].xyz-t[0].xyz));
 }
 
+float3 hitNormal(device const float4 *t,float3 d) {
+    return t[1].w==2.f ? -d : triNormal(t);
+}
+
 float intersectTri(device const float4 *tri,float3 o,float3 d,thread float2 &uv) {
     float3 a=tri[0].xyz,b=tri[1].xyz,c=tri[2].xyz;
+    if(tri[1].w==2.f) {
+        float3 hit=ribbonHit(a,b,c,o,d);
+        uv=hit.xy;
+        return hit.z;
+    }
     float3 e=b-a,f=c-a,p=cross(d,f);
     float det=dot(e,p);
     if(abs(det)<1e-9f || !coversRay(a-o,b-o,c-o,d)) return -1;
@@ -118,6 +127,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
 BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio);)
+#include "cycles_directions.inc"
 #include "filter_glossy.inc"
 #include "lamp.inc"
 // Bump gets a private copy of the noise. A second caller of the shared one
@@ -133,6 +143,7 @@ BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float 
 #include "bump.inc"
 #include "shader.inc"
 #include "transport.inc"
+#include "cycles_sampling.inc"
 #include "camera.inc"
 #define fminf min
 #define fmaxf max
@@ -672,7 +683,7 @@ float3 lightPass(constant Job &j,device const float4 *tris,
         if(i<0 || i==target) return tint;
         device const float4 *tri=tris+4*i;
         int flag=as_type<int>(tri[2].w);
-        float3 g=triNormal(tri);
+        float3 g=hitNormal(tri,d);
         if(flag==-2) {
             device const float4 *sp=corners+3*(-as_type<int>(tri[3].w)-1);
             if(++glass+crossings>=int(sp[1].w)) return incoming;
@@ -986,7 +997,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                 if(as_type<int>(face[3].w)>=0 && diffuse>0) {
                     int mapping=as_type<int>(face[0].w);
                     float3 base=mapping ? sampleImage(data+as_type<int>(data[4].w),corners+3*(mapping-1),uv) : face[3].xyz;
-                    float3 ng=triNormal(face);
+                    float3 ng=hitNormal(face,dir);
                     if(dot(ng,dir)>0) ng=-ng;
                     float3 p=x+dir*distance+ng*1e-4f;
                     float3 tr=transmittance(media,inside ? nmAll : nmOut,x,dir,distance,inside);
@@ -1148,7 +1159,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     int end=j.sample_start+int((slice+1)*uint(j.spp)/split.slices);
     for(int s=begin;s<end;s++) {
         float jx,jy;
-        if(j.jitter_offset) {
+        bool cyclesBoxMode=j.jitter_offset<0;
+        uint sequence=0;
+        if(cyclesBoxMode) {
+            sequence=cyclesIndex(id%j.width,id/j.width,uint(j.seed),uint(j.sample_total),uint(s));
+            float3 jitter=s==0 ? float3(.5f) : cyclesDraw(sequence,0);
+            jx=cyclesBox(jitter.x);
+            jy=cyclesBox(jitter.y);
+        } else if(j.jitter_offset) {
             float2 offset=data[j.jitter_offset+s-j.sample_start].xy;
             jx=offset.x;
             jy=offset.y;
@@ -1158,8 +1176,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float4 camera=data[j.camera_offset], axis=data[j.camera_offset+2];
         float3 initialSum=sum, guide=0;
         float coverage=1, lensU=0, lensV=0;
-        if(camera.y>0) strata(key,mask,uint(s),0x53000000u,lensU,lensV);
-        CameraRay primary=primaryRay(data,data+j.camera_offset,x,y,j.width,j.height,lensU,lensV);
+        if(camera.y>0 && cyclesBoxMode) {
+            float3 lens=cyclesDraw(sequence,1);
+            lensU=lens.y; lensV=lens.z;
+        } else if(camera.y>0) strata(key,mask,uint(s),0x53000000u,lensU,lensV);
+        CameraRay primary=primaryRay(data,data+j.camera_offset,x,y,j.width,j.height,lensU,lensV,cyclesBoxMode);
         float3 o=primary.origin,d=primary.direction;
         // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
         float rayDP=primary.dp+primary.clip*primary.dd,rayDD=primary.dd;
@@ -1192,7 +1213,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         for(int bounce=0;bounce<=last || (lightRay && bounce<=j.depth);bounce++) {
             // The first over-limit ray can still hit lights and escape to the world.
             bool canScatter=bounce<j.depth && scatterAllowed(path,j.max_diffuse,j.max_glossy,j.max_transmission);
-            if(path.depth>j.roulette && path.depth>lastTrial) {
+            if(!cyclesBoxMode && path.depth>j.roulette && path.depth>lastTrial) {
                 lastTrial=path.depth;
                 float u,v,probability=continuation(weight);
                 strata(key,mask,uint(s),0x61000000u+uint(path.depth),u,v);
@@ -1214,7 +1235,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 i=LINK_RAY(o,d,dist,-rayKind,uv);
             }
             if(camera.w==2 || camera.w==3) {
-                if(i>=0) sum+=camera.w==2 ? float3(dist+primary.clip) : triNormal(tris+4*i);
+                if(i>=0) sum+=camera.w==2 ? float3(dist+primary.clip) : hitNormal(tris+4*i,d);
                 break;
             }
             if(camera.w>=4 && i<0) break;
@@ -1370,7 +1391,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 p.distance=pathDistance-dist+t;
                 float3 le=emittedAt(data,corners,j.ntri,lamp,bary,d,p,rayDP+t*rayDD);
                 if(em && !noMis) {
-                    float pdf=emitterDensity(em,lamp)*p.distance*p.distance/abs(dot(triNormal(tris+4*lamp),d));
+                    float pdf=emitterDensity(em,lamp)*p.distance*p.distance/abs(dot(hitNormal(tris+4*lamp,d),d));
                     le*=misPower(bsdfPdf,pdf);
                 }
                 sum+=capHit(weight*le,cap);
@@ -1383,7 +1404,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // Triangles missing from the table (zero probability) keep full weight.
                     float density=emitterDensity(em,i);
                     if(density>0) {
-                        float facing=abs(dot(triNormal(tris+4*i),d));
+                        float facing=abs(dot(hitNormal(tris+4*i,d),d));
                         le*=misPower(bsdfPdf,density*pathDistance*pathDistance/facing);
                     }
                 }
@@ -1391,6 +1412,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             }
             // Specials (scene.rs Special): color.w a negative one-based triplet into corners, {params, kind}.
             int special=as_type<int>(tris[4*i+3].w);
+            if(cyclesBoxMode && path.depth>j.roulette && path.depth>lastTrial) {
+                lastTrial=path.depth;
+                float probability=continuation(weight);
+                if(cyclesDraw(sequence,16*(1+bounce+crossings)).x>=probability) break;
+                weight/=probability;
+            }
             ShaderSurface lobe={};
             bool composed=false;
             if(worldFlags&1024) {
@@ -1418,7 +1445,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     weight*=lobe.weight*lobe.attenuation;
                     if(lobe.crossing) {
-                        float3 gn=triNormal(tris+4*i);
+                        float3 gn=hitNormal(tris+4*i,d);
                         weight*=lobe.base;
                         o=o+d*dist+gn*(dot(gn,d)<0 ? -1e-4f : 1e-4f);
                         lightRay=lightEvent;
@@ -1434,7 +1461,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             GlassFilter gf={};
             float3 glassNormal=0;
             if(camera.w>=4 && (special<0 || lobe.ior>0)) {
-                float3 gn=triNormal(tris+4*i);
+                float3 gn=tris[4*i+1].w==2.f ? ribbonNormal(tris[4*i+1].xyz-tris[4*i].xyz,d,uv.y) : triNormal(tris+4*i);
                 guide=camera.w==4 ? (composed ? lobe.base : tris[4*i+3].xyz) :
                     (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : (dot(gn,d)<0 ? gn : -gn));
                 break;
@@ -1446,7 +1473,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!canScatter) break;
                     rayDP+=dist*rayDD;
                     device const float4 *tri=tris+4*i;
-                    float3 g=triNormal(tri);
+                    float3 g=hitNormal(tri,d);
                     bool enter=dot(d,g)<0;
                     float3 ng=enter ? g : -g;  // geometric normal on the incident side
                     float ior=sp.x;
@@ -1454,7 +1481,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     bool mirror=false;
                     // b.w: one-based smooth corner triplet, aligned with the oriented geometric facing.
                     float3 n=ng;
-                    if(int sm=composed ? special : as_type<int>(tri[1].w)) {
+                    if(tri[1].w==2.f) n=ribbonNormal(tri[1].xyz-tri[0].xyz,d,uv.y);
+                    else if(int sm=composed ? special : as_type<int>(tri[1].w)) {
                         device const float4 *sn=corners+3*(sm-1);
                         float3 q=sn[0].xyz*(1-uv.x-uv.y)+sn[1].xyz*uv.x+sn[2].xyz*uv.y;
                         if(dot(q,q)>1e-12f) { q=normalize(q); n=dot(q,ng)<0 ? -q : q; }
@@ -1463,6 +1491,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!composed) n=glassBumps(corners+3*(-special-1),x,n,ng,rayDP);
                     float az,u;
                     strata(key,mask,uint(s),uint(1+bounce),az,u);
+                    float3 glassDraw=cyclesBoxMode ? cyclesDraw(sequence,19+16*(bounce+crossings)) : float3(0);
+                    if(cyclesBoxMode) az=glassDraw.z;
                     // Only the glass fraction reverses the IOR on exit.
                     bool opaque=sp.y>=0 && sp.y<1 && u>=sp.y;
 #if defined(BR_WATER) && defined(BR_MEDIA)
@@ -1531,7 +1561,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             int hidden=int(lamp[sun ? 1 : 3].w);
                             if(hidden&excluded) continue;
                             if((hidden&3)==3 && gf.transmission==1) continue;
-                            GlassLight src=glassLight(lamp,sun,x,a,b);
+                            if(cyclesBoxMode && !sun) {
+                                float3 lightDraw=cyclesDraw(sequence,17+16*(bounce+crossings));
+                                a=lightDraw.x; b=lightDraw.y;
+                            }
+                            GlassLight src=glassLight(lamp,sun,x,a,b,cyclesBoxMode);
                             if(!(src.dist>0)) continue;
                             float3 origin=x+ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
                             float limit=src.dist*(1-1e-4f);
@@ -1552,7 +1586,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         }
                         float a,b;
                         strata(key,mask,uint(s),0x49000000u+uint(bounce),a,b);
-                        GlassSample gs=glassSample(gf,u,a,b,az);
+                        if(cyclesBoxMode) { a=glassDraw.x; b=glassDraw.y; }
+                        GlassSample gs=glassSample(gf,u,a,b,az,cyclesBoxMode);
                         if(!gs.valid || ((dot(ng,gs.l)>0)!=gs.reflect)) break;
                         if(!gs.diffuse && !(gs.reflect ? gf.allowReflect : gf.allowRefract)) break;
                         Principled e=glassSampleEval(gf,gs);
@@ -1650,7 +1685,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(camera.w<4 && !canScatter && !(worldFlags&1024)) break;
             if(special>=0) rayDP+=dist*rayDD;
             device const float4 *tri=tris+4*i;
-            float3 n=triNormal(tri);
+            float3 n=hitNormal(tri,d);
             if(dot(d,n)>0) n=-n;
             float3 surfacePosition=o+dist*d;
             o+=dist*d+n*1e-4f;
@@ -1664,7 +1699,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
-            int normalMap=special<0 ? 0 : as_type<int>(tri[1].w);
+            bool strand=tri[1].w==2.f;
+            if(strand && index>=0) n=ribbonNormal(tri[1].xyz-tri[0].xyz,d,uv.y);
+            int normalMap=special<0 || strand ? 0 : as_type<int>(tri[1].w);
             float3 ns=n;
             if(normalMap) {
                 device const float4 *m=corners+3*(abs(normalMap)-1);
@@ -1691,7 +1728,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 int k=object>=0 ? LOCAL(o+ng*(c[0].y-1e-4f),ng*c[0].z,reach,false,-1,huv) : -1;
                 if(k>=0) {
                     device const float4 *ht=tris+4*k;
-                    float3 hn=triNormal(ht);
+                    float3 hn=ht[1].w==2.f ? ribbonNormal(ht[1].xyz-ht[0].xyz,ng*c[0].z,huv.y) : triNormal(ht);
                     int hi=as_type<int>(ht[3].w);
                     if(hi>0) {  // Negative indices identify special materials without smooth normals.
                         device const float4 *hs=corners+3*(hi-1);
@@ -1819,7 +1856,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(lobe.refraction>0) {
                 float u,v;
                 strata(key,mask,uint(s),1u+uint(bounce),u,v);
-                float eta=dot(triNormal(tri),d)<0 ? 1/lobe.refraction : lobe.refraction;
+                float eta=dot(hitNormal(tri,d),d)<0 ? 1/lobe.refraction : lobe.refraction;
                 float alpha=lobe.roughness*lobe.roughness;
                 float z=1/sqrt(1-alpha*alpha*log(higher(1-u,1e-12f)));
                 float3 micro=directionAbout(n,z,v);
@@ -1862,7 +1899,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     pos+=walk.dir*distance;
                     if(k>=0) {
                         exitIndex=k;
-                        ng=triNormal(tris+4*k);
+                        ng=hitNormal(tris+4*k,walk.dir);
                         if(dot(ng,walk.dir)<0) ng=-ng;
                         n=ng;
                         index=as_type<int>(tris[4*k+3].w);
@@ -1906,6 +1943,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(!principled) weight*=albedo;
             uint dim=129u+uint(bounce);
 #if defined(BR_GROUPED)
+            bool sphereMis=false;
             // Grouped lights (cuda_trace.cuh shade<Grouped=true>): fixed groups of four in scene order, the
             // last possibly partial. Each member is drawn and masked as in the exhaustive loop below, Sobol
             // dims included, and its unoccluded contribution f evaluated. Among members with finite, nonzero
@@ -2004,6 +2042,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 sum+=fk*(tot/qk);
             }
 #else
+            bool sphereMis=cyclesBoxMode && (worldFlags&2048) && j.nlight==1 && sphereLight(lights);
             // Opt-in point light clamp (scene.rs PointClamp, render.rs): data[limits].z holds the mode as a
             // number, 0 none, 1 uniform, 2 tree. Each light's weighted contribution is capped at p*cap, p its
             // probability of being the one light Cycles would select: 1/N, or with the tree (at most two point
@@ -2012,7 +2051,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float pointCap=0, pointP[2]={0,0};
             int pointMode=limits ? int(data[limits].z) : 0;
             if(pointMode==1 || pointMode==2) pointCap=bounce-portals>0 ? data[limits].y : data[limits].x;
-            if(pointCap>0 && pointMode==2) {
+            bool pair=cyclesBoxMode && pointCap==0 && j.nlight==2 && lights[0].w==0 && lights[5].w==0
+                      && !finiteLight(lights) && !finiteLight(lights+5);
+            float3 lightDraw=cyclesBoxMode ? cyclesDraw(sequence,17+16*(bounce+crossings)) : float3(0);
+            if(pair || (pointCap>0 && pointMode==2)) {
                 if(j.nlight==1) pointP[0]=1;
                 else if(j.nlight==2) {
                     // Weights a/r^2 compared without overflow: v scaled by its largest component (u=v/m,
@@ -2044,22 +2086,25 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             }
             for(int k=0;k<j.nlight;k++) {
                 device const float4 *light=lights+5*k;
+                if(pair && (k!=int(fract(2*lightDraw.z)<pointP[1]) || pointP[k]<=0)) continue;
                 // Light k's selection probability, read only with pointCap > 0. A light with p 0 still draws its
                 // Sobol dimensions below and adds nothing.
                 float pointK=pointCap>0 ? (pointMode==1 ? 1.f/float(j.nlight) : (k<2 ? pointP[k] : 0.f)) : 0.f;
                 bool spot=light[0].w==3, area=light[0].w && !spot;
                 float u=0,v=0;
-                if(finiteLight(light)) {
+                if(cyclesBoxMode) { u=lightDraw.x; v=lightDraw.y; }
+                else if(finiteLight(light)) {
                     strata(key,mask,uint(s),dim,u,v);
                     dim+=128u;
                 }
-                LampTarget target=lampTarget(light,o,u,v,!principled);
+                LampTarget target=lampTarget(light,o,u,v,!principled,cyclesBoxMode);
                 float3 l=target.w;
                 float ratio=target.ratio;
                 float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
                 float cosine=dot(n,l)*target.projection;
+                if(pair) cosine/=pointP[k];
                 if(ratio>0) {
                     // The estimate is f L cos_n omega: only the emitter's facing test, no 1/r^2 or emitter cosine.
                     if(!(dot(light[4].xyz,l)>0)) continue;
@@ -2071,6 +2116,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(cosine>0 && principled && (worldFlags&2048))
                     cosine*=localLightWeight(light,target.projection,l,r,principledEval(albedo,metallic,a2,n,wo,l,ms).pdf);
                 if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                if(cosine>0 && !principled && sphereMis)
+                    cosine*=localLightWeight(light,target.projection,l,r,dot(n,l)*M_1_PI_F);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
                 if(pointCap>0) {
@@ -2220,7 +2267,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 bsdfPdf=e.pdf;
             } else {
                 float a=2*M_PI_F*az;
-                d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
+                if(cyclesBoxMode && special>=0) d=cyclesDiffuse(n,cyclesDraw(sequence,19+16*(bounce+crossings)));
+                else d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
                 if((index || mapped) && dot(ng,d)<=0) break;
                 worldMask=worldVisibility(worldFlags,32);
                 bsdfPdf=dot(n,d)*M_1_PI_F;
@@ -2233,7 +2281,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             rayDD=max(rayDD,bumpWiden());
             if(!lightRay) minPdf=min(minPdf,special<0 ? glassEval(gf,d).pdf : bsdfPdf);
             noMis=lightRay!=0;
-            if(!lightRay && principled && (worldFlags&2048)) {
+            if(!lightRay && (principled || sphereMis) && (worldFlags&2048)) {
                 previousExcluded=excluded;
                 lightRay=8;
                 lightPdf=bsdfPdf;

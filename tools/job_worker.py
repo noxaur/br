@@ -24,7 +24,7 @@ emission. NAME is ASCII letters, digits and underscores, starts with a letter or
 most 64 characters. dense is special: tests/metal_dense.py (Metal; --cpu on CPU) or
 tests/cuda_dense.py (CUDA). sun_frozen runs tests/sun.py EXE --frozen and sun_visibility_frozen runs
 tests/sun_visibility.py EXE --blender none. The portal, ellipse_light_parity, rectangle_light_parity
-noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent and pixel_jitter fixtures also run with --blender none. The script must be a regular file, not a
+noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent, pixel_jitter and cycles_sampling fixtures also run with --blender none. The script must be a regular file, not a
 symlink, in a real tests directory. A bad or missing name fails with a fix before anything is built.
 --grouped-lights renders with build/br-cuda or build/br-metal --grouped-lights. It is refused, before
 anything is built, on the cpu backend and on a commit whose renderer for the backend predates it:
@@ -155,6 +155,7 @@ ALIASES = {"sun_frozen": ("tests/sun.py", ["--frozen"]),
            "noise_ramp": ("tests/noise_ramp.py", ["--blender", "none"]),
            "noise_density": ("tests/noise_density.py", ["--blender", "none"]),
            "pixel_jitter": ("tests/pixel_jitter.py", ["--blender", "none"]),
+           "cycles_sampling": ("tests/cycles_sampling.py", ["--blender", "none"]),
            "ellipse_light_parity": ("tests/ellipse_light_parity.py", ["--blender", "none"]),
            "rectangle_light_parity": ("tests/rectangle_light_parity.py", ["--blender", "none"]),
            "portal_mirror": ("tests/portal_mirror.py", ["--blender", "none"]),

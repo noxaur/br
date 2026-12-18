@@ -21,6 +21,15 @@ import metal_dense
 from metal_dense import FULL, CORE, CAM, W, H, write_scene
 
 
+def difference(a, b):
+    changes = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+    if not changes:
+        return "identical values"
+    i = max(changes, key=lambda i: abs(a[i] - b[i]))
+    return (f"{len(changes)} changed, max PFM ({i // 3 % W},{i // 3 // W}){'RGB'[i % 3]} "
+            f"{a[i]:.9g} vs {b[i]:.9g}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("exe", nargs="?", default="build/br-cuda")
@@ -56,13 +65,29 @@ def main():
                 raise AssertionError(f"{label}: non-finite or negative pixel")
             return data, pixels
 
-        def compare(scene, count, spp=3, depth=3, tol=None):
+        def compare(scene, count, spp=3, depth=3, tol=None, *, boundary=False):
             ref, pixels = render(args.exe, scene, "linear", spp, depth)
             if args.baseline and render(args.baseline, scene, None, spp, depth)[0] != ref:
                 raise AssertionError(f"{scene} linear output changed from baseline")
             for mode in (None, "bvh", "linear"):  # linear again: a repeated run must replay byte for byte
-                if render(args.exe, scene, mode, spp, depth)[0] != ref:
-                    raise AssertionError(f"{scene} spp={spp} depth={depth} seed=37 {mode or 'auto'} differs from linear")
+                raw, other = render(args.exe, scene, mode, spp, depth)
+                if raw != ref:
+                    detail = difference(pixels, other)
+                    if boundary:
+                        def probe(path, d):
+                            linear = render(args.exe, path, "linear", spp, d)[0]
+                            return "same" if linear == render(args.exe, path, mode, spp, d)[0] else "diff"
+
+                        # Isolate path length and individual light contributions on the generated fixtures.
+                        for d in (1, 2):
+                            detail += f"; depth {d}: {probe(scene, d)}"
+                        lines = scene.read_text().splitlines()
+                        for light, line in enumerate(lines[-2:], 1):
+                            single = Path(tmp) / f"single-{light}.br"
+                            single.write_text("\n".join([*lines[:-2], line]) + "\n")
+                            detail += f"; light {light}: {probe(single, depth)}"
+                    raise AssertionError(f"{scene.name} spp={spp} depth={depth} seed=37 {mode or 'auto'} differs "
+                                         f"from linear: {detail}")
             # Reporting must leave the same image for every traversal choice.
             if tol and spp == 64:
                 for mode in (None, "linear", "bvh"):
@@ -87,7 +112,7 @@ def main():
         for n in (1, 4, 5, 95, 96, 97):
             scene = Path(tmp) / f"boundary-{n}.br"
             write_scene(scene, CORE[100:100+n])
-            compare(scene, n)
+            compare(scene, n, boundary=True)
         for name, tris, fov in (("ties", FULL, 40), ("needle", FULL, .002),
                                 ("coincident", CORE[100:102] * 64, 40)):
             scene = Path(tmp) / f"{name}.br"

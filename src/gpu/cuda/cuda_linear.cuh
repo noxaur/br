@@ -16,7 +16,7 @@ __device__ inline int trace(Linear scene, P3 o, P3 d, float tmax, bool any, floa
     V cv = tri[4 * i + 2];
     P3 a = mk(tri[4 * i]), b = mk(tri[4 * i + 1]), c = mk(cv);
     float2 hit;
-    float t = isect(a, b, c, o, d, hit);
+    float t = isect(a, b, c, o, d, hit, tri[4*i+1].w == 2.f);
     if (t > 1e-4f && t < tmax && !(shadow && passesShadow(cv.w))) { tmax = t; best = i; if (any) break; uv = hit; }
   }
   tout = tmax;
@@ -29,7 +29,7 @@ __device__ inline int traceLocal(Linear scene, const int* objects, int object, i
   const V* tri = scene.tri;
   int best = -1;
   for (int i = 0; i < scene.ntri; ++i)
-    if (localTest(objects, object, skip, i, mk(tri[4 * i]), mk(tri[4 * i + 1]), mk(tri[4 * i + 2]), o, d, any, tmax, best, uv))
+    if (localTest(objects, object, skip, i, mk(tri[4 * i]), mk(tri[4 * i + 1]), mk(tri[4 * i + 2]), o, d, any, tmax, best, uv, tri[4*i+1].w == 2.f))
       break;
   return best;
 }

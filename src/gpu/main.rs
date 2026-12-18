@@ -450,6 +450,12 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 },
             });
         }
+        if t.is_ribbon() {
+            // b.w = 2.0 (index 2^30) is beyond the corner buffer's maximum
+            // triplet index. Keep c.w for all existing shadow visibility flags.
+            b[3] = 2.;
+            c[..3].copy_from_slice(&[t.ribbon[0], t.ribbon[1], 0.]);
+        }
         data.extend([a, b, c, color]);
         if !scene.exclusions.is_empty() {
             let [mask, emitter, hidden] =
@@ -798,7 +804,10 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         // Adaptive sampling stores a buffer offset, never reinterpret a lens float as one.
         [0.; 4],
     ]);
-    if let Some(guided) = scene.pixel_jitter {
+    if scene.cycles_box {
+        // Negative selects procedural, per-pixel jitter. Positive is a packed table.
+        job.jitter_offset = -1;
+    } else if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
         for s in job.sample_start..job.sample_start + job.spp {
             let [x, y] = br::pixel_offset(s as u32, guided);
@@ -848,7 +857,10 @@ fn run() -> Result<()> {
             sample_total: opts.sample_total as i32,
             sun_offset: 0,
             camera_media: scene.camera_media,
-            roulette: scene.roulette.unwrap_or(opts.depth) as i32,
+            roulette: scene
+                .roulette
+                .unwrap_or(if scene.cycles_box { 1 } else { opts.depth })
+                as i32,
             jitter_offset: 0,
             camera_offset: 0,
             filter_glossy: scene.filter_glossy.unwrap_or_default(),

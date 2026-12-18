@@ -35,7 +35,7 @@ BR_FN SphereHit sphereLightHit(BR_FRAME light, BR_VEC o, BR_VEC d) {
 BR_FN bool finiteLight(BR_FRAME light) {
     return (light[0].w==0 || light[0].w==3) ? diskRadius(light)>0 : true;
 }
-BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool solid) {
+BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool solid, bool cycles=false) {
     LampTarget sample={BR_GET(light[0])-o,1.f,0.f};
     float kind=light[0].w;
     if(kind==0 || kind==3) {
@@ -45,6 +45,11 @@ BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool sol
             // The projection keeps intensity*projection/t^2 equal to radiance/pdf.
             float r2=r*r, dist=sqrt(d2), cosine, spread;
             bool outside=d2>r2;
+            BR_VEC disk={};
+            if(cycles && outside) {
+                disk=cyclesDisk(u,v);
+                u=dot(disk,disk);
+            }
             if(outside) {
                 float x=r2/d2, cap=x/(1+sqrt(1-x));
                 cosine=1-u*cap; spread=2*cap;
@@ -53,7 +58,11 @@ BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool sol
             root=root>0 ? sqrt(root) : 0.f;
             float t=outside ? dist*cosine-root : dist*cosine+root;
             sample.projection=spread*t*t/r2;
-            sample.w=directionAbout(BR_NORM(sample.w),cosine,v)*t;
+            if(cycles && outside) {
+                BR_VEC axis=BR_NORM(sample.w), a=cyclesTangent(axis);
+                float scale=sqrt(spread*.5f*(1+cosine));
+                sample.w=(axis*cosine+(a*disk.x+cross(axis,a)*disk.y)*scale)*t;
+            } else sample.w=directionAbout(BR_NORM(sample.w),cosine,v)*t;
         } else if(r>0 && d2>0) {
             float dist=sqrt(d2+u*r*r);
             sample.projection=sqrt(d2)/dist;
@@ -112,7 +121,7 @@ BR_FN float glassAreaInvPdf(BR_FRAME light, BR_VEC p, float area, float cosine, 
     if (light[0].w == 1 && rectSolidAngle(light,p,.5f,.5f,offset,ratio)) return area*ratio;
     return area*cosine/(dist*dist);
 }
-BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v) {
+BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v, bool cycles) {
     GlassLight s = {};
     if (sun) {
         s.l = sunDirection(BR_GET(light[0]),light[0].w,u,v);
@@ -122,7 +131,7 @@ BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v
         s.invPdf = 6.28318530718f*(1-c);
         return s;
     }
-    LampTarget target=lampTarget(light,p,u,v,true);
+    LampTarget target=lampTarget(light,p,u,v,true,cycles);
     BR_VEC w = target.w;
     bool spot = light[0].w==3, area = light[0].w!=0 && !spot;
     float r2 = dot(w,w);

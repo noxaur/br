@@ -315,11 +315,18 @@ impl GlassFilter {
         )
     }
 
-    /// GGX visible normals by spherical cap sampling. A sample below the
+    /// GGX visible normals by spherical caps or projected disks. A sample below the
     /// wrong hemisphere contributes zero. Keep the chosen lobe label even
     /// though the throughput evaluates every closure for that direction.
     /// Returns the direction, diffuse label and singular transmission PDF (zero otherwise).
-    fn sample(&self, pick: f64, u: f64, v: f64, choice: f64) -> Option<(V, bool, f64)> {
+    fn sample(
+        &self,
+        pick: f64,
+        u: f64,
+        v: f64,
+        choice: f64,
+        cycles: bool,
+    ) -> Option<(V, bool, f64)> {
         let n = self.n;
         let nv = n.dot(self.view);
         if nv <= 0. {
@@ -346,7 +353,13 @@ impl GlassFilter {
         };
         let view = stretch(self.view).unit();
         let z = 1. - v * (1. + view.dot(n));
-        let h = stretch(direction_about(n, z, u) + view).unit();
+        let w = if cycles {
+            let axis = (self.aspect > 0. && self.aspect != 1.).then_some(self.tangent);
+            crate::cycles_sampling::visible(n, view, axis, u, v)
+        } else {
+            direction_about(n, z, u) + view
+        };
+        let h = stretch(w).unit();
         let vh = h.dot(self.view);
         let eta = if opaque { self.ior } else { self.eta };
         let f = glass_fresnel(vh, eta);
@@ -469,7 +482,7 @@ struct LampTarget {
     solid: Option<f64>,
 }
 
-fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool) -> LampTarget {
+fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool, cycles: bool) -> LampTarget {
     let mut w = l.position - o;
     let mut projection = 1.;
     let mut solid = None;
@@ -480,7 +493,9 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool) -> LampTarget
             let (r2, d2) = (l.radius * l.radius, w.dot(w));
             let d = d2.sqrt();
             let outside = d2 > r2;
+            let disk = (cycles && outside).then(|| crate::cycles_sampling::disk(u, v));
             let (cosine, spread) = if outside {
+                let u = disk.map_or(u, |(x, y)| x * x + y * y);
                 let x = r2 / d2;
                 let cap = x / (1. + (1. - x).sqrt());
                 (1. - u * cap, 2. * cap)
@@ -494,7 +509,14 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool) -> LampTarget
                 d * cosine + root
             };
             projection = spread * t * t / r2;
-            w = direction_about(w * d.recip(), cosine, v) * t;
+            w = if let Some((x, y)) = disk {
+                let axis = w * d.recip();
+                let a = crate::cycles_sampling::tangent(axis);
+                let scale = (spread * 0.5 * (1. + cosine)).sqrt();
+                (axis * cosine + (a * x + axis.cross(a) * y) * scale) * t
+            } else {
+                direction_about(w * d.recip(), cosine, v) * t
+            };
         }
         Shape::Point | Shape::Spot if l.radius > 0. && w.dot(w) > 0. => {
             let dist = (w.dot(w) + u * l.radius * l.radius).sqrt();
@@ -708,7 +730,7 @@ impl World<'_> {
                     inside = transport::cross(
                         inside,
                         *s.boundaries.get(&tri.material).unwrap_or(&1),
-                        d.dot(tri.normal) < 0.,
+                        d.dot(tri.geometric(d)) < 0.,
                     );
                 }
             } else {
@@ -742,12 +764,13 @@ impl World<'_> {
             if tint.largest() <= 0. {
                 return None;
             }
+            let geometric = tri.geometric(d);
             // Continue past the face from the side the ray leaves to, as glass paths do.
             let p = o + d * h.t;
-            let side = if tri.normal.dot(d) > 0. {
-                tri.normal
+            let side = if geometric.dot(d) > 0. {
+                geometric
             } else {
-                -tri.normal
+                -geometric
             };
             o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
             tmax = (tmax - h.t).max(0.);
@@ -761,7 +784,13 @@ impl World<'_> {
             let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
             return shader
                 .evaluate(
-                    tri.a + tri.e1 * h.u + tri.e2 * h.v,
+                    tri.a
+                        + tri.e1 * h.u
+                        + if tri.is_ribbon() {
+                            tri.ribbon_side(d) * (h.v * tri.ribbon_radius(h.u))
+                        } else {
+                            tri.e2 * h.v
+                        },
                     self.shader_context(h, d, dp, path),
                     uv.map(|v| v as f32),
                     |m, u, v| texture::sample_uv(&self.scene.pixels, m, [u.into(), v.into()]),
@@ -974,7 +1003,7 @@ impl World<'_> {
                 } else {
                     (0., 0.)
                 };
-                let LampTarget { w, projection, .. } = lamp_target(l, x, u, v, false);
+                let LampTarget { w, projection, .. } = lamp_target(l, x, u, v, false, false);
                 let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
                     l.area_power(w.dot(w)) * PI.recip()
                 } else {
@@ -1216,10 +1245,11 @@ impl World<'_> {
                         let fraction =
                             s.principled[tri.material].map_or(1., |p| 1. - p.metallic as f64);
                         if fraction > 0. && albedo.largest() > 0. {
-                            let ng = if tri.normal.dot(dir) < 0. {
-                                tri.normal
+                            let geometric = tri.geometric(dir);
+                            let ng = if geometric.dot(dir) < 0. {
+                                geometric
                             } else {
-                                -tri.normal
+                                -geometric
                             };
                             let p = x + dir * hit.t + ng * 1e-7;
                             let tr = medium::transmittance_active(
@@ -1283,7 +1313,7 @@ impl World<'_> {
                 } else {
                     (0., 0.)
                 };
-                let LampTarget { w, projection, .. } = lamp_target(l, x, lu, lv, false);
+                let LampTarget { w, projection, .. } = lamp_target(l, x, lu, lv, false, false);
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
                 let geometry = if l.shape == Shape::Spot {
@@ -1566,10 +1596,11 @@ impl World<'_> {
     }
     fn shader_context(&self, h: Hit, d: V, dp: f64, path: PathState) -> ShaderContext<'_> {
         let tri = &self.scene.triangles[h.index];
-        let ng = if tri.normal.dot(d) > 0. {
-            -tri.normal
+        let geometric = tri.geometric(d);
+        let ng = if geometric.dot(d) > 0. {
+            -geometric
         } else {
-            tri.normal
+            geometric
         };
         ShaderContext::new(
             tri,
@@ -1582,7 +1613,11 @@ impl World<'_> {
     }
 
     fn smooth(&self, h: Hit, ng: V) -> V {
-        let Some(i) = self.scene.triangles[h.index].smooth else {
+        let tri = &self.scene.triangles[h.index];
+        if tri.is_ribbon() {
+            return tri.ribbon_normal(-ng, h.v);
+        }
+        let Some(i) = tri.smooth else {
             return ng;
         };
         let [a, b, c] = self.scene.normals[i];
@@ -1621,7 +1656,7 @@ impl World<'_> {
                 local,
             )
         {
-            let hn = self.smooth(h, ts[h.index].normal);
+            let hn = self.smooth(h, ts[h.index].geometric(ng * c.sign as f64));
             let [a, b, lo, hi] = c.range;
             let mut distance = lo + (h.t as f32 - a) / (b - a) * (hi - lo);
             if c.clamp {
@@ -1784,7 +1819,7 @@ impl World<'_> {
                 weight = weight * pdf * (sum / weight.dot(pdf).max(1e-30));
             }
             if let Some(hit) = exit {
-                let mut ng = ts[hit.index].normal;
+                let mut ng = ts[hit.index].geometric(dir);
                 if ng.dot(dir) < 0. {
                     ng = -ng;
                 }
@@ -1844,9 +1879,10 @@ impl World<'_> {
             let bounce = step - crossings;
             let inside = state.inside;
             if bounce > depth
-                || !state.survive(s, &mut throughput, |n| {
-                    st.light(si, 0x6100_0000 + n as u64).0
-                })
+                || !s.cycles_box
+                    && !state.survive(s, &mut throughput, |n| {
+                        st.light(si, 0x6100_0000 + n as u64).0
+                    })
             {
                 break;
             }
@@ -1881,7 +1917,9 @@ impl World<'_> {
             }
             match s.pass {
                 br::Pass::Depth => return V::splat(hit.map_or(0., |h| h.t + ray.clip)),
-                br::Pass::Normal => return hit.map_or(V::ZERO, |h| s.triangles[h.index].normal),
+                br::Pass::Normal => {
+                    return hit.map_or(V::ZERO, |h| s.triangles[h.index].geometric(d));
+                }
                 br::Pass::Alpha if bounce > 0 => return V::splat(1.),
                 _ => {}
             }
@@ -1939,7 +1977,7 @@ impl World<'_> {
                         };
                         let le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
                         let pdf = self.emitters.density_of(h.index) * path.length.powi(2)
-                            / tri.normal.dot(d).abs();
+                            / tri.geometric(d).dot(d).abs();
                         let w = state.mesh_pdf.map_or(1., |p| mis(p, pdf));
                         light = light + cap_hit(throughput * le * w, limit);
                     }
@@ -1992,6 +2030,7 @@ impl World<'_> {
                 return light + cap_hit(throughput * sky, limit);
             };
             let tri = &s.triangles[h.index];
+            let geometric = tri.geometric(d);
             let excluded = *s.exclusions.get(&tri.object).unwrap_or(&0);
             let path = PathState {
                 length: prior_distance + h.t,
@@ -2006,10 +2045,18 @@ impl World<'_> {
                 if let Some(pdf) = state.mesh_pdf
                     && density > 0.
                 {
-                    let facing = tri.normal.dot(d).abs();
+                    let facing = geometric.dot(d).abs();
                     le = le * mis(pdf, density * (prior_distance + h.t).powi(2) / facing);
                 }
                 light = light + cap_hit(throughput * le, limit);
+            }
+            // Cycles keeps incoming emission and applies roulette to the next scatter.
+            if s.cycles_box
+                && !state.survive(s, &mut throughput, |_| {
+                    st.cycles(si, 16 + 16 * step as u32)[0]
+                })
+            {
+                break;
             }
             let mut glass_diffuse = None;
             let mut graph_normal = None;
@@ -2047,10 +2094,10 @@ impl World<'_> {
                 graph_lobe = Some(lobe);
                 color = lobe.color;
                 if lobe.pass {
-                    let ng = if tri.normal.dot(d) < 0. {
-                        tri.normal
+                    let ng = if geometric.dot(d) < 0. {
+                        geometric
                     } else {
-                        -tri.normal
+                        -geometric
                     };
                     throughput = throughput * color;
                     o = p - ng * (1e-7 * p.map(f64::abs).largest().max(1.));
@@ -2097,10 +2144,10 @@ impl World<'_> {
                 return if s.pass == br::Pass::Albedo {
                     color
                 } else {
-                    let ng = if tri.normal.dot(d) < 0. {
-                        tri.normal
+                    let ng = if geometric.dot(d) < 0. {
+                        geometric
                     } else {
-                        -tri.normal
+                        -geometric
                     };
                     graph_normal.unwrap_or_else(|| self.smooth(h, ng))
                 };
@@ -2142,7 +2189,9 @@ impl World<'_> {
                         break;
                     }
                     let p = o + d * h.t;
-                    let (u, v) = st.get(si, bounce + 1);
+                    let (legacy, v) = st.get(si, bounce + 1);
+                    let draw = s.cycles_box.then(|| st.cycles(si, 19 + 16 * step as u32));
+                    let u = draw.map_or(legacy, |r| r[2]);
                     // Cycles inverts the glass IOR on exit, but the opaque
                     // Principled dielectric uses the forward IOR on both sides.
                     // Only the glass fraction undergoes internal reflection.
@@ -2152,15 +2201,15 @@ impl World<'_> {
                     } else {
                         ior
                     };
-                    let eta = if opaque || tri.normal.dot(d) < 0. {
+                    let eta = if opaque || geometric.dot(d) < 0. {
                         (ior as f64).recip()
                     } else {
                         ior as f64
                     };
-                    let ng = if tri.normal.dot(d) < 0. {
-                        tri.normal
+                    let ng = if geometric.dot(d) < 0. {
+                        geometric
                     } else {
-                        -tri.normal
+                        -geometric
                     };
                     let ns = graph_normal
                         .unwrap_or_else(|| self.glass_normal(h, ng, p, (dp + h.t * spread) as f32));
@@ -2171,7 +2220,7 @@ impl World<'_> {
                     } else {
                         eta.recip()
                     };
-                    if sheet.is_none() && tri.normal.dot(d) >= 0. {
+                    if sheet.is_none() && geometric.dot(d) >= 0. {
                         film.1 *= film.2;
                     }
                     // A rough closure samples its own microfacet below. Do not
@@ -2219,7 +2268,7 @@ impl World<'_> {
                         .map(|i| &s.glass_energy[i])
                         .or(dynamic.as_ref())
                         .map_or(tint, |table| {
-                            table.compensate(tint, n.dot(-d), tri.normal.dot(d) < 0., refract)
+                            table.compensate(tint, n.dot(-d), geometric.dot(d) < 0., refract)
                         });
                     let filter = GlassFilter {
                         sheet_reflection,
@@ -2237,7 +2286,7 @@ impl World<'_> {
                         },
                         transmission: transmission.unwrap_or(1.) as f64,
                         ior: ior as f64,
-                        eta: if tri.normal.dot(d) < 0. {
+                        eta: if geometric.dot(d) < 0. {
                             ior as f64
                         } else {
                             (ior as f64).recip()
@@ -2253,7 +2302,7 @@ impl World<'_> {
                         transport::cross(
                             inside,
                             *s.boundaries.get(&tri.material).unwrap_or(&1),
-                            tri.normal.dot(d) < 0.,
+                            geometric.dot(d) < 0.,
                         )
                     } else {
                         inside
@@ -2303,12 +2352,17 @@ impl World<'_> {
                             if filter.transmission == 1. && !lamp.glossy && !lamp.transmission {
                                 continue;
                             }
-                            let (a, b) = st.light(si, 129 + bounce as u64 + 128 * k as u64);
+                            let (a, b) = if s.cycles_box {
+                                let [a, b, _] = st.cycles(si, 17 + 16 * step as u32);
+                                (a, b)
+                            } else {
+                                st.light(si, 129 + bounce as u64 + 128 * k as u64)
+                            };
                             let LampTarget {
                                 w,
                                 projection,
                                 solid,
-                            } = lamp_target(lamp, p, a, b, true);
+                            } = lamp_target(lamp, p, a, b, true, s.cycles_box);
                             let mut power = lamp.area_power(w.dot(w));
                             let mut inv_pdf = 0.;
                             match lamp.shape {
@@ -2375,8 +2429,13 @@ impl World<'_> {
                                         TAU * (1. - cos),
                                     );
                         }
-                        let (a, b) = st.light(si, 0x4900_0000 + bounce as u64);
-                        let Some((l, diffuse, singular_pdf)) = filter.sample(v, a, b, u) else {
+                        let (a, b) = draw.map_or_else(
+                            || st.light(si, 0x4900_0000 + bounce as u64),
+                            |r| (r[0], r[1]),
+                        );
+                        let Some((l, diffuse, singular_pdf)) =
+                            filter.sample(v, a, b, u, s.cycles_box)
+                        else {
                             break;
                         };
                         let reflected = n.dot(l) > 0.;
@@ -2445,10 +2504,10 @@ impl World<'_> {
                         }
                         // Leave from the side the new direction points to, so the
                         // boundary is not hit again.
-                        let side = if tri.normal.dot(out) > 0. {
-                            tri.normal
+                        let side = if geometric.dot(out) > 0. {
+                            geometric
                         } else {
-                            -tri.normal
+                            -geometric
                         };
                         o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
                         d = out;
@@ -2504,10 +2563,10 @@ impl World<'_> {
             }
             dp += h.t * spread;
             let p = o + d * h.t;
-            let ng = if tri.normal.dot(d) < 0. {
-                tri.normal
+            let ng = if geometric.dot(d) < 0. {
+                geometric
             } else {
-                -tri.normal
+                -geometric
             };
             let ns = self.smooth(h, ng);
             let mut albedo = tri
@@ -2591,11 +2650,7 @@ impl World<'_> {
                 n = -n;
             }
             if let Some((ior, g)) = graph_lobe.and_then(|g| g.refraction.map(|ior| (ior, g))) {
-                let eta = if tri.normal.dot(d) < 0. {
-                    1. / ior
-                } else {
-                    ior
-                };
+                let eta = if geometric.dot(d) < 0. { 1. / ior } else { ior };
                 let (u, v) = st.get(si, bounce + 1);
                 let alpha = f64::from(g.roughness).powi(2);
                 let z = (1. - alpha * alpha * (1. - u).max(1e-12).ln())
@@ -2751,10 +2806,26 @@ impl World<'_> {
                 .point_clamp
                 .and(s.hit_clamp)
                 .map_or(0., |v| v[usize::from(bounce - state.portals > 0)]);
-            let pmf = if point_limit > 0. && s.point_clamp == Some(PointClamp::Tree) {
+            // A two-point leaf chooses one light by reservoir sampling. The
+            // upper bit selects the importance bound (identical for point lights).
+            let pair = s.cycles_box
+                && point_limit == 0.
+                && s.lights.len() == 2
+                && s.lights
+                    .iter()
+                    .all(|l| l.shape == Shape::Point && !finite_light(l));
+            let pmf = if pair || point_limit > 0. && s.point_clamp == Some(PointClamp::Tree) {
                 self.point_pmf(o, n)
             } else {
                 [0.; 2]
+            };
+            let sphere_mis =
+                s.cycles_box && self.local_mis && s.lights.len() == 1 && s.lights[0].sphere;
+            let light_draw = s.cycles_box.then(|| st.cycles(si, 17 + 16 * step as u32));
+            let pick = if pair {
+                usize::from((2. * light_draw.unwrap()[2]).fract() < pmf[1])
+            } else {
+                0
             };
             let visibility = |dir: V, diffuse: bool, glossy: bool| {
                 if diffuse == glossy || bsdf.is_none() {
@@ -2767,7 +2838,12 @@ impl World<'_> {
                 if excluded & l.link != 0 {
                     continue;
                 }
-                let (u, v) = if finite_light(l) {
+                if pair && (li != pick || pmf[li] <= 0.) {
+                    continue;
+                }
+                let (u, v) = if let Some([u, v, _]) = light_draw {
+                    (u, v)
+                } else if finite_light(l) {
                     let pair = st.light(si, dim);
                     dim += 128;
                     pair
@@ -2778,7 +2854,7 @@ impl World<'_> {
                     w,
                     projection,
                     solid,
-                } = lamp_target(l, o, u, v, bsdf.is_none());
+                } = lamp_target(l, o, u, v, bsdf.is_none(), s.cycles_box);
                 let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
                     l.area_power(w.dot(w)) * PI.recip()
                 } else {
@@ -2863,6 +2939,14 @@ impl World<'_> {
                 }
                 if self.shadow_glass || MEDIA && inside != 0 {
                     direct = direct * pass;
+                }
+                if sphere_mis && bsdf.is_none() {
+                    let pdf = n.dot(dir) * FRAC_1_PI;
+                    let solid = PI * l.radius * l.radius * projection / r2;
+                    direct = direct * mis(1., pdf * solid);
+                }
+                if pair {
+                    direct = direct * pmf[li].recip();
                 }
                 if point_limit > 0. {
                     // A selected sample weighs direct / p, so its clamp scales back by p.
@@ -2953,6 +3037,7 @@ impl World<'_> {
                     && s.world == V::ZERO
                     && !self.emissive
                     && !mirror
+                    && !sphere_mis
                     && !(self.local_mis && bsdf.is_some())
             {
                 break;
@@ -2993,10 +3078,25 @@ impl World<'_> {
                 }
             } else {
                 state.scatter(s, true, true);
-                d = hemisphere(n, phi * TAU, r2);
+                d = if s.cycles_box && glass_diffuse.is_none() {
+                    let [u, v, _] = st.cycles(si, 19 + 16 * step as u32);
+                    crate::cycles_sampling::diffuse(n, u, v)
+                } else {
+                    hemisphere(n, phi * TAU, r2)
+                };
                 state.path.transmitted = translucent;
                 throughput = throughput * toon_weight(toon, n.dot(d));
-                state.mesh_pdf = Some(n.dot(d) * FRAC_1_PI);
+                let pdf = n.dot(d) * FRAC_1_PI;
+                state.mesh_pdf = Some(pdf);
+                if sphere_mis {
+                    state.analytic = Some(LightRay {
+                        excluded,
+                        local_mis: true,
+                        diffuse: true,
+                        reflected: true,
+                        pdf,
+                    });
+                }
             }
             if smooth && ng.dot(d) <= 0. {
                 break;
@@ -3073,7 +3173,14 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                 {
                     continue;
                 }
-                let st = Sampler::new(opts.seed, x, y, opts.sample_total, opts.depth);
+                let st = Sampler::new(
+                    opts.seed,
+                    x,
+                    y,
+                    opts.sample_total,
+                    opts.depth,
+                    s.cycles_box.then_some(opts.height - 1 - y),
+                );
                 let mut color = V::ZERO;
                 // Global sample indices of this range; the mean stays over its own spp samples.
                 for si in opts.sample_start..opts.sample_start + opts.spp {

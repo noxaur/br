@@ -118,7 +118,11 @@ impl Transport {
         draw: impl FnOnce(usize) -> f64,
     ) -> bool {
         let depth = self.path.depth;
-        if depth <= self.last_trial || depth <= s.roulette.unwrap_or(usize::MAX) {
+        if depth <= self.last_trial
+            || depth
+                <= s.roulette
+                    .unwrap_or(if s.cycles_box { 1 } else { usize::MAX })
+        {
             return true;
         }
         self.last_trial = depth;

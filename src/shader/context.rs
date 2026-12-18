@@ -48,8 +48,14 @@ impl<'a> Context<'a> {
         dp: f64,
         path: PathState,
     ) -> Self {
-        let backfacing = tri.normal.dot(d) > 0.;
-        let geometric = if backfacing { -tri.normal } else { tri.normal };
+        let g = tri.geometric(d);
+        let backfacing = g.dot(d) > 0.;
+        let geometric = if backfacing { -g } else { g };
+        let e2 = if tri.is_ribbon() {
+            tri.ribbon_side(d) * tri.ribbon_radius(bary[0] as f64)
+        } else {
+            tri.e2
+        };
         let [u, v, b, c, e, f] = tri.graph_uv.unwrap_or_default().map(f64::from);
         let (du, dv, eu, ev) = (b - u, c - v, e - u, f - v);
         let det = du * ev - dv * eu;
@@ -57,7 +63,7 @@ impl<'a> Context<'a> {
         let axis = if det == 0. {
             tri.e1
         } else {
-            (tri.e1 * ev - tri.e2 * dv) * sign
+            (tri.e1 * ev - e2 * dv) * sign
         };
         let tangent = (axis - normal * axis.dot(normal)).unit();
         let bitangent = normal.cross(tangent) * sign;
@@ -71,10 +77,10 @@ impl<'a> Context<'a> {
             V(z - y, x + z, -y - x)
         }
         .unit();
-        let dual = tri.normal * tri.normal.dot(tri.e1.cross(tri.e2)).recip();
+        let dual = g * g.dot(tri.e1.cross(e2)).recip();
         let offset = |dir: V| {
             let p = dir * dp;
-            let s = p.dot(tri.e2.cross(dual));
+            let s = p.dot(e2.cross(dual));
             let t = p.dot(dual.cross(tri.e1));
             (
                 p,

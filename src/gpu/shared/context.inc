@@ -30,7 +30,7 @@ BR_FN ShaderContext shaderContext(BR_FRAME tri, BR_FRAME corners, int index, flo
     ctx.path = path;
     ctx.bary = hit;
     ctx.incoming = d * -1.f;
-    BR_VEC g = triNormal(tri);
+    BR_VEC g = hitNormal(tri,d);
     ctx.backfacing = dot(g,d) > 0;
     ctx.geometric = ctx.backfacing ? g * -1.f : g;
     ctx.normal = ctx.geometric;
@@ -41,6 +41,10 @@ BR_FN ShaderContext shaderContext(BR_FRAME tri, BR_FRAME corners, int index, flo
         if (dot(n,n) > 1e-12f) ctx.normal = BR_NORM(n) * (dot(n,ctx.geometric) < 0 ? -1.f : 1.f);
     }
     BR_VEC e1 = BR_GET(tri[1]) - BR_GET(tri[0]), e2 = BR_GET(tri[2]) - BR_GET(tri[0]);
+    if (tri[1].w==2.f) {
+        ctx.normal = ribbonNormal(e1,d,hit.y);
+        e2 = ribbonSide(e1,d)*(tri[2].x*(1-hit.x)+tri[2].y*hit.x);
+    }
     float du = 0, dv = 0, eu = 0, ev = 0;
     if (index) {
         auto m = corners + 3 * (index - 1);

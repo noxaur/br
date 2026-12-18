@@ -75,13 +75,16 @@ def inspect_scene(scene, root, meta):
         for name, count in strips.items():
             if name in owners.get(scene, ()) and counts[name] == count:
                 ignore(scene, name, "disabled image strip")
-    cache_name = "//blendcache_" + Path(bpy.data.filepath).stem + "/"
+    cache_dir = "//blendcache_" + Path(bpy.data.filepath).stem
     for owner, paths in owners.items():
-        if (isinstance(owner, bpy.types.Object) and cache_name in paths and owner.particle_systems
+        if (isinstance(owner, bpy.types.Object) and owner.particle_systems
                 and all(m.type == "PARTICLE_SYSTEM" for m in owner.modifiers)
                 and all(not (p.point_cache.use_disk_cache or p.point_cache.use_external or
                              p.point_cache.is_baked or p.use_hair_dynamics) for p in owner.particle_systems)):
-            ignore(owner, cache_name, "inactive particle cache")
+            for name in paths:
+                # Blender on Windows uses native separators for the directory suffix.
+                if name.replace("\\", "/") in (cache_dir, cache_dir + "/"):
+                    ignore(owner, name, "inactive particle cache")
         if (isinstance(owner, bpy.types.Image) and not owner.use_fake_user and not owner.library
                 and owner.source == "FILE" and not bpy.data.user_map(subset=[owner])[owner]):
             for name in paths:

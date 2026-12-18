@@ -563,7 +563,9 @@ BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, fl
     if (entry.z == 0) return fallback;
     auto tri = data + 6 + 4 * h;
     BR_VEC a = BR_GET(tri[0]);
-    BR_VEC position = a + (BR_GET(tri[1]) - a) * uv.x + (BR_GET(tri[2]) - a) * uv.y;
+    BR_VEC e1 = BR_GET(tri[1])-a, e2 = BR_GET(tri[2])-a;
+    if (tri[1].w==2.f) e2 = ribbonSide(e1,d)*(tri[2].x*(1-uv.x)+tri[2].y*uv.x);
+    BR_VEC position = a + e1 * uv.x + e2 * uv.y;
     return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
                          BR_BITS(entry.y), uv, position,
                          shaderContext(tri, corners, BR_BITS(entry.y), uv, d, dp, path),

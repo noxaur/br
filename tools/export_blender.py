@@ -304,6 +304,7 @@ class ShaderGraph:
         self.particle_path = False
         self.particle_index = 0
         self.strand_random = False
+        self.strand_channels = []
         self.render_mesh = None
         self.displaced_normal = None
         self.uv_layer = None
@@ -327,6 +328,7 @@ class ShaderGraph:
         # surface into a light when its other input cannot be represented.
         nodes, outputs = self.nodes.copy(), self.outputs.copy()
         attribute_count = len(self.attributes)
+        strand_count, strand_random = len(self.strand_channels), self.strand_random
         uv_layer, image_count = self.uv_layer, len(self.images)
         try:
             pending = {}
@@ -344,6 +346,8 @@ class ShaderGraph:
         except ValueError:
             self.nodes, self.outputs = nodes, outputs
             del self.attributes[attribute_count:]
+            del self.strand_channels[strand_count:]
+            self.strand_random = strand_random
             # Keep the instance dependency. A missing attribute or a singular
             # transform on this object can be valid on the next one.
             self.uv_layer = uv_layer
@@ -706,8 +710,9 @@ class ShaderGraph:
 
     def color_ramp(self, node, socket, read):
         ramp = node.color_ramp
-        if ramp.color_mode in {"HSV", "HSL"} and ramp.interpolation == "LINEAR":
-            # Blender evaluates non-RGB bands via a table. Reuse the graph
+        if ((ramp.color_mode in {"HSV", "HSL"} and ramp.interpolation == "LINEAR")
+                or (ramp.color_mode == "RGB" and ramp.interpolation == "CARDINAL")):
+            # Blender evaluates non-RGB and cardinal bands via a table. Reuse the graph
             # texture sampler so all devices see the same hue wrapping and stops.
             import numpy as np
             stops = list(ramp.elements)
@@ -1043,6 +1048,8 @@ class ShaderGraph:
         return values
 
     def attribute_slot(self, name):
+        if self.particle_path:
+            raise ValueError("mesh attributes unavailable on particle paths")
         if name not in self.attributes:
             if len(self.attributes) >= 8:
                 raise ValueError("more than 8 shader attributes")
@@ -1325,6 +1332,17 @@ class ShaderGraph:
         if kind == "PARTICLE_INFO" and socket.identifier in {"Index", "Random"}:
             self.per_instance = True
             return self.constant(self.particle_index if socket.identifier == "Index" else index_random(self.particle_index))
+        if kind == "HAIR_INFO" and self.particle_path and socket.identifier in {"Length", "Thickness", "Tangent Normal"}:
+            key = "axis" if socket.identifier == "Tangent Normal" else "dimensions"
+            if key not in self.strand_channels:
+                self.strand_channels.append(key)
+            data = self.emit("attribute", str(self.strand_channels.index(key)))
+            if key == "dimensions":
+                return self.emit("x" if socket.identifier == "Length" else "y", data)
+            axis = self.unit_vector(data)
+            view = self.emit("incoming")
+            along = self.sum_components(self.emit("mul", axis, view))
+            return self.unit_vector(self.emit("sub", view, self.emit("mul", axis, along)))
         if kind == "HAIR_INFO" and self.particle_path and socket.identifier == "Random":
             self.strand_random = True
             return self.emit("x", self.emit("uv"))
@@ -3861,7 +3879,9 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
         # Each tube segment expands to two triangles per side. Above 65,536 segments
         # use four sides. Only beyond HAIR_SEGMENTS_MAX do bends collapse to chords.
         sides = 8 if (end - first) * steps <= 65536 else 4
-        dense = (end - first) * steps > HAIR_SEGMENTS_MAX
+        scene = dg.scene_eval
+        ribbon = scene.cycles_curves.shape == "RIBBONS"
+        dense = (end - first) * steps > (1048576 if ribbon else HAIR_SEGMENTS_MAX)
         if dense:
             warn("hair %s: approximating dense paths with straight tapered segments" % ob.name)
         if not ob.matrix_world.to_3x3().determinant():
@@ -3876,14 +3896,9 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
         name = hair_material(ob, mat, mats, images, graph)
         graphs[name] = graph
         CLAMP_FACTS["surfaces"][name] = "particle hair on " + ob.name
-        scene = dg.scene_eval
-        ribbon = scene.render.hair_type == "STRIP" and scene.camera
-        divisions = 1 << scene.render.hair_subdiv
+        divisions = 1 << min(scene.cycles_curves.subdivisions, 10)
         if dense or steps * divisions * (end - first) > 65536:
             divisions = 1
-        if ribbon:
-            warn("hair %s: approximating ribbons with camera-facing strips" % ob.name)
-            view = mw.inverted_safe() @ scene.camera.matrix_world
         shape = settings.shape
         exponent = 1 + shape if shape < 0 else 1 / max(1 - shape, 1e-6)
         root = settings.root_radius * settings.radius_scale * .5
@@ -3904,36 +3919,30 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
                 radii[-1] = 0.
             if not max(radii):
                 continue
-            u0, u1 = (index_random(curve_index),) * 2 if graph.strand_random else (0., 1.)
+            u0 = index_random(curve_index) if graph.strand_random else 0.
             curve_index += 1
             if divisions > 1:
                 points, radii = subdivide_hair(points, radii, divisions)
-            if ribbon:
-                previous = None
-                for j, (p, r) in enumerate(zip(points, radii)):
-                    tangent = points[min(j+1, len(points)-1)] - points[max(0, j-1)]
-                    ray = view.col[2].xyz if scene.camera.data.type == "ORTHO" else view.translation - p
-                    side = tangent.cross(ray).normalized() * r
-                    left, right = p - side, p + side
-                    if previous:
-                        a, b = previous
-                        v0, v1 = (j-1) / (len(points)-1), j / (len(points)-1)
-                        if a != b:
-                            tris.append("tri %s " % name + f(*a, *b, *left) +
-                                        " graph_uv " + f(u0, v0, u1, v0, u0, v1))
-                        if left != right:
-                            tris.append("tri %s " % name + f(*left, *b, *right) +
-                                        " graph_uv " + f(u0, v1, u1, v0, u1, v1))
-                    previous = left, right
-            else:
-                values = (x for p, r in zip(points, radii) for x in (*p, r))
-                tris.append("strand %s %d %d " % (name, sides, len(points)) + f(*values)
-                            + (" strand_u " + f(u0) if graph.strand_random else ""))
+            channels = []
+            for field in graph.strand_channels:
+                if field == "dimensions":
+                    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
+                    channels.append([(lengths[-1], 2 * r * scale, 0, 1) for r in radii])
+                else:
+                    channels.append([(*(mw.to_3x3() @ (points[min(j+1, len(points)-1)] -
+                                                         points[max(0, j-1)])).normalized(), 1)
+                                     for j in range(len(points))])
+            values = (x for p, r in zip(points, radii) for x in (*p, r))
+            tris.append("strand %s %d %d " % (name, sides, len(points)) + f(*values)
+                        + (" ribbon" if ribbon else "")
+                        + (" strand_u " + f(u0) if graph.strand_random else "")
+                        + "".join(" strand_attr " + f(*(x for row in channel for x in row))
+                                  for channel in channels))
         if len(tris) == start:
             warn("hair %s: no renderable particle paths" % ob.name)
 
 
-def hair_geometry(ob, mats, tris, images):
+def hair_geometry(ob, mats, tris, images, ribbon):
     # Blender's modern Curves data is not a Mesh. Preserve per-point radii
     # and curve-domain material indices, using the same strand primitive as
     # hand-authored scenes. Legacy beveled Curve objects still use to_mesh.
@@ -3962,7 +3971,8 @@ def hair_geometry(ob, mats, tris, images):
         if len(points) > 65536 or any(not 0 <= p[3] <= 1e9 for p in points):
             warn("hair %s: invalid strand omitted" % ob.name)
             continue
-        tris.append("strand %s 8 %d " % (name, len(points)) + f(*(x for p in points for x in p)))
+        tris.append("strand %s 8 %d " % (name, len(points)) + f(*(x for p in points for x in p))
+                    + (" ribbon" if ribbon else ""))
 
 
 def outside_render(scene, ob, matrix):
@@ -4195,7 +4205,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "CURVES":
             start = len(tris)
-            hair_geometry(ob, mats, tris, images)
+            hair_geometry(ob, mats, tris, images, dg.scene_eval.cycles_curves.shape == "RIBBONS")
             write_instance(tris, start, assets, mw, motion)
             continue
         if ob.type not in {"MESH", "CURVE", "SURF", "META", "FONT"}:

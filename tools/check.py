@@ -187,7 +187,8 @@ def public_checks(exe, suffix="", queue=""):
                  "camera_film", "geometry_assets", "transport", "shader_layers",
                  "shader_context", "shader_bump", "shader_procedural",
                  "shader_closures", "transparent", "portal_mirror", "portal_mix", "portal_emission",
-                 "ellipse_light_parity", "rectangle_light_parity", "noise_ramp", "noise_density", "pixel_jitter"):
+                 "ellipse_light_parity", "rectangle_light_parity", "noise_ramp", "noise_density", "pixel_jitter",
+                 "cycles_sampling"):
         script = f"tests/{gate}.py"
         if (ROOT / script).is_file():
             out.append(Check(gate.replace("_", "-") + suffix, [PY, script, exe], ["blender-cli"],

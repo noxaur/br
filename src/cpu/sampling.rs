@@ -27,14 +27,25 @@ fn sobol(mut i: u32) -> u32 {
 }
 pub struct Sampler {
     key: u64,
+    cycles_base: u32,
     mask: u32,
     hashes: [[u64; 4]; 129],
 }
 impl Sampler {
-    pub fn new(seed: u64, x: usize, y: usize, spp: u32, depth: usize) -> Self {
+    pub fn new(
+        seed: u64,
+        x: usize,
+        y: usize,
+        spp: u32,
+        depth: usize,
+        cycles_y: Option<usize>,
+    ) -> Self {
         let key = mix(seed ^ mix((y as u64) << 32 | x as u64));
         let mut s = Self {
             key,
+            cycles_base: cycles_y.map_or(0, |row| {
+                crate::cycles_sampling::pixel_base(x, row, seed as u32, spp)
+            }),
             mask: spp.max(2).next_power_of_two() - 1,
             hashes: [[0; 4]; 129],
         };
@@ -42,6 +53,9 @@ impl Sampler {
             s.hashes[d] = s.hash(d as u64);
         }
         s
+    }
+    pub fn cycles(&self, sample: u32, set: u32) -> [f64; 3] {
+        crate::cycles_sampling::draw(self.cycles_base.wrapping_add(sample), set)
     }
     fn hash(&self, d: u64) -> [u64; 4] {
         std::array::from_fn(|k| mix(self.key ^ mix(4 * d + k as u64)))

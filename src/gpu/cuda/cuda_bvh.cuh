@@ -30,7 +30,8 @@ __device__ __forceinline__ bool leaf(const TreeView& b, int ref, P3 o, P3 d, boo
     float4 a = __ldg(&b.tri[3 * k]), c = __ldg(&b.tri[3 * k + 2]);
     if (shadow && passesShadow(c.w)) continue;
     float2 hit;
-    float t = isect(mk(a), mk(__ldg(&b.tri[3 * k + 1])), mk(c), o, d, hit);
+    float4 mid = __ldg(&b.tri[3 * k + 1]);
+    float t = isect(mk(a), mk(mid), mk(c), o, d, hit, mid.w == 2.f);
     int i = __float_as_int(a.w);
     // Same result as the ascending linear scan: smallest t, ties to the lowest index.
     if (t > 1e-4f && (t < tmax || (t == tmax && i < best))) {
@@ -86,8 +87,9 @@ __device__ inline int traceLocal(const TreeView& b, const int* objects, int obje
       int ref = ~r[c], s = ref >> 4, n = ref & 15;
       for (int k = s; k < s + n; ++k) {
         float4 a = __ldg(&b.tri[3 * k]);
-        if (localTest(objects, object, skip, __float_as_int(a.w), mk(a), mk(__ldg(&b.tri[3 * k + 1])),
-                      mk(__ldg(&b.tri[3 * k + 2])), o, d, any, tmax, best, uv))
+        float4 mid = __ldg(&b.tri[3 * k + 1]);
+        if (localTest(objects, object, skip, __float_as_int(a.w), mk(a), mk(mid),
+                      mk(__ldg(&b.tri[3 * k + 2])), o, d, any, tmax, best, uv, mid.w == 2.f))
           return best;
       }
     }

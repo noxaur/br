@@ -21,7 +21,7 @@ NAME). The suites are SUITES: on cpu, every check of make test (tools/check.py) 
 renderer, plus dense, blackbox and camera_shift; on cuda and metal, the renderer checks that
 support the backend. Every backend also runs the Blender-free public gates when the snapshot has
 them: coat, transmission, environment, sun_frozen (tests/sun.py EXE --frozen), sun_visibility_frozen (tests/sun_visibility.py EXE
---blender none), portal_mirror, portal_mix, portal_emission, ellipse_light_parity, rectangle_light_parity, noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent and pixel_jitter
+--blender none), portal_mirror, portal_mix, portal_emission, ellipse_light_parity, rectangle_light_parity, noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent, pixel_jitter and cycles_sampling
 (all with --blender none), and water_paths.
 Tests that need Blender or NumPy, or take other arguments, never
 run on workers and are listed as skipped. On Omarchy (the controller, detected exactly as br run does)
@@ -79,12 +79,13 @@ SNAPSHOT_TRACKED = ("src/*", "tests/*", "tools/*", "scenes/*.br", "Cargo.toml", 
 SNAPSHOT_UNTRACKED = (
     "src/film/film_bridge.py", "tests/mixed_parity.py", "tests/mixed_parity/*.br", "tests/mixed_parity/*.json",
     "tests/medium_fields.py", "tests/surface_optics.py", "tests/shutter.py", "tests/production_film.py",
-    "tests/camera_film.py", "tests/geometry_assets.py", "tests/transport.py", "tests/shader_layers.py",
+    "tests/camera_film.py", "tests/geometry_assets.py", "tests/ribbons.py", "tests/transport.py", "tests/shader_layers.py",
     "tests/blackbox*.py", "tests/camera_shift.py", "tests/camera_shift/*.py", "tests/camera_shift/*.br",
     "tests/camera_shift/*.ref.pfm", "tests/camera_shift/*.json", "tests/camera_shift/.gitignore",
     "tests/sun.py", "tests/sun_visibility.py", "tests/sun/*.py", "tests/sun/*.br", "tests/sun/*.json",
     "tests/ellipse_light_parity.py", "tests/rectangle_light_parity.py", "tests/noise_ramp.py", "tests/noise_density.py",
-    "tests/shader_closures.py", "tests/transparent.py", "tests/pixel_jitter.py", "tests/shader_exports.py", "tests/shader_groups.py", "tests/shader_transforms.py",
+    "tests/shader_closures.py", "tests/transparent.py", "tests/pixel_jitter.py", "tests/cycles_sampling.py",
+    "tests/shader_exports.py", "tests/shader_groups.py", "tests/shader_transforms.py",
     "tests/shader_context.py", "tests/shader_bump.py", "tests/shader_procedural.py",
     "tests/environment.py", "tests/coat.py", "tests/transmission.py",
     "tests/portal_mirror.py", "tests/portal_mix.py", "tests/portal_emission.py",
@@ -127,6 +128,7 @@ GATES = {"coat": "tests/coat.py", "transmission": "tests/transmission.py", "envi
          "noise_ramp": "tests/noise_ramp.py",
          "noise_density": "tests/noise_density.py",
          "pixel_jitter": "tests/pixel_jitter.py",
+         "cycles_sampling": "tests/cycles_sampling.py",
          "ellipse_light_parity": "tests/ellipse_light_parity.py",
          "rectangle_light_parity": "tests/rectangle_light_parity.py",
          "portal_mirror": "tests/portal_mirror.py", "portal_mix": "tests/portal_mix.py",

@@ -186,7 +186,7 @@ BR_FN Principled glassEval(GlassFilter g, BR_VEC l) {
     return glassEvalVisible(g,l,0);
 }
 struct GlassSample { BR_VEC l; bool reflect, diffuse, valid; float singularPdf; };
-BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float choice) {
+BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float choice, bool cycles) {
     GlassSample s = {};
     float nv = dot(g.n,g.view);
     if (!(nv > 0)) return s;
@@ -199,7 +199,11 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     bool opaque = pick < weights.x+weights.y;
     BR_VEC view = BR_NORM(glassStretch(g,g.view));
     float z = 1-v*(1+dot(view,g.n));
-    BR_VEC w = directionAbout(g.n,z,u)+view;
+    BR_VEC w;
+    if(cycles) {
+        BR_VEC axis=g.aspect>0 && g.aspect!=1 ? g.tangent : cyclesTangent(g.n);
+        w=cyclesVisible(g.n,view,axis,u,v);
+    } else w=directionAbout(g.n,z,u)+view;
     BR_VEC h = BR_NORM(glassStretch(g,w));
     float vh = dot(h,g.view), eta = opaque ? g.ior : g.eta;
     float f = glassFresnel(vh,eta);

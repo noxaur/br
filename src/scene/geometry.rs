@@ -122,6 +122,30 @@ fn vertices(t: &mut Triangle, [a, b, c]: [V; 3], gpu: bool) -> Result<()> {
     Ok(())
 }
 
+impl Triangle {
+    pub fn is_ribbon(&self) -> bool {
+        self.ribbon != [0.; 2]
+    }
+    pub fn geometric(&self, direction: V) -> V {
+        if self.is_ribbon() {
+            -direction
+        } else {
+            self.normal
+        }
+    }
+    pub fn ribbon_side(&self, direction: V) -> V {
+        direction.cross(self.e1).unit()
+    }
+    pub fn ribbon_normal(&self, direction: V, across: f64) -> V {
+        let side = self.ribbon_side(direction);
+        side * across + side.cross(self.e1).unit() * (1. - across * across).max(0.).sqrt()
+    }
+    pub fn ribbon_radius(&self, u: f64) -> f64 {
+        let [r0, r1] = self.ribbon.map(f64::from);
+        r0 * (1. - u) + r1 * u
+    }
+}
+
 impl Instance {
     fn apply(&self, triangles: &mut [Triangle], normals: &mut [[V; 3]], time: f64) -> Result<()> {
         let m = self
@@ -131,7 +155,11 @@ impl Instance {
         let normal = |n: V| (x * n.0 + y * n.1 + z * n.2).unit();
         for (src, dst) in self.asset.iter().zip(&mut triangles[self.start..]) {
             let mut points = [src.a, src.b, src.c].map(|p| m.point(p));
-            if m.det() < 0. {
+            if src.is_ribbon() {
+                let [a, b, c] = m.axes();
+                let scale = ((a.dot(a) + b.dot(b) + c.dot(c)) / 3.).sqrt();
+                dst.ribbon = src.ribbon.map(|r| (f64::from(r) * scale) as f32);
+            } else if m.det() < 0. {
                 points.swap(1, 2);
             }
             vertices(dst, points, self.gpu)?;
@@ -237,7 +265,7 @@ impl Parser {
                         s.normals.push([V::ZERO; 3]);
                     }
                     // Keep authored facing and corner interpolation under reflection.
-                    if open.det() < 0. {
+                    if open.det() < 0. && !t.is_ribbon() {
                         for attr in &mut t.graph_attrs {
                             attr.swap(1, 2);
                         }
@@ -294,19 +322,26 @@ impl Parser {
                 ) {
                     return Err("image_emission requires a uv mapping".into());
                 }
-                let mut emit = |corners: [(V, V, [f32; 2]); 3]| -> Result<()> {
+                let mut emit = |corners: [Corner; 3],
+                                attrs: Vec<[super::Frame; 3]>,
+                                ribbon: [f32; 2]|
+                 -> Result<()> {
                     let mut t = Triangle {
                         material,
+                        ribbon,
                         object: self.object,
                         ..Default::default()
                     };
                     vertices(&mut t, corners.map(|c| c.0), self.gpu)?;
-                    if t.normal == V::ZERO {
-                        return Ok(());
+                    if !t.is_ribbon() {
+                        if t.normal == V::ZERO {
+                            return Ok(());
+                        }
+                        t.smooth = Some(s.normals.len());
+                        s.normals
+                            .push(corners.map(|c| if c.1 == V::ZERO { t.normal } else { c.1 }));
                     }
-                    t.smooth = Some(s.normals.len());
-                    s.normals
-                        .push(corners.map(|c| if c.1 == V::ZERO { t.normal } else { c.1 }));
+                    t.graph_attrs = attrs;
                     t.graph_uv = Some(std::array::from_fn(|i| corners[i / 2].2[i % 2]));
                     s.triangles.push(t);
                     Ok(())
@@ -314,7 +349,7 @@ impl Parser {
                 if kind == "strand" {
                     strand(f, &mut emit)?;
                 } else {
-                    patch(f, &mut emit)?;
+                    patch(f, &mut |c| emit(c, Vec::new(), [0.; 2]))?;
                 }
             }
             _ => unreachable!(),
@@ -326,7 +361,10 @@ impl Parser {
 type Corner = (V, V, [f32; 2]);
 
 // Sweep tapered rings with a projected frame so adjacent spans share exact endpoints.
-fn strand(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> Result<()> {
+fn strand(
+    f: &mut Fields,
+    emit: &mut impl FnMut([Corner; 3], Vec<[super::Frame; 3]>, [f32; 2]) -> Result<()>,
+) -> Result<()> {
     let [sides, count] = f.numbers();
     if !integer(sides, 3., 32.) || !integer(count, 2., 65536.) {
         return Err("invalid strand dimensions".into());
@@ -340,6 +378,7 @@ fn strand(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> R
         }
         points.push((p, r));
     }
+    let ribbon = f.flag("ribbon");
     let strand_u = if f.flag("strand_u") {
         let value = f.number();
         if f.bad || !(0. ..=1.).contains(&value) {
@@ -349,6 +388,35 @@ fn strand(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> R
     } else {
         None
     };
+    let mut channels = Vec::new();
+    while channels.len() < 8 && f.flag("strand_attr") {
+        let mut values = vec![[0.; 4]; points.len()];
+        for v in values.iter_mut().flatten() {
+            *v = f.bounded(1e30, "invalid strand attribute")?;
+        }
+        channels.push(values);
+    }
+    if ribbon {
+        let corner = |i: usize| {
+            (
+                points[i].0,
+                V::ZERO,
+                [strand_u.unwrap_or(0.), i as f32 / (points.len() - 1) as f32],
+            )
+        };
+        for i in 1..points.len() {
+            let widths = [points[i - 1].1 as f32, points[i].1 as f32];
+            if widths == [0.; 2] {
+                continue;
+            }
+            let attrs = channels
+                .iter()
+                .map(|a| [a[i - 1], a[i], a[i - 1]])
+                .collect();
+            emit([corner(i - 1), corner(i), corner(i - 1)], attrs, widths)?;
+        }
+        return Ok(());
+    }
     let mut axis = V::ZERO;
     let mut prev = Vec::new();
     for (i, &(p, r)) in points.iter().enumerate() {
@@ -383,8 +451,13 @@ fn strand(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> R
             .collect();
         if i > 0 {
             for j in 0..sides {
-                emit([prev[j], prev[j + 1], ring[j]])?;
-                emit([ring[j], prev[j + 1], ring[j + 1]])?;
+                let attrs = channels
+                    .iter()
+                    .map(|a| [a[i - 1], a[i - 1], a[i]])
+                    .collect();
+                emit([prev[j], prev[j + 1], ring[j]], attrs, [0.; 2])?;
+                let other = channels.iter().map(|a| [a[i], a[i - 1], a[i]]).collect();
+                emit([ring[j], prev[j + 1], ring[j + 1]], other, [0.; 2])?;
             }
         }
         prev = ring;

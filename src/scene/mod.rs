@@ -63,6 +63,9 @@ pub struct Screen {
 }
 #[derive(Default, Clone)]
 pub struct Triangle {
+    /// Nonzero for a ray-facing tapered segment from a to b. The third
+    /// corner duplicates a, including attributes, so u runs along the strand.
+    pub ribbon: [f32; 2],
     pub a: V,
     // Preserve identical endpoints on both sides of every shared edge.
     // Adding rounded edges back to a can move the endpoint by an ulp.
@@ -357,6 +360,8 @@ pub struct Scene {
     pub shift: [f64; 2],
     /// Cycles Pixel Jitter, with the deterministic guiding update cadence when true.
     pub pixel_jitter: Option<bool>,
+    /// Opt into the Cycles 5.3 background Automatic sequence and Box filter.
+    pub cycles_box: bool,
     pub world: V,
     /// Equirectangular map modulated by world RGB, shared with surface textures.
     pub environment: Option<Image>,
@@ -1132,6 +1137,12 @@ impl Parser {
                     s.pixel_jitter = Some(f.flag("guided"));
                 }
                 self.camera = true;
+            }
+            "sampler" => {
+                if s.cycles_box || f.word() != "cycles_5_3_box" || !f.word().is_empty() {
+                    return Err(error("expected one sampler cycles_5_3_box"));
+                }
+                s.cycles_box = true;
             }
             "pixel_aspect" if s.pixel_aspect.is_none() => {
                 let ratio = f.number();
@@ -2152,6 +2163,9 @@ impl Scene {
             return Err(format!("unterminated asset {name}"));
         }
         let mut s = p.scene;
+        if s.cycles_box && s.pixel_jitter.is_some() {
+            return Err("sampler cycles_5_3_box conflicts with pixel_jitter".into());
+        }
         s.shaders.resize_with(s.materials.len(), || None);
         if !p.shaders.is_empty() {
             let mut names = vec![""; s.materials.len()];

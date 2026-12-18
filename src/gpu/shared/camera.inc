@@ -6,7 +6,7 @@ struct CameraRay {
     float dp, dd, clip;
 };
 BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
-                           float width, float height, float u, float v) {
+                           float width, float height, float u, float v, bool cyclesBoxMode) {
     BR_VEC eye=BR_GET(data[0]), center=BR_GET(data[1]), right=BR_GET(data[2]), up=BR_GET(data[3]);
     BR_VEC axis=BR_GET(lens[2]), ray=center+right*x+up*y;
     float projection=lens[0].x, radius=lens[0].y, focus=lens[0].z;
@@ -55,6 +55,9 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
             float b=a+turn/blades;
             dx=(1-t)*cos(a)+t*cos(b);
             dy=(1-t)*sin(a)+t*sin(b);
+        } else if(cyclesBoxMode) {
+            BR_VEC xy=cyclesDisk(u,v);
+            dx=xy.x; dy=xy.y; v=1;
         }
         BR_VEC disk=(BR_NORM(right)*(dx/ratio)+BR_NORM(up)*dy)*(radius*sqrt(v));
         result.origin=result.origin+disk;

@@ -89,7 +89,13 @@ impl<'a> Camera<'a> {
             sy,
             has_bumps,
         } = *self;
-        let (jx, jy) = if let Some(guided) = s.pixel_jitter {
+        let (jx, jy) = if s.cycles_box {
+            let [u, v, _] = if si == 0 { [0.5; 3] } else { st.cycles(si, 0) };
+            (
+                crate::cycles_sampling::box_offset(u),
+                1. - crate::cycles_sampling::box_offset(v),
+            )
+        } else if let Some(guided) = s.pixel_jitter {
             let [u, v] = br::pixel_offset(si, guided);
             // CPU rows count down from the top, raster offsets count up.
             (u as f64, 1. - v as f64)
@@ -137,7 +143,12 @@ impl<'a> Camera<'a> {
             fw + right * px + up * py
         };
         if let Some([radius, focus]) = s.lens {
-            let (u, v) = st.light(si, 0x5300_0000);
+            let (u, mut v) = if s.cycles_box {
+                let [_, a, b] = st.cycles(si, 1);
+                (a, b)
+            } else {
+                st.light(si, 0x5300_0000)
+            };
             let [blades, rotation, ratio] = s.aperture.unwrap_or([0., 0., 1.]);
             let (dx, dy) = if blades >= 3. {
                 let sector = (u * blades).floor();
@@ -148,6 +159,10 @@ impl<'a> Camera<'a> {
                     (1. - t) * a.cos() + t * b.cos(),
                     (1. - t) * a.sin() + t * b.sin(),
                 )
+            } else if s.cycles_box {
+                let xy = crate::cycles_sampling::disk(u, v);
+                v = 1.;
+                xy
             } else {
                 let a = 2. * PI * u;
                 (a.cos(), a.sin())

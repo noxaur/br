@@ -34,7 +34,16 @@ impl Primitive {
         let (mut mag, mut ext) = (0f32, 0f32);
         for k in 0..3 {
             let a = t[0][k];
-            for p in [a, t[1][k], t[2][k]] {
+            let b = t[1][k];
+            let range = if t[1][3] == 2. {
+                [
+                    (a - t[2][0]).min(b - t[2][1]),
+                    (a + t[2][0]).max(b + t[2][1]),
+                ]
+            } else {
+                [a.min(b).min(t[2][k]), a.max(b).max(t[2][k])]
+            };
+            for p in range {
                 bounds.lo[k] = bounds.lo[k].min(p);
                 bounds.hi[k] = bounds.hi[k].max(p);
                 mag = mag.max(p.abs());
