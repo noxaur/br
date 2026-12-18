@@ -46,7 +46,8 @@ if drop.exists() and n >= int(drop.read_text()):
 env = {k: v for k, v in os.environ.items() if k not in ("FAKE_NODE", "BR_WORKERS", "BR_MAC_HOST", "TMPDIR")}
 env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host, BR_JOB_CACHE="0",
            FAKE_PLATFORM=(box / "platform").read_text().strip(),
-           PATH=str(box / "bin") + os.pathsep + os.environ["FAKE_PATH"])
+           PATH=str(box / "bin") + os.pathsep + os.environ["FAKE_PATH"],
+           BLENDER=str(box / "bin" / "blender"))  # this host's own Blender, or none at all
 for d in (box / "home", box / "queue"):
     d.mkdir(mode=0o700, exist_ok=True)
 proc = subprocess.Popen(["/bin/sh", "-c", remote.replace("/usr/bin/python3", sys.executable)], env=env,
@@ -341,6 +342,10 @@ def check_fidelity_and_routing(w):
             assert prov["blender"] == dict(version="5.3.0", build="02f0899d78e3", matches_pin=True)
         assert cpu.get("omissions", []) == rows(local)[key, "cpu"].get("omissions", [])
     assert devices == {"w1", "w2"}, "one worker took every scene: %s" % devices
+    for device in devices:  # each worker names itself, its Blender and the limits it applied
+        facts = farm["farm"]["hosts"][device]
+        assert facts["hostname"] == device and facts["blender"]["version"] == "Blender 5.3.0", facts
+        assert facts["limits"]["memory_mib"] >= 1024 and "automatic for" in facts["limits"]["memory"], facts
     assert farm["criterion"] == local["criterion"] and farm["reference"] == local["reference"]
     # No duplicate dispatch: every scene is in exactly one finished job.
     sent = [key for job in farm["farm"]["jobs"] for key in job["ids"]]
@@ -350,7 +355,9 @@ def check_fidelity_and_routing(w):
     agree = json.loads(w.run("agree", local_folder, folder, "--pair", "cpu:cpu", "--pair", "cpu:cuda",
                              "--pair", "cpu:metal").stdout)
     assert all(p["same"] == len(ids) and not p["differ"] for p in agree["pairs"]), agree
-    assert agree["references"]["compared"] == len(ids) - 1 and agree["references"]["worst_rmse"] == 0
+    refs = agree["references"]
+    assert refs["compared"] == refs["identical"] == len(ids) - 1 and refs["worst_rmse"] == 0, refs
+    assert not agree["settings_differ"] and not refs["outside_limit"]
     other = w.run("run", *ids[:2], "--backend", "cpu", "--seed", "5", code=0)
     w.run("agree", local_folder, w.report(other)[0], code=1)
     w.run("agree", local_folder, w.tmp / "missing", code=2)
@@ -428,8 +435,9 @@ def check_fallback(w):
     w.reset()
     w.host("down1", down="")
     w.host("bare", blender=None)
-    result = w.run("run", *ids, "--farm", "--backend", "cpu", code=1)
+    result = w.run("run", *ids, "--farm", "--farm-wait", "0", "--backend", "cpu", code=1)
     folder, report = w.report(result)
+    assert "no worker can take corpus jobs" in result.stderr and "running on this machine" in result.stderr
     assert "unreachable" in report["farm"]["excluded"]["down1"] and "no Blender 5.3" in report["farm"]["excluded"]["bare"]
     for key in ids:
         row = rows(report)[key, "cpu"]
@@ -437,11 +445,26 @@ def check_fallback(w):
         assert "no worker can take corpus jobs" in row["provenance"]["reason"]
     assert w.only_probed()
     # --farm-only never renders here: the rows are skipped with the reason and nothing is rendered.
-    result = w.run("run", *ids, "--farm", "--farm-only", "--backend", "cpu", code=1)
+    result = w.run("run", *ids, "--farm", "--farm-only", "--farm-wait", "0", "--backend", "cpu", code=1)
     folder, report = w.report(result)
     assert all(r["status"] == "skipped" and "--farm-only" in r["detail"] and "metrics" not in r
                for r in report["results"]) and len(report["results"]) == len(ids)
     assert not list(folder.glob("*/cpu.pfm")) and not list(folder.glob("*/cycles.pfm"))
+
+    # A farm that is silent at first is asked again: the worker that then answers takes the scenes.
+    w.reset()
+    w.host("late", down="")
+    proc = subprocess.Popen([PY, str(w.repo / "tools/corpus.py"), "run", ids[0], "--farm", "--farm-only",
+                             "--farm-wait", "60", "--backend", "cpu"], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, cwd=w.tmp,
+                            env=dict(w.env, PATH=str(w.local_blender) + os.pathsep + w.env["PATH"]))
+    line = proc.stderr.readline()
+    assert "no worker answers yet (late)" in line and "--farm-wait" in line, line
+    (w.hosts / "late/down").unlink()
+    out, err = proc.communicate(timeout=120)
+    assert proc.returncode == 0 and "Traceback" not in err, (out, err)
+    row = json.loads((Path(out.splitlines()[0]) / "report.json").read_text())["results"][0]
+    assert row["status"] == "pass" and row["provenance"]["device"] == "late", row
 
     # A worker that drops mid-job is retired; its scenes finish on the other one, once each.
     w.reset()
@@ -453,7 +476,7 @@ def check_fallback(w):
     assert len(report["results"]) == 2 * len(ids) == len(got)
     assert all(got[key, b]["status"] == SCENES[key][1] for key in ids for b in ("cpu", "cuda"))
     outcomes = [(j["device"], j["outcome"]) for j in report["farm"]["jobs"]]
-    assert ("flaky", "lost") in outcomes and "retired (lost)" in report["farm"]["excluded"]["flaky"], outcomes
+    assert ("flaky", "lost") in outcomes and report["farm"]["losses"] == {"flaky": 1}, outcomes
     finished = [key for j in report["farm"]["jobs"] if j["outcome"] == "done" for key in j["ids"]]
     assert sorted(finished) == sorted(ids), "a scene finished twice or never: %s" % finished
     assert "WORKER" not in result.stderr and "flaky" in result.stderr
@@ -461,10 +484,16 @@ def check_fallback(w):
     # A worker whose Blender is the wrong version is found out by its first job and retired.
     w.reset()
     w.host("old", blender="5.2.1")
-    w.host("good")
     result = w.run("run", *ids, "--farm", "--backend", "cpu", code=1)
     _, report = w.report(result)
-    assert "5.2.1" in report["farm"]["excluded"]["old"], report["farm"]["excluded"]
+    assert "'Blender 5.2.1'" in report["farm"]["excluded"]["old"], report["farm"]["excluded"]
+    assert [j["outcome"] for j in report["farm"]["jobs"]] == ["incapable"]
+    for row in report["results"]:
+        assert row["status"] == SCENES[row["id"]][1] and row["provenance"]["route"] == "local-fallback"
+        assert "5.2.1" in row["provenance"]["reason"], row["provenance"]
+    w.host("good")
+    result = w.run("run", *ids, "--farm", "--farm-batch", "1", "--backend", "cpu", code=1)
+    _, report = w.report(result)
     assert all(r["provenance"]["device"] == "good" and r["status"] == SCENES[r["id"]][1] for r in report["results"])
 
     # A reference from an unexpected Blender is never scored, even if the worker claimed 5.3.

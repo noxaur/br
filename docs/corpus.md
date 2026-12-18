@@ -1,7 +1,8 @@
 # Local compatibility corpus
 
 Use the [pinned catalog](../corpus/sources.json) with Blender 5.3 and Python 3.10+. Review asset terms first.
-Keep scenes, sidecars, images and reports local. Blender may load linked libraries before path checks.
+Runs stay on this machine unless you add `--farm`, which sends only pinned public inputs. Reports and images always stay here.
+Blender may load linked libraries before path checks.
 Isolate untrusted files at the OS level even with auto-execution disabled.
 Blender records pasted materials’ source files as provenance. Only exclusively weak references and fully embedded library archives bypass external file checks.
 
@@ -15,6 +16,39 @@ python3 tools/corpus.py run blender/shader/blackbody --aux
 Fetch dependencies with `--dependencies`. Only acquisition and pin updates need the network.
 Open the printed run's `index.html` for logs and replay commands. Use `--mutation both --reduce` to isolate exposure and shift changes.
 
+## Farm
+
+```sh
+python3 tools/corpus.py run --expanded --farm --plan
+make corpus-farm
+python3 tools/corpus.py agree RUN_LOCAL RUN_FARM --pair cpu:cpu --pair metal:metal
+```
+
+`--farm` sends each scene to a trusted worker from the [workers file](testing.md#workers). The worker exports it, renders the Cycles reference in its own Blender 5.3 and renders `cpu` and `cuda`.
+Metal renders here from the `scene.br` and reference that the worker returned. `--plan` prints the workers, the files and their hashes without sending anything.
+
+A worker receives the public test snapshot, the run settings and the scene's cached files. Each file must match its pin in `corpus/sources.json`. The worker checks the pins again.
+Scenes with a missing, changed, symlinked or oversized input stay here, as do archives and native configs. Private files, caches, credentials and other paths are never read for sending.
+
+Each row's `provenance` names the route, worker, job, snapshot, Blender build and the host of each stage. Use `replay` to reproduce a row on one machine.
+A dropped worker is asked again and its scenes move to another worker. Scenes no worker finishes run here. `--farm-only` skips them instead, as the controller always does.
+A row whose hashes, settings or Blender version differ from the request becomes an error. `agree` compares outcomes and references between two runs.
+
+Inside WSL2 the worker uses the Windows Blender 5.3 install. Use `--device NAME` to pick workers and `--farm-wait SECONDS` to keep asking a silent farm.
+
+On 2026-12-18, pc1, pc2, pc4 and pc5 handled 101 public inputs. Three stayed local.
+After separating the adaptive mask offset from camera clipping, CUDA rendered all 94 comparable scenes.
+CPU, Metal and CUDA matched the local baseline on all 104 classifications each (76 clean, 11 omissions, 7 image failures, 6 unsupported, 4 skipped).
+The largest cross-host Cycles RMSE was 0.109, within that scene's limit.
+Windows exports use CRLF line endings and differ from macOS exports in triangle coordinates by about 1e-5, so `scene.br` hashes differ between hosts.
+The link to the workers dropped three times that morning. Runs that lost every worker finished here and say so in `provenance`.
+
+## Safety limits
+
+A step stops when its process tree holds more memory than the limit. The default is half of physical memory, at least 4 GiB, leaving 2 GiB for the host.
+Set `--memory-mib` or `BR_CORPUS_MEMORY_MIB` to change it. `--disk-reserve-mib` sets the free disk space to keep (default 2048).
+The row's detail gives the measured use, the limit and the host's memory. `python3 tools/corpus_host.py` prints this host's limit and Blender.
+
 ## Expanded set
 
 [104 pinned IDs](../corpus/expanded.txt) include the pilot and additional Blender regression scenes.
@@ -22,11 +56,30 @@ After caching inputs, use `python3 tools/corpus.py run --expanded --backend cpu 
 Add `--aux` only when checking data passes. Missing EXR depth channels previously prevented valid RGB comparisons.
 
 At 64 px, 32 spp, depth 9 and seed 237, CPU and Metal agreed on all 104 inputs.
-Clean passes rose from **40 to 70**. All 30 gains also passed on CPU at 128 spp and seed 5731.
-Of 94 comparable images, 76 met the RGB threshold. Six retained omissions.
-The remaining classifications were 12 omissions in total, 12 image failures, six unsupported and four skipped.
-Both dicing wireframes improved but missed the threshold again at seed 5731 and 128 spp.
-The ribbon close-up still lacks Principled Hair.
+Clean passes rose from **40 to 70**, then to **76**. Every gain also passed on CPU at 128 spp and seed 5731.
+The last six came from Clip Start, sphere lights (two scenes), object ray visibility,
+light-centered volume sampling and full dense hair paths.
+Eleven omissions, seven image failures, six unsupported and four skipped inputs remain.
+Both dicing wireframes still miss the threshold. Three hair scenes lack hair closures, ribbons or memory.
+
+### Check the reference noise first
+
+Two Cycles renders at 32 spp can differ by more than the threshold. Render the scene at 2048 spp and
+compare the seed 237 reference with it before debugging br. The difference estimates sampling noise for this pair. It does not bound the error of another renderer.
+
+| Scene | Cycles RMSE, 32 vs 2048 spp | Limit |
+| --- | --- | --- |
+| bsdf/ggx_low_roughness | 0.153 | 0.140 |
+| bsdf/glass_anisotropy | 0.309 | 0.114 |
+| integrator/light_path_is_camera_ray | 0.607 | 0.352 |
+| principled_bsdf/principled_bsdf_anisotropic_transmission | 0.208 | 0.088 |
+| principled_bsdf/principled_bsdf_thin_glass | 0.140 | 0.092 |
+| principled_bsdf/principled_bsdf_thinfilm_transmission | 0.0653 | 0.0656 |
+| texture/sky_single_default | 122 | 0.47 |
+| volume/volume_instance | 1.36 | 0.29 |
+| light/all_light_types_in_volume | 5.8 | 0.15 |
+
+Eight pairs exceeded the limit. Thin-film transmission came close. Check independent seeds before attributing a mismatch to the renderer.
 
 ## Original pilot
 

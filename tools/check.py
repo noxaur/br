@@ -97,6 +97,9 @@ REFERENCES = Check("references", MAKE + ["references"], ["blender"],
 CHECKS = [
     Check("corpus-catalog", [PY, "tests/corpus_catalog.py"], [], "check the pinned catalog and safe extraction"),
     Check("corpus-cli", [PY, "tests/corpus.py"], [], "check offline metrics, replay and dashboard output"),
+    Check("corpus-farm", [PY, "tests/corpus_farm.py"], [],
+          "check what tools/corpus.py run --farm sends, where it routes, how it falls back and that scores match "
+          "a single-machine run; rerun python3 tests/corpus_farm.py --keep to inspect the throwaway farm"),
     Check("format", MAKE + ["fmt", "RUSTFMT_FLAGS=--check"], [], "run make fmt"),
     Check("clippy", ["cargo", "clippy", "--release", "--locked", "--quiet", "--target-dir", "target", "--",
                      "-D", "warnings"], [],

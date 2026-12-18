@@ -72,7 +72,9 @@ JOB_TIMEOUT = 1800.0
 LOCAL_WORKERS = ROOT / "build" / "test-workers"
 # Tracked paths whose uncommitted edits workers may receive.
 SNAPSHOT_TRACKED = ("src/*", "tests/*", "tools/*", "scenes/*.br", "Cargo.toml", "Cargo.lock", "build.rs",
-                    "rust-toolchain.toml", "Makefile", "br")
+                    "rust-toolchain.toml", "Makefile", "br",
+                    # The pinned corpus catalog and its scene lists, for tools/corpus.py run --farm.
+                    "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt")
 # Untracked paths workers may receive. Nothing else untracked ever leaves this machine.
 SNAPSHOT_UNTRACKED = (
     "src/film/film_bridge.py", "tests/mixed_parity.py", "tests/mixed_parity/*.br", "tests/mixed_parity/*.json",

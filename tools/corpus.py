@@ -6,8 +6,8 @@
   python3 tools/corpus.py run --pilot --farm --plan                        what would be sent, to whom
   python3 tools/corpus.py agree RUN_A RUN_B --pair cpu:cuda                compare two finished runs
 
---farm sends each scene's Blender export, Cycles reference and CPU or CUDA renders to trusted workers
-(tools/corpus_farm.py says exactly what may leave this machine). Metal always renders here, on the scene
+With --farm, trusted workers export each scene in Blender, render its Cycles reference and render cpu and
+cuda (tools/corpus_farm.py says exactly what may leave this machine). Metal always renders here, on the scene
 and reference the worker returned. Without --farm nothing is sent anywhere. Every row keeps a replay
 command that reproduces it on one machine, and its provenance names the host of each stage.
 --memory-mib and --disk-reserve-mib set the per-step safety limits (tools/corpus_host.py); the defaults
@@ -323,7 +323,12 @@ def render(args, folder, base, backend):
 
 
 def agree(args):
-    """Compare two finished runs row by row. Exit status 1 when an outcome or a reference differs."""
+    """Compare two finished runs row by row.
+
+    Exit status 1 when the settings differ, nothing could be compared, or an outcome differs on a scene whose
+    two Cycles references agree within the RGB criterion. Where the references themselves disagree, for example
+    32 spp noise from two machines, a different outcome is listed with reference_noise and does not fail.
+    """
     runs = []
     for folder in (args.run_a, args.run_b):
         report = json.loads((folder / "report.json").read_text())
@@ -336,41 +341,50 @@ def agree(args):
                 if ra["settings"].get(k) != rb["settings"].get(k)}
     pairs = [tuple(p.split(":")) for p in args.pair] or [
         (x, x) for x in dict.fromkeys(k[2] for k in a) if any(k[2] == x for k in b)]
-    out = dict(schema=1, runs=[str(fa), str(fb)], settings_differ=settings, pairs=[], references=None)
+    sources = sorted(k for k in set(ra.get("source_sha256", {})) | set(rb.get("source_sha256", {}))
+                     if ra.get("source_sha256", {}).get(k) != rb.get("source_sha256", {}).get(k))
+    # The two runs' Cycles references for the same scene, against the ordinary RGB criterion.
+    compared, identical, worst, noisy = 0, 0, 0.0, {}
+    for key, mutation in dict.fromkeys(k[:2] for k in a):
+        cases = [next((f / r["folder"] / "cycles.pfm" for k, r in rows.items() if k[:2] == (key, mutation)), None)
+                 for f, rows in ((fa, a), (fb, b))]
+        if not all(c and c.is_file() for c in cases):
+            continue
+        metrics = compare(*cases)
+        compared += 1
+        identical += digest(cases[0]) == digest(cases[1])
+        worst = max(worst, metrics["rmse"])
+        if not metrics["within_limit"]:
+            noisy[key, mutation] = dict(id=key, mutation=mutation, rmse=metrics["rmse"], limit=metrics["limit"])
+    out = dict(schema=1, runs=[str(fa), str(fb)], settings_differ=settings, sources_differ=sources, pairs=[],
+               references=dict(compared=compared, identical=identical, worst_rmse=worst,
+                               outside_limit=list(noisy.values())))
+    failed = bool(settings)
     for left, right in pairs:
-        same, differ = 0, []
+        same, differ, absent = 0, [], 0
         for (key, mutation, backend), row in a.items():
             other = b.get((key, mutation, right))
-            if backend != left or other is None:
+            if backend != left:
                 continue
-            if row["status"] == other["status"] and row.get("omissions") == other.get("omissions"):
+            if other is None:
+                absent += 1
+            elif row["status"] == other["status"] and row.get("omissions") == other.get("omissions"):
                 same += 1
             else:
                 rmse = [r.get("metrics", {}).get("combined", {}).get("rmse") for r in (row, other)]
                 differ.append(dict(id=key, mutation=mutation, status=[row["status"], other["status"]], rmse=rmse,
+                                   reference_noise=(key, mutation) in noisy,
                                    detail=[row.get("detail", "")[:120], other.get("detail", "")[:120]]))
-        out["pairs"].append(dict(a=left, b=right, same=same, differ=differ))
-    # The two runs' Cycles references for the same scene, against the ordinary RGB criterion.
-    compared, outside, worst = 0, [], 0.0
-    seen = set()
-    for (key, mutation, _), row in a.items():
-        other = next((r for (k, m, _), r in b.items() if (k, m) == (key, mutation)), None)
-        files = [f / r["folder"] / "cycles.pfm" for f, r in ((fa, row), (fb, other)) if r]
-        if (key, mutation) in seen or len(files) != 2 or not all(f.is_file() for f in files):
-            continue
-        seen.add((key, mutation))
-        metrics = compare(*files)
-        compared += 1
-        worst = max(worst, metrics["rmse"])
-        if not metrics["within_limit"]:
-            outside.append(dict(id=key, mutation=mutation, rmse=metrics["rmse"], limit=metrics["limit"]))
-    out["references"] = dict(compared=compared, worst_rmse=worst, outside_limit=outside)
+        failed = failed or not (same or differ) or any(not d["reference_noise"] for d in differ)
+        out["pairs"].append(dict(a=left, b=right, same=same, differ=differ, absent=absent))
     print(json.dumps(out, indent=2))
-    return int(bool(settings or outside or not out["pairs"] or any(p["differ"] for p in out["pairs"])))
+    return int(failed or not pairs)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    summary, _, rest = __doc__.partition("\n\n")
+    parser = argparse.ArgumentParser(description=summary, epilog=rest,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     pair = sub.add_parser("compare", help="measure two matching scene-linear RGB PFM files")
     pair.add_argument("reference", type=Path)
@@ -406,6 +420,8 @@ def main():
         p.add_argument("--farm-only", action="store_true", help="never fall back to this machine")
         p.add_argument("--plan", action="store_true", help="with --farm, print what would be sent and stop")
         p.add_argument("--farm-batch", type=int, default=4, metavar="N", help="scenes per farm job (default 4)")
+        p.add_argument("--farm-wait", type=int, default=60, metavar="SECONDS",
+                       help="with --farm, how long to keep asking when no worker answers (default 60)")
     args = parser.parse_args()
     if args.action in ("compare", "agree"):
         try:
@@ -513,6 +529,7 @@ def main():
 
     if farm:
         status = farm.run(folder, report, record, local)
+        publish(folder, report)  # with the final job ledger
     else:
         status = 0
         for i, key in enumerate(ids):

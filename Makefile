@@ -123,6 +123,13 @@ references: | build
 	$(BLENDER) -b -t 4 --python-exit-code 1 -P tests/reference.py
 	for scene in room offset; do $(BLENDER) -b build/$$scene.blend --python-exit-code 1 -P tools/export_blender.py -- build/$$scene.br || exit 1; done
 
+.PHONY: corpus-farm
+# Send the expanded public corpus to trusted workers: Blender export, Cycles reference, CPU and CUDA renders there,
+# Metal here. Only pinned inputs from corpus/sources.json leave this machine (docs/corpus.md). CORPUS_FLAGS adds
+# tools/corpus.py options, e.g. --plan, --device pc1 or --farm-only.
+corpus-farm:
+	$(PYTHON) tools/corpus.py run --expanded --farm --backend cpu --backend cuda --backend metal $(CORPUS_FLAGS)
+
 .PHONY: parity
 # Run the public feature matrix. On the controller only dispatch public worker fixtures.
 parity:

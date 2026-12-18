@@ -95,6 +95,11 @@
 - Schedule seeded extended CI with failure uploads once it fits.
 - Keep Omarchy controller-only across farm builds, dispatch and retries.
 - Compare split Mac/pc1–pc5 renders with unsplit output after disconnects.
+- Keep a farm job's finished build when the connection drops, so a flapping link does not rebuild both backends.
+- Install Linux Blender 5.3 with NumPy inside WSL on pc1–pc5, so corpus references stop depending on the Windows install.
+- Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
+- Run corpus farm jobs through the Mac reverse bridge, so a Linux controller can route Metal as well.
+- Write `scene.br` with LF line endings on Windows, so exports hash the same on every host.
 
 ## Ingestion
 

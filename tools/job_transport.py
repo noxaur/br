@@ -55,7 +55,7 @@ in this checkout can neither leak into a job nor be touched by one. tools/job_wo
 `python3 tools/job_worker.py probe` or `python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`.
 Every job ships the controller's WORKER_FILES: the worker, tools/compute_queue.py and
 tools/contention.py it needs, and tools/job_cache.py and tools/job_fingerprint.py for its private
-executable cache. A probe has no commit and runs them from an empty scratch root. A run always
+executable cache. tools/corpus_host.py travels too when this checkout has it. A probe has no commit and runs them from an empty scratch root. A run always
 uses them, never the commit's own copies, so render, --check and --fixture jobs work the same on
 commits whose worker predates a fixture name, the cache or the worker itself (for example the Metal
 revision 00fbeda). They go to a separate private directory next to the commit, never over its files,
@@ -94,7 +94,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "tools/job_worker.py"
 WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py", "tools/job_cache.py",
-                "tools/job_fingerprint.py", "tools/corpus_host.py")
+                "tools/job_fingerprint.py")
+# Shipped when this checkout has it: host facts for probes and the corpus job's rules. Only a corpus job needs it.
+OPTIONAL_WORKER_FILES = ("tools/corpus_host.py",)
 BACKENDS = ("cpu", "cuda", "metal")
 SSH_OPTIONS = (
     "-T", "-e", "none",
@@ -599,11 +601,12 @@ def archive_commit(sha):
 
 def _worker_files():
     files = []
-    for name in WORKER_FILES:
+    for name in WORKER_FILES + OPTIONAL_WORKER_FILES:
         try:
             files.append((name, (ROOT / name).read_bytes()))
         except OSError as e:
-            _fail(f"cannot read {name} for the job: {e.strerror}")
+            if name not in OPTIONAL_WORKER_FILES:
+                _fail(f"cannot read {name} for the job: {e.strerror}")
     return files
 
 

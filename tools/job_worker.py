@@ -722,10 +722,11 @@ class Job:
             other = corpus_host.other_blenders()
             raise Failure("corpus capability: no Blender %s on this worker%s; its scenes run elsewhere"
                           % (corpus_host.SERIES, " (found %s)" % ", ".join(other) if other else ""), 2)
-        scratch = Path(os.environ.get("TMPDIR") or SUPPLIED)
+        exe = found["path"]
         if found["kind"] == "windows":
-            os.environ["PATH"] = "%s%s%s" % (corpus_host.shim(scratch, found), os.pathsep, os.environ["PATH"])
-        version = (contention._run(["blender", "--version"]) or "").replace("\r", "").strip().splitlines()
+            exe = str(corpus_host.shim(Path(os.environ.get("TMPDIR") or SUPPLIED), found) / "blender")
+        os.environ["BLENDER"] = exe  # the corpus tool then runs exactly the Blender checked here
+        version = (contention._run([exe, "--version"]) or "").replace("\r", "").strip().splitlines()
         version = version[0] if version else "no version reported"
         if not re.match(r"Blender %s(\.\d+)?( |$)" % re.escape(corpus_host.SERIES), version):
             raise Failure("corpus capability: this worker's Blender is %r, and the references need Blender %s"
@@ -770,8 +771,8 @@ class Job:
                                      *("  " + l for l in lines),
                                      "  fix: rerun the same scenes with python3 tools/corpus.py run on one machine"]))
         self.phase = "packing the results"
-        facts = dict(corpus_host.facts(deep=True), blender_version=version, seconds=round(seconds, 1),
-                     source_digest=SOURCE_DIGEST)
+        facts = dict(corpus_host.facts(deep=True), seconds=round(seconds, 1), source_digest=SOURCE_DIGEST,
+                     blender=dict(kind=found["kind"], path=found["path"], version=version))
         (folder / "host.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
         with tarfile.open(output, "w:gz", compresslevel=1) as tar:
             for name in ("report.json", "host.json"):

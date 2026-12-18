@@ -15,7 +15,8 @@ What leaves this machine, and nothing else:
 No path, environment variable, credential, cache or derived scene is ever read for sending. Archive inputs
 and scenes whose cache is incomplete run on this machine.
 
-Routing. Workers come from BR_WORKERS, else this checkout's build/test-workers, else ~/.config/br/workers,
+Routing. When no worker answers, --farm-wait SECONDS (default 60) asks again before giving up on the farm.
+Workers come from BR_WORKERS, else this checkout's build/test-workers, else ~/.config/br/workers,
 exactly as tools/test_workers.py reads them. A worker takes corpus jobs when it is reachable, offers every
 requested cpu or cuda backend and reports Blender 5.3; the others are listed with the reason. Each worker
 runs one job at a time through its own compute queue. Metal never runs on a worker: this Mac renders the
@@ -65,6 +66,11 @@ CASE = re.compile(r"([0-9]{4})-(none|shift|exposure|both)\Z")
 MEMBER = re.compile(r"(?:metadata\.json|compatibility\.json|scene\.br|[a-z-]{1,40}\.(?:log|pfm|png)|"
                     r"[a-z]{1,8}\.error\.png)\Z")
 ATTEMPTS = 2
+# A worker that drops mid-job is asked again after these waits (seconds) and retired after LOSSES drops.
+REST = (5, 15, 30, 60, 120)
+LOSSES = 3
+# A worker that was unreachable when the run began is asked again at these intervals while work remains.
+REJOIN = (20,) * 15
 
 
 class FarmError(Exception):
@@ -184,6 +190,8 @@ class Farm:
             raise FarmError("--reduce replays mutations on one machine; run it without --farm")
         if not 1 <= args.farm_batch <= host.MAX_IDS:
             raise FarmError(f"--farm-batch takes 1 to {host.MAX_IDS} scenes per job")
+        if not 0 <= args.farm_wait <= 3600:
+            raise FarmError("--farm-wait takes 0 to 3600 seconds")
         self.args, self.ids, self.items, self.backends, self.corpus = args, ids, items, backends, corpus
         self.remote = [b for b in backends if b in FARMED]
         if not self.remote:
@@ -222,30 +230,24 @@ class Farm:
                             % (", ".join(sorted(unknown)), ", ".join(d for d, _ in targets) or "none"))
         if args.device:
             targets = [t for t in targets if t[0] in args.device]
-        self.workers, self.excluded = {}, {}
-        results = dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, lambda line: None,
-                                     self.fleet) if targets else {}
+        self.workers, self.excluded, self.absent_workers = {}, {}, {}
+        results = self.probe(targets)
         # A sleeping WSL distribution can take longer than one probe to start; ask those once more.
         slow = [t for t, info in results.items() if isinstance(info, Exception) and "timed out" in str(info)]
-        if slow:
-            results.update(dispatch.probe_all(slow, time.monotonic() + dispatch.PROBE_TIMEOUT,
-                                              lambda line: None, self.fleet))
+        results.update(self.probe(slow))
         for (device, where), info in results.items():
             if isinstance(info, Exception):
-                self.excluded[device] = "unreachable: " + dispatch.brief(info)
-                continue
-            facts = info.get("host") or {}
-            lacks = [b for b in self.remote if b not in info.get("backends", [])]
-            found = facts.get("blender")
-            if lacks:
-                self.excluded[device] = "offers no %s%s" % (" or ".join(lacks), " (%s)" % info["missing"]
-                                                              if info.get("missing") else "")
-            elif not found or found["series"] not in ("", host.SERIES):
-                other = facts.get("blender_other") or (found or {}).get("series")
-                self.excluded[device] = "no Blender %s%s" % (host.SERIES, f" (has {other})" if other else "")
-            else:
-                self.workers[device] = dict(host=where, backends=info["backends"], facts=facts,
-                                            speed=self.fleet.speed(device))
+                self.absent_workers[device] = where  # may answer later in a long run
+            self.admit(device, where, info)
+        # Nobody answers: a network blip looks the same as an idle farm, so ask again for a while.
+        deadline = time.monotonic() + args.farm_wait
+        while not self.workers and self.absent_workers and time.monotonic() < deadline:
+            print("farm: no worker answers yet (%s); asking again for up to %d s (--farm-wait)" % (
+                ", ".join(self.absent_workers), deadline - time.monotonic()), file=sys.stderr, flush=True)
+            time.sleep(min(10, max(0.1, deadline - time.monotonic())))
+            for (device, where), info in self.probe(list(self.absent_workers.items())).items():
+                if self.admit(device, where, info):
+                    del self.absent_workers[device]
         # What each scene would send, proven now, so a plan and a run agree.
         self.sendable, self.stay = {}, {}
         for i, key in enumerate(ids):
@@ -253,6 +255,31 @@ class Farm:
                 self.sendable[i] = scene_files(items[key], args.max_mib << 20, args.baseline)
             except Stay as exc:
                 self.stay[i] = str(exc)
+
+    def probe(self, targets):
+        return dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, lambda line: None,
+                                  self.fleet) if targets else {}
+
+    def admit(self, device, where, info):
+        """Take a probed worker into the pool, or record why it is left out. True when it joined."""
+        if isinstance(info, Exception):
+            self.excluded[device] = "unreachable: " + dispatch.brief(info)
+            return False
+        facts = info.get("host") or {}
+        lacks = [b for b in self.remote if b not in info.get("backends", [])]
+        found = facts.get("blender")
+        if lacks:
+            self.excluded[device] = "offers no %s%s" % (" or ".join(lacks), " (%s)" % info["missing"]
+                                                          if info.get("missing") else "")
+        elif not found or found["series"] not in ("", host.SERIES):
+            other = facts.get("blender_other") or (found or {}).get("series")
+            self.excluded[device] = "no Blender %s%s" % (host.SERIES, f" (has {other})" if other else "")
+        else:
+            self.excluded.pop(device, None)
+            self.workers[device] = dict(host=where, backends=info["backends"], facts=facts,
+                                        speed=self.fleet.speed(device))
+            return True
+        return False
 
     def spec(self, indexes):
         a = self.args
@@ -371,6 +398,27 @@ class Farm:
             excluded=dict(self.excluded), jobs=jobs, fallback=[], hosts={},
             sent={self.ids[i]: m for i, (_, m) in self.sendable.items()} if self.workers else {})
         counter = [0]
+        losses = {}
+        farm["losses"] = losses
+
+        def idle():
+            with lock:
+                return not (waiting or any(flying.values()))
+
+        def reachable(device, where, waits):
+            """Probe a worker that is not answering until it does, the waits run out or the work is gone."""
+            for wait in waits:
+                if cancel.wait(wait) or idle():
+                    return False
+                info = self.probe([(device, where)])[(device, where)]
+                if not isinstance(info, Exception):
+                    with lock:
+                        return self.admit(device, where, info)
+            return False
+
+        def gone():
+            return ("no corpus worker is left (%s)" % "; ".join(
+                f"{d}: {why}" for d, why in sorted(self.excluded.items())))[:400]
 
         def settle():
             """Under lock: hand scenes no live worker may still try to this machine."""
@@ -378,7 +426,7 @@ class Farm:
                 if not (set(alive) - tried[i]) or failures[i] >= ATTEMPTS:
                     waiting.remove(i)
                     events.put(("stay", i, "its farm job failed on %s" % ", ".join(sorted(tried[i]))
-                                if tried[i] else "every corpus worker was lost"))
+                                if tried[i] else gone()))
 
         def take(device):
             with lock:
@@ -399,8 +447,16 @@ class Farm:
                 counter[0] += 1
                 return [counter[0], picked]
 
-        def worker(device):
-            where = self.workers[device]["host"]
+        def worker(device, where, joined=True):
+            if not joined:  # unreachable when the run began: it may still join a long run
+                if not reachable(device, where, REJOIN):
+                    return
+                with lock:
+                    alive[device] = 0
+                    farm["workers"][device] = dict(backends=self.workers[device]["backends"],
+                                                   **self.workers[device]["facts"])
+                    farm["excluded"].pop(device, None)
+                events.put(("note", f"{device} answered and joined the run"))
             while not cancel.is_set():
                 got = take(device)
                 if not got:
@@ -430,6 +486,7 @@ class Farm:
                     (stage / (name + ".tar.gz")).unlink()
                     returned = json.loads((stage / name / "report.json").read_text())
                     rows = self.check_report(returned, picked)
+                    limits = returned.get("limits") if isinstance(returned.get("limits"), dict) else {}
                     outcome = "done"
                 except TimeoutError as exc:
                     outcome, problem = "failed", "deadline: " + dispatch.brief(exc)
@@ -452,13 +509,16 @@ class Farm:
                     flying.pop(device, None)
                     if outcome == "done":
                         alive[device] = 0
-                        events.put(("done", picked, rows, device, name))
+                        events.put(("done", picked, rows, device, name, limits))
                         continue
                     shutil.rmtree(stage / name, ignore_errors=True)
                     if outcome == "cancelled":
                         waiting.extendleft(reversed(picked))
                         return
-                    retire = outcome in ("lost", "incapable")
+                    retire = outcome == "incapable"
+                    if outcome == "lost":
+                        losses[device] = losses.get(device, 0) + 1
+                        retire = losses[device] >= LOSSES
                     if outcome == "failed":
                         alive[device] += 1
                         retire = alive[device] >= 2
@@ -474,16 +534,33 @@ class Farm:
                     settle()
                     if retire:
                         return
+                if outcome == "lost":  # its scenes are already waiting for anyone; see whether it comes back
+                    back = reachable(device, where, REST)
+                    with lock:
+                        if not back:
+                            alive.pop(device, None)
+                            self.excluded[device] = farm["excluded"][device] = f"retired (lost): {problem}"[:300]
+                            settle()
+                    if not back:
+                        if not idle():
+                            events.put(("note", f"{device} did not answer again; retired for this run"))
+                        return
+                    events.put(("note", f"{device} answers again; resuming"))
 
-        threads = [threading.Thread(target=worker, args=(d,), daemon=True) for d in self.workers]
+        threads = [threading.Thread(target=worker, args=(d, w["host"]), daemon=True)
+                   for d, w in self.workers.items()]
+        late = [threading.Thread(target=worker, args=(d, where, False), daemon=True)
+                for d, where in self.absent_workers.items()] if self.workers else []
         for i in sorted(self.stay):
             events.put(("stay", i, self.stay[i]))
         if not self.workers:
             reason = "no worker can take corpus jobs" + (
                 " (%s)" % "; ".join(f"{d}: {why}" for d, why in self.excluded.items()) if self.excluded else "")
+            print("farm: %s; %s" % (reason[:600], "running on this machine" if self.local_ok else
+                                    "nothing renders"), file=sys.stderr, flush=True)
             for i in sorted(self.sendable):
                 events.put(("stay", i, reason))
-        for t in threads:
+        for t in threads + late:
             t.start()
         done = set()
         try:
@@ -497,7 +574,7 @@ class Farm:
                             for i in left:
                                 if i in waiting:
                                     waiting.remove(i)
-                                events.put(("stay", i, "every corpus worker was lost"))
+                                events.put(("stay", i, gone()))
                     continue
                 if event[0] == "note":
                     print("farm:", event[1], file=sys.stderr, flush=True)
@@ -518,7 +595,13 @@ class Farm:
                                                "--farm-only; ") + reason)
                     record(rows)
                 else:
-                    _, picked, rows, device, name = event
+                    _, picked, rows, device, name, limits = event
+                    facts = stage / name / "host.json"
+                    if facts.is_file() and device not in farm["hosts"]:
+                        try:
+                            farm["hosts"][device] = dict(json.loads(facts.read_text()), limits=limits)
+                        except ValueError:
+                            pass
                     for position, i in enumerate(picked):
                         if i in done:
                             continue
@@ -533,12 +616,6 @@ class Farm:
                                            self.sendable[i][1])
                         mine += self.metal(i, mine, case)
                         record(mine)
-                    facts = stage / name / "host.json"
-                    if facts.is_file() and device not in farm["hosts"]:
-                        try:
-                            farm["hosts"][device] = json.loads(facts.read_text())
-                        except ValueError:
-                            pass
                     shutil.rmtree(stage / name, ignore_errors=True)
         except KeyboardInterrupt:
             cancel.set()
