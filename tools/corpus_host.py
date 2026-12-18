@@ -63,8 +63,8 @@ def spec(text):
             or not all(isinstance(i, str) and len(i) <= 200 and SCENE_ID.match(i) and ".." not in i for i in ids)):
         raise ValueError(f"corpus SPEC ids must be 1 to {MAX_IDS} distinct catalog scene IDs")
     if (not isinstance(wanted, list) or not wanted or len(set(map(str, wanted))) != len(wanted)
-            or not all(b in FARM_BACKENDS for b in wanted)):
-        raise ValueError("corpus SPEC backends must be cpu, cuda or both")
+            or (wanted != ["metal"] and not all(b in FARM_BACKENDS for b in wanted))):
+        raise ValueError("corpus SPEC backends must be cpu, cuda, both, or metal alone")
     for name, rule in SPEC_FIELDS.items():
         value = data[name]
         if rule is bool:

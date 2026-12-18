@@ -193,7 +193,7 @@ class Farm:
         if not 0 <= args.farm_wait <= 3600:
             raise FarmError("--farm-wait takes 0 to 3600 seconds")
         self.args, self.ids, self.items, self.backends, self.corpus = args, ids, items, backends, corpus
-        self.remote = [b for b in backends if b in FARMED]
+        self.remote = ["metal"] if args.farm_metal else [b for b in backends if b in FARMED]
         if not self.remote:
             raise FarmError("the farm renders cpu and cuda; add --backend cpu or --backend cuda "
                             "(Metal renders on this Mac from the farm's export and reference)")
@@ -298,7 +298,7 @@ class Farm:
                 reason = self.stay.get(i) or "no worker can take corpus jobs"
                 scenes.append(dict(id=key, route="local" if self.local_ok else "none", reason=reason))
         return dict(snapshot=self.sha, kept_local=self.kept, backends=dict(farm=self.remote, local=[
-            b for b in self.backends if b not in FARMED]), workers={d: dict(backends=w["backends"], **w["facts"])
+            b for b in self.backends if b not in self.remote]), workers={d: dict(backends=w["backends"], **w["facts"])
                                                                    for d, w in self.workers.items()},
                     excluded=self.excluded, local_fallback=self.local_ok, scenes=scenes)
 
@@ -351,6 +351,8 @@ class Farm:
                                                         str(meta.get("build"))))
             row["folder"] = case.name
             row["farm_replay"] = row.get("replay", "") + " --farm --device " + device
+            if self.args.farm_metal:
+                row["farm_replay"] += " --farm-metal"
             if problem:
                 row.update(status="error", stage="provenance", detail="uncertain provenance: " + problem)
                 row.pop("metrics", None)
@@ -359,7 +361,7 @@ class Farm:
 
     def metal(self, i, rows, case):
         """Local rows for the backends workers never run, from one scene's accepted worker rows."""
-        local = [b for b in self.backends if b not in FARMED]
+        local = [b for b in self.backends if b not in self.remote]
         if not local or not rows:
             return []
         first = rows[0]

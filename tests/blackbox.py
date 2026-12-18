@@ -11,6 +11,11 @@ Every rejection must exit nonzero with a diagnostic and leave no frame behind.
 
 Failures land in --artifacts with the original and reduced scenes, commands,
 stderr and failure.json; --replay failure.json reruns the reduced case.
+
+Every renderer call must exit within --timeout. One exception covers the first use of a GPU kernel, which the
+driver compiles before it renders: a call that exits later, but within --cold-timeout, is run again and must
+then exit within --timeout. A call that never exits is a timeout either way, and so is one that stays slow.
+--cold-timeout 0 allows no exception.
 """
 import argparse
 import base64
@@ -51,9 +56,9 @@ class Fault(Exception):
 
 
 class Runner:
-    def __init__(self, exe, root, timeout):
-        self.exe, self.root, self.timeout = exe, root, timeout
-        self.calls, self.log = 0, []
+    def __init__(self, exe, root, timeout, cold=0.0):
+        self.exe, self.root, self.timeout, self.cold = exe, root, timeout, max(cold, timeout)
+        self.calls, self.log, self.slow = 0, [], []
 
     def run(self, data, width, height, spp, depth, seed):
         """Run once; return (returncode, stderr text, frame path). Faults that hold for any input raise."""
@@ -63,15 +68,28 @@ class Runner:
         args = [str(int(v)) for v in (width, height, spp, depth, seed)]
         entry = dict(scene=data, args=args, returncode=None, stderr=b"")
         self.log.append(entry)
-        try:
-            proc = subprocess.run([str(self.exe), str(scene), str(frame), *args], stdin=subprocess.DEVNULL,
-                                  capture_output=True, timeout=self.timeout,
-                                  env=dict(os.environ, BR_CUDA_DIAGNOSTICS="1"))
-        except subprocess.TimeoutExpired as exc:
-            entry["stderr"] = exc.stderr or b""
-            stages = re.findall(rb"cuda stage=([a-z-]+)", entry["stderr"])
-            stage = stages[-1].decode() if stages else "no device stage reported"
-            raise Fault("timeout", f"no exit within {self.timeout:g} s ({stage})") from None
+        first = None
+        while True:
+            # The first attempt may take the cold limit; the repeat of a slow one gets the ordinary limit.
+            limit = self.timeout if first is not None else self.cold
+            start = time.monotonic()
+            try:
+                proc = subprocess.run([str(self.exe), str(scene), str(frame), *args], stdin=subprocess.DEVNULL,
+                                      capture_output=True, timeout=limit,
+                                      env=dict(os.environ, BR_CUDA_DIAGNOSTICS="1"))
+            except subprocess.TimeoutExpired as exc:
+                entry["stderr"] = exc.stderr or b""
+                stages = re.findall(rb"cuda stage=([a-z-]+)", entry["stderr"])
+                stage = stages[-1].decode() if stages else "no device stage reported"
+                again = "" if first is None else f" when repeated after a first call of {first:.0f} s"
+                raise Fault("timeout", f"no exit within {limit:g} s{again} ({stage})") from None
+            # A crash or panic is reported as it is, however long it took.
+            if (first is not None or time.monotonic() - start <= self.timeout or proc.returncode < 0
+                    or proc.returncode == 101):
+                break
+            first = time.monotonic() - start
+            self.slow.append(first)
+            frame.unlink(missing_ok=True)  # the repeat must write its own frame
         entry.update(returncode=proc.returncode, stderr=proc.stderr)
         text = proc.stderr.decode("utf-8", "replace")
         if proc.returncode < 0:
@@ -308,11 +326,16 @@ def main():
     parser.add_argument("--only", metavar="NAME", choices=sorted(set(PROPERTIES) | set(FUZZERS)),
                         help="choose one family: %(choices)s")
     parser.add_argument("--timeout", type=float, default=60.0, help="seconds per renderer call")
+    parser.add_argument("--cold-timeout", type=float, default=300.0, metavar="SECONDS",
+                        help="a call may take this long when its repeat then exits within --timeout "
+                             "(first use of a GPU kernel); 0 allows no slow first call (default 300)")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O so assertions are enabled")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if not math.isfinite(args.cold_timeout) or (args.cold_timeout and args.cold_timeout < args.timeout):
+        parser.error("--cold-timeout must be 0 or at least --timeout")
     try:
         args.exe = args.exe.resolve(strict=True)
     except OSError as exc:
@@ -328,7 +351,7 @@ def main():
         cases = ((f, n, args.seed, i, None) for f, n in names for i in range(per[f]))
     failures, ran, skip = [], 0, set()
     with tempfile.TemporaryDirectory(prefix="br-blackbox-") as tmp:
-        runner = Runner(args.exe, Path(tmp), args.timeout)
+        runner = Runner(args.exe, Path(tmp), args.timeout, args.cold_timeout)
         for family, name, seed, index, value in cases:
             if (family, name) in skip:
                 continue
@@ -348,6 +371,9 @@ def main():
                       f"--replay {shlex.quote(str(path))}", file=sys.stderr)
                 failures.append(path)
                 skip.add((family, name))  # One reduced failure per generator is enough.
+    if runner.slow:
+        print(f"blackbox: slow first calls: {len(runner.slow)}, longest {max(runner.slow):.0f} s; "
+              f"each was repeated under the {args.timeout:g} s limit", file=sys.stderr)
     print(f"blackbox: {ran} cases, {len(failures)} failed", file=sys.stderr)
     return 1 if failures else 0
 

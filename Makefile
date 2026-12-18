@@ -30,7 +30,7 @@ build:
 BLENDER ?= blender
 
 # Public black-box smoke tests: only the CLI, exporter and rendered images, never renderer internals.
-# make test, make check and make check-cuda run them on build/br after tools/check.py; make check-cuda also on build/br-cuda.
+# make test includes these through br test. make check and make check-cuda run them after tools/check.py.
 # Each failure is saved as ARTIFACTS/FAMILY-NAME-SEED-INDEX-RANDOM/failure.json with the reduced scene, commands and stderr,
 # and the FAIL line prints the exact replay command. BLACKBOX_FLAGS adds tests/blackbox.py options, e.g. --only NAME.
 # BR, ARTIFACTS and REPLAY may contain spaces; recipes single-quote them for the shell.
@@ -44,24 +44,11 @@ shell_quote = '$(subst ','\'',$(1))'
 blackbox_on = $(PYTHON) tests/blackbox.py $(call shell_quote,$(1)) --artifacts $(call shell_quote,$(ARTIFACTS)) $(BLACKBOX_FLAGS) \
 	&& $(PYTHON) tests/camera_shift.py $(call shell_quote,$(1))
 
-# Each target below runs tools/check.py, which is silent on success and prints each failure with a fix.
-# CHECK_FLAGS=--verbose also lists passing and skipped steps.
-# Fast regression checks on build/br, the public Sun, area light, portal and water gates (their Blender parts are
-# skipped with a reason when Blender is missing), then the black-box smoke tests. GPU backends this machine can
-# run (Metal on an Apple silicon Mac, CUDA where tools/cuda_preflight.py passes) are built and get the public
-# gates too, one at a time through the shared br queue; BR_TEST_GPU=none|metal|cuda|metal,cuda overrides that.
-# On Omarchy, the controller, nothing builds or tests locally: only tools/test_workers.py dispatches to workers.
-# Elsewhere tools/test_workers.py then runs the affected backend checks on reachable remote workers.
-# See python3 tools/check.py --list.
+# ./br test coordinates local checks, worker fixtures and public scenes.
+# make test BACKEND=cuda selects CUDA everywhere. TEST_FLAGS=--plan prints the selection.
 test:
-	@role=$$($(PYTHON) tools/check.py --role) || exit $$?; \
-	if [ "$$role" = controller ]; then \
-		echo "make test: this machine is the controller (Omarchy); no local builds or tests, dispatching to workers"; \
-	else \
-		ARTIFACTS=$(call shell_quote,$(ARTIFACTS)) $(PYTHON) tools/check.py --verbose $(CHECK_FLAGS) \
-			&& $(call blackbox_on,build/br); \
-	fi
-	@$(PYTHON) tools/test_workers.py
+	@ARTIFACTS=$(call shell_quote,$(ARTIFACTS)) BLACKBOX_FLAGS=$(call shell_quote,$(BLACKBOX_FLAGS)) \
+		$(PYTHON) br test $(if $(BACKEND),--backend $(call shell_quote,$(BACKEND))) $(TEST_FLAGS) $(CHECK_FLAGS)
 
 # make test strictly, plus fresh Cycles references and tests/verify.py. Needs NumPy and Blender.
 check:

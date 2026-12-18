@@ -1,7 +1,17 @@
-# Local compatibility corpus
+# Public compatibility corpus
 
 Use the [pinned catalog](../corpus/sources.json) with Blender 5.3 and Python 3.10+. Review asset terms first.
-Runs stay on this machine unless you add `--farm`, which sends only pinned public inputs. Reports and images always stay here.
+The default `./br test` prepares [844 pinned inputs](../corpus/broad.txt) and uses the farm automatically. The standalone `tools/corpus.py` runs locally unless given `--farm`. Only verified public inputs and allowlisted source files leave the machine.
+
+The runner indexes every Blender source before rendering. The original 104 retain their direct export protocol. The additional 740 use ingestion packages with exact replay. Batches discard temporary packages and exported scenes after scoring. Reports retain source hashes, byte coverage, previews and replay commands.
+
+The [79 clean inputs at 260dd7b](../corpus/required.txt) are regression checks on every selected backend. Other image mismatches, omissions and unsupported features remain visible in the coverage totals. Missing pinned inputs, invalid package evidence, timeouts, execution errors and incomplete runs fail the test. `./br test --strict` requires every scene to pass.
+
+```sh
+python3 tools/corpus_catalog.py prepare --offline
+python3 tools/scene_tests.py --backend cpu --offline blender/attributes/attribute_pointcloud_color
+```
+
 Blender may load linked libraries before path checks.
 Isolate untrusted files at the OS level even with auto-execution disabled.
 Blender records pasted materials’ source files as provenance. Only exclusively weak references and fully embedded library archives bypass external file checks.
@@ -53,6 +63,7 @@ The link to the workers dropped three times that morning. Runs that lost every w
 
 A step stops when its process tree holds more memory than the limit. The default is half of physical memory, at least 4 GiB, leaving 2 GiB for the host.
 Set `--memory-mib` or `BR_CORPUS_MEMORY_MIB` to change it. `--disk-reserve-mib` sets the free disk space to keep (default 2048).
+No step may write a file larger than 256 MiB. A larger output fails the step with a write error. When the user's Metal shader cache is larger, Metal renders without saving the new kernel, so each such step compiles again.
 The row's detail gives the measured use, the limit and the host's memory. `python3 tools/corpus_host.py` prints this host's limit and Blender.
 
 ## Expanded set
@@ -61,12 +72,9 @@ The row's detail gives the measured use, the limit and the host's memory. `pytho
 After caching inputs, use `python3 tools/corpus.py run --expanded --backend cpu --backend metal`.
 Add `--aux` only when checking data passes. Missing EXR depth channels previously prevented valid RGB comparisons.
 
-At 64 px, 32 spp, depth 9 and seed 237, CPU and Metal agreed on all 104 inputs.
-Clean passes rose from **40 to 70**, then to **76**. Every gain also passed on CPU at 128 spp and seed 5731.
-The last six came from Clip Start, sphere lights (two scenes), object ray visibility,
-light-centered volume sampling and full dense hair paths.
-Eleven omissions, seven image failures, six unsupported and four skipped inputs remain.
-Both dicing wireframes still miss the threshold. Three hair scenes lack hair closures, ribbons or memory.
+At `260dd7b`, CPU, Metal and CUDA agreed on all 104 inputs at 64 px, 32 spp, depth 9 and seed 237.
+Each recorded **79 clean passes**, 11 omissions, eight image failures, five unsupported and one skipped.
+Later CPU and Metal checks passed both dicing wireframes and three hair scenes. These await a full recount.
 
 ### Check the reference noise first
 

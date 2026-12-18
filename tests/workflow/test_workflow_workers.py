@@ -59,6 +59,8 @@ sys.exit(subprocess.call(["/bin/sh", "-c", remote], env=env))
 
 FAKE_MAKE = r'''#!PYTHON
 import os, sys
+if "fmt" in sys.argv:
+    sys.exit(0)
 target = sys.argv[-1]
 os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
 with open(target, "w") as f:
@@ -449,6 +451,136 @@ class Workflow(unittest.TestCase):
         status, out = self.run_tool("--all")
         self.assertEqual(status, 2, out)
         self.assertIn("test-workers", out)
+
+    # ------------------------------------------------------------ unified command
+
+    def fleet_cli(self, *args, controller=True, fail_scenes=False, clean=False, make=False):
+        # Use real launcher, local selectors and SSH dispatcher, with tiny public
+        # fixture scripts and a scene stage which records its public contract.
+        for path in ("br", "Makefile", "tools/check.py"):
+            shutil.copy(ROOT / path, self.repo / path)
+        self.edit("tools/scene_tests.py", """import json, os, sys
+print("scenes " + json.dumps([sys.argv[1:], os.environ['BR_TEST_BACKENDS'],
+      os.environ['BR_TEST_LOCAL_BACKENDS'], os.environ['BR_TEST_REMOTE_BACKENDS']]))
+sys.exit(int(os.environ.get('FAIL_SCENES', '0')))
+""")
+        self.edit("tests/ingestion.py", "import sys\nassert sys.argv[1] == '--br'\nprint(sys.argv[2])\n")
+        if clean:
+            git(self.repo, "add", "-A")
+            git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "public tests")
+            self.before = self.state()
+        # The stub Sun does not support the live-mode CLI. Emulate a
+        # Blender-free host so only the declared degraded modes are exercised.
+        env = dict(self.env, BLENDER="no-test-blender", FAIL_SCENES=str(int(fail_scenes)))
+        if controller:
+            env["FAKE_NODE"] = "omarchy"
+        else:
+            # Make one local Metal host independently of the actual test platform.
+            (self.tmp / "site/sitecustomize.py").write_text(SITE + """
+if not os.environ.get("FAKE_HOST"):
+    import platform
+    platform.system = lambda: 'Darwin'
+    platform.machine = lambda: 'arm64'
+""")
+        env["BR_QUEUE_DIR"] = str(self.tmp / "private-queue")
+        if make:
+            command = [shutil.which("make"), "-s", "-C", str(self.repo), "test", f"PYTHON={PY}", *args]
+        else:
+            command = [PY, str(self.repo / "br"), "test", *args]
+        proc = subprocess.run(command, cwd=self.tmp, env=env, text=True, capture_output=True, timeout=240)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def cpu_stubs(self):
+        # Include extra names in the real check.py CPU suite. Each is public
+        # and the same stub records the backend chosen by the CLI.
+        for name in ("scene_parity", "sky_parity", "portal_paths", "glass_parity", "glass_paths", "glass_points",
+                     "hit_clamp", "clamp_paths", "clamp_selection", "diffuse_panel", "cpu_boundaries"):
+            self.edit("tests/%s.py" % name, FIXTURE)
+
+    def test_fleet_default_includes_clean_checkout_and_each_worker(self):
+        self.host("east")
+        self.host("west")
+        self.host("off", down=1)
+        self.cpu_stubs()
+        status, out = self.fleet_cli(clean=True)
+        self.assertEqual(status, 0, out)
+        self.assertIn("worker unreachable: off", out)
+        self.assertIn('scenes [[], "cpu,cuda", "", "cpu,cuda"]', out)
+        for backend in ("cpu", "cuda"):
+            runs = [r for r in self.runs() if r["backend"] == backend]
+            self.assertEqual({r["host"] for r in runs}, {"east", "west"}, out)
+            self.assertEqual(len(runs), len({r["test"] for r in runs}), out)
+
+    @unittest.skipUnless(shutil.which("make"), "make is not installed")
+    def test_fleet_make_default_exercises_local_and_remote_backends(self):
+        self.host("lab")
+        self.cpu_stubs()
+        for name in ("scene_tests", "corpus", "corpus_catalog", "corpus_farm"):
+            self.edit("tests/%s.py" % name, "pass\n")
+        for folder in ("tests", "tests/regression/tests", "tests/silhouette/tests"):
+            self.edit(folder + "/test_stub.py", "import unittest\nclass Stub(unittest.TestCase):\n    def test_ok(self): pass\n")
+        status, out = self.fleet_cli(controller=False, make=True, clean=True)
+        self.assertEqual(status, 0, out)
+        self.assertIn('scenes [[], "cpu,cuda,metal", "cpu,metal", "cpu,cuda"]', out)
+        folder, = (self.repo / "build/test-runs").glob("run-*")
+        report = json.loads((folder / "workers.json").read_text())
+        summary = json.loads((folder / "summary.json").read_text())
+        self.assertEqual(summary["scenes"], "pass")
+        self.assertEqual(summary["worker_counts"], report["counts"])
+        self.assertEqual(report["counts"]["cuda"], {"pass": len(CUDA)})
+        self.assertEqual(report["workers"]["cpu"], ["lab"])
+        self.assertEqual(summary["local"]["metal"]["blackbox-metal"], "pass")
+        self.assertEqual({(r["host"], r["backend"]) for r in self.runs()},
+                         {("LOCAL", "metal"), ("LOCAL", "cpu"), ("lab", "cpu"), ("lab", "cuda")}, out)
+        self.assertFalse((self.repo / "build/br-cuda").exists())
+
+    def test_fleet_filter_no_implicit_cpu_on_controller_and_failure_aggregation(self):
+        self.host("lab")
+        self.edit("tests/marker.txt", "broken:cuda_dense")
+        status, out = self.fleet_cli("--backend", "cuda", fail_scenes=True)
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL cuda dense", out)
+        self.assertIn("FAIL br test: worker fixtures, public scenes", out)
+        path, = (self.repo / "build/test-runs").glob("run-*/summary.json")
+        summary = json.loads(path.read_text())
+        self.assertEqual(summary["worker_counts"]["cuda"]["fail"], 1)
+        self.assertEqual(summary["scenes"], "fail")
+        self.assertEqual(summary["requested"], "cuda")
+        self.assertIn('scenes [["--backend", "cuda"], "cuda", "", "cuda"]', out)
+        self.assertEqual({r["backend"] for r in self.runs()}, {"cuda"}, out)
+        self.assertEqual({r["test"] for r in self.runs()}, CUDA, out)
+
+    def test_fleet_local_gpu_only_and_no_other_build(self):
+        self.host("lab")
+        status, out = self.fleet_cli("--backend", "metal", controller=False)
+        self.assertEqual(status, 0, out)
+        self.assertIn('scenes [["--backend", "metal"], "metal", "metal", ""]', out)
+        self.assertIn("ok   build-metal", out)
+        self.assertNotIn("selected cpu:", out)
+        self.assertFalse((self.repo / "build/br").exists())
+        self.assertFalse((self.repo / "build/br-cuda").exists())
+        self.assertEqual({(r["host"], r["backend"]) for r in self.runs()}, {("LOCAL", "metal")})
+
+    def test_fleet_unavailable_backend_does_not_turn_into_cpu(self):
+        self.host("lab")
+        status, out = self.fleet_cli("--backend", "metal")
+        self.assertEqual(status, 1, out)
+        self.assertIn("no usable metal backend", out)
+        self.assertFalse(self.runs())
+
+    def test_fleet_plan_runs_no_jobs_and_restricts_every_stage(self):
+        self.host("lab")
+        status, out = self.fleet_cli("--plan", "--backend", "cpu", controller=False)
+        self.assertEqual(status, 0, out)
+        self.assertIn("selected cpu:", out)
+        self.assertIn("tests/ingestion.py --br build/br", out)
+        self.assertIn("tests/blackbox.py build/br", out)
+        self.assertIn("tests/camera_shift.py build/br", out)
+        self.assertNotIn("build/br-metal", out)
+        self.assertNotIn("build/br-cuda", out)
+        self.assertIn('scenes [["--backend", "cpu", "--plan"], "cpu", "cpu", "cpu"]', out)
+        self.assertFalse(self.ssh_hosts())
+        self.assertFalse(self.runs())
 
     # ------------------------------------------------------------ controller
 

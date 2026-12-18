@@ -1,12 +1,20 @@
 # Testing
 
-`make test` builds and checks local backends, then dispatches affected public fixtures to configured workers.
-Omarchy acts as controller only. Missing Blender, NumPy or hardware can skip checks. Use `make check` for strict prerequisites.
+```sh
+./br test
+./br test --backend metal
+./br test --plan
+```
+
+`make test` uses the same runner. Set `BACKEND=cpu`, `metal` or `cuda` to select one. An unavailable requested backend fails. The plan lists possible checks without probes, downloads or renders.
+
+Each reachable worker gets initial work on every eligible backend while fixtures last. Workers share the remaining queue. The local host runs its own checks, including [ingestion](ingestion.md) and live Cycles comparisons. Omarchy only dispatches. The [scene matrix](corpus.md) follows even if a fixture failed.
+
+Reports under `build/test-runs/` identify workers, unavailable hosts, results and the scene dashboard. A cold run can require several hours. Missing Blender skips local live checks. Use `--strict` to require prerequisites and all scene passes.
 
 - [Black-box checks and replay](blackbox.md) cover CLI behavior.
 - [Workflow tests](../tests/workflow/) cover job dispatch and recovery.
-- [Corpus runs](corpus.md) stay local unless `--farm` sends pinned public scenes to workers.
-- `make ingestion` covers [scene packages](ingestion.md): capture, replay, refusals and seeded corruption.
+- `make ingestion` runs the seeded preservation, replay and corruption tests.
 
 ## Versioned parity matrix
 

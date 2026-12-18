@@ -30,6 +30,7 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,7 @@ REFERENCES = Check("references", MAKE + ["references"], ["blender"],
                    3600)
 
 CHECKS = [
+    Check("scene-tests", [PY, "tests/scene_tests.py"], [], "check offline public scene test routing"),
     Check("corpus-catalog", [PY, "tests/corpus_catalog.py"], [], "check the pinned catalog and safe extraction"),
     Check("corpus-cli", [PY, "tests/corpus.py"], [], "check offline metrics, replay and dashboard output"),
     Check("corpus-farm", [PY, "tests/corpus_farm.py"], [],
@@ -183,18 +185,28 @@ def public_checks(exe, suffix="", queue=""):
                          "tests/sun_visibility.py %s (add the printed --seed S --cases 1 to replay)" % exe,
                          queue=queue, degraded=([PY, "tests/sun_visibility.py", exe, "--blender", "none"],
                                                 "its live Cycles part")))
+    if (ROOT / "tests/sky.py").is_file():
+        out.append(Check("sky" + suffix, [PY, "tests/sky.py", exe], ["blender-cli"],
+                         "a Sky Texture world, its Sun disc or their Cycles control failed; rerun python3 "
+                         "tests/sky.py %s (add the printed --seed S --cases 1 to replay)" % exe,
+                         queue=queue, degraded=([PY, "tests/sky.py", exe, "--blender", "none"],
+                                                "its live Cycles part")))
     for gate in ("medium_fields", "surface_optics", "shutter", "production_film", "mixed_parity",
                  "camera_film", "geometry_assets", "transport", "shader_layers",
                  "shader_context", "shader_bump", "shader_procedural",
                  "shader_closures", "transparent", "portal_mirror", "portal_mix", "portal_emission",
                  "ellipse_light_parity", "rectangle_light_parity", "noise_ramp", "noise_density", "pixel_jitter",
-                 "cycles_sampling"):
+                 "cycles_sampling", "emitter_geometry", "point_instances", "hair"):
         script = f"tests/{gate}.py"
         if (ROOT / script).is_file():
             out.append(Check(gate.replace("_", "-") + suffix, [PY, script, exe], ["blender-cli"],
                              f"replay the failing case with python3 {script} {exe} and the printed arguments",
                              queue=queue, degraded=([PY, script, exe, "--blender", "none"],
                                                     "its live Cycles part")))
+    if (ROOT / "tests/dicing.py").is_file():
+        out.append(Check("dicing" + suffix, [PY, "tests/dicing.py", exe], ["blender-cli"],
+                         f"replay adaptive subdivision with python3 tests/dicing.py {exe} and the printed seed",
+                         queue=queue))
     script = "tests/volume_emission_blender/check.py"
     if (ROOT / script).is_file():
         out.append(Check("volume-emission" + suffix, [PY, script, exe], ["blender-cli"],
@@ -302,6 +314,35 @@ def gpu_problem(backend, env):
     return None
 
 
+def backend_plan(backend):
+    """One local br test backend, with no implicit CPU build for GPU runs."""
+    gpu = backend != "cpu"
+    suffix = "-" + backend if gpu else ""
+    exe = "build/br" + suffix
+    queue = "gpu" if gpu else ""
+    checks = public_checks(exe, suffix, queue) if gpu else list(CHECKS)
+    if not gpu:
+        checks.extend([
+            Check("blackbox", [PY, "tests/blackbox.py", exe, "--artifacts", artifacts(),
+                              *shlex.split(os.getenv("BLACKBOX_FLAGS", ""))], [],
+                  "rerun the printed replay command, or make blackbox"),
+            Check("camera-shift", [PY, "tests/camera_shift.py", exe], [],
+                  "camera shift or sensor fit no longer matches Cycles"),
+        ])
+    # Keep the local device-specific controls available even with no farm.
+    scripts = {"cpu": [("metal_dense", ["--cpu"])],
+               "metal": [("inputs", []), ("metal_dense", []), ("slices", []), ("split_sequence", [])],
+               "cuda": [("inputs", []), ("cuda_dense", []), ("cuda_fp64", []), ("split_sequence", [])]}
+    for name, args in scripts[backend]:
+        label = "dense" if name.endswith("_dense") else name.replace("_", "-")
+        checks.append(Check(label + suffix, [PY, f"tests/{name}.py", exe, *args], [],
+                            f"rerun python3 tests/{name}.py {exe} {' '.join(args)}", 1800, queue=queue))
+    checks.append(Check("ingestion" + suffix, [PY, "tests/ingestion.py", "--br", exe,
+                        "--artifacts", f"build/ingestion/{backend}-failures"], ["blender-cli"],
+                        f"replay with python3 tests/ingestion.py --br {exe}", 1800, queue=queue))
+    return [], [GPU_BUILDS[backend] if gpu else BUILD], checks
+
+
 def plan(mode, gpus=()):
     """Return (preflight, serial builds, parallel checks) for "test", "full" or "cuda".
 
@@ -368,7 +409,7 @@ def jobs_from_env(env):
     return jobs
 
 
-def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=()):
+def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=(), backend=None):
     """Run the plan for mode. Return the exit status. runner(check, env) is injectable for tests.
 
     gpus lists make test's GPU backends; None detects them from BR_TEST_GPU and this machine."""
@@ -387,7 +428,7 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
             for line in failures:
                 say(line)
             return 1
-    preflight, builds, checks = plan(mode, gpus or ())
+    preflight, builds, checks = backend_plan(backend) if backend else plan(mode, gpus or ())
     if names:
         checks = [c for c in checks if c.name in names]
         if mode == "test":

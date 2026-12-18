@@ -1,6 +1,6 @@
 """Run make test's public renderer checks on trusted workers, on the working tree as it is now.
 
-  python3 tools/test_workers.py [--all] [--plan] [--base REV] [--timeout SECONDS] [--verbose]
+  python3 tools/test_workers.py [--all] [--backend cpu|metal|cuda] [--plan] [--base REV] [--timeout SECONDS] [--verbose]
 
 Snapshot. The working tree is shipped, not HEAD, and never all of HEAD: a temporary index holds
 only HEAD's regular files on the SNAPSHOT_TRACKED allowlist (src/, tests/, tools/, the build files
@@ -21,14 +21,14 @@ NAME). The suites are SUITES: on cpu, every check of make test (tools/check.py) 
 renderer, plus dense, blackbox and camera_shift; on cuda and metal, the renderer checks that
 support the backend. Every backend also runs the Blender-free public gates when the snapshot has
 them: coat, transmission, environment, sun_frozen (tests/sun.py EXE --frozen), sun_visibility_frozen (tests/sun_visibility.py EXE
---blender none), portal_mirror, portal_mix, portal_emission, ellipse_light_parity, rectangle_light_parity, noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent, pixel_jitter and cycles_sampling
+--blender none), portal_mirror, portal_mix, portal_emission, ellipse_light_parity, rectangle_light_parity, noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent, pixel_jitter, cycles_sampling, emitter_geometry, point_instances, hair and sky
 (all with --blender none), and water_paths.
 Tests that need Blender or NumPy, or take other arguments, never
 run on workers and are listed as skipped. On Omarchy (the controller, detected exactly as br run does)
-nothing builds or tests locally, so the cpu suite always runs remotely. Elsewhere make test has
-already run the cpu checks locally, so only the backends and tests that the changes since the
-base (the merge base with the upstream branch, origin/main or main, else HEAD), including the
-uncommitted ones, can affect are selected: renderer sources pick their backends, a test script
+nothing builds or tests locally. The unified br test command passes --all, optionally restricted
+to one --backend. Standalone invocations without either flag select affected fixtures since the
+base (merge base with upstream, origin/main or main, else HEAD), including working tree edits.
+Renderer sources pick their backends, a test script
 or its data directory picks that test, a helper module picks the tests that import it, and the
 job tools pick every backend. --all selects every suite on every backend.
 
@@ -46,7 +46,7 @@ offers are skipped with a SKIP line, never silently. --plan prints the snapshot 
 without probing or running anything.
 """
 import argparse
-from collections import deque
+from collections import Counter, deque
 import fnmatch
 import importlib.util
 import json
@@ -74,7 +74,7 @@ LOCAL_WORKERS = ROOT / "build" / "test-workers"
 SNAPSHOT_TRACKED = ("src/*", "tests/*", "tools/*", "scenes/*.br", "Cargo.toml", "Cargo.lock", "build.rs",
                     "rust-toolchain.toml", "Makefile", "br",
                     # The pinned corpus catalog and its scene lists, for tools/corpus.py run --farm.
-                    "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt")
+                    "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt", "corpus/broad.txt")
 # Untracked paths workers may receive. Nothing else untracked ever leaves this machine.
 SNAPSHOT_UNTRACKED = (
     "src/film/film_bridge.py", "tests/mixed_parity.py", "tests/mixed_parity/*.br", "tests/mixed_parity/*.json",
@@ -85,6 +85,7 @@ SNAPSHOT_UNTRACKED = (
     "tests/sun.py", "tests/sun_visibility.py", "tests/sun/*.py", "tests/sun/*.br", "tests/sun/*.json",
     "tests/ellipse_light_parity.py", "tests/rectangle_light_parity.py", "tests/noise_ramp.py", "tests/noise_density.py",
     "tests/shader_closures.py", "tests/transparent.py", "tests/pixel_jitter.py", "tests/cycles_sampling.py",
+    "tests/emitter_geometry.py", "tests/point_instances.py", "tests/hair.py", "tests/sky.py",
     "tests/shader_exports.py", "tests/shader_groups.py", "tests/shader_transforms.py",
     "tests/shader_context.py", "tests/shader_bump.py", "tests/shader_procedural.py",
     "tests/environment.py", "tests/coat.py", "tests/transmission.py",
@@ -94,7 +95,9 @@ SNAPSHOT_UNTRACKED = (
     # The corpus runner and its pinned catalog, for tools/corpus.py run --farm. Corpus inputs never ship
     # in a snapshot: tools/corpus_farm.py sends each one only after proving it against these pins.
     "tools/corpus.py", "tools/corpus_catalog.py", "tools/corpus_images.py", "tools/corpus_host.py",
-    "tools/blender/corpus.py", "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt",
+    "tools/ingest.py", "tools/ingest_lower.py", "tools/ingest_blend.py",
+    "tools/blender/ingest.py", "tools/blender/ingest_snapshot.py",
+    "tools/blender/corpus.py", "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt", "corpus/broad.txt",
 )
 # Never shipped, even when tracked or matched above.
 LOCAL_ONLY = ("results/*", "assets/*", "build/*", "target/*", "*liberty_prime*", "*Liberty*",
@@ -129,6 +132,10 @@ GATES = {"coat": "tests/coat.py", "transmission": "tests/transmission.py", "envi
          "noise_density": "tests/noise_density.py",
          "pixel_jitter": "tests/pixel_jitter.py",
          "cycles_sampling": "tests/cycles_sampling.py",
+         "emitter_geometry": "tests/emitter_geometry.py",
+         "point_instances": "tests/point_instances.py",
+         "hair": "tests/hair.py",
+         "sky": "tests/sky.py",
          "ellipse_light_parity": "tests/ellipse_light_parity.py",
          "rectangle_light_parity": "tests/rectangle_light_parity.py",
          "portal_mirror": "tests/portal_mirror.py", "portal_mix": "tests/portal_mix.py",
@@ -386,25 +393,35 @@ class Board:
     """Shared queues and results, one queue per backend."""
 
     def __init__(self, selected):
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.pending = {b: len(names) for b, names in selected.items()}
         self.queues = {b: deque(sorted(names, key=lambda n: -WEIGHT.get(n, 1))) for b, names in selected.items()}
         self.passed, self.failed, self.lost = [], [], []
         self.alive = {b: 0 for b in selected}
 
-    def take(self, backend):
+    def take(self, backend, cancel):
+        # Do not retire idle workers until the final outstanding job is accounted
+        # for. A host dropping its last job can still need a replacement.
         with self.lock:
             q = self.queues[backend]
-            return q.popleft() if q else None
+            self.lock.wait_for(lambda: q or not self.pending[backend] or cancel.is_set())
+            return q.popleft() if q and not cancel.is_set() else None
 
-    def give_back(self, backend, name):
+    def finish(self, backend, name, device, error=None):
         with self.lock:
-            self.queues[backend].appendleft(name)
+            if error is None:
+                self.passed.append((backend, name, device))
+            else:
+                self.failed.append((backend, name, device, error))
+            self.pending[backend] -= 1
+            if not self.pending[backend]:
+                self.lock.notify_all()
 
 
-def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose):
+def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose, first):
     device, host, backend = slot[:3]
     while not cancel.is_set():
-        name = board.take(backend)
+        name, first = first or board.take(backend, cancel), None
         if name is None:
             return
         start = time.monotonic()
@@ -413,7 +430,6 @@ def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose):
         except Exception as exc:  # noqa: BLE001 - every failure is reported, none is swallowed
             text = str(exc)
             if cancel.is_set():
-                board.give_back(backend, name)
                 return
             if not isinstance(exc, TimeoutError) and (dispatch.UNREACHED.search(text)
                                                       or not isinstance(exc, RuntimeError)):
@@ -421,19 +437,18 @@ def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose):
                     board.alive[backend] -= 1
                     board.queues[backend].appendleft(name)
                     left = board.alive[backend]
+                    board.lock.notify_all()
                 say("WORKER LOST %s (%s): %s; %s" % (device, backend, dispatch.brief(text),
                     "moving %s to another %s worker" % (name, backend) if left else
                     "no %s worker is left" % backend), sys.stderr)
                 return
-            with board.lock:
-                board.failed.append((backend, name, device, text))
+            board.finish(backend, name, device, text)
             say("FAIL %s %s on %s (%.0f s): %s" % (backend, name, device, time.monotonic() - start,
                                                    dispatch.summary(text)), sys.stderr)
             if verbose:
                 say("\n".join("    " + line for line in text.splitlines()), sys.stderr)
             continue
-        with board.lock:
-            board.passed.append((backend, name, device))
+        board.finish(backend, name, device)
         say("ok   %s %s on %s (%.0f s)" % (backend, name, device, time.monotonic() - start))
 
 
@@ -443,8 +458,11 @@ def distribute(selected, slots, fleet, sha, timeout, verbose):
     threads = []
     for slot in slots:
         board.alive[slot[2]] += 1
+        # Reserve one initial job per eligible slot before any worker can drain the queue.
+        q = board.queues[slot[2]]
+        first = q.popleft() if q else None
         threads.append(threading.Thread(target=worker_loop, daemon=True,
-                                        args=(board, fleet, slot, sha, timeout, cancel, verbose)))
+                                        args=(board, fleet, slot, sha, timeout, cancel, verbose, first)))
     for t in threads:
         t.start()
     try:
@@ -453,6 +471,8 @@ def distribute(selected, slots, fleet, sha, timeout, verbose):
                 t.join(0.5)
     except KeyboardInterrupt:
         cancel.set()
+        with board.lock:
+            board.lock.notify_all()
         for t in threads:
             t.join(30)
         raise
@@ -466,6 +486,7 @@ def distribute(selected, slots, fleet, sha, timeout, verbose):
 def parse(argv):
     parser = argparse.ArgumentParser(prog="tools/test_workers.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--report", type=Path, help="write Blender-free per-fixture evidence as JSON")
+    parser.add_argument("--backend", choices=BACKENDS, help="run the full suite on only this backend")
     parser.add_argument("--all", action="store_true", help="every suite on every backend, not only what changed")
     parser.add_argument("--plan", action="store_true", help="print the snapshot and selection, run nothing")
     parser.add_argument("--base", metavar="REV", help="select tests for changes since REV")
@@ -492,8 +513,10 @@ def main(argv=None):
     cpu, cpu_skipped = cpu_suite()
     public = gates(sha)
     suites = {b: list(dict.fromkeys(n + public)) for b, n in {"cpu": cpu, **GPU_SUITE}.items()}
-    selected = select(sha, suites, changed, opt.all)
-    if controller:
+    selected = select(sha, suites, changed, opt.all or opt.backend)
+    if opt.backend:
+        selected = {opt.backend: suites[opt.backend]}
+    elif controller:
         selected["cpu"] = list(suites["cpu"])  # nothing ran locally
     elif not opt.all:
         selected.pop("cpu", None)  # make test already ran the cpu checks here
@@ -504,6 +527,10 @@ def main(argv=None):
     def report():
         if opt.report and not opt.plan:
             opt.report.parent.mkdir(parents=True, exist_ok=True)
+            evidence["counts"] = {
+                backend: dict(Counter(row["status"] for row in evidence["results"] if row["backend"] == backend))
+                for backend in suites if any(row["backend"] == backend for row in evidence["results"])
+            }
             opt.report.write_text(json.dumps(evidence, indent=2) + "\n")
     report()
     say("remote tests on %s (working tree snapshot of HEAD %s)" % (sha[:12], head[:12]))
@@ -513,7 +540,7 @@ def main(argv=None):
         if opt.verbose:
             for path, why in kept:
                 say("  %s: %s" % (path, why))
-    if controller or opt.all or "cpu" in selected:
+    if "cpu" in selected:
         covered = {GATES[g]: g for g in public}
         for name, script, why in cpu_skipped:
             part = (" (its Blender-free part runs as %s)" % covered[script]) if script in covered else ""
@@ -541,6 +568,8 @@ def main(argv=None):
         return exc.status
     targets = [(d, h) for d, h in dispatch.candidates("auto", env, fleet) if h is not None and d != "omarchy"]
     if not targets:
+        evidence["workers"] = {backend: [] for backend in selected}
+        report()
         if controller:
             say("FAIL no remote worker is configured. " + CONTROLLER_FIX, sys.stderr)
             return 1
@@ -550,6 +579,7 @@ def main(argv=None):
     log = (lambda line: say("worker: " + line, sys.stderr)) if opt.verbose else (lambda line: None)
     results = dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, log, fleet)
     unreachable = ["%s: %s" % (d, dispatch.brief(i)) for (d, _), i in results.items() if isinstance(i, Exception)]
+    evidence["unreachable"] = [d for (d, _), i in results.items() if isinstance(i, Exception)]
     for line in unreachable:
         say("worker unreachable: " + line, sys.stderr)
     slots, skipped = [], []
@@ -560,12 +590,14 @@ def main(argv=None):
             say("%s workers: %s" % (backend, " ".join(s[0] for s in found)))
         else:
             skipped.append(backend)
+    evidence["workers"] = {backend: [slot[0] for slot in slots if slot[2] == backend] for backend in selected}
+    report()
     status = 0
     for backend in skipped:
         names = selected.pop(backend)
-        if controller and backend == "cpu":
-            say("FAIL cpu tests (%s): no reachable worker offers the cpu backend. %s"
-                % (" ".join(names), CONTROLLER_FIX), sys.stderr)
+        if controller and (backend == "cpu" or opt.backend):
+            say("FAIL %s tests (%s): no reachable worker offers the %s backend. %s"
+                % (backend, " ".join(names), backend, CONTROLLER_FIX), sys.stderr)
             status = 1
         else:
             say("SKIP %s tests (%s): no reachable worker offers %s" % (backend, " ".join(names), backend))

@@ -1,6 +1,7 @@
 {
   "families": {
     "blender": {
+      "media_branch": "blender-v5.3-release",
       "blobs": {
         "attributes/attribute_default_color.blend": "150ba89431fddf392b47c904de67755bc6967382",
         "attributes/attribute_pointcloud_color.blend": "23dd980346882bb447a05a157a45220dd28fc92d",
@@ -2599,24 +2600,28 @@
           "reference": "denoise/cycles_renders/denoise_volume.png"
         },
         "blender/denoise_animation/denoise": {
+          "sidecars": ["denoise_animation/denoise.blend.input.exr"],
           "category": "denoise_animation",
           "kind": "blend",
           "path": "denoise_animation/denoise.blend",
           "reference": "denoise_animation/cycles_renders/denoise.png"
         },
         "blender/denoise_animation/denoise_multipart": {
+          "sidecars": ["denoise_animation/denoise_multipart.blend.input.exr"],
           "category": "denoise_animation",
           "kind": "blend",
           "path": "denoise_animation/denoise_multipart.blend",
           "reference": "denoise_animation/cycles_renders/denoise_multipart.png"
         },
         "blender/denoise_animation/merge": {
+          "sidecars": ["denoise_animation/merge.blend.input1.exr", "denoise_animation/merge.blend.input2.exr"],
           "category": "denoise_animation",
           "kind": "blend",
           "path": "denoise_animation/merge.blend",
           "reference": "denoise_animation/cycles_renders/merge.png"
         },
         "blender/denoise_animation/merge_denoise": {
+          "sidecars": ["denoise_animation/merge_denoise.blend.input1.exr", "denoise_animation/merge_denoise.blend.input2.exr"],
           "category": "denoise_animation",
           "kind": "blend",
           "path": "denoise_animation/merge_denoise.blend",
@@ -2977,96 +2982,112 @@
           "reference": "hair/cycles_renders/transparent_shadow_hair_colored.png"
         },
         "blender/image_colorspace/image_acescg": {
+          "sidecars": ["image_colorspace/textures/color_swatches_acescg.png", "image_colorspace/textures/color_swatches_lin_rec709..png", "image_colorspace/textures/color_swatches_rec2020.png", "image_colorspace/textures/color_swatches_srgb.png", "image_colorspace/textures/color_swatches_srgb_encoded_api1.png", "image_colorspace/textures/normal_map_exif_srgb.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_acescg.blend",
           "reference": "image_colorspace/cycles_renders/image_acescg.png"
         },
         "blender/image_colorspace/image_alpha_blend": {
+          "sidecars": ["image_colorspace/textures/candle_glass.exr", "image_colorspace/textures/candle_glass.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_alpha_blend.blend",
           "reference": "image_colorspace/cycles_renders/image_alpha_blend.png"
         },
         "blender/image_colorspace/image_alpha_channel_packed": {
+          "sidecars": ["image_colorspace/textures/candle_glass.exr", "image_colorspace/textures/candle_glass.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_alpha_channel_packed.blend",
           "reference": "image_colorspace/cycles_renders/image_alpha_channel_packed.png"
         },
         "blender/image_colorspace/image_alpha_ignore": {
+          "sidecars": ["image_colorspace/textures/candle_glass.exr", "image_colorspace/textures/candle_glass.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_alpha_ignore.blend",
           "reference": "image_colorspace/cycles_renders/image_alpha_ignore.png"
         },
         "blender/image_colorspace/image_lin_rec709": {
+          "sidecars": ["image_colorspace/textures/color_swatches_acescg.png", "image_colorspace/textures/color_swatches_lin_rec709..png", "image_colorspace/textures/color_swatches_rec2020.png", "image_colorspace/textures/color_swatches_srgb.png", "image_colorspace/textures/color_swatches_srgb_encoded_api1.png", "image_colorspace/textures/normal_map_exif_srgb.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_lin_rec709.blend",
           "reference": "image_colorspace/cycles_renders/image_lin_rec709.png"
         },
         "blender/image_colorspace/image_log": {
+          "sidecars": ["image_colorspace/textures/candle_glass.exr", "image_colorspace/textures/candle_glass.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_log.blend",
           "reference": "image_colorspace/cycles_renders/image_log.png"
         },
         "blender/image_colorspace/image_non_color": {
+          "sidecars": ["image_colorspace/textures/candle_glass.exr", "image_colorspace/textures/candle_glass.png"],
           "category": "image_colorspace",
           "kind": "blend",
           "path": "image_colorspace/image_non_color.blend",
           "reference": "image_colorspace/cycles_renders/image_non_color.png"
         },
         "blender/image_data_types/image_byte1": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__byte1.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_byte1.blend",
           "reference": "image_data_types/cycles_renders/image_byte1.png"
         },
         "blender/image_data_types/image_byte1_16bit": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__byte1_16bit.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_byte1_16bit.blend",
           "reference": "image_data_types/cycles_renders/image_byte1_16bit.png"
         },
         "blender/image_data_types/image_byte3": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__byte3.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_byte3.blend",
           "reference": "image_data_types/cycles_renders/image_byte3.png"
         },
         "blender/image_data_types/image_byte3_16bit": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__byte3_16bit.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_byte3_16bit.blend",
           "reference": "image_data_types/cycles_renders/image_byte3_16bit.png"
         },
         "blender/image_data_types/image_byte4": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__byte4.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_byte4.blend",
           "reference": "image_data_types/cycles_renders/image_byte4.png"
         },
         "blender/image_data_types/image_byte4_16bit": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__byte4_16bit.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_byte4_16bit.blend",
           "reference": "image_data_types/cycles_renders/image_byte4_16bit.png"
         },
         "blender/image_data_types/image_cmyk_jpeg": {
+          "sidecars": ["image_data_types/textures/image_cmyk_jpeg.jpg"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_cmyk_jpeg.blend",
           "reference": "image_data_types/cycles_renders/image_cmyk_jpeg.png"
         },
         "blender/image_data_types/image_float3": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__float3.exr"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_float3.blend",
           "reference": "image_data_types/cycles_renders/image_float3.png"
         },
         "blender/image_data_types/image_float4": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__float4.exr"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_float4.blend",
@@ -3085,12 +3106,14 @@
           "reference": "image_data_types/cycles_renders/image_generated_float.png"
         },
         "blender/image_data_types/image_half3": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__half3.exr"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_half3.blend",
           "reference": "image_data_types/cycles_renders/image_half3.png"
         },
         "blender/image_data_types/image_half4": {
+          "sidecars": ["image_data_types/textures/image_图像_صورة__half4.exr"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_half4.blend",
@@ -3163,204 +3186,238 @@
           "reference": "image_data_types/cycles_renders/image_packed_half4.png"
         },
         "blender/image_data_types/image_sequence": {
+          "sidecars": ["image_data_types/textures/image_sequence_0001.png", "image_data_types/textures/image_sequence_0002.png"],
           "category": "image_data_types",
           "kind": "blend",
           "path": "image_data_types/image_sequence.blend",
           "reference": "image_data_types/cycles_renders/image_sequence.png"
         },
         "blender/image_mapping/image_mapping_clip_closest": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_closest.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_closest.png"
         },
         "blender/image_mapping/image_mapping_clip_closest_100x100": {
+          "sidecars": ["image_mapping/images/100x100px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_closest_100x100.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_closest_100x100.png"
         },
         "blender/image_mapping/image_mapping_clip_closest_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_closest_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_closest_1px.png"
         },
         "blender/image_mapping/image_mapping_clip_cubic": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_cubic.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_cubic.png"
         },
         "blender/image_mapping/image_mapping_clip_cubic_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_cubic_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_cubic_1px.png"
         },
         "blender/image_mapping/image_mapping_clip_linear": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_linear.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_linear.png"
         },
         "blender/image_mapping/image_mapping_clip_linear_100x100": {
+          "sidecars": ["image_mapping/images/100x100px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_linear_100x100.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_linear_100x100.png"
         },
         "blender/image_mapping/image_mapping_clip_linear_103x79": {
+          "sidecars": ["image_mapping/images/103x79px.jpg"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_linear_103x79.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_linear_103x79.png"
         },
         "blender/image_mapping/image_mapping_clip_linear_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_linear_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_linear_1px.png"
         },
         "blender/image_mapping/image_mapping_clip_linear_4x4": {
+          "sidecars": ["image_mapping/images/4x4px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_linear_4x4.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_linear_4x4.png"
         },
         "blender/image_mapping/image_mapping_clip_linear_5x3": {
+          "sidecars": ["image_mapping/images/5x3px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_clip_linear_5x3.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_clip_linear_5x3.png"
         },
         "blender/image_mapping/image_mapping_extend_closest": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_closest.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_closest.png"
         },
         "blender/image_mapping/image_mapping_extend_closest_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_closest_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_closest_1px.png"
         },
         "blender/image_mapping/image_mapping_extend_cubic": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_cubic.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_cubic.png"
         },
         "blender/image_mapping/image_mapping_extend_cubic_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_cubic_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_cubic_1px.png"
         },
         "blender/image_mapping/image_mapping_extend_linear": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_linear.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_linear.png"
         },
         "blender/image_mapping/image_mapping_extend_linear_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_linear_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_linear_1px.png"
         },
         "blender/image_mapping/image_mapping_extend_linear_4x4": {
+          "sidecars": ["image_mapping/images/4x4px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_linear_4x4.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_linear_4x4.png"
         },
         "blender/image_mapping/image_mapping_extend_linear_5x3": {
+          "sidecars": ["image_mapping/images/5x3px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_extend_linear_5x3.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_extend_linear_5x3.png"
         },
         "blender/image_mapping/image_mapping_mirror_closest": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_mirror_closest.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_mirror_closest.png"
         },
         "blender/image_mapping/image_mapping_mirror_cubic": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_mirror_cubic.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_mirror_cubic.png"
         },
         "blender/image_mapping/image_mapping_mirror_linear": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_mirror_linear.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_mirror_linear.png"
         },
         "blender/image_mapping/image_mapping_repeat_closest": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_closest.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_closest.png"
         },
         "blender/image_mapping/image_mapping_repeat_closest_100x100": {
+          "sidecars": ["image_mapping/images/100x100px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_closest_100x100.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_closest_100x100.png"
         },
         "blender/image_mapping/image_mapping_repeat_closest_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_closest_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_closest_1px.png"
         },
         "blender/image_mapping/image_mapping_repeat_cubic": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_cubic.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_cubic.png"
         },
         "blender/image_mapping/image_mapping_repeat_cubic_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_cubic_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_cubic_1px.png"
         },
         "blender/image_mapping/image_mapping_repeat_linear": {
+          "sidecars": ["image_mapping/images/512x256px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_linear.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_linear.png"
         },
         "blender/image_mapping/image_mapping_repeat_linear_100x100": {
+          "sidecars": ["image_mapping/images/100x100px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_linear_100x100.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_linear_100x100.png"
         },
         "blender/image_mapping/image_mapping_repeat_linear_1px": {
+          "sidecars": ["image_mapping/images/1px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_linear_1px.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_linear_1px.png"
         },
         "blender/image_mapping/image_mapping_repeat_linear_4x4": {
+          "sidecars": ["image_mapping/images/4x4px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_linear_4x4.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_linear_4x4.png"
         },
         "blender/image_mapping/image_mapping_repeat_linear_5x3": {
+          "sidecars": ["image_mapping/images/5x3px.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_repeat_linear_5x3.blend",
           "reference": "image_mapping/cycles_renders/image_mapping_repeat_linear_5x3.png"
         },
         "blender/image_mapping/image_mapping_udim": {
+          "sidecars": ["image_mapping/images/udim_tile_1001.png", "image_mapping/images/udim_tile_1002.png", "image_mapping/images/udim_tile_1011.png"],
           "category": "image_mapping",
           "kind": "blend",
           "path": "image_mapping/image_mapping_udim.blend",
@@ -3373,24 +3430,28 @@
           "reference": "image_mapping/cycles_renders/image_mapping_udim_packed.png"
         },
         "blender/image_mipmap/image_cache_evict": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_cache_evict.blend",
           "reference": "image_mipmap/cycles_renders/image_cache_evict.png"
         },
         "blender/image_mipmap/image_mipmap_area_light": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_area_light.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_area_light.png"
         },
         "blender/image_mipmap/image_mipmap_filter_glossy": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_filter_glossy.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_filter_glossy.png"
         },
         "blender/image_mipmap/image_mipmap_incomplete_derivs": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_incomplete_derivs.blend",
@@ -3403,84 +3464,98 @@
           "reference": "image_mipmap/cycles_renders/image_mipmap_large_tex.png"
         },
         "blender/image_mipmap/image_mipmap_light_tree": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_light_tree.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_light_tree.png"
         },
         "blender/image_mipmap/image_mipmap_transparent_shadow": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_transparent_shadow.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_transparent_shadow.png"
         },
         "blender/image_mipmap/image_mipmap_volume": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_volume.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_volume.png"
         },
         "blender/image_mipmap/image_mipmap_working_space": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_working_space.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_working_space.png"
         },
         "blender/image_mipmap/image_mipmap_world": {
+          "sidecars": ["image_mipmap/textures/mip_debug.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_world.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_world.png"
         },
         "blender/image_mipmap/image_mipmap_world_sun": {
+          "sidecars": ["image_mipmap/textures/world_sun.tx"],
           "category": "image_mipmap",
           "kind": "blend",
           "path": "image_mipmap/image_mipmap_world_sun.blend",
           "reference": "image_mipmap/cycles_renders/image_mipmap_world_sun.png"
         },
         "blender/image_texture_limit/image_texture_limit_byte1": {
+          "sidecars": ["image_texture_limit/textures/image_byte1.png"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_byte1.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_byte1.png"
         },
         "blender/image_texture_limit/image_texture_limit_byte1_16bit": {
+          "sidecars": ["image_texture_limit/textures/image_byte1_16bit.png"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_byte1_16bit.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_byte1_16bit.png"
         },
         "blender/image_texture_limit/image_texture_limit_byte3": {
+          "sidecars": ["image_texture_limit/textures/image_byte3.png"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_byte3.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_byte3.png"
         },
         "blender/image_texture_limit/image_texture_limit_byte3_16bit": {
+          "sidecars": ["image_texture_limit/textures/image_byte3_16bit.png"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_byte3_16bit.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_byte3_16bit.png"
         },
         "blender/image_texture_limit/image_texture_limit_byte4": {
+          "sidecars": ["image_texture_limit/textures/image_byte4.png"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_byte4.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_byte4.png"
         },
         "blender/image_texture_limit/image_texture_limit_byte4_16bit": {
+          "sidecars": ["image_texture_limit/textures/image_byte4_16bit.png"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_byte4_16bit.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_byte4_16bit.png"
         },
         "blender/image_texture_limit/image_texture_limit_float3": {
+          "sidecars": ["image_texture_limit/textures/image_float3.exr"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_float3.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_float3.png"
         },
         "blender/image_texture_limit/image_texture_limit_float4": {
+          "sidecars": ["image_texture_limit/textures/image_float4.exr"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_float4.blend",
@@ -3499,12 +3574,14 @@
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_generated_float.png"
         },
         "blender/image_texture_limit/image_texture_limit_half3": {
+          "sidecars": ["image_texture_limit/textures/image_half3.exr"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_half3.blend",
           "reference": "image_texture_limit/cycles_renders/image_texture_limit_half3.png"
         },
         "blender/image_texture_limit/image_texture_limit_half4": {
+          "sidecars": ["image_texture_limit/textures/image_half4.exr"],
           "category": "image_texture_limit",
           "kind": "blend",
           "path": "image_texture_limit/image_texture_limit_half4.blend",
@@ -4556,12 +4633,14 @@
           "reference": "motion_blur/cycles_renders/curve_motion_blur.png"
         },
         "blender/motion_blur/fluid_motion_blur": {
+          "cache_dirs": ["motion_blur/cache_fluid"],
           "category": "motion_blur",
           "kind": "blend",
           "path": "motion_blur/fluid_motion_blur.blend",
           "reference": "motion_blur/cycles_renders/fluid_motion_blur.png"
         },
         "blender/motion_blur/fluid_motion_blur_disabled": {
+          "cache_dirs": ["motion_blur/cache_fluid"],
           "category": "motion_blur",
           "kind": "blend",
           "path": "motion_blur/fluid_motion_blur_disabled.blend",
@@ -5174,6 +5253,7 @@
           "reference": "opengl/cycles_renders/vector_vector_transform.png"
         },
         "blender/openvdb/fire": {
+          "cache_dirs": ["openvdb/blendcache_fire"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/fire.blend",
@@ -5186,84 +5266,98 @@
           "reference": "openvdb/cycles_renders/openvdb_bounds.png"
         },
         "blender/openvdb/openvdb_interpolation": {
+          "sidecars": ["openvdb/smoke.vdb", "openvdb/smoke_low_res.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_interpolation.blend",
           "reference": "openvdb/cycles_renders/openvdb_interpolation.png"
         },
         "blender/openvdb/openvdb_overlap": {
+          "sidecars": ["openvdb/smoke.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_overlap.blend",
           "reference": "openvdb/cycles_renders/openvdb_overlap.png"
         },
         "blender/openvdb/openvdb_slice": {
+          "sidecars": ["openvdb/smoke.vdb", "openvdb/smoke_low_res.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_slice.blend",
           "reference": "openvdb/cycles_renders/openvdb_slice.png"
         },
         "blender/openvdb/openvdb_smoke": {
+          "sidecars": ["openvdb/smoke.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_smoke.blend",
           "reference": "openvdb/cycles_renders/openvdb_smoke.png"
         },
         "blender/openvdb/openvdb_texture_coordinate_generated": {
+          "cache_dirs": ["openvdb/blendcache_generated_texture"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_texture_coordinate_generated.blend",
           "reference": "openvdb/cycles_renders/openvdb_texture_coordinate_generated.png"
         },
         "blender/openvdb/openvdb_velocity_grid_name": {
+          "sidecars": ["openvdb/velocity_named_grid.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_velocity_grid_name.blend",
           "reference": "openvdb/cycles_renders/openvdb_velocity_grid_name.png"
         },
         "blender/openvdb/openvdb_voxel_close_up": {
+          "sidecars": ["openvdb/cube.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/openvdb_voxel_close_up.blend",
           "reference": "openvdb/cycles_renders/openvdb_voxel_close_up.png"
         },
         "blender/openvdb/principled_blackbody": {
+          "cache_dirs": ["openvdb/blendcache_principled_blackbody"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/principled_blackbody.blend",
           "reference": "openvdb/cycles_renders/principled_blackbody.png"
         },
         "blender/openvdb/principled_smoke": {
+          "cache_dirs": ["openvdb/blendcache_principled_smoke"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/principled_smoke.blend",
           "reference": "openvdb/cycles_renders/principled_smoke.png"
         },
         "blender/openvdb/smoke": {
+          "cache_dirs": ["openvdb/blendcache_smoke"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/smoke.blend",
           "reference": "openvdb/cycles_renders/smoke.png"
         },
         "blender/openvdb/smoke_color": {
+          "cache_dirs": ["openvdb/blendcache_smoke_color"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/smoke_color.blend",
           "reference": "openvdb/cycles_renders/smoke_color.png"
         },
         "blender/openvdb/smoke_fire": {
+          "cache_dirs": ["openvdb/blendcache_smoke_fire"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/smoke_fire.blend",
           "reference": "openvdb/cycles_renders/smoke_fire.png"
         },
         "blender/openvdb/smoke_sim_offset": {
+          "cache_dirs": ["openvdb/cache_smoke_sim_offset"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/smoke_sim_offset.blend",
           "reference": "openvdb/cycles_renders/smoke_sim_offset.png"
         },
         "blender/openvdb/volume_tricubic_interpolation": {
+          "sidecars": ["openvdb/intelCloudLib_sparse.4.S.vdb"],
           "category": "openvdb",
           "kind": "blend",
           "path": "openvdb/volume_tricubic_interpolation.blend",
@@ -5876,12 +5970,14 @@
           "reference": "reports/cycles_renders/transparent_curves_50533.png"
         },
         "blender/reports/vector_blur_hair1_42475": {
+          "cache_dirs": ["reports/blendcache_vector_blur_hair1_42475"],
           "category": "reports",
           "kind": "blend",
           "path": "reports/vector_blur_hair1_42475.blend",
           "reference": "reports/cycles_renders/vector_blur_hair1_42475.png"
         },
         "blender/reports/vector_blur_hair2_42475": {
+          "cache_dirs": ["reports/blendcache_vector_blur_hair2_42475"],
           "category": "reports",
           "kind": "blend",
           "path": "reports/vector_blur_hair2_42475.blend",

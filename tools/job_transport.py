@@ -702,8 +702,8 @@ def _job(sha, backend, args, backends, local, in_commit):
     if not args:
         return {"args": []}, None
     if args[0] == CORPUS:
-        if local or backend not in ("cpu", "cuda") or len(args) != 3:
-            _fail("a corpus job is ['--corpus', OUTPUT, SPEC] on an SSH worker's cpu or cuda backend")
+        if local or backend not in ("cpu", "cuda", "metal") or len(args) != 3:
+            _fail("a corpus job is ['--corpus', OUTPUT, SPEC] on an SSH worker's cpu, metal or cuda backend")
         corpus_spec(args[2])
         for tool in ("tools/corpus.py", "tools/corpus_catalog.py", "corpus/sources.json"):
             if not in_commit(tool):

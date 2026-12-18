@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Discover pinned scenes and fetch one verified input into build/corpus."""
+"""Discover pinned scenes and prepare verified public inputs under build/corpus."""
 import argparse
 import hashlib
 import json
@@ -11,9 +11,12 @@ import tempfile
 import time
 import zipfile
 import zlib
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from http.client import HTTPException
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -51,16 +54,17 @@ def catalog():
             path = item["path"]
             assets = []
             if family == "blender":
-                for name in sidecars:
-                    if name in item.get("sidecars", ()):
-                        assets.append(name)
-                        continue
-                    if not name.startswith(item["category"] + "/"):
-                        continue
-                    folder = name.split("/")[1]
-                    if folder.startswith("blendcache_") and folder != "blendcache_" + PurePosixPath(path).stem:
-                        continue
-                    assets.append(name)
+                # Per-scene file references and cache directories from Blender's
+                # blend_paths(packed=False). Expand only against the pinned tree.
+                names = set(item.get("sidecars", ()))
+                for directory in item.get("cache_dirs", ()):
+                    files = {p for p in sidecars if p.startswith(directory + "/")}
+                    if not files:
+                        raise CatalogError(f"unlisted cache directory: {directory}")
+                    names.update(files)
+                if not names.issubset(sidecars):
+                    raise CatalogError(f"unlisted sidecar: {key}")
+                assets = sorted(names)
             elif family == "luxcore":
                 folder = str(PurePosixPath(path).parent) + "/"
                 assets = [p for p in sidecars if p.startswith(folder) and
@@ -70,6 +74,68 @@ def catalog():
                                revision=source.get("revision", item.get("revision")),
                                url=item.get("url") or raw_url(source, path))
     return result
+
+
+def broad_ids():
+    """Keep the historical score first. Interleave additional categories in lexical order."""
+    try:
+        base = (ROOT / "corpus/expanded.txt").read_text().splitlines()
+        ids = (ROOT / "corpus/broad.txt").read_text().splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise CatalogError(f"cannot read scene lists: {exc}") from exc
+    if len(set(base)) != len(base) or set(base) - catalog().keys():
+        raise CatalogError("invalid expanded scene list")
+    queues = defaultdict(deque)
+    for key, item in sorted(catalog().items()):
+        if item["family"] == "blender" and key not in base:
+            queues[item["category"]].append(key)
+    expected = base.copy()
+    while any(queues.values()):
+        for queue in queues.values():
+            if queue:
+                expected.append(queue.popleft())
+    if ids != expected:
+        raise CatalogError("broad.txt must preserve expanded.txt then interleave every remaining Blender category")
+    return ids
+
+
+def prepare(scene_ids, *, offline=False, jobs=6, max_bytes=DEFAULT_BYTES):
+    """Verify or fetch each distinct public input. Return per-scene failures in input order."""
+    if not 1 <= jobs <= 16:
+        raise CatalogError("jobs must be between 1 and 16")
+    ids = list(dict.fromkeys(scene_ids))
+    entries = catalog()
+    for key in ids:
+        if key not in entries:
+            raise CatalogError(f"unknown scene: {key}")
+    # Shared textures and simulation caches are verified only once per pass.
+    # A miss in one scene cannot suppress any other scene's result.
+    locks = {(entries[key]["family"], name): Lock() for key in ids
+             for name in (entries[key]["path"], *entries[key]["dependencies"])}
+    sizes = {}
+
+    def one(key):
+        entry = entries[key]
+        try:
+            if entry["kind"] == "archive":
+                fetch(key, offline=offline, max_bytes=max_bytes)
+                return
+            remaining = max_bytes
+            for name in (entry["path"], *entry["dependencies"]):
+                asset = entry["family"], name
+                with locks[asset]:
+                    # The request and time budgets are per asset in batch mode.
+                    # A simulation directory can itself exceed 32 files.
+                    if asset not in sizes:
+                        sizes[asset] = git_asset(*asset, Budget(remaining, offline)).stat().st_size
+                    remaining -= sizes[asset]
+                    if remaining < 0:
+                        raise CatalogError(f"asset exceeds remaining byte budget: {name}")
+        except (CatalogError, OSError, HTTPException, ValueError, RuntimeError, EOFError) as exc:
+            return str(exc) or type(exc).__name__
+
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        return {key: error for key, error in zip(ids, executor.map(one, ids)) if error}
 
 
 def check_path(name):
@@ -192,10 +258,11 @@ def git_asset(family, name, budget):
             pointer.replace(path)
         budget.remaining -= path.stat().st_size
         return path
-    # The public mirror carries pointers only. Blender media/main is a
-    # transport fallback, never the authority for the release bytes.
+    # The public mirror carries pointers only. A moving branch may supply
+    # bytes, but the immutable Git pointer determines their hash and size.
     if family == "blender":
-        url = "https://projects.blender.org/blender/blender/media/branch/main/tests/files/render/" + quote(name)
+        url = ("https://projects.blender.org/blender/blender/media/branch/"
+               + source["media_branch"] + "/" + source["prefix"] + quote(name))
     else:
         url = raw_url(source, name).replace("raw.githubusercontent.com/", "media.githubusercontent.com/media/")
     return payload(budget, url, path, match[1].decode(), int(match[2]))
@@ -326,6 +393,12 @@ def main():
     listing = sub.add_parser("list")
     listing.add_argument("--family", choices=sorted(families()))
     listing.add_argument("--json", action="store_true")
+    listing.add_argument("--broad", action="store_true", help="the complete ordered regression suite")
+    batch = sub.add_parser("prepare", help="verify or fetch public test inputs and their sidecars")
+    batch.add_argument("ids", nargs="*", help="scene IDs, default all of broad.txt")
+    batch.add_argument("--jobs", type=int, default=6)
+    batch.add_argument("--offline", action="store_true")
+    batch.add_argument("--max-bytes", type=int, default=DEFAULT_BYTES, help="budget per scene including sidecars")
     acquire = sub.add_parser("fetch")
     acquire.add_argument("id")
     mode = acquire.add_mutually_exclusive_group()
@@ -334,16 +407,23 @@ def main():
     acquire.add_argument("--offline", action="store_true")
     acquire.add_argument("--max-bytes", type=int, default=DEFAULT_BYTES)
     args = parser.parse_args()
-    if args.command == "list":
-        items = [s for s in catalog().values() if not args.family or s["family"] == args.family]
+    if args.command == "prepare":
+        ids = list(dict.fromkeys(args.ids)) or broad_ids()
+        errors = prepare(ids, jobs=args.jobs, offline=args.offline, max_bytes=args.max_bytes)
+        print(json.dumps(dict(planned=len(ids), ready=len(ids)-len(errors), unavailable=errors), indent=2))
+        if errors:
+            raise SystemExit(1)
+    elif args.command == "list":
+        ids = broad_ids() if args.broad else catalog()
+        items = [catalog()[key] for key in ids if not args.family or catalog()[key]["family"] == args.family]
         print(json.dumps(items, indent=2) if args.json else "\n".join(s["id"] for s in items))
     else:
-        try:
-            print(fetch(args.id, reference=args.reference, dependencies=args.dependencies,
-                        offline=args.offline, max_bytes=args.max_bytes))
-        except CatalogError as exc:
-            parser.error(str(exc))
+        print(fetch(args.id, reference=args.reference, dependencies=args.dependencies,
+                    offline=args.offline, max_bytes=args.max_bytes))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except CatalogError as exc:
+        raise SystemExit(f"corpus_catalog: {exc}") from exc

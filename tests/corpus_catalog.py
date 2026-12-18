@@ -15,10 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "tools" / "corpus_catalog.py"
 
 
-def run(script, *args, error=None):
+def run(script, *args, error=None, code=0):
     result = subprocess.run([sys.executable, script, *args], capture_output=True, text=True, timeout=15)
     if error is None:
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == code, result.stderr
     else:
         assert result.returncode != 0 and error in result.stderr, result
         assert "Traceback" not in result.stderr, result
@@ -30,6 +30,20 @@ def main():
     regression = [i for i in ids if i["family"] == "blender"]
     instance, = (i for i in regression if i["id"] == "blender/instancing/instance_types")
     assert "openvdb/smoke.vdb" in instance["dependencies"]
+    broad = run(CLI, "list", "--broad").splitlines()
+    base = (ROOT / "corpus/expanded.txt").read_text().splitlines()
+    assert broad[:104] == base and len(broad) == len(set(broad)) == 844
+    assert set(broad) == set(base).union(i["id"] for i in regression)
+    assert len({key.split("/")[1] for key in broad[104:148]}) == 44
+    deps = {i["id"]: i["dependencies"] for i in regression}
+    assert deps["blender/image_mapping/image_mapping_udim"] == [
+        f"image_mapping/images/udim_tile_{tile}.png" for tile in (1001, 1002, 1011)]
+    assert deps["blender/image_mapping/image_mapping_udim_packed"] == []
+    assert deps["blender/image_data_types/image_sequence"] == [
+        f"image_data_types/textures/image_sequence_000{frame}.png" for frame in (1, 2)]
+    smoke = deps["blender/openvdb/smoke"]
+    assert len(smoke) > 32 and all(path.startswith("openvdb/blendcache_smoke/") for path in smoke)
+    assert deps["blender/openvdb/openvdb_overlap"] == ["openvdb/smoke.vdb"]
     lux = [i for i in ids if i["family"] == "luxcore"]
     assert len(regression) == 840 and sum(bool(i["reference"]) for i in regression) == 803
     assert len({i["id"] for i in ids}) == len(ids)
@@ -57,9 +71,36 @@ def main():
         blob = hashlib.sha1(f"blob {pointer.stat().st_size}\0".encode() + pointer.read_bytes()).hexdigest()
         data["families"]["blender"]["blobs"]["shader/blackbody.blend"] = blob
         lock.write_text(json.dumps(data))
+        (lock.parent / "expanded.txt").write_text("\n".join(base) + "\n")
+        (lock.parent / "broad.txt").write_text("\n".join(broad[:-1]) + "\n")
+        run(cli, "list", "--broad", error="broad.txt must preserve")
         args = ("fetch", "blender/shader/blackbody", "--offline")
         assert Path(run(cli, *args)) == body.resolve()
         run(cli, *args, "--reference", error="offline cache miss")
+        # Batch verification is a strict gate. A missing scene must not hide a
+        # successful one, and a shared dependency must be charged to each scene.
+        key, other = args[1], "blender/bsdf/diffuse"
+        batch = ("prepare", key, other, "--offline")
+        report = json.loads(run(cli, *batch, code=1))
+        assert report["ready"] == 1 and "offline cache miss" in report["unavailable"][other]
+        run(cli, *batch, "--jobs", "0", error="jobs must be")
+        run(cli, "prepare", "missing", "--offline", error="unknown scene")
+        family = data["families"]["blender"]
+        for name, content in (("bsdf/diffuse.blend", b"other"), ("textures/common.png", b"m"*512)):
+            target = cache / "cache/blender" / name
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(content)
+            family["blobs"][name] = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
+        for name in (key, other):
+            family["scenes"][name]["sidecars"] = ["textures/common.png"]
+        lock.write_text(json.dumps(data))
+        assert json.loads(run(cli, *batch)) == {"planned": 2, "ready": 2, "unavailable": {}}
+        for jobs in ("1", "2"):
+            report = json.loads(run(cli, *batch, "--max-bytes", "520", "--jobs", jobs, code=1))
+            assert report["ready"] == 1 and list(report["unavailable"]) == [key]
+        target.write_bytes(b"bad")
+        report = json.loads(run(cli, *batch, code=1))
+        assert report["ready"] == 0 and all("Git blob mismatch" in report["unavailable"][k] for k in (key, other))
         body.write_bytes(b"corrupted")
         run(cli, *args, error="SHA256 mismatch")
         pointer.write_bytes(pointer.read_bytes().replace(b"size 9", b"size 8"))

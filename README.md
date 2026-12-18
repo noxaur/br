@@ -23,7 +23,7 @@ Use `./br BACKEND SCENE OUTPUT WIDTH HEIGHT SPP DEPTH SEED`. For Metal or CUDA, 
 ```
 
 Check the report for omitted features and manual film settings. See [camera and output](docs/camera-film.md).
-Use `./br ingest capture input.blend PACKAGE --root FOLDER` to keep the scene, its files and a snapshot in a [portable package](docs/ingestion.md) first.
+For [lossless ingestion](docs/ingestion.md), run `./br ingest capture input.blend PACKAGE --root FOLDER` and then `./br export PACKAGE build/input.br --report build/input.json`. The package keeps the source bytes, serialized schema and evaluated frame. The report describes rendering gaps.
 
 ## Interactive render
 
@@ -42,7 +42,7 @@ Use `c` to cancel, `r` to rerun, `+/-` for preview exposure and `q` to quit. Onl
 - [Scenes](src/scene/) · [shaders](src/shader/) · [materials](src/materials/) · [film](src/film/) · [Blender exporter](tools/export_blender.py)
 - [Testing and workers](docs/testing.md) · [public contracts](docs/blackbox.md) · [real scenes](docs/corpus.md) · [open requests](REQUESTS.md)
 
-Run `make test` for local and configured worker checks. Review outgoing files with `python3 tools/test_workers.py --plan --verbose`.
+Run `./br test` or `make test` for all available backends and configured workers. The suite fetches pinned public inputs and tests 844 scenes. Use `./br test --backend cuda` to select one backend or `./br test --plan` to preview without dispatching.
 
 ## License
 

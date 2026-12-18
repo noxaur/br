@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(cli, *args, code=0):
-    result = subprocess.run([sys.executable, cli, *args], capture_output=True, text=True, timeout=20)
+    result = subprocess.run([sys.executable, cli, *args], capture_output=True, text=True,
+                            timeout=180 if "--ingest" in args else 20)
     assert result.returncode == code and "Traceback" not in result.stderr, result
     return result.stdout
 

@@ -9,6 +9,12 @@ python3 tests/blackbox.py build/br --only texture-lookup --extended --seed 61217
 make blackbox-replay REPLAY=build/blackbox-failures/NAME/failure.json
 ```
 
+## Time limits
+
+Each renderer call must exit within `--timeout` (60 s). The first use of a GPU kernel compiles it, which can take longer.
+A call that exits within `--cold-timeout` (300 s) is repeated and must then exit within `--timeout`. A call that never exits fails either way.
+The summary counts these slow first calls. `--cold-timeout 0` allows none.
+
 ## Failure records
 
 Keep the seed, exact command, device, input and reference with the failure under `build/blackbox-failures/`.

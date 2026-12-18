@@ -91,10 +91,22 @@ a{color:#9cdcff}img{width:96px;vertical-align:middle}small{display:block;color:#
 .pass{color:#6ce1ac}.fail,.error,.timeout{color:#ff9c85}.unsupported,.omission{color:#fac576}
 input{background:#1d2d40;color:white;padding:10px;border:1px solid #506580;width:320px}
 pre{white-space:pre-wrap;max-width:48em;overflow-wrap:anywhere}</style>
-<h1>br / Local conformance</h1><a href="report.json">Versioned evidence</a>''']
+<h1>br / Scene conformance</h1><a href="report.json">Versioned evidence</a>''']
     settings = report["settings"]
     parts.append(f'<p>{escape(report["reference"])} · Cycles {settings["reference_spp"]} spp '
                  f'seed {settings["reference_seed"]} · br {settings["spp"]} spp seed {settings["seed"]}</p>')
+    if "coverage" in report:
+        c = report["coverage"]
+        parts.append(f'<p>Blender sources indexed {c["indexed"]:,} / {c["planned"]:,} · '
+                     f'{c["covered_bytes"]:,} / {c["decoded_bytes"]:,} decoded bytes accounted for</p>')
+        if "original" in report:
+            parts.append("<p>Original set · " + escape(" · ".join(
+                f"{k} {v}" for k, v in report["original"]["counts"].items())) + "</p>")
+        if report.get("skipped"):
+            parts.append('<p class="unsupported">' + escape(report["skipped"]) + '</p>')
+        if report.get("problems"):
+            parts.append(f'<details class="error"><summary>{len(report["problems"])} blocking problems</summary>'
+                         + '<pre>' + escape("\n".join(report["problems"])) + '</pre></details>')
     parts.append(f'<p>{len(rows)} of {report["planned"]} primary backend cases recorded · '
                  + escape(" · ".join(f"{k} {v}" for k, v in report["summary"]["counts"].items())) + "</p>")
     parts.append("<p>Most frequent blockers · " + escape(" · ".join(

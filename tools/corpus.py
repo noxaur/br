@@ -68,6 +68,10 @@ def limits():
     # Keep crash dumps, large exports and runaway processes off the host.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
+    # The cap covers every file, also the user's Metal shader cache, which outgrows it. Ignored, SIGXFSZ turns a
+    # write past the cap into an EFBIG error: Metal skips that cache entry and renders, while an output over the
+    # cap still fails the step ("write failed") and stays within the cap.
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
 
 def execute(cmd, folder, log, timeout):
@@ -244,6 +248,8 @@ def prepare(args, item, folder, mutation):
                 return dict(row, status="error", detail="ingestion did not reproduce the pinned input exactly")
             row["ingestion"] = dict(package_id=manifest["package_id"], replay="exact",
                                     source_sha256=row["input_sha256"], rendering="not claimed")
+            if manifest.get("serialized"):
+                row["ingestion"]["serialized"] = manifest["serialized"]
             row["provenance"]["stages"]["ingestion"] = here()
         cmd = [blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "-t", "4",
                "--python-exit-code", "1", "--python", BRIDGE, "--", path, folder, "--root", root,
@@ -428,6 +434,9 @@ def main():
         selection = p.add_mutually_exclusive_group()
         selection.add_argument("--pilot", action="store_true")
         selection.add_argument("--expanded", action="store_true", help="run the 104-input compatibility set")
+        selection.add_argument("--broad", action="store_true", help="all public compatibility scenes including the original 104")
+        p.add_argument("--compact", action="store_true", help="keep images, logs, hashes and replays, discard temporary scene copies")
+        p.add_argument("--farm-metal", action="store_true", help="dispatch a Metal-only scene run to trusted Mac workers")
         p.add_argument("--backend", choices=BACKENDS, action="append")
         p.add_argument("--seed", type=int, default=237)
         p.add_argument("--reference-seed", type=int, help="Cycles only, defaults to --seed")
@@ -465,6 +474,8 @@ def main():
             parser.error(str(exc))
         print(json.dumps(metrics, indent=2))
         return int(not metrics["within_limit"])
+    if args.farm_metal and (not args.farm or args.backend != ["metal"]):
+        parser.error("--farm-metal requires --farm --backend metal alone")
     if args.reference_seed is None:
         args.reference_seed = args.seed
     if args.reference_spp is None:
@@ -493,6 +504,9 @@ def main():
     if controller and not args.farm:
         parser.error("this controller renders nothing itself; add --farm to send pinned public scenes to "
                      "trusted workers, or run on a renderer host")
+    if args.broad:
+        from corpus_catalog import broad_ids
+        args.ids.extend(broad_ids())
     if args.pilot or args.expanded:
         selection = "expanded.txt" if args.expanded else "pilot.txt"
         args.ids.extend((ROOT / "corpus" / selection).read_text().splitlines())
@@ -567,6 +581,13 @@ def main():
             where = row.get("provenance", {}).get("device")
             print(row["id"], row["backend"], row["status"], row.get("detail", "")[:100],
                   *(["@" + where] if where else []), flush=True)
+        if args.compact:
+            # Only generated artifacts in this new run. Never touch the input cache.
+            for index in {order[row["id"]] for row in rows}:
+                case = folder / f"{index:04}-{args.mutation}"
+                (case / "scene.br").unlink(missing_ok=True)
+                if (case / "package").is_dir():
+                    shutil.rmtree(case / "package")
         publish(folder, report)
 
     if farm:

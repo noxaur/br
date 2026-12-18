@@ -8,11 +8,14 @@
 
 ## Corpus
 
-- Match Hair and Principled Hair BSDF on the strand and ribbon close-ups.
 - Preserve curved dense particle paths and ray-facing ribbons through secondary bounces.
 - Isolate light linking with receiver masks across seeds.
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Distinguish optional simulation caches from missing dependencies.
+- Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
+- Print a Metal stage on stderr the way `cuda stage=` does, so a black-box timeout names kernel compile or render.
+- Apply the black-box slow-first-call rule (`tests/blackbox.py --cold-timeout`) to the other Metal gates. `tests/camera_shift.py`, `tests/metal_dense.py` and the parity scripts keep fixed per-call timeouts.
+- Decide whether to restore or remove `com.apple.metal.aside-parity100-20261218` in the Darwin user cache directory. An earlier run set the 284 MiB Metal cache aside there; nothing reads it now.
 
 ## Shading and lights
 
@@ -62,12 +65,19 @@
 - Quantify high-frequency Noise loss on the 65³ density grid.
 - Support repeated phase and glossy surface connections.
 - Test changing topology and fast instances under shaped shutters.
-- Match Cycles patch splits in displacement/dicing_camera and displacement/offscreen_dicing. Both miss the wireframe threshold at 128 spp.
+- Dice adaptive subdivision for a panoramic dicing camera. It needs Cycles' ray differentials at the film centre.
+- Dice adaptive subdivision on linked objects, meshes with shape keys or a user `rest_position`, and objects with particle systems.
+- Keep one dicing across shutter samples for deformation motion blur. Each sample is diced separately today.
+- Compare smooth shading on displaced adaptive meshes with Cycles. `tests/dicing.py` checks edges, displaced positions and undisplaced normals only.
 - Add a curve primitive so 800,000-segment hair (hair/hair_reflection) fits in memory. Tessellation needs 6.4 million triangles.
-- Add Hair BSDF and Principled Hair (Chiang) closures on all backends. Three corpus hair scenes still use the fallback material.
+- Export Hair and Principled Hair closures on Curves objects. `hair_geometry` passes no shader graph, so they keep the fallback material.
+- Follow the strand axis for hair closures on tessellated tubes. Thick curves use triangle edges today and the exporter warns.
+- Export the Huang Principled Hair model, and linked Color, Melanin or Tint, which need a logarithm in value graphs.
+- Find why Metal reads zero from members appended to `PrincipledMs` or `ShaderSurface` once the struct is passed by value. Hair borrows existing fields to avoid it.
 - Intersect ribbons facing each ray. Camera-facing strips are wrong for shadow and bounce rays.
-- Export Curves objects with shader graphs and point clouds as spheres (light_linking/shadow_link_emissive_curves_points).
-- Decide whether the exporter may bake Sky Texture worlds with Blender. The precomputed sky tables are not in the shipped kernel sources.
+- Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
+- Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
+- Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
 - Apply object ray visibility to mesh-light sampling, volume phase rays and subsurface walks.
 - Export Clip End and stop camera rays there.
 - Add the light-centered volume proposal to grouped light selection.
@@ -103,8 +113,12 @@
 
 ## Ingestion
 
-- Warn in the exporter when it skips a point cloud, Grease Pencil or light probe object.
-- Export point clouds as spheres.
+- Warn in the exporter when it skips a Grease Pencil or light probe object.
+- Export the Cycles pixel filter. Blackman-Harris edges leave RMSE 0.015 on light_linking/shadow_link_emissive_curves_points, 0.004 with Box.
+- Close the gaps where bent ribbon segments join. An emissive Curves arc rendered as ribbons is about 1% darker than Cycles.
+- Read named attributes on Curves objects in shader graphs. The exporter warns and drops the link.
+- Export deforming Curves and point clouds for motion blur. Only the object transform moves.
+- Render point clouds above 838,860 points. Their spheres exceed the triangle limit and the exporter omits the object.
 - Record which .br records each object instance produced, so the ingestion report can account per instance.
 - Expand volume voxels into the ingestion snapshot.
 - Capture several frames per ingestion package for animation and motion blur.
@@ -113,7 +127,6 @@
 - Check ingestion replay between Blender versions and between macOS and Linux.
 - Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
 - Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
-- Make exports of `displacement/dicing_camera.blend` byte-reproducible. Two direct exports differ in the last float digit on 30 triangles.
 
 ## Deferred until performance work resumes
 
