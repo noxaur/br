@@ -8,7 +8,7 @@ Surface graphs run at hits. Uniform lamp, world and volume inputs fold at export
 [Displacement](geometry.md#displacement) supports point attributes and procedural vertex fields.
 Pixel Wireframe uses the mean projected width of the two ray differentials.
 Supported Generated volume fields use a 33³ lattice on axis-aligned boxes.
-Fine detail can alias. Unsupported spatial lamps and arbitrary world graphs still warn.
+Fine detail can alias. A uniform Mix Shader factor weights the coefficients of compatible volume phases. Lamp graphs can use Object Info from the evaluated instance. A perspective Window checker world uses a repeated tile projected from the ray direction. Unsupported spatial lamps and arbitrary world graphs still warn.
 
 ## Scene records
 
@@ -29,6 +29,10 @@ bind paint roughness t
 References point backward within one material. A whole `surface` binding excludes other bindings.
 Unsupported value links can fall back independently. A failed closure branch can lose the entire surface, including emission.
 Check exporter warnings before debugging transport.
+
+Graph images accept `closest`, `linear` or `cubic` with an explicit `_repeat`, `_extend`, `_clip` or `_mirror` suffix. Bare `closest` and `linear` retain repeat addressing. Each cubic B-spline tap follows the chosen extension. Image Alpha uses the same coordinates and footprint as Color. The exporter restores HDR scale after filtering.
+
+`rgb_to_hsv 0 rgb` and `hsv_to_rgb 0 hsv` convert triples. The zero selects the standard mode. RGB Curves and Vector Curves accept uniform inputs and a varying factor. A linked dielectric diffuse weight can exceed one through `principled_weight` or `closure_diffuse_weight`. Existing `base_color` and `closure_diffuse` records still saturate.
 
 ## Shading decisions
 

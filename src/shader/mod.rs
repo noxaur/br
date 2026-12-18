@@ -328,7 +328,7 @@ impl Builder {
             let (args, normal) = match (kind, args) {
                 ("subsurface", [_, _, _, "walk", _, _, _, n])
                 | ("subsurface", [_, _, _, "walk", _, n])
-                | ("diffuse" | "translucent", [_, n])
+                | ("diffuse" | "diffuse_weight" | "translucent", [_, n])
                 | ("toon" | "refraction_beckmann", [_, _, _, n])
                 | (
                     "glass"
@@ -351,7 +351,9 @@ impl Builder {
             };
             let expression = match (kind, args) {
                 ("empty", []) => Closure::Empty,
-                ("diffuse", [c]) => Closure::Diffuse(color(c)?, normal),
+                ("diffuse" | "diffuse_weight", [c]) => {
+                    Closure::Diffuse(color(c)?, normal, kind == "diffuse_weight")
+                }
                 ("translucent", [c]) => Closure::Translucent(color(c)?, normal),
                 ("toon", [c, a, b]) => Closure::Toon(color(c)?, scalar(a)?, scalar(b)?, normal),
                 ("refraction_beckmann", [c, a, b]) => {
@@ -546,7 +548,7 @@ impl Builder {
                     image(name).ok_or_else(|| format!("unknown or incomplete texture {name}"))?;
                 let [u, v, _] = self.get(coord)?.triple()?;
                 let index = self.program.images.len();
-                self.program.images.push(Mapping::identity(image, filter)?);
+                self.program.images.push(Mapping::shader(image, filter)?);
                 let first = self.emit(Instruction::Image {
                     uv: [u, v],
                     image: index as u8,
@@ -642,7 +644,9 @@ impl Builder {
         match slot {
             "normal" if p.normal.is_none() => p.normal = Some(value.triple()?),
             "base_color" if p.base.is_none() => p.base = Some(value.triple()?),
-            "diffuse_weight" if !principled && p.base.is_none() => {
+            "diffuse_weight" | "principled_weight"
+                if (slot == "principled_weight") == principled && p.base.is_none() =>
+            {
                 p.base = Some(value.triple()?);
                 p.diffuse_weight = true;
             }
@@ -761,7 +765,7 @@ impl Program {
             || self.surface.iter().any(|c| {
                 matches!(
                     c,
-                    Closure::Diffuse(_, Some(_))
+                    Closure::Diffuse(_, Some(_), _)
                         | Closure::Translucent(_, Some(_))
                         | Closure::Toon(_, _, _, Some(_))
                         | Closure::Refraction(_, _, _, Some(_))

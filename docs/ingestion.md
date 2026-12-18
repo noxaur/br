@@ -51,7 +51,7 @@ Blender runs offline with factory settings and auto-execution disabled. It can l
 
 ## Export and exit status
 
-The [compatibility report](parity.md#scene-compatibility-report) adds an `ingestion` section with provenance, replay evidence, diagnostics, per-feature lowering status and totals. `--strict` refuses unsupported features and exporter warnings. `--snapshot-only` gives a Blender-free structural preview with flat materials, meshes, cameras and basic lights. It omits animation, hair, volumes, UVs, shader graphs and motion blur.
+The [compatibility report](parity.md#scene-compatibility-report) adds an `ingestion` section with provenance, replay evidence, diagnostics, per-feature lowering status and totals. `--strict` refuses unsupported features and exporter warnings. `--snapshot-only` gives a Blender-free structural preview with meshes, cameras and basic lights. The preview compiles supported material links from the evaluated sockets, including Math, HSV, Geometry, Light Path, Principled, Mix Shader and Add Shader. Links that need live Blender data, including groups, UV textures and attributes, fall back to a flat material with a diagnostic. The preview omits animation, hair, volumes and motion blur.
 
 | Exit | Meaning |
 | ---: | --- |

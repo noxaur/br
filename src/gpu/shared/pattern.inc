@@ -85,6 +85,18 @@ BR_FN BR_VEC shaderPattern(int kind, int mode, BR_LOCAL const float *a) {
     }
     if (kind==37) return {patternGamma(x,w),patternGamma(y,w),patternGamma(z,w)};
     if (kind==39) return blackbody(x);
+    if (kind==40) {
+        float v=higher(x,higher(y,z)), d=v-lower(x,lower(y,z));
+        if (d==0 || v==0) return {0,0,v};
+        float h=(v==x ? (y-z)/d : v==y ? 2+(z-x)/d : 4+(x-y)/d)/6;
+        return {h<0 ? h+1 : h,d/v,v};
+    }
+    if (kind==41) {
+        float h=(x-floor(x))*6;
+        return {z*(1+y*(shaderUnit(fabs(h-3)-1)-1)),
+                z*(1+y*(shaderUnit(2-fabs(h-2))-1)),
+                z*(1+y*(shaderUnit(2-fabs(h-4))-1))};
+    }
     if (kind==38) {
         float l=sqrt(a[6]*a[6]+a[7]*a[7]+a[8]*a[8]);
         if (l==0) return {x,y,z};

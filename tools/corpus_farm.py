@@ -468,7 +468,9 @@ class Farm:
                     continue
                 number, picked = got
                 name = f"job-{number:03}"
-                files = [f for i in picked for f in self.sendable[i][0]]
+                # Each scene has its own verified manifest, but a shared pinned
+                # texture must occur only once in the transport archive.
+                files = list(dict.fromkeys(f for i in picked for f in self.sendable[i][0]))
                 channels = 1 + len(self.remote) * (4 if args.aux else 1)
                 limit = BUILD_ALLOWANCE + 120 + args.timeout * channels * len(picked)
                 entry = dict(job=name, device=device, ids=[self.ids[i] for i in picked],

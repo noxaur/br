@@ -207,8 +207,8 @@ __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hi
   i = i < 0 ? w-1 : i == w ? 0 : i;
   j = j < 0 ? h-1 : j == h ? 0 : j;
   pixels += __float_as_int(m[0].w);
-  P3 a = mk(pixels[j*w+i]);
-  if (!closest) {
+  P3 a = (flags & 112) ? filteredImage(pixels,w,h,u,v,flags,closest) : mk(pixels[j*w+i]);
+  if (!closest && !(flags & 112)) {
     int k = i+1 == w ? 0 : i+1, l = j+1 == h ? 0 : j+1;
     a = (a*(1-x) + mk(pixels[j*w+k])*x)*(1-y) +
         (mk(pixels[l*w+i])*(1-x) + mk(pixels[l*w+k])*x)*y;
@@ -228,10 +228,14 @@ __device__ __forceinline__ P3 worldRadiance(const V* data, P3 d) {
   if (int(data[5].z) & 16) {
     const V* m = pixels - 6;
     d = mk(dot(mk(m[0]),d) + m[0].w, dot(mk(m[1]),d) + m[1].w, dot(mk(m[2]),d) + m[2].w);
-    if (d.x == 0 && d.y == 0) {
+    if (!(int(data[5].z) & 16384) && d.x == 0 && d.y == 0) {
       float v = d.z > 0 ? 1.f : (d.z < 0 ? 0.f : .5f);
       return mk(data[4]) * sampleImage(pixels, pixels - 3, make_float2(.5f, v));
     }
+  }
+  if (int(data[5].z) & 16384) {
+    float inv = fabsf(d.z)>1e-20f ? 1.f/d.z : 0.f;
+    return mk(data[4])*sampleImage(pixels,pixels-3,make_float2(d.x*inv,d.y*inv));
   }
   float u = .5f - atan2f(d.y, d.x) / 6.28318530718f;
   float v = .5f + atan2f(d.z, sqrtf(d.x*d.x + d.y*d.y)) / 3.14159265359f;

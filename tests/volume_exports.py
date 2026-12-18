@@ -83,10 +83,16 @@ def volume_material(name, closures):
                 if phase == "DRAINE":
                     n.inputs["Alpha"].default_value = alpha
         if i + 1 < len(closures):
-            add = tree.nodes.new("ShaderNodeAddShader")
+            if name == "weighted":
+                add = tree.nodes.new("ShaderNodeMixShader")
+                factor = tree.nodes.new("ShaderNodeValue")
+                factor.outputs[0].default_value = .25
+                tree.links.new(factor.outputs[0], add.inputs[0])
+            else:
+                add = tree.nodes.new("ShaderNodeAddShader")
             tree.links.new(add.outputs[0], socket)
-            tree.links.new(n.outputs[0], add.inputs[0])
-            socket = add.inputs[1]
+            tree.links.new(n.outputs[0], add.inputs[-2])
+            socket = add.inputs[-1]
         elif kind == "absorb":  # route the last closure through a reroute
             r = tree.nodes.new("NodeReroute")
             tree.links.new(r.outputs[0], socket)
@@ -108,6 +114,8 @@ def medium_cases():
         # unit cube scaled (2, 3, 4) and turned 90 degrees about z spans 3 x 2 x 4
         "hg_box": ([SCATTER], "cube", (1, 20, 2), (2, 3, 4), math.pi / 2,
                    [-0.5, 19, 0] + [2.5, 21, 4] + hg),
+        "weighted": ([SCATTER, ABSORB], "cube", (5, 20, 0), (1, 1, 1), 0,
+                     [4.5, 19.5, -.5, 5.5, 20.5, .5, .003528, .006129, .00792, .00784, .00252, 0, .31, 0]),
         "draine_add": ([DRAINE, ABSORB], "cube", (10, 20, 0), (1, 1, 1), 0,
                        [9.5, 19.5, -0.5, 10.5, 20.5, 0.5, 0.004704, 0.008172, 0.01056, 0.03136, 0.01008, 0, 0.31, 0.61]),
         "absorb_only": ([("scatter", (1, 1, 1), -1.0, "DRAINE", 0.5, 0.5), ABSORB], "cube", (20, 20, 0), (1, 1, 1), 0,

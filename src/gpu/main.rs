@@ -70,7 +70,12 @@ fn count(n: usize) -> Result<i32> {
 }
 fn mapping(out: &mut Vec<Frame>, m: &Mapping, screen: bool) {
     let im = m.image;
-    let flags = m.extend as u8 + 2 * m.overlay.is_some() as u8 + 4 * screen as u8;
+    let flags = m.extend as u8
+        + 2 * m.overlay.is_some() as u8
+        + 4 * screen as u8
+        + 16 * m.cubic as u8
+        + 32 * m.clip as u8
+        + 64 * m.mirror as u8;
     out.extend([
         [m.uv[0], m.uv[1], im.width as f32, bits(im.offset as i32)],
         [m.uv[2], m.uv[3], im.height as f32, flags as f32],
@@ -525,7 +530,10 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             &mut data,
             &Mapping {
                 image,
-                closest: false,
+                closest: scene.environment_projective,
+                cubic: false,
+                clip: false,
+                mirror: false,
                 extend: false,
                 uv: [0., 0., 1., 0., 0., 1.],
                 overlay: None,
@@ -736,7 +744,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         | (u16::from(shaders) << 10)
         | (u16::from(local_mis) << 11)
         | (u16::from(!scene.exclusions.is_empty()) << 12)
-        | (u16::from(scene.environment_poles) << 13)) as f32;
+        | (u16::from(scene.environment_poles) << 13)
+        | (u16::from(scene.environment_projective) << 14)) as f32;
     let surface = pack_emitters(&mut data, &emitters)?;
     data[2][3] = surface;
     if !emitters.is_empty() && !scene.media.is_empty() {

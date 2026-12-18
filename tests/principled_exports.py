@@ -44,7 +44,7 @@ def image(name, colorspace="Non-Color"):
 
 
 def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, base=False, normal=False,
-             mix=False, extension="EXTEND", layer="UVMap", distribution="GGX", inputs=None, coat_link=None):
+             mix=False, extension="EXTEND", projection="FLAT", layer="UVMap", distribution="GGX", inputs=None, coat_link=None):
     """packed: None, "yx" (Metallic <- Y, Roughness <- X), "color", "swapped", "srgb", "metal_only", "math".
     inputs: other Principled socket default values by name."""
     import bpy
@@ -86,7 +86,7 @@ def material(name, kind="principled", metallic=0.0, roughness=0.5, packed=None, 
     if packed:
         tex = tree.nodes.new("ShaderNodeTexImage")
         tex.image = image(name + "_mr", "sRGB" if packed == "srgb" else "Non-Color")
-        tex.interpolation, tex.extension = "Linear", extension
+        tex.interpolation, tex.extension, tex.projection = "Linear", extension, projection
         tree.links.new(uv.outputs["UV"], tex.inputs["Vector"])
         if packed == "color":
             sep = tree.nodes.new("ShaderNodeSeparateColor")
@@ -132,16 +132,20 @@ CASES = {
     "packed": (dict(packed="yx", base=True, normal=True), (0.0, .5), True, None),
     "packed_color": (dict(packed="color", metallic=.25), (.25, .5), True, None),
     # Nonstandard pairs lower to graph bindings. Retain the unsupported
-    # channel diagnostics using the still unsupported Clip extension.
+    # channel diagnostics using an unsupported box projection.
+    "graph_clip_swapped": (dict(packed="swapped", extension="CLIP"), UNCHECKED, False, None),
+    "graph_clip_srgb": (dict(packed="srgb", extension="CLIP"), UNCHECKED, False, None),
+    "graph_clip_single": (dict(packed="metal_only", extension="CLIP", metallic=.4), (.4, .5), False, None),
+    "graph_clip_math": (dict(packed="math", extension="CLIP"), UNCHECKED, False, None),
     "graph_swapped": (dict(packed="swapped"), UNCHECKED, False, None),
     "graph_srgb": (dict(packed="srgb"), UNCHECKED, False, None),
     "graph_single": (dict(packed="metal_only", metallic=.4), (.4, .5), False, None),
     "graph_math": (dict(packed="math"), UNCHECKED, False, None),
-    "swapped": (dict(packed="swapped", extension="CLIP"), UNCHECKED, False, "must read green and red of one texture"),
-    "srgb": (dict(packed="srgb", extension="CLIP"), UNCHECKED, False,
+    "swapped": (dict(packed="swapped", extension="CLIP", projection="BOX"), UNCHECKED, False, "must read green and red of one texture"),
+    "srgb": (dict(packed="srgb", extension="CLIP", projection="BOX"), UNCHECKED, False,
              "Metallic: unsupported link (not a Non-Color Image Texture)"),
-    "metal_only": (dict(packed="metal_only", extension="CLIP", metallic=.4), (.4, .5), False, "must both be linked"),
-    "math": (dict(packed="math", extension="CLIP"), UNCHECKED, False, "Metallic: unsupported link, using default value"),
+    "metal_only": (dict(packed="metal_only", extension="CLIP", projection="BOX", metallic=.4), (.4, .5), False, "must both be linked"),
+    "math": (dict(packed="math", extension="CLIP", projection="BOX"), UNCHECKED, False, "Metallic: unsupported link, using default value"),
     "mixed": (dict(metallic=.5, mix=True), None, False, None),
     "no_uv": (dict(packed="yx", layer="Missing"), (0.0, .5), False, "missing Metallic/Roughness UV layer"),
     # Multiscatter GGX appends the flag only to materials that already opt into principled.
@@ -249,7 +253,7 @@ def synthetic():
         ok = ok and all(m == want_mr for m in mr)
         if name.startswith("graph_"):
             bindings = {line.split()[2] for line in lines if line.startswith("bind " + mid + " ")}
-            expected = {"metallic"} if name == "graph_single" else {"metallic", "roughness"}
+            expected = {"metallic"} if name in {"graph_single", "graph_clip_single"} else {"metallic", "roughness"}
             ok = ok and bindings == expected and all("graph_uv" in t for t in mine)
         if want_mr:
             for t in mine:

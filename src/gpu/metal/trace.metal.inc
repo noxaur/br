@@ -179,8 +179,8 @@ float3 sampleImage(device const float4 *pixels,device const float4 *m,float2 hit
     a=select(a,size-1,a<0);
     a=select(a,int2(0),a>=size);
     pixels+=as_type<int>(m[0].w);
-    float3 c=pixels[a.y*size.x+a.x].xyz;
-    if(!closest) {
+    float3 c = (flags & 112) ? filteredImage(pixels,size.x,size.y,uv.x,uv.y,flags,closest) : pixels[a.y*size.x+a.x].xyz;
+    if (!closest && !(flags & 112)) {
         int2 b=select(a+1,int2(0),a+1>=size);
         float2 f=fract(p);
         c=mix(mix(c,pixels[a.y*size.x+b.x].xyz,f.x),
@@ -201,10 +201,14 @@ float3 worldRadiance(device const float4 *data,float3 d) {
     if(int(data[5].z)&16) {
         float4 p=float4(d,1);
         d=float3(dot(pixels[-6],p),dot(pixels[-5],p),dot(pixels[-4],p));
-        if(d.x==0 && d.y==0) {
+        if(!(int(data[5].z)&16384) && d.x==0 && d.y==0) {
             float v=d.z>0 ? 1.f : (d.z<0 ? 0.f : .5f);
             return data[4].xyz*sampleImage(pixels,pixels-3,float2(.5f,v));
         }
+    }
+    if(int(data[5].z)&16384) {
+        float inv=abs(d.z)>1e-20f ? 1.f/d.z : 0.f;
+        return data[4].xyz*sampleImage(pixels,pixels-3,d.xy*inv);
     }
     float u=.5f-precise::atan2(d.y,d.x)/(2*M_PI_F);
     float v=.5f+precise::atan2(d.z,length(d.xy))/M_PI_F;

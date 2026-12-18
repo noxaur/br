@@ -132,7 +132,62 @@ def create(folder):
     tree.links.new(grouped.outputs[0], shader.inputs["Color"])
     reference("tint")
     bpy.ops.wm.save_as_mainfile(filepath=str(folder / "tint.blend"))
+
+    # Sample across multiple reflected periods, then rotate hue per hit.
+    tex.extension, tex.interpolation = "MIRROR", "Cubic"
+    coords.operation = "MULTIPLY"
+    coords.inputs[1].default_value = (5, -4, 1)
+    hsv = tree.nodes.new("ShaderNodeHueSaturation")
+    tree.links.new(grouped.outputs[0], hsv.inputs["Color"])
+    split = tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(uv.outputs[0], split.inputs[0])
+    tree.links.new(split.outputs[0], hsv.inputs["Hue"])
+    tree.links.new(hsv.outputs[0], shader.inputs["Color"])
+    reference("mirror")
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "mirror.blend"))
     tree.links.new(rgb.outputs[0], shader.inputs["Color"])
+
+    # A renderer-only snapshot must evaluate a spatial closure mix. A flat
+    # viewport colour or a baked factor cannot match both sides of the plane.
+    surface = tree.get_output_node("CYCLES").inputs["Surface"]
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    x = tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(pos, x.inputs[0])
+    factor = tree.nodes.new("ShaderNodeMath")
+    factor.operation = "MULTIPLY_ADD"
+    factor.inputs[1].default_value = factor.inputs[2].default_value = .5
+    tree.links.new(x.outputs[0], factor.inputs[0])
+    tree.links.new(factor.outputs[0], mix.inputs[0])
+    for index, color in enumerate(((1, .125, 0, 1), (0, .25, 1, 1)), 1):
+        emission = tree.nodes.new("ShaderNodeEmission")
+        emission.inputs["Color"].default_value = color
+        tree.links.new(emission.outputs[0], mix.inputs[index])
+    tree.links.new(mix.outputs[0], surface)
+    reference("snapshot")
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "snapshot.blend"))
+    # A packed alpha channel controls whether the camera sees emission
+    # or the checker world through the transparent side of the mix.
+    mask = tree.nodes.new("ShaderNodeTexImage")
+    mask.image = bpy.data.images.new("Mask", 2, 1, alpha=True, float_buffer=True)
+    mask.image.alpha_mode = "CHANNEL_PACKED"
+    mask.image.pixels.foreach_set([0, 1, 0, 0, 0, 1, 0, 1])
+    mask.image.pack()
+    mask.interpolation = "Closest"
+    tree.links.new(mask.outputs["Alpha"], mix.inputs[0])
+    tree.links.new(tree.nodes.new("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[1])
+    scene.world = bpy.data.worlds.new("Projected")
+    scene.world.use_nodes = True
+    world = scene.world.node_tree
+    checker = world.nodes.new("ShaderNodeTexChecker")
+    checker.inputs["Scale"].default_value = 4
+    checker.inputs["Color1"].default_value = (.75, .5, 0, 1)
+    checker.inputs["Color2"].default_value = (.125, .25, 0, 1)
+    world.links.new(world.nodes.new("ShaderNodeTexCoord").outputs["Window"], checker.inputs["Vector"])
+    world.links.new(checker.outputs[0], world.nodes["Background"].inputs["Color"])
+    reference("alpha")
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "alpha.blend"))
+    scene.world = None
+    tree.links.new(shader.outputs[0], surface)
 
     # Add failure controls out of view after rendering the Cycles reference.
     for index, name in enumerate(("Unsupported", "Large", "Cycle", "Expanded", "Depth"), 1):
@@ -261,6 +316,28 @@ def check(args, folder):
     compare(scene, records, ["uv uv", "delta color 0.0625 -0.0625 0", "pos add uv delta",
                              f"sample image {texture} linear_extend pos", "tint color 0.75 1 0.5",
                              "rgb mul sample tint"])
+    scene, _, _ = export("mirror")
+    target = struct.unpack("<192f", scene.with_suffix(".rgb").read_bytes())
+    assert max(target) - min(target) > .35
+    for i, (got, want) in enumerate(zip(render(scene), target, strict=True)):
+        assert abs(got - want) < .04, (i, got, want)
+
+    scene, _, log = export("alpha")
+    assert "world color is linked" not in log
+    target = struct.unpack("<192f", scene.with_suffix(".rgb").read_bytes())
+    assert min(target[::3]) < .01 and max(target[::3]) > .7
+    for i, (got, want) in enumerate(zip(render(scene), target, strict=True)):
+        assert abs(got - want) < .025, (i, got, want)
+
+    ingest = [sys.executable, ROOT / "tools/ingest.py"]
+    package = folder / "package"
+    run("capture", [*ingest, "capture", folder / "snapshot.blend", package, "--blender", args.blender])
+    scene = folder / "snapshot.br"
+    run("snapshot-export", [*ingest, "export", package, scene, "--snapshot-only", "--report", folder / "snapshot.json"])
+    target = struct.unpack("<192f", scene.with_suffix(".rgb").read_bytes())
+    assert max(target) - min(target) > .8
+    for i, (got, want) in enumerate(zip(render(scene), target, strict=True)):
+        assert abs(got - want) < .025, (i, got, want)
 
 
 def main():

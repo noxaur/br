@@ -958,7 +958,7 @@ def export_snapshot(args, package, manifest, evaluated, output, report, reasons)
                 source_sha256=manifest["source"]["sha256"], complete=manifest["complete"], incomplete=reasons,
                 replay=None, diagnostics=manifest["diagnostics"], lowering=entries, lowering_totals=totals,
                 render=render_hint(manifest, output),
-                scope="structural preview: meshes, camera, basic lamps and flat colours",
+                scope="structural preview: meshes, camera, basic lamps and supported surface programs",
                 fidelity=dict(source="exact", rendering="not claimed")))
         write_outputs(output, report, scene, document)
     print("ok %s  snapshot-only preview  %s" % (output, ", ".join("%d %s" % (n, s) for s, n in totals.items())))
