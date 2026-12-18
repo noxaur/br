@@ -853,7 +853,7 @@ impl World<'_> {
                 return (0., 0.);
             }
             let (lo, hi) = (((a - along) / near).atan(), ((b - along) / near).atan());
-            if !(hi > lo) {
+            if hi <= lo {
                 return (0., 0.);
             }
             let offset = match t {
@@ -1763,9 +1763,12 @@ impl World<'_> {
         let s = self.scene;
         let mut light = V::ZERO;
         let mut throughput = V::splat(1.);
-        let (mut o, mut d, mut dp, mut spread) = (ray.origin, ray.direction, ray.dp, ray.dd);
+        // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
+        let (mut o, mut d, mut spread) = (ray.origin, ray.direction, ray.dd);
+        let mut dp = ray.dp + ray.clip * ray.dd;
         let mut state = transport::Transport::camera(s, o);
         state.path.window = ray.window;
+        state.passed_distance = ray.clip;
         let mut spectral_channel = None;
         let strength = s.filter_glossy.unwrap_or_default() as f64;
         let max_crossings = s.transparent_bounces.unwrap_or(8);

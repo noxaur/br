@@ -5,6 +5,7 @@ check(case, render) asserts closed forms derived from the documented scene forma
 
   camera-clip        An emitter fills the view at axial distance D in front of a second one. `clip_start N` hides it
                      exactly when D < N, for perspective and orthographic cameras. Without the record it stays visible.
+                     Ray Length on the visible plane still measures from the lens, not from the near plane.
   sphere-light       A Lambert floor under `point ... radius R sphere`. Outside the sphere every pixel is
                      rho I h / (pi d^3), the inverse-square law of a fully visible sphere. Inside it the floor sees
                      uniform radiance I / (pi R^2) from the whole hemisphere, rho I / (pi R^2). The facing-disk
@@ -46,6 +47,17 @@ def clip_check(case, render):
     for i, p in enumerate(pixels):
         assert all(abs(a - b) <= 1e-5 * b for a, b in zip(p, expected)), (
             f"{label}: pixel {i} is {p}, expected {expected}")
+    # Ray Length still counts from the lens: the visible plane emits its own path length.
+    hit = distance if clip < distance else far
+    ruler = scene.replace(f"mat front 0 0 0 emission {_f(*front)}\n" if clip < distance
+                          else f"mat back 0 0 0 emission {_f(*back)}\n", "{}")
+    name = "front" if clip < distance else "back"
+    ruler = ruler.format(f"mat {name} 0 0 0 emission 1 1 1\nnode {name} l ray_length\n"
+                         f"node {name} c combine l l l\nbind {name} emission_color c\n")
+    rays = [(0.0, 1.0, 0.0)] * 48 if ortho else _pinhole_rays(eye, (0, 1, 0), (0, 0, 1), 40.0, 8, 6)
+    length = sum(hit / d[1] for d in rays) / len(rays)
+    pixels = _frame(render, ruler, spp=16, depth=1, seed=_get(case, "seed", 999), label=label)
+    _expect_mean(pixels, [length] * 3, [length] * 3, 0.01, label + " ray length")
 
 
 # ---------------------------------------------------------------- sphere-light

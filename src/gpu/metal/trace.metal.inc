@@ -1105,7 +1105,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         tid=slice*split.npix+id;
     }
 #endif
-    int stopped=as_type<int>(data[j.camera_offset+3].w);
+    int stopped=as_type<int>(data[j.camera_offset+4].x);
     if(stopped && data[stopped+id/4][id%4]!=0) { pixels[tid]=float4(0); return; }
     device const float4 *tris=data+6, *lights=tris+4*j.ntri;
 #ifdef BR_MEDIA
@@ -1161,7 +1161,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         if(camera.y>0) strata(key,mask,uint(s),0x53000000u,lensU,lensV);
         CameraRay primary=primaryRay(data,data+j.camera_offset,x,y,j.width,j.height,lensU,lensV);
         float3 o=primary.origin,d=primary.direction;
-        float rayDP=primary.dp,rayDD=primary.dd;
+        // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
+        float rayDP=primary.dp+primary.clip*primary.dd,rayDD=primary.dd;
         float3 weight=1;
         int worldFlags=int(data[5].z);
         float worldMask=worldVisibility(worldFlags,2);
@@ -1176,7 +1177,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         // Analytic light hits only: 1 glossy, 2 transmission, 4 diffuse.
         // A positive PDF competes with a filtered glass light sample.
         int crossings=0;
-        float passedDistance=0;
+        float passedDistance=primary.clip;
         int previousExcluded=0;
         int lightRay=0;
         float lightPdf=0;

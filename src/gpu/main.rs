@@ -794,6 +794,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             ratio as f32,
             scene.clip_start as f32,
         ],
+        // Adaptive sampling stores a buffer offset, never reinterpret a lens float as one.
+        [0.; 4],
     ]);
     if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
@@ -859,7 +861,7 @@ fn run() -> Result<()> {
         let grouped_lights = opts.grouped_lights && !scene.lights.iter().any(|l| l.blocker != 0);
         let mut data = pack(scene, &mut job)?;
         if !opts.film.converged.is_empty() {
-            data[job.camera_offset as usize + 3][3] = f32::from_bits(count(data.len())? as u32);
+            data[job.camera_offset as usize + 4][0] = f32::from_bits(count(data.len())? as u32);
             data.extend(
                 opts.film.converged.chunks(4).map(|v| {
                     std::array::from_fn(|i| if v.get(i) == Some(&true) { 1. } else { 0. })

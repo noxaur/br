@@ -117,6 +117,14 @@ def check(args, folder):
     for i, (c, _, _) in enumerate(counts):
         assert c == (32 if i % N == N//2 else 16), (i,c)
     assert rmse(render(EDGE, "--adaptive", ".001"), render(EDGE)) < 1e-5
+    # A near occluder must be clipped in every adaptive batch, including
+    # batches where the flat pixels have already converged.
+    clipped = EDGE + """clip_start .75
+mat near 0 0 0 emission 6 4 2
+tri near -4 -4 1.5 4 -4 1.5 0 4 1.5
+"""
+    assert render(clipped, "--pass", "samples", "--adaptive", ".001") == counts
+    assert rmse(render(clipped, "--adaptive", ".001"), render(EDGE)) < 1e-5
     for flags in (("--adaptive", "nan"), ("--adaptive","0"), ("--denoise","--oidn"),
                   ("--sample-range","0","64","--adaptive",".01"), ("--view","agx","--pass","depth")):
         render(GUIDE, *flags, reject=True)

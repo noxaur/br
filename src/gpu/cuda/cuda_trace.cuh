@@ -1052,7 +1052,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
   if (x >= job.width || y >= job.height) return;
   int pix = y * job.width + x;
-  int stopped = __float_as_int(data[job.camera_offset+3].w);
+  int stopped = __float_as_int(data[job.camera_offset+4].x);
   if (stopped && reinterpret_cast<const float*>(data+stopped)[pix]) return;
   unsigned key = sobolKey((unsigned)job.seed, (unsigned)pix);
   float jx, jy;
@@ -1092,7 +1092,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   P3 o=primary.origin, d=primary.direction, T=mk(1,1,1), L=mk(0,0,0);
   inside=cameraInteriors(media,nmOut,nmAll,o,inside);
   nm=inside ? nmAll : nmOut;
-  float rayDP=primary.dp, rayDD=primary.dd;
+  // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
+  float rayDP=primary.dp+primary.clip*primary.dd, rayDD=primary.dd;
+  passedDistance=primary.clip;
   const float invPi = 0.31830988618f;
   // Light-sampled emitters (data[2].w, emitters.rs): {count} then {cdf, triangle, area density}
   // each, cdf on the 2^-24 grid of sobol2, so each step is the exact selection probability.
