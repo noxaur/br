@@ -7,7 +7,7 @@ devices (local, omarchy, mac) and the workers listed here.
 
 One worker per line; blank lines and text after # are ignored:
 
-    NAME  DESTINATION  [speed=X] [via=wsl[:DISTRO]]
+    NAME  DESTINATION  [speed=X] [via=wsl[:DISTRO]] [wake=RELAY/BACKENDS]
 
 NAME is lower-case letters, digits, - and _ (at most 32, starting with a letter) and becomes a
 --device choice. DESTINATION is an SSH destination (user@host or a ~/.ssh/config alias), reached
@@ -38,9 +38,10 @@ class ConfigError(Exception):
 
 
 class Worker:
-    __slots__ = ("name", "destination", "speed", "via", "line")
+    __slots__ = ("name", "destination", "speed", "via", "line", "wake")
 
-    def __init__(self, name, destination, speed=1.0, via=None, line=0):
+    def __init__(self, name, destination, speed=1.0, via=None, line=0, wake=None):
+        self.wake = wake
         self.name, self.destination, self.speed, self.via, self.line = (
             name, destination, speed, via, line)
 
@@ -89,7 +90,7 @@ def parse(text, where="workers file"):
             continue
         at = f"{where} line {number}"
         if len(fields) < 2:
-            raise ConfigError(f"{at}: expected NAME DESTINATION [speed=X] [via=wsl[:DISTRO]]")
+            raise ConfigError(f"{at}: expected NAME DESTINATION [speed=X] [via=wsl[:DISTRO]] [wake=RELAY/BACKENDS]")
         name, destination, options = fields[0], fields[1], fields[2:]
         if not NAME.match(name):
             raise ConfigError(f"{at}: worker name {name!r} must be lower-case letters, digits, "
@@ -106,7 +107,7 @@ def parse(text, where="workers file"):
                                           or destination.startswith(("-", "unix:"))):
             raise ConfigError(f"{at}: {destination!r} is not an SSH destination (user@host or "
                               f"an ~/.ssh/config alias)")
-        speed, via = 1.0, None
+        speed, via, wake = 1.0, None, None
         for option in options:
             key, sep, value = option.partition("=")
             if key == "speed" and sep:
@@ -116,14 +117,19 @@ def parse(text, where="workers file"):
                     speed = float("nan")
                 if not (0 < speed < 1e6):
                     raise ConfigError(f"{at}: speed must be a positive number, got {value!r}")
+            elif key == "wake" and sep and destination != "builtin":
+                relay, _, kinds = value.partition("/")
+                if wake or not NAME.fullmatch(relay) or not set(kinds.split(",")) <= {"cpu", "cuda", "metal"}:
+                    raise ConfigError(f"{at}: expected wake=SSH_ALIAS/cpu,cuda or another backend list")
+                wake = (relay, frozenset(kinds.split(",")))
             elif key == "via" and sep and destination != "builtin" and (
                     value == "wsl" or value.startswith("wsl:") and DISTRO.match(value[4:])):
                 via = value
             else:
-                raise ConfigError(f"{at}: unknown option {option!r}; use speed=X or "
+                raise ConfigError(f"{at}: unknown option {option!r}; use speed=X, wake=RELAY/BACKENDS or "
                                   f"via=wsl[:DISTRO] (via only for SSH workers)")
         names.add(name)
-        workers.append(Worker(name, destination, speed, via, number))
+        workers.append(Worker(name, destination, speed, via, number, wake))
         if len(workers) > MAX_WORKERS:
             raise ConfigError(f"{where}: more than {MAX_WORKERS} workers")
     return workers

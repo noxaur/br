@@ -2,6 +2,8 @@
 
 ## Next
 
+- Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
+
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Compile spatially varying world and lamp inputs beyond uniform folding and the direct environment map.
 - Validate propagated rest coordinates through shape keys combined with topology changes.

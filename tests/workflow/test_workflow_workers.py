@@ -36,6 +36,25 @@ hosts = Path(os.environ["FAKE_HOSTS"])
 box = hosts / host
 with open(hosts / "ssh.log", "a") as log:
     log.write(host + "\n")
+if host == "relay":
+    action, name = remote.split()
+    assert action == "wake"
+    if (hosts / "deny").exists():
+        sys.exit("private relay diagnostic")
+    if (hosts / "wait-for-work").exists():
+        import time
+        for _ in range(200):
+            if Path(os.environ["FAKE_LOG"]).exists():
+                break
+            time.sleep(.05)
+        else:
+            sys.exit(1)
+    (hosts / name / "sleep").unlink()
+    print("sent")
+    sys.exit(0)
+if (box / "sleep").exists():
+    print("ssh: connect to host private.example port 22: Connection timed out", file=sys.stderr)
+    sys.exit(255)
 if not box.is_dir() or (box / "down").exists():
     sys.stderr.write("ssh: connect to host %s port 22: Connection refused\n" % host)
     sys.exit(255)
@@ -496,6 +515,47 @@ if not os.environ.get("FAKE_HOST"):
         for name in ("scene_parity", "sky_parity", "portal_paths", "glass_parity", "glass_paths", "glass_points",
                      "hit_clamp", "clamp_paths", "clamp_selection", "diffuse_panel", "cpu_boundaries"):
             self.edit("tests/%s.py" % name, FIXTURE)
+
+    def test_fleet_wakes_selected_worker_while_online_worker_runs(self):
+        self.host("east")
+        self.host("west", sleep=1)
+        self.host("excluded", sleep=1)
+        self.workers_file.write_text("east me@east wake=relay/cpu,cuda\n"
+                                     "west me@west wake=relay/cpu,cuda\n"
+                                     "excluded me@excluded wake=relay/cpu,cuda\n")
+        (self.hosts / "wait-for-work").touch()
+        self.cpu_stubs()
+        status, out = self.fleet_cli("--backend", "cpu", "--device", "east", "--device", "west", clean=True)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.ssh_hosts(), {"east", "west", "relay"})
+        self.assertIn("worker ready: west", out)
+        self.assertNotIn("private.example", out)
+        runs = self.runs()
+        self.assertEqual({r["host"] for r in runs}, {"east", "west"})
+        self.assertEqual(len(runs), len({r["test"] for r in runs}))
+
+    def test_wake_filters_and_denied_relay(self):
+        self.host("west", sleep=1)
+        self.host("refused", down=1)
+        self.workers_file.write_text("west me@west wake=relay/cuda\nrefused me@refused wake=relay/cpu,cuda\n")
+        status, out = self.run_tool("--plan", "--backend", "cuda", controller=True)
+        self.assertEqual((status, self.ssh_hosts()), (0, set()), out)
+        status, out = self.run_tool("--backend", "cpu", controller=True)
+        self.assertEqual(status, 1, out)
+        self.assertNotIn("relay", self.ssh_hosts())
+        (self.hosts / "deny").touch()
+        status, out = self.run_tool("--backend", "cuda", controller=True)
+        self.assertEqual(status, 1, out)
+        self.assertIn("wake west: relay unavailable", out)
+        self.assertNotIn("private relay diagnostic", out)
+
+    def test_wake_only_worker_joins_without_initial_slot(self):
+        self.host("west", sleep=1)
+        self.workers_file.write_text("west me@west wake=relay/cuda\n")
+        status, out = self.run_tool("--backend", "cuda", controller=True)
+        self.assertEqual(status, 0, out)
+        self.assertIn("worker ready: west", out)
+        self.assertEqual({r["host"] for r in self.runs()}, {"west"})
 
     def test_fleet_default_includes_clean_checkout_and_each_worker(self):
         self.host("east")

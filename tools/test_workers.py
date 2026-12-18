@@ -47,6 +47,7 @@ without probing or running anything.
 """
 import argparse
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fnmatch
 import importlib.util
 import json
@@ -452,20 +453,102 @@ def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose, first):
         say("ok   %s %s on %s (%.0f s)" % (backend, name, device, time.monotonic() - start))
 
 
-def distribute(selected, slots, fleet, sha, timeout, verbose):
+def failure_reason(error):
+    """Keep SSH addresses and transport diagnostics out of the fleet log."""
+    message = str(error).lower()
+    if "permission denied" in message or "authentication" in message:
+        return "SSH authentication failed"
+    if "host key verification failed" in message or "identification has changed" in message:
+        return "SSH host key rejected"
+    if "connection refused" in message:
+        return "SSH refused"
+    if "resolve hostname" in message or "unreachable" in message or "no route" in message:
+        return "check VPN, DNS or route"
+    if "timed out" in message or isinstance(error, TimeoutError):
+        return "timeout (power or network unknown)"
+    return "worker probe failed"
+
+
+def recover(target, relay, kinds, board, fleet, cancel):
+    name, _ = target
+    deadline = time.monotonic() + 120
+    sent = 0
+    next_send = 0
+    while not cancel.is_set() and time.monotonic() < deadline:
+        with board.lock:
+            if not any(board.queues[b] for b in kinds):
+                return None
+        if sent < 3 and time.monotonic() >= next_send:
+            try:
+                result = subprocess.run(
+                    ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                     "-oClearAllForwardings=yes", "-oForwardAgent=no", "--", relay, "wake " + name],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=8)
+                acknowledged = result.returncode == 0 and result.stdout.strip() == b"sent"
+            except (OSError, subprocess.TimeoutExpired):
+                acknowledged = False
+            sent += 1
+            if sent == 1 or not acknowledged:
+                state = "packet sent, awaiting worker" if acknowledged else "relay unavailable or denied"
+                say(f"wake {name}: {state}", sys.stderr)
+            next_send = time.monotonic() + 30
+            if not acknowledged and sent == 1:
+                return None
+        info = dispatch.probe_all([target], deadline, lambda _: None, fleet)[target]
+        if not isinstance(info, Exception):
+            return info
+        if failure_reason(info).startswith("SSH"):
+            say(f"wake {name}: {failure_reason(info)}", sys.stderr)
+            return None
+        with board.lock:
+            board.lock.wait_for(lambda: cancel.is_set() or not any(board.queues[b] for b in kinds),
+                                timeout=min(5, max(0, deadline - time.monotonic())))
+    if not cancel.is_set():
+        say(f"wake {name}: worker still unavailable", sys.stderr)
+    return None
+
+
+def distribute(selected, slots, fleet, sha, timeout, verbose, results):
     board = Board(selected)
     cancel = threading.Event()
     threads = []
-    for slot in slots:
-        board.alive[slot[2]] += 1
-        # Reserve one initial job per eligible slot before any worker can drain the queue.
-        q = board.queues[slot[2]]
-        first = q.popleft() if q else None
-        threads.append(threading.Thread(target=worker_loop, daemon=True,
-                                        args=(board, fleet, slot, sha, timeout, cancel, verbose, first)))
-    for t in threads:
-        t.start()
+
+    def start(batch):
+        new = []
+        with board.lock:
+            for slot in batch:
+                board.alive[slot[2]] += 1
+                q = board.queues[slot[2]]
+                first = q.popleft() if q else None
+                new.append(threading.Thread(target=worker_loop, daemon=True,
+                    args=(board, fleet, slot, sha, timeout, cancel, verbose, first)))
+        for thread in new:
+            thread.start()
+            threads.append(thread)
+
+    pool = ThreadPoolExecutor(max_workers=16)
     try:
+        start(slots)
+        waking = {}
+        for target, info in results.items():
+            entry = fleet.entries.get(target[0])
+            if not entry or not entry.wake or not isinstance(info, Exception):
+                continue
+            relay, supported = entry.wake
+            kinds = supported.intersection(selected)
+            if kinds and failure_reason(info).startswith("timeout"):
+                waking[pool.submit(recover, target, relay, kinds, board, fleet, cancel)] = target
+        for future in as_completed(waking):
+            target = waking[future]
+            info = future.result()
+            if info is None:
+                continue
+            results[target] = info
+            joined = [slot for b in selected for slot in dispatch.ranked({target: info}, b, fleet)]
+            say("worker ready: %s (%s)" % (target[0], ", ".join(s[2] for s in joined) or "no eligible backend"))
+            slots.extend(joined)
+            start(joined)
         for t in threads:
             while t.is_alive():
                 t.join(0.5)
@@ -476,6 +559,8 @@ def distribute(selected, slots, fleet, sha, timeout, verbose):
         for t in threads:
             t.join(30)
         raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     for backend, q in board.queues.items():
         board.lost.extend((backend, name) for name in q)
     return board
@@ -485,6 +570,7 @@ def distribute(selected, slots, fleet, sha, timeout, verbose):
 
 def parse(argv):
     parser = argparse.ArgumentParser(prog="tools/test_workers.py", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--device", "--worker", action="append", default=[])
     parser.add_argument("--report", type=Path, help="write Blender-free per-fixture evidence as JSON")
     parser.add_argument("--backend", choices=BACKENDS, help="run the full suite on only this backend")
     parser.add_argument("--all", action="store_true", help="every suite on every backend, not only what changed")
@@ -567,6 +653,11 @@ def main(argv=None):
         say("test_workers: %s" % exc, sys.stderr)
         return exc.status
     targets = [(d, h) for d, h in dispatch.candidates("auto", env, fleet) if h is not None and d != "omarchy"]
+    if opt.device:
+        if set(opt.device) - {d for d, _ in targets}:
+            say("test_workers: unknown remote worker selection", sys.stderr)
+            return 2
+        targets = [t for t in targets if t[0] in opt.device]
     if not targets:
         evidence["workers"] = {backend: [] for backend in selected}
         report()
@@ -576,22 +667,33 @@ def main(argv=None):
         say("SKIP remote tests (%s): no remote worker is configured; add one to the workers file "
             "(tools/workers.py) or set BR_MAC_HOST" % ", ".join(selected))
         return 0
-    log = (lambda line: say("worker: " + line, sys.stderr)) if opt.verbose else (lambda line: None)
-    results = dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, log, fleet)
-    unreachable = ["%s: %s" % (d, dispatch.brief(i)) for (d, _), i in results.items() if isinstance(i, Exception)]
-    evidence["unreachable"] = [d for (d, _), i in results.items() if isinstance(i, Exception)]
-    for line in unreachable:
-        say("worker unreachable: " + line, sys.stderr)
-    slots, skipped = [], []
-    for backend in list(selected):
-        found = [s for s in dispatch.ranked(results, backend, fleet) if s[1] is not None]
+    results = dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, lambda _: None, fleet)
+    for (device, _), info in results.items():
+        if isinstance(info, Exception):
+            say(f"worker unreachable: {device}: {failure_reason(info)}", sys.stderr)
+        elif opt.verbose:
+            say(f"worker: {device}: backends {','.join(info.get('backends', []))}")
+    slots = []
+    for backend in selected:
+        found = dispatch.ranked(results, backend, fleet)
+        slots.extend(found)
         if found:
-            slots.extend(found)
             say("%s workers: %s" % (backend, " ".join(s[0] for s in found)))
-        else:
-            skipped.append(backend)
-    evidence["workers"] = {backend: [slot[0] for slot in slots if slot[2] == backend] for backend in selected}
+
+    def record_workers():
+        evidence["unreachable"] = [d for (d, _), i in results.items() if isinstance(i, Exception)]
+        evidence["workers"] = {b: [slot[0] for slot in slots if slot[2] == b] for b in selected}
+
+    record_workers()
     report()
+    try:
+        board = distribute(selected, slots, fleet, sha, opt.timeout, opt.verbose, results)
+    except KeyboardInterrupt:
+        say("test_workers: interrupted; remote jobs were cancelled", sys.stderr)
+        return 130
+    record_workers()
+    skipped = [b for b in selected if not evidence["workers"][b]]
+    board.lost = [(b, n) for b, n in board.lost if b not in skipped]
     status = 0
     for backend in skipped:
         names = selected.pop(backend)
@@ -601,13 +703,6 @@ def main(argv=None):
             status = 1
         else:
             say("SKIP %s tests (%s): no reachable worker offers %s" % (backend, " ".join(names), backend))
-    if not selected:
-        return status
-    try:
-        board = distribute(selected, slots, fleet, sha, opt.timeout, opt.verbose)
-    except KeyboardInterrupt:
-        say("test_workers: interrupted; remote jobs were cancelled", sys.stderr)
-        return 130
     outcomes = {(b,n): ("pass",d) for b,n,d in board.passed}
     outcomes.update({(b,n): ("fail",d) for b,n,d,_ in board.failed})
     for row in evidence["results"]:
