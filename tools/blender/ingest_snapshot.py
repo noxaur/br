@@ -1078,6 +1078,7 @@ def compare_snapshots(captured_folder, replayed_folder):
 
     differences = []
     result = dict(match="exact", differences=differences)
+    tolerated = []
     old, new = load(captured_folder, "evaluated.json"), load(replayed_folder, "evaluated.json")
     result["captured_state_digest"], result["replayed_state_digest"] = digest(old), digest(new)
     authored_old, authored_new = load(captured_folder, "datablocks.json"), load(replayed_folder, "datablocks.json")
@@ -1133,8 +1134,18 @@ def compare_snapshots(captured_folder, replayed_folder):
                         if not np.allclose(u, v, rtol=1e-5, atol=1e-6, equal_nan=True):
                             differences.append("%s: %s differs by up to %g" % (where, name, float(np.nanmax(np.abs(u - v)))))
                             same = False
+                        elif len(tolerated) < 8 and not np.array_equal(u, v, equal_nan=True):
+                            changed = u != v
+                            changed &= ~(np.isnan(u) & np.isnan(v))
+                            delta = np.max(np.abs(u[changed] - v[changed]))
+                            tolerated.append("%s: %s differs in %d components, max absolute change %.9g" %
+                                             (where, name, np.count_nonzero(changed), delta))
                     elif not np.array_equal(u, v):
                         differences.append("%s: %s differs" % (where, name))
                         same = False
     result["match"] = "tolerance" if same and not differences else "drift"
+    if result["match"] == "tolerance":
+        if result["captured_authored_digest"] != result["replayed_authored_digest"]:
+            tolerated.append("authored data-block digests differ")
+        result["tolerance_details"] = tolerated or ["evaluated snapshot digests differ"]
     return result

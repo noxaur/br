@@ -478,4 +478,9 @@ for variant in ("base", "renumbered", "attribute", "topology"):
         tag = "changed" if variant == "attribute" and a == 0 and b == 1 else f"{a}-{b}"
         mesh.attributes["label"].data[edge.index].value = tag.encode()
     save(ROOT / f"scenes/edges_{variant}.blend")
+    if variant == "base":
+        uv = mesh.uv_layers.new(name="ProbeUV")
+        for name, u in (("original", 0.5), ("step", 0.5 + 2 ** -24)):
+            uv.uv[0].vector = (u, 0.5)
+            save(ROOT / f"scenes/uv_{name}.blend", copy=True)
 print("ingestion_fixtures: wrote", ROOT)

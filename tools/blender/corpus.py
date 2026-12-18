@@ -13,14 +13,14 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ingest_snapshot import inactive_paths  # noqa: E402
+from ingest_snapshot import expand, inactive_paths  # noqa: E402
 
 
 class Unsupported(Exception):
     pass
 
 
-def inspect_scene(scene, root, meta):
+def inspect_scene(scene, root, meta, cached_particles):
     render = scene.render
     trees = list(bpy.data.node_groups)
     for collection in (bpy.data.materials, bpy.data.worlds, bpy.data.lights):
@@ -79,6 +79,13 @@ def inspect_scene(scene, root, meta):
     domains = Counter(name for owner, name in visited if owner.id_type == "OBJECT" and any(
         m.type == "FLUID" and m.domain_settings and m.domain_settings.cache_directory == name
         for m in owner.modifiers))
+    particles = Counter(name for owner, name in visited if owner.id_type == "OBJECT"
+                        and owner.particle_systems and name.startswith("//blendcache_"))
+    tiled = {}
+    for owner, name in visited:
+        if owner.id_type == "IMAGE" and ("<UDIM>" in name or "<UVTILE>" in name):
+            tiled.setdefault(name, []).append(owner)
+    particle_dirs = set()
     required = {}
     for name, raw in zip(names, absolute, strict=True):
         if not raw:
@@ -90,7 +97,15 @@ def inspect_scene(scene, root, meta):
         elif name not in strong and weak[name] == counts[name]:
             meta.setdefault("provenance", []).append(Path(raw).name)
         else:
-            directory = domains[name] == uses[name] == counts[name]
+            if name in tiled and len(tiled[name]) == uses[name] == counts[name] and Path(raw).resolve().is_relative_to(root):
+                for image in tiled[name]:
+                    present, missing = expand(image, raw)
+                    for tile in present + missing or [raw]:
+                        required[tile] = False
+                continue
+            directory = domains[name] + particles[name] == uses[name] == counts[name]
+            if particles[name]:
+                particle_dirs.add(raw)
             required[raw] = required.get(raw, True) and directory
     for raw in sorted(required):
         path = Path(raw).resolve()
@@ -104,7 +119,8 @@ def inspect_scene(scene, root, meta):
                 for entry in path.rglob("*"):
                     if entry.is_symlink() or not entry.resolve().is_relative_to(root):
                         raise Unsupported("external path escapes the asset root")
-                    files += entry.is_file()
+                    if entry.is_file() and (raw not in particle_dirs or entry in cached_particles):
+                        files += 1
             meta["dependencies"].append(dict(path=str(path.relative_to(root)), files=files,
                                              status="present" if files else "missing"))
         elif not path.is_file():
@@ -312,10 +328,14 @@ def main():
         source = args.input.resolve(strict=True)
         if not source.is_relative_to(root) or source.suffix.lower() != ".blend":
             raise Unsupported("expected .blend under asset root")
+        # Opening the file can write a new .bphys frame. Only count inputs
+        # already present in the staged source before Blender evaluated it.
+        cache = source.with_name("blendcache_" + source.stem)
+        cached_particles = set() if cache.is_symlink() else set(cache.glob("*.bphys"))
         if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False):
             raise RuntimeError("load cancelled")
         scene = bpy.context.scene
-        inspect_scene(scene, root, meta)
+        inspect_scene(scene, root, meta, cached_particles)
         configure(scene, args, meta)
         if not args.preflight:
             meta["stage"] = "export"

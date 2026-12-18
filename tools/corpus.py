@@ -244,13 +244,18 @@ def prepare(args, item, folder, mutation):
             root = package / "source"
             path = root / relative
             if not manifest["complete"] or manifest["source"]["sha256"] != row["input_sha256"] or (
-                    digest(path) != row["input_sha256"] or manifest["snapshot"]["replay_match"] != "exact"):
+                    digest(path) != row["input_sha256"]):
                 return dict(row, status="error", detail="ingestion did not reproduce the pinned input exactly")
-            row["ingestion"] = dict(package_id=manifest["package_id"], replay="exact",
+            replay = manifest["snapshot"]["replay_match"]
+            row["ingestion"] = dict(package_id=manifest["package_id"], replay=replay,
                                     source_sha256=row["input_sha256"], rendering="not claimed")
             if manifest.get("serialized"):
                 row["ingestion"]["serialized"] = manifest["serialized"]
             row["provenance"]["stages"]["ingestion"] = here()
+            if replay != "exact":
+                detail = next((d["detail"] for d in manifest["diagnostics"] if d["code"] == "replay_tolerance"),
+                              f"evaluated replay was {replay}")
+                return dict(row, status="error", detail=f"Source bytes verified. {detail}")
         cmd = [blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "-t", "4",
                "--python-exit-code", "1", "--python", BRIDGE, "--", path, folder, "--root", root,
                "--size", args.size, "--spp", args.reference_spp, "--depth", args.depth, "--seed", args.reference_seed,

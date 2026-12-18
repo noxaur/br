@@ -128,6 +128,9 @@
 - Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
 - Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
 
+- Locate and pin the missing active texture for `reports/big_quad_50452` from a verified upstream source.
+- Investigate deterministic Blender Bevel UV evaluation for the eight texture coordinate scenes while retaining raw evaluated values.
+
 ## Deferred until performance work resumes
 
 - Recover room CPU performance at matched error while preserving panel variance and dark masks.

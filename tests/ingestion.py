@@ -13,6 +13,7 @@ design, never from the implementation.
   controls    the traps are live: auto-run prefs make plain Blender write the sentinel; the direct exporter
               warns on the Hair branch and matches live Cycles on plain.blend
   freestyle   capture and replay stroke settings, report omitted strokes, reject strict export
+  tolerance   diagnose a one-ULP texture coordinate change without calling it exact
   edges       edge renumbering, edge attributes and connectivity
   dependencies    active and inactive images, strips and particle cache paths
   refusals    missing, absolute, symlink, ../ and library escapes exit 4, name the file and leave no
@@ -324,6 +325,36 @@ class Suite:
             raise Failure("renumbering edges changed the evaluated scene")
         if len(set(states.values())) != 3:
             raise Failure("a changed edge attribute or connectivity went undetected")
+
+    def tolerance(self):
+        """Replay an intact source against a snapshot one float32 step away in one UV."""
+        self.require_ingest()
+        original, step = self.work / "uv_original", self.work / "uv_step"
+        for package in (original, step):
+            source = self.root / f"scenes/{package.name}.blend"
+            accepted(self.h.ingest("capture", source, package), f"capture {package.name}")
+        old = json.loads((original / "manifest.json").read_text())
+        manifest = step / "manifest.json"
+        doc = json.loads(manifest.read_text())
+        shutil.rmtree(step / "geometry")
+        shutil.copytree(original / "geometry", step / "geometry")
+        shutil.copyfile(original / "scene/evaluated.json", step / "scene/evaluated.json")
+
+        def evaluated(entry):
+            return entry["role"] == "geometry" or entry["path"] == "scene/evaluated.json"
+
+        doc["files"] = ([e for e in doc["files"] if not evaluated(e)] +
+                        [e for e in old["files"] if evaluated(e)])
+        doc["snapshot"]["state_digest"] = old["snapshot"]["state_digest"]
+        manifest.write_text(canonical(doc, True))
+        forge(step, lambda value: value)
+        result = self.h.ingest("verify", step, "--replay")
+        accepted(result, "replay one-ULP UV difference")
+        if "replay tolerance" not in result[1] or "ProbeUV|CORNER" not in result[2]:
+            raise Failure(f"expected tolerance with named UV difference, got {result}")
+        report = self.export(step, "uv-step")["report"]["ingestion"]["replay"]
+        if report["match"] != "tolerance" or "ProbeUV|CORNER" not in str(report["tolerance_details"]):
+            raise Failure(f"export omitted the UV replay difference: {report}")
 
     def freestyle(self):
         self.require_ingest()
@@ -1059,7 +1090,8 @@ class Suite:
         if self.results[-1][1] != "pass":
             return self.finish()
         for name, fn in (("controls", self.controls), ("refusals", self.refusals), ("dependencies", self.dependencies),
-                         ("edges", self.edges), ("freestyle", self.freestyle), ("paths", self.paths),
+                         ("edges", self.edges), ("tolerance", self.tolerance),
+                         ("freestyle", self.freestyle), ("paths", self.paths),
                          ("roundtrip", self.roundtrip), ("serialized", self.serialized),
                          ("render", self.images), ("snapshot", self.snapshot),
                          ("drift", self.drift), ("forgery", self.forgery), ("cli", self.cli), ("fuzz", self.fuzz)):

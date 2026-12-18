@@ -188,7 +188,7 @@ def run(args):
                         proof = row.get("ingestion", {})
                         serialized = proof.get("serialized")
                         files = serialized.get("files") if isinstance(serialized, dict) else None
-                        if (proof.get("replay") != "exact"
+                        if ((status != "error" and proof.get("replay") != "exact")
                                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(proof.get("package_id")))
                                 or proof.get("source_sha256") != row.get("input_sha256")
                                 or not source or "error" in source or not isinstance(files, list)

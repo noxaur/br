@@ -469,6 +469,12 @@ def capture_into(args, blender, source, root, main_rel, work, package):
     for item in second["diagnostics"]:
         diagnostics.setdefault((item["code"], item["subject"]), item)
     replay = second["replay"]
+    if replay["match"] == "tolerance":
+        detail = "replay within tolerance, not exact: " + "; ".join(replay["tolerance_details"])
+        warn(detail)
+        diagnostics[("replay_tolerance", "package")] = dict(
+            code="replay_tolerance", severity="info", subject="package", detail=detail)
+
     def statuses(deps):
         return sorted({(d["raw"], d["relative_to"] or "", d["status"]) for d in deps})
 
@@ -566,6 +572,8 @@ def verify(args):
             if result["replay"]["unresolved"]:
                 raise Failure(INCOMPLETE, "replay could not resolve: " + ", ".join(result["replay"]["unresolved"]))
             print("replay %s" % result["replay"]["match"])
+            for detail in result["replay"].get("tolerance_details", []):
+                warn(detail)
     if reasons:
         raise Failure(INCOMPLETE, "the package is intact but incomplete: " + "; ".join(reasons))
     print("ok %s" % manifest["package_id"])
@@ -857,6 +865,7 @@ def export(args):
             serialized=manifest.get("serialized"), source_sha256=manifest["source"]["sha256"],
             complete=manifest["complete"], incomplete=reasons,
             replay=dict(matches=replay["match"] != "drift", match=replay["match"], differences=replay["differences"],
+                        tolerance_details=replay.get("tolerance_details", []),
                         captured_state_digest=replay["captured_state_digest"],
                         replayed_state_digest=replay["replayed_state_digest"],
                         captured_authored_digest=replay["captured_authored_digest"],
@@ -873,6 +882,8 @@ def export(args):
         write_outputs(output, report, scene, exporter)
     if replay["match"] != "exact":
         warn("replay differs from the snapshot (%s)" % replay["match"])
+        for detail in replay.get("tolerance_details", []):
+            warn(detail)
     for item in failing:
         warn("%s: %s" % (item["feature"], item["detail"]))
     print("ok %s  replay %s  %s" % (output, replay["match"], ", ".join("%d %s" % (n, s) for s, n in totals.items())))
