@@ -33,6 +33,45 @@ def execute(mode, runner, needs=PRESENT, env=None, **kw):
     return status, out.getvalue()
 
 
+class CheckOutput(unittest.TestCase):
+    def test_cli_summarizes_noisy_failure_and_retains_full_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tests").mkdir()
+            shutil.copy(ROOT / "tools/check.py", root / "tools")
+            make = root / "make"
+            make.write_text("#!/bin/sh\nexit 0\n")
+            make.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BR_TEST_GPU="none")
+            command = [sys.executable, "tools/check.py", "inputs"]
+            script = root / "tests/inputs.py"
+            script.write_text("print('passed case\\n' * 844)\n")
+            success = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual((success.returncode, success.stdout, success.stderr), (0, "", ""))
+            script.write_text("""
+print("FAIL input seed=42 invalid header " + "x" * 10000)
+print("  replay python3 tests/inputs.py build/br --seed 42")
+print("repeated detail" * 200)
+for i in range(844):
+    print("case", i)
+raise SystemExit(9)
+""")
+            failure = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(failure.returncode, 1)
+            self.assertIn("exit status 9", failure.stderr)
+            self.assertIn("seed=42 invalid header", failure.stderr)
+            self.assertIn("replay python3 tests/inputs.py build/br --seed 42", failure.stderr)
+            self.assertLess(len(failure.stderr), 1000)
+            log = Path(failure.stderr.split("  log: ")[1].strip()).read_text()
+            self.assertIn("x" * 10000, log)
+            self.assertIn("case 843", log)
+            verbose = subprocess.run(command + ["--verbose"], cwd=root, env=env, capture_output=True,
+                                     text=True, timeout=20)
+            self.assertEqual(verbose.returncode, 1)
+            self.assertIn("case 843", verbose.stderr)
+
+
 class Modes(unittest.TestCase):
     def test_cpu_mode_never_touches_cuda_or_references(self):
         r = Recorder()

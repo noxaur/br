@@ -8,6 +8,10 @@
 
 `make test` uses the same runner. Set `BACKEND=cpu`, `metal` or `cuda` to select one. An unavailable requested backend fails. The plan lists possible checks without probes, downloads or renders.
 
+By default the runner summarizes each backend and prints occasional progress during long stages. Captured output stays plain. Set `NO_COLOR=1` to disable terminal styling. For individual checks, worker probes and scene results, use `./br test --verbose` or `make test TEST_FLAGS=--verbose`. The standalone check, worker, scene, corpus, parity and black-box runners also accept `--verbose`. Local checks share a progress summary. Other queued commands report waits after five seconds. Set `BR_QUEUE_VERBOSE=1` for immediate notices and reminders every ten seconds.
+
+For a failure, start with the printed diagnostic and replay command. The test report directory contains a log per local step under its backend, a default worker transcript in `workers.log` and a worker failure log with the diagnostics returned by remote jobs. Standalone local failures write logs under `build/check-logs/`. The scene dashboard has a sibling `batches.log` with batch commands and output. Its `report.json` includes every row, comparison and available replay command. The console shows one representative scene failure and up to three failures from other stages.
+
 Each reachable worker gets initial work on every eligible backend while fixtures last. Workers share the remaining queue. The local host runs its own checks, including [ingestion](ingestion.md) and live Cycles comparisons. Omarchy only dispatches. The [scene matrix](corpus.md) follows even if a fixture failed.
 
 Reports under `build/test-runs/` identify workers, unavailable hosts, results and the scene dashboard. A cold run can require several hours. Missing Blender skips local live checks. Use `--strict` to require prerequisites and all scene passes.

@@ -17,7 +17,7 @@ renderer checks (--blender none). The skipped live comparisons are listed with -
 everything in --full plus building build/br-cuda and running inputs, verify, cuda_dense and cuda_fp64
 on it.
 Stages run in order and stop at the first failure: preflight, prerequisites, builds, references, checks.
-A failing step prints its command, the end of its output and a fix, and the exit status is 1. A failing
+A failing step prints its command, a short diagnostic, its log path and a fix, and the exit status is 1. A failing
 preflight prints only its own FAIL lines, unless it crashed or timed out.
 Set BLENDER to choose the Blender executable and BR_CHECK_JOBS to a positive integer to limit parallelism.
 ARTIFACTS sets where black-box failures are saved (default build/blackbox-failures).
@@ -26,21 +26,23 @@ ARTIFACTS sets where black-box failures are saved (default build/blackbox-failur
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import importlib.util
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = sys.executable
-TAIL = 40
 MAKE = ["make", "-s", "--no-print-directory"]
 
 
@@ -354,22 +356,72 @@ def plan(mode, gpus=()):
     return ([PREFLIGHT] if mode == "cuda" else []), builds, CHECKS + FULL_CHECKS + (CUDA_CHECKS if mode == "cuda" else [])
 
 
-def queued(resource):
+def queued(resource, *, notices=True):
     """A ticket in the shared br queue (BR_QUEUE_DIR of this process, not of the checks) for resource."""
     sys.path.insert(0, str(ROOT))
     from tools import compute_queue
-    return compute_queue.admitted(resource, interactive=True)
+    return compute_queue.admitted(resource, interactive=True, notices=notices)
 
 
-def run(check, env):
-    """Run one check quietly. Return None on success, else a report with the output tail and fix."""
+def label(text, width=0):
+    """Emphasize short labels only on colour-capable terminals."""
+    padding = " " * max(0, width - len(text))
+    if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb":
+        return text + padding
+    code = {"PASS": "1;32", "FAIL": "1;31", "SKIP": "1;33"}.get(text.split()[0], "1")
+    return f"\033[{code}m{text}\033[0m" + padding
+
+
+def compact(text, limit=220):
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[:limit-3] + "..."
+
+
+def excerpt(output):
+    """Prefer an actionable diagnostic and a saved replay over wrapper noise."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    errors = [line for line in lines if re.search(
+        r"^FAIL |error\b|error:|panic|exception|fatal|cannot|denied|not found|no such", line, re.I)
+        and not line.startswith(("make", "error: could not compile"))]
+    replay = next((line for line in lines if re.match(r"(?:replay|rerun):? ", line, re.I)), "")
+    cause = next((line for line in errors if line.startswith("FAIL ")), None)
+    cause = cause or (errors or lines or [""])[-1]
+    shown = [compact(cause, 260)] if cause else []
+    if replay and replay != cause:
+        shown.append(replay if len(replay) <= 600 else "See log for the full replay command")
+    return shown
+
+
+@contextmanager
+def progress(describe):
+    """Give slow stages a heartbeat, doubling the interval for captured runs."""
+    stop = threading.Event()
+
+    def watch():
+        delay = 30
+        start = time.monotonic()
+        while not stop.wait(delay):
+            print(f"{describe()} ({time.monotonic() - start:.0f}s elapsed)", file=sys.stderr, flush=True)
+            delay *= 2
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def run(check, env, *, log_dir=None, verbose=False):
+    """Run one check quietly. Return None on success, else a diagnostic with the replay and log."""
     start = time.monotonic()
     try:
         kw = dict(cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT, text=True, errors="replace", timeout=check.timeout)
         if check.queue:
             # The step inherits the ticket, so an orphaned renderer still holds the GPU slot.
-            with queued(check.queue) as (ticket, _):
+            with queued(check.queue, notices=verbose) as (ticket, _):
                 proc = subprocess.run(check.cmd, pass_fds=(ticket.fileno(),), **kw)
         else:
             proc = subprocess.run(check.cmd, **kw)
@@ -386,12 +438,21 @@ def run(check, env):
         status = "timed out after %d s" % check.timeout
     except OSError as e:
         ok, out, status = False, "", str(e)
+    command = shlex.join(list(map(str, check.cmd)))
+    if log_dir is None and not ok:
+        logs = ROOT / "build/check-logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        log_dir = Path(tempfile.mkdtemp(prefix="run-", dir=logs))
+    if log_dir is not None:
+        log = log_dir / (check.name + ".log")
+        log.write_text(f"$ {command}\n{out}")
     if ok:
         return None
-    lines = out.rstrip().splitlines()
-    shown = (["  ... %d earlier lines" % (len(lines) - TAIL)] if len(lines) > TAIL else []) + lines[-TAIL:]
+    shown = out.splitlines() if verbose else excerpt(out)
+    shown_command = command if verbose or len(command) <= 500 else "see log for full command"
     return "\n".join(["FAIL %s (%s, %.1f s)" % (check.name, status, time.monotonic() - start),
-                      "  $ " + " ".join(map(str, check.cmd)), *("  " + line for line in shown), "  fix: " + check.fix])
+                      *("  " + line for line in shown), "  $ " + shown_command,
+                      "  fix: " + check.fix, f"  log: {log}"])
 
 
 def jobs_from_env(env):
@@ -420,6 +481,8 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
     except ValueError as e:
         say("FAIL setup: %s" % e)
         return 2
+    if runner is run and verbose:
+        runner = lambda step, env: run(step, env, verbose=True)
     strict = strict or mode != "test"
     gpu_skips = []
     if mode == "test" and gpus is None:
@@ -464,8 +527,10 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
                 missing.setdefault("; ".join(lacks), []).append(check.name)
             else:
                 todo.append(check)
-        lines = ["%s %s: %s" % ("FAIL" if strict else "skip", ", ".join(names), reason)
-                 for reason, names in missing.items()]
+        lines = []
+        for reason, affected in missing.items():
+            label = ", ".join(affected) if verbose or len(affected) <= 5 else f"{len(affected)} checks"
+            lines.append("%s %s: %s" % ("FAIL" if strict else "skip", label, reason))
         problems, skips = (lines, []) if strict else ([], gpu_skips + lines)
         if problems:
             for line in problems:
@@ -489,9 +554,16 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
                 for check, result in zip(todo, results):
                     if not result:
                         say("ok   %s" % check.name)
-    if problems or verbose:
+    if verbose or (problems and not backend):
         for line in skips:
             say(line)
+    if len(problems) > 3 and not verbose:
+        logs = ROOT / "build/check-logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=logs, suffix=".log", delete=False) as stream:
+            stream.write("\n".join(problems))
+        say(f"FAIL {len(problems)} checks, showing 3. All failures: {stream.name}")
+        problems = problems[:3]
     for problem in problems:
         say(problem)
     return 1 if problems else 0
@@ -530,7 +602,8 @@ def main(argv=None):
     if unknown:
         ap.error("unknown check %s for this mode; see --list" % ", ".join(sorted(unknown)))
     try:
-        return execute(mode, a.names, a.strict, a.verbose, gpus=None)
+        with progress(lambda: "Local checks running"):
+            return execute(mode, a.names, a.strict, a.verbose, gpus=None)
     except KeyboardInterrupt:
         print("check interrupted", file=sys.stderr)
         return 130

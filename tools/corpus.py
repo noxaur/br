@@ -440,6 +440,7 @@ def main():
         selection.add_argument("--pilot", action="store_true")
         selection.add_argument("--expanded", action="store_true", help="run the 104-input compatibility set")
         selection.add_argument("--broad", action="store_true", help="all public compatibility scenes including the original 104")
+        p.add_argument("-v", "--verbose", action="store_true", help="show every scene result")
         p.add_argument("--compact", action="store_true", help="keep images, logs, hashes and replays, discard temporary scene copies")
         p.add_argument("--farm-metal", action="store_true", help="dispatch a Metal-only scene run to trusted Mac workers")
         p.add_argument("--backend", choices=BACKENDS, action="append")
@@ -479,6 +480,7 @@ def main():
             parser.error(str(exc))
         print(json.dumps(metrics, indent=2))
         return int(not metrics["within_limit"])
+    verbose = vars(args).pop("verbose")
     if args.farm_metal and (not args.farm or args.backend != ["metal"]):
         parser.error("--farm-metal requires --farm --backend metal alone")
     if args.reference_seed is None:
@@ -582,10 +584,11 @@ def main():
     def record(rows):
         report["results"].extend(rows)
         report["results"].sort(key=lambda r: (order[r["id"]], backends.index(r["backend"])))
-        for row in rows:
-            where = row.get("provenance", {}).get("device")
-            print(row["id"], row["backend"], row["status"], row.get("detail", "")[:100],
-                  *(["@" + where] if where else []), flush=True)
+        if verbose:
+            for row in rows:
+                where = row.get("provenance", {}).get("device")
+                print(row["id"], row["backend"], row["status"], row.get("detail", "")[:100],
+                      *(["@" + where] if where else []), flush=True)
         if args.compact:
             # Only generated artifacts in this new run. Never touch the input cache.
             for index in {order[row["id"]] for row in rows}:
@@ -595,13 +598,26 @@ def main():
                     shutil.rmtree(case / "package")
         publish(folder, report)
 
-    if farm:
-        status = farm.run(folder, report, record, local)
-        publish(folder, report)  # with the final job ledger
-    else:
-        status = 0
-        for i, key in enumerate(ids):
-            record(local(i, key))
+    with check.progress(lambda: f"Corpus: {len(report['results'])}/{report['planned']} results"):
+        if farm:
+            status = farm.run(folder, report, record, local)
+            publish(folder, report)  # with the final job ledger
+        else:
+            status = 0
+            for i, key in enumerate(ids):
+                record(local(i, key))
+    if not verbose:
+        errors = [r for r in report["results"] if r["status"] not in ("ok", "pass")]
+        if errors:
+            row = next((r for r in errors if r["status"] in ("error", "timeout", "fail")), errors[0])
+            detail = row.get("detail", "")
+            if row["status"] == "fail":
+                score = row["metrics"]["combined"]
+                detail = f"RMSE {score['rmse']:.5g} exceeds {score['limit']:.5g}"
+            print(row["id"], row["backend"], row["status"], check.compact(detail))
+            if row.get("replay"):
+                print("replay", row["replay"])
+            print("Report:", folder / "report.json")
     print(json.dumps(report["summary"]["counts"]))
     return status or int(any(r["status"] not in ("ok", "pass") for r in report["results"]))
 

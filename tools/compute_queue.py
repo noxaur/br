@@ -74,7 +74,7 @@ def first(root, mine):
 
 
 @contextmanager
-def admitted(resource, interactive):
+def admitted(resource, interactive, *, notices=True):
     if resource not in ("cpu", "gpu"):
         raise ValueError(resource)
     root = directory()
@@ -88,7 +88,9 @@ def admitted(resource, interactive):
         fcntl.flock(ticket, fcntl.LOCK_EX)
     cancel = path.with_suffix(".cancel")
     try:
-        last_notice = -float("inf")
+        verbose = os.getenv("BR_QUEUE_VERBOSE") == "1"
+        next_notice = 0 if verbose else time.monotonic() + 5
+        interval = 10 if verbose else 60
         while True:
             with locked(root):
                 if cancel.exists():
@@ -108,9 +110,11 @@ def admitted(resource, interactive):
                         path = running
                         cancel = path.with_suffix(".cancel")
                         break
-            if reason and time.monotonic() - last_notice >= 10:
+            if reason and (notices or verbose) and time.monotonic() >= next_notice:
                 print(f"br queue: {key} {resource}: {reason}", file=sys.stderr, flush=True)
-                last_notice = time.monotonic()
+                next_notice = time.monotonic() + interval
+                if not verbose:
+                    interval *= 4
             time.sleep(0.5 if ready else 0.05)
         yield ticket, cancel
     finally:

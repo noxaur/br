@@ -319,6 +319,7 @@ def load_replay(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("exe", type=Path)
+    parser.add_argument("-v", "--verbose", action="store_true", help="show every failure in full")
     parser.add_argument("--extended", action="store_true", help="20 cases per property, 60 per fuzzer")
     parser.add_argument("--seed", type=int, default=37)
     parser.add_argument("--artifacts", type=Path, default=Path("build/blackbox"))
@@ -365,12 +366,20 @@ def main():
             path = run_case(args, runner, family, name, seed, index, value, shrink=not args.replay)
             if path:
                 record = json.loads(path.read_text(encoding="utf-8"))
-                print(f"FAIL {family} {name} seed={seed} index={index} {record['message']}\n"
-                      f"  artifacts {path.parent}\n"
-                      f"  replay python3 tests/blackbox.py {shlex.quote(str(args.exe))} "
-                      f"--replay {shlex.quote(str(path))}", file=sys.stderr)
+                if args.verbose or len(failures) < 3:
+                    message = record["message"]
+                    if not args.verbose:
+                        message = " ".join(message.split())
+                        if len(message) > 240:
+                            message = message[:237] + "..."
+                    print(f"FAIL {family} {name} seed={seed} index={index} {message}\n"
+                          f"  artifacts {path.parent}\n"
+                          f"  replay python3 tests/blackbox.py {shlex.quote(str(args.exe))} "
+                          f"--replay {shlex.quote(str(path))}", file=sys.stderr)
                 failures.append(path)
                 skip.add((family, name))  # One reduced failure per generator is enough.
+    if len(failures) > 3 and not args.verbose:
+        print(f"Showing 3 failures. All artifacts: {args.artifacts}", file=sys.stderr)
     if runner.slow:
         print(f"blackbox: slow first calls: {len(runner.slow)}, longest {max(runner.slow):.0f} s; "
               f"each was repeated under the {args.timeout:g} s limit", file=sys.stderr)
