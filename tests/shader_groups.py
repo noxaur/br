@@ -189,6 +189,51 @@ def create(folder):
     scene.world = None
     tree.links.new(shader.outputs[0], surface)
 
+    # Uniform probes still pass through linked sockets. Compare to the
+    # renderer's linear EXR, including non-default alpha and hue semantics.
+    probe = tree.nodes.new("ShaderNodeEmission")
+    tree.links.new(probe.outputs[0], surface)
+
+    def save_probe(name, color):
+        tree.links.new(color, probe.inputs["Color"])
+        reference(name)
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / (name + ".blend")))
+
+    import zlib
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    png = folder / "straight.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", 1, 1, 8, 6, 0, 0, 0)) +
+                    chunk(b"IDAT", zlib.compress(bytes([0, 128, 64, 32, 128]))) + chunk(b"IEND", b""))
+    partial = tree.nodes.new("ShaderNodeTexImage")
+    partial.image = bpy.data.images.load(str(png))
+    partial.image.alpha_mode = "STRAIGHT"
+    tree.links.new(partial.outputs["Alpha"], probe.inputs["Strength"])
+    save_probe("straight", partial.outputs["Color"])
+    tree.links.remove(probe.inputs["Strength"].links[0])
+
+    combine = tree.nodes.new("ShaderNodeCombineColor")
+    combine.mode = "HSV"
+    hue = tree.nodes.new("ShaderNodeValue")
+    hue.outputs[0].default_value = 1.5
+    tree.links.new(hue.outputs[0], combine.inputs[0])
+    combine.inputs[1].default_value = combine.inputs[2].default_value = 1
+    save_probe("hue", combine.outputs[0])
+
+    curves = tree.nodes.new("ShaderNodeRGBCurve")
+    curves.mapping.black_level = (.25,) * 3
+    curves.inputs["Color"].default_value = (.5, .5, .5, 1)
+    save_probe("levels", curves.outputs[0])
+
+    attr = tree.nodes.new("ShaderNodeAttribute")
+    attr.attribute_type, attr.attribute_name = "OBJECT", "pair"
+    for name, values in (("pair", [.2, .6]), ("single", [.2])):
+        bpy.context.object["pair"] = values
+        save_probe(name, attr.outputs["Color"])
+    tree.links.new(shader.outputs[0], surface)
+
     # Add failure controls out of view after rendering the Cycles reference.
     for index, name in enumerate(("Unsupported", "Large", "Cycle", "Expanded", "Depth"), 1):
         tree, shader = plane(name, index)
@@ -328,6 +373,15 @@ def check(args, folder):
     assert min(target[::3]) < .01 and max(target[::3]) > .7
     for i, (got, want) in enumerate(zip(render(scene), target, strict=True)):
         assert abs(got - want) < .025, (i, got, want)
+
+    differences = {}
+    for stem in ("straight", "hue", "levels", "pair", "single"):
+        scene, _, _ = export(stem)
+        target = struct.unpack("<192f", scene.with_suffix(".rgb").read_bytes())
+        pixels = render(scene)
+        if max(abs(x - y) for x, y in zip(pixels, target, strict=True)) > .002:
+            differences[stem] = (pixels[:3], target[:3])
+    assert not differences, differences
 
     ingest = [sys.executable, ROOT / "tools/ingest.py"]
     package = folder / "package"

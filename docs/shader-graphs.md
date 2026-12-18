@@ -30,7 +30,7 @@ References point backward within one material. A whole `surface` binding exclude
 Unsupported value links can fall back independently. A failed closure branch can lose the entire surface, including emission.
 Check exporter warnings before debugging transport.
 
-Graph images accept `closest`, `linear` or `cubic` with an explicit `_repeat`, `_extend`, `_clip` or `_mirror` suffix. Bare `closest` and `linear` retain repeat addressing. Each cubic B-spline tap follows the chosen extension. Image Alpha uses the same coordinates and footprint as Color. The exporter restores HDR scale after filtering.
+Graph images accept `closest`, `linear` or `cubic` with an explicit `_repeat`, `_extend`, `_clip` or `_mirror` suffix. Bare `closest` and `linear` retain repeat addressing. Each cubic B-spline tap follows the chosen extension. Image Alpha uses the same coordinates and footprint as Color. When both are linked for straight-alpha sRGB, the graph unassociates the filtered channels before decoding with `srgb_to_linear 0 rgb`. The exporter restores HDR scale after filtering.
 
 `rgb_to_hsv 0 rgb` and `hsv_to_rgb 0 hsv` convert triples. The zero selects the standard mode. RGB Curves and Vector Curves accept uniform inputs and a varying factor. A linked dielectric diffuse weight can exceed one through `principled_weight` or `closure_diffuse_weight`. Existing `base_color` and `closure_diffuse` records still saturate.
 

@@ -222,6 +222,17 @@ bind paint emission_color c
     for i, got in enumerate(render(scene + PLANE, seed=case["seed"], depth=1)):
         assert abs(got - (1, 0, 0)[i%3]) < 2e-5, (i, got)
 
+    # Combine Color treats out-of-range hues as sector five. Decode the
+    # resulting sRGB after the conversion to exercise both branches.
+    graph = """node paint hsv color 1.5 1 .5
+node paint encoded hsv_to_rgb 0 hsv
+node paint out srgb_to_linear 0 encoded
+bind paint emission_color out
+"""
+    half = ((.5 + .055)/1.055)**2.4
+    for i, got in enumerate(render(head + graph + PLANE, seed=case["seed"], depth=1)):
+        assert abs(got - (half, 0, half)[i%3]) < 2e-5, (i, got)
+
 
 def invalid_image(rng, index):
     head = CAMERA + RGB + "\ntex t 1 1 linear\nrow 3f0000003f0000003f000000\nnode paint p uv\n"

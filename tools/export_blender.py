@@ -270,11 +270,14 @@ def image_pixels(image, *, environment=False, channel=None):
     if channel == "Alpha":
         rgb = np.repeat(rgba[:, :, 3:], 3, axis=2)
         encoding = "linear"
-    elif channel == "Color" and not image.is_float and image.alpha_mode == "STRAIGHT" and not space.is_data:
+    elif channel in {"Color", "Encoded"} and not image.is_float and image.alpha_mode == "STRAIGHT" and not space.is_data:
         rgb *= rgba[:, :, 3:]
     if not np.isfinite(rgb).all():
         raise ValueError("non-finite image")
     if channel:
+        if channel == "Encoded":
+            # Filter premultiplied bytes and unassociate before sRGB decoding.
+            encoding = "linear"
         # Preserve HDR range and signed values through normalized scene textures.
         lo = min(0., float(rgb.min()))
         scale = max(1., float(rgb.max()) - lo)
@@ -1509,12 +1512,14 @@ class ShaderGraph:
 
             if socket.identifier == "Alpha":
                 return self.emit("x", sample("Alpha"))
-            color = sample("Color")
-            if (node.outputs["Alpha"].is_linked and image.alpha_mode not in {"NONE", "CHANNEL_PACKED"}
-                    and not image.colorspace_settings.is_data):
+            unassociate = (node.outputs["Alpha"].is_linked and image.alpha_mode not in {"NONE", "CHANNEL_PACKED"}
+                           and not image.colorspace_settings.is_data)
+            encoded = unassociate and not image.is_float and image.colorspace_settings.name == "sRGB"
+            color = sample("Encoded" if encoded else "Color")
+            if unassociate:
                 alpha = self.emit("x", sample("Alpha"))
                 color = self.emit("div", color, alpha)
-            return color
+            return self.emit("srgb_to_linear", "0", color) if encoded else color
         if kind in {"CURVE_RGB", "CURVE_VEC"}:
             # Resolve uniform colors through group boundaries without folding
             # the factor, which may itself vary over the surface.
@@ -1528,11 +1533,8 @@ class ShaderGraph:
             def channel(i, x):
                 if kind == "CURVE_VEC":
                     return mapping.evaluate(mapping.curves[i], float(x))
-                black = mapping.black_level[i]
-                span = mapping.white_level[i] - black
-                if not span:
-                    raise ValueError("zero RGB Curves white range")
-                combined = mapping.evaluate(mapping.curves[3], (float(x)-black)/span)
+                # Shader curves use the combined and per-channel tables directly.
+                combined = mapping.evaluate(mapping.curves[3], float(x))
                 return mapping.evaluate(mapping.curves[i], combined)
             adjusted = self.constant(tuple(channel(i, x) for i, x in enumerate(color)))
             return self.emit("mix", read(inputs[0]), self.constant(tuple(map(float, color))), adjusted)
@@ -1540,6 +1542,7 @@ class ShaderGraph:
             hue, saturation, value, factor, color = map(read, inputs)
             hsv = self.emit("rgb_to_hsv", "0", color)
             h = self.emit("add", self.emit("x", hsv), self.emit("sub", hue, self.constant(.5)))
+            h = self.emit("sub", h, self.emit("floor", h))
             s = self.saturate(self.emit("mul", self.emit("y", hsv), saturation))
             v = self.emit("mul", self.emit("z", hsv), value)
             adjusted = self.emit("hsv_to_rgb", "0", self.emit("combine", h, s, v))
@@ -1785,7 +1788,8 @@ class EvaluatedGraph(ShaderGraph):
             return np.stack((np.where(valid, (h/6)%1, 0), np.where(valid, d/v, 0), v), axis=-1)
         if op == "hsv_to_rgb":
             h, s, v = np.split(args[1], 3, axis=-1)
-            h = (h%1)*6
+            h = np.where(h == 1, 0, h)*6
+            h = np.where((h < 0) | (h >= 6), 5 + (h - np.floor(h)), h)
             channels = np.concatenate((np.abs(h-3)-1, 2-np.abs(h-2), 2-np.abs(h-4)), axis=-1)
             return v*(1+s*(np.clip(channels, 0, 1)-1))
         if op == "closure_radiance":
@@ -1847,10 +1851,11 @@ def numeric_attribute(owners, name, output, domain):
             continue
         if isinstance(value, (int, float)):
             rgb, alpha = (float(value),)*3, 1.
-        elif not isinstance(value, str) and hasattr(value, "__len__") and len(value) in (3, 4):
+        elif not isinstance(value, str) and hasattr(value, "__len__") and 1 <= len(value) <= 4:
             if not all(isinstance(x, (float, int)) for x in value):
                 continue
-            rgb, alpha = tuple(value[:3]), value[3] if len(value) == 4 else 1.
+            rgb = tuple(value[:3]) + (0.,)*max(0, 3-len(value))
+            alpha = value[3] if len(value) == 4 else 1.
         else:
             continue
         if output == "Alpha":
