@@ -220,16 +220,9 @@ class Farm:
             env["BR_WORKERS"] = str(test_workers.LOCAL_WORKERS)
         try:
             self.fleet = dispatch.Fleet.load(env)
-            targets = [(d, h) for d, h in dispatch.candidates("auto", env, self.fleet)
-                       if h is not None and d != "omarchy"]
+            targets = dispatch.remote_workers(env, self.fleet, args.device)
         except dispatch.DispatchError as exc:
             raise FarmError(str(exc)) from None
-        unknown = set(args.device) - {d for d, _ in targets}
-        if unknown:
-            raise FarmError("--device %s is not a remote worker in the workers file (known: %s)"
-                            % (", ".join(sorted(unknown)), ", ".join(d for d, _ in targets) or "none"))
-        if args.device:
-            targets = [t for t in targets if t[0] in args.device]
         self.workers, self.excluded, self.absent_workers = {}, {}, {}
         results = self.probe(targets)
         # A sleeping WSL distribution can take longer than one probe to start; ask those once more.

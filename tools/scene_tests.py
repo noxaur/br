@@ -131,6 +131,10 @@ def run(args):
         ids = list(dict.fromkeys(args.ids))
     backends = [args.backend] if args.backend else [b for b in BACKENDS if b in available("", ["cpu"])]
     groups = list(routes(backends))
+    for _, flags in groups:
+        if "--farm" in flags:
+            for device in args.device:
+                flags.extend(["--device", device])
     if not backends or {b for devices, _ in groups for b in devices} != set(backends):
         raise ValueError("no route to one or more requested backends")
     if args.plan or args.verbose:
@@ -303,6 +307,7 @@ def summarize(out, report, verbose):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", action="append", default=[])
     parser.add_argument("--backend", choices=BACKENDS)
     parser.add_argument("-v", "--verbose", action="store_true", help="stream batch and scene details")
     parser.add_argument("--plan", action="store_true")

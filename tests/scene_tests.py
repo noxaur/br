@@ -50,11 +50,14 @@ def check_matrix(root):
     # Supply controlled public report.json responses at the corpus executable
     # boundary. The real index CLI supplies the evidence for each scene.
     (root / "tools/corpus.py").write_text("""
-import json, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
 from pathlib import Path
 key = sys.argv[2]
 path = Path("build/corpus/cache") / (key + ".blend")
 assert "--backend" in sys.argv and sys.argv[sys.argv.index("--backend")+1] == "cpu"
+assert ("--farm" in sys.argv) == bool(os.environ["BR_TEST_REMOTE_BACKENDS"])
+devices = [sys.argv[i + 1] for i, flag in enumerate(sys.argv) if flag == "--device"]
+assert devices == (["west", "east"] if "--farm" in sys.argv else [])
 assert ("--ingest" in sys.argv) == key.endswith("furnace")
 proof = json.loads(subprocess.check_output([sys.executable, "tools/ingest.py", "index", path]))
 digest = proof["files"][0]["sha256"]
@@ -116,6 +119,8 @@ if mode == "duplicate" and "--ingest" in sys.argv:
             verbose = run(root, "--verbose", "--backend", "cpu", "--offline", *ids,
                           extra={"BR_TEST_REMOTE_BACKENDS": ""})
             assert "scene progress 843" in verbose
+            run(root, "--backend", "cpu", "--offline", "--device", "west", "--device", "east", *ids,
+                extra={"BR_TEST_LOCAL_BACKENDS": "", "BR_TEST_REMOTE_BACKENDS": "cpu"})
         if mode == "unsupported" and strict:
             assert "no camera" in log and "replay python3 tools/corpus.py run " + ids[1] in log
         assert bool(report["problems"]) == bool(status), (mode, log)

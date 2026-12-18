@@ -265,6 +265,34 @@ def candidates(device_opt, env=None, fleet=None):
     return out
 
 
+def remote_workers(env, fleet, names):
+    """Select test workers by name before deduplicating their SSH destinations."""
+    targets = []
+    seen = set()
+    known = []
+    controller = None
+    for device in ("omarchy", "mac", *fleet.extra()):
+        try:
+            host = host_of(device, env, fleet)
+        except DispatchError:
+            continue
+        key = (host, fleet.shell(device))
+        if device == "omarchy":
+            controller = key
+            continue
+        if host is None or key == controller:
+            continue
+        known.append(device)
+        if (not names or device in names) and key not in seen:
+            seen.add(key)
+            targets.append((device, host))
+    unknown = set(names) - set(known)
+    if unknown:
+        raise DispatchError("--device %s is not a remote worker in the workers file (known: %s)"
+                            % (", ".join(sorted(unknown)), ", ".join(known) or "none"), 2)
+    return targets
+
+
 def probe_all(targets, deadline, log, fleet=None):
     """Probe in parallel. Returns {(device, host): info or Exception}."""
     budget = max(0.1, min(PROBE_TIMEOUT, deadline - time.monotonic()))

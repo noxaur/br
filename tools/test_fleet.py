@@ -87,6 +87,8 @@ def run_local(backend, args, built, results, folder):
 
 def run(args):
     flags = ["--backend", args.backend] if args.backend else []
+    for device in args.device:
+        flags.extend(["--device", device])
     if args.plan:
         flags.append("--plan")
     failures, built = [], []
@@ -174,6 +176,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(prog="br test", description=__doc__)
+    parser.add_argument("--device", "--worker", action="append", default=[], help="limit remote workers (repeatable)")
     parser.add_argument("--backend", choices=test_workers.BACKENDS, help="restrict all stages to one backend")
     parser.add_argument("--plan", "--list", action="store_true", help="list potential checks without probing or rendering")
     parser.add_argument("-v", "--verbose", action="store_true", help="show individual checks, worker diagnostics and scene batches")
