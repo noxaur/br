@@ -179,6 +179,10 @@ def cases(root, rng):
             case = new("refuse-" + key).noisy()
             case.settings[1][key] = value
             assert text in case.run(code=2), key
+        case = new("swapped").noisy()
+        case.settings[0].update(seed=1, reference_seed=2)
+        case.settings[1].update(seed=2, reference_seed=1)
+        assert "overlap" in case.run(code=2)
         case = new("duplicate").noisy()
         assert "duplicate scene/backend" in case.run(code=2, duplicate=True)
         case = new("mutation").noisy()
@@ -192,6 +196,12 @@ def cases(root, rng):
                                 capture_output=True, text=True, timeout=60)
         assert result.returncode == 2 and "Traceback" not in result.stderr, result
 
+    def omission():
+        case = new("omission", status="omission", limit=.12).noisy(candidate=.2)
+        for row in case.rows:
+            row["metrics"]["combined"].update(rmse=.2, within_limit=False)
+        assert case.run()["label"] == "bias-above-limit"
+
     def thresholds():
         # The same images move between labels only through the two flags. No limit is rewritten.
         case = new("flags", limit=.2).noisy(candidate=.02, noise=.02)
@@ -199,7 +209,7 @@ def cases(root, rng):
         row = case.run("--relative", "0.02")
         assert row["label"] == "bias-detected" and row["limits"] == [.2, .2], row
 
-    return [noise_only, offsets, constant_residual, single_pixel, shared_images, sizes, pairing, refusals, thresholds]
+    return [noise_only, offsets, constant_residual, single_pixel, shared_images, sizes, pairing, refusals, thresholds, omission]
 
 
 def main():

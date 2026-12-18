@@ -5,7 +5,7 @@
   python3 tools/corpus_bias.py SWEEP_A SWEEP_B [--backend cpu] [--json out.json]
 
 A sweep is a scene matrix folder (build/corpus/runs/matrix-*, whose report lists its runs), a single run folder, or
-a text file naming run folders one per line. The two sweeps must use different candidate seeds and different
+a text file naming run folders one per line. The two sweeps must use disjoint sets of candidate and
 reference seeds and otherwise equal render settings. Each scene/backend must appear once per sweep at most.
 Mutations depend on the seed and cannot be paired. Kept images are enough, so --compact runs work.
 
@@ -120,7 +120,8 @@ def label(entry, z, relative):
     if entry["pixel_spread"] is None:
         return "ambiguous", "one pixel: no spread to judge the estimate against"
     bias2, band = entry["signed_bias_squared"], z * entry["pixel_spread"]
-    if "fail" in entry["status"]:
+    # An omission takes precedence over the RGB verdict in a corpus report.
+    if "fail" in entry["status"] or any(r > limit for r, limit in zip(entry["rmse"], entry["limits"])):
         if bias2 - band > max(entry["limits"]) ** 2:
             return "bias-above-limit", ""
         if bias2 + band < min(entry["limits"]) ** 2:
@@ -151,8 +152,8 @@ def main():
         (rows_a, set_a), (rows_b, set_b) = sweep(args.a), sweep(args.b)
         if set_a[2:] != set_b[2:]:
             raise ValueError(f"settings differ: {set_a[2:]} and {set_b[2:]}")
-        if set_a[0] == set_b[0] or set_a[1] == set_b[1]:
-            raise ValueError("the sweeps must differ in both the candidate seed and the reference seed")
+        if set(set_a[:2]) & set(set_b[:2]):
+            raise ValueError("the candidate seed and the reference seed must not overlap across sweeps")
         results = []
         for key in sorted(rows_a):
             scene, backend = key
