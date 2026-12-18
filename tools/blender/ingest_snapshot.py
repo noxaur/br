@@ -763,7 +763,16 @@ class Geometry:
         if ob.type in ("MESH", "CURVES", "POINTCLOUD", "VOLUME") and pointer in self.by_pointer:
             return self.by_pointer[pointer]
         if ob.type == "MESH":
-            key = self.store(*mesh_geometry(data, self.diagnostics, subject))
+            # Subdivision can expose a wrapper with edge counts but no built-in
+            # topology attributes. Materialize its evaluated mesh before indexing.
+            materialize = self.order_edges and len(data.edges) and ".edge_verts" not in data.attributes
+            if materialize:
+                data = ob.to_mesh()
+            try:
+                key = self.store(*mesh_geometry(data, self.diagnostics, subject))
+            finally:
+                if materialize:
+                    ob.to_mesh_clear()
         elif ob.type == "CURVES":
             key = self.store(*curves_geometry(data, self.diagnostics, subject))
         elif ob.type == "POINTCLOUD":
