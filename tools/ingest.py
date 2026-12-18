@@ -97,7 +97,7 @@ def safe_path(path):
 def host_path(raw):
     """True for an absolute path. Blender writes paths relative to the .blend with a leading //."""
     return (raw.startswith("/") and not raw.startswith("//")) or bool(re.match(r"^[A-Za-z]:[\\/]", raw)) \
-        or raw.startswith("\\\\")
+        or raw.startswith("\\")
 
 
 def manifest_text(manifest):

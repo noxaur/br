@@ -123,7 +123,9 @@ def id_ref(value):
 
 
 def is_absolute(raw):
-    return not raw.startswith("//") and (os.path.isabs(raw) or bool(re.match(r"^[A-Za-z]:[\\/]", raw)))
+    # A drive-less Windows root is still host-specific, including Unix paths
+    # Blender translates to a single leading backslash on Windows.
+    return not raw.startswith("//") and (raw.startswith(("/", "\\")) or bool(re.match(r"^[A-Za-z]:[\\/]", raw)))
 
 
 def raw_digest(raw):
@@ -203,7 +205,7 @@ def scan_dependencies(paths, diagnostics):
         authored = raw
         if is_absolute(raw):
             # Never write a host path. The digest identifies the authored string.
-            authored = "<ROOT>/" + rel if rel is not None else "<EXTERNAL>/" + os.path.basename(absolute)
+            authored = "<ROOT>/" + rel if rel is not None else "<EXTERNAL>/" + re.split(r"[\\/]", raw.rstrip("\\/"))[-1]
             if rel is not None:
                 paths.normal[raw] = authored
         key = (authored, library_key(owner) or "", raw_digest(raw))
