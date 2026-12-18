@@ -2,6 +2,7 @@
 
 ## Next
 
+- Stop tools/check.py from putting the BLENDER folder (for example /usr/bin) ahead of PATH, which shadows user tools such as make.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
