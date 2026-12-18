@@ -370,6 +370,22 @@ def check_fidelity_and_routing(w):
     assert diff["settings_differ"] == {"reference_seed": [237, 0], "reference_spp": [32, 2048]}
     w.run("run", ids[0], "--reference-seed", "-1", code=2)
     w.run("run", ids[0], "--reference-spp", "65537", code=2)
+    # A deterministic renderer and reference have zero scatter and a known, nonzero bias.
+    replicas = []
+    for seed in (617, 1931):
+        replica, _ = w.report(w.run("run", "blender/bsdf/diffuse", "--backend", "cpu",
+                                    "--seed", seed, "--reference-seed", seed + 1))
+        replicas.append(replica)
+    cmd = [PY, str(ROOT / "tools/corpus_replicates.py")]
+    stat = subprocess.run([*cmd, *replicas], check=True, capture_output=True, text=True)
+    measured, = json.loads(stat.stdout)["results"]
+    assert measured["candidate_variance"] == measured["reference_variance"] == 0
+    assert abs(measured["signed_bias_squared"] - .11**2) < 1e-7
+    invalid = subprocess.run([*cmd, replicas[0], replicas[0]], capture_output=True, text=True)
+    assert invalid.returncode == 2 and "distinct" in invalid.stderr
+    (replicas[0] / "0000-none/scene.br").write_text("changed")
+    invalid = subprocess.run([*cmd, *replicas], capture_output=True, text=True)
+    assert invalid.returncode == 2 and "changed export" in invalid.stderr
     other = w.run("run", *ids[:2], "--backend", "cpu", "--seed", "5", code=0)
     w.run("agree", local_folder, w.report(other)[0], code=1)
     w.run("agree", local_folder, w.tmp / "missing", code=2)

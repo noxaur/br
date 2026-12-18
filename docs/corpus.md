@@ -70,6 +70,9 @@ Both dicing wireframes still miss the threshold. Three hair scenes lack hair clo
 
 ### Check the reference noise first
 
+Run `python3 tools/corpus_replicates.py RUN_A RUN_B ...` with distinct candidate and reference seeds and otherwise identical settings.
+It reports per-render variance and the mean cross-product of residuals from different seed pairs. That estimate of squared bias can be negative near zero. Two runs are exploratory. Neither the estimate nor a higher sample count changes the original score.
+
 Two Cycles renders at 32 spp can differ by more than the threshold. Render the scene at 2048 spp and
 compare the seed 237 reference with it before debugging br. The difference estimates sampling noise for this pair. It does not bound the error of another renderer.
 
