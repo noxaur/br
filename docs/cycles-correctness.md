@@ -29,29 +29,37 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 
 | | Difference | Measured or predicted effect | Evidence |
 | --- | --- | --- | --- |
-| B1 | Reflective and Refractive Caustics switches reach glass only | Floor lit through a metal ceiling: br 0.42, Cycles 0 | Measured |
-| B2 | Principled GGX alpha has a floor of 0.01 | Highlight peak at roughness 0.05: br 88.4, Cycles 1415 (16×). At 0.03: 123× | Measured |
+| B1 (fixed) | Reflective and Refractive Caustics switches reach glass only | Floor lit through a metal ceiling: br 0.42, Cycles 0 | Measured |
+| B2 (fixed) | Principled GGX alpha has a floor of 0.01 | Highlight peak at roughness 0.05: br 88.4, Cycles 1415 (16×). At 0.03: 123× | Measured |
 | B3 | Clamp Direct and Indirect skip sampled area, spot, Sun and mesh lights, and the exporter drops the clamp without `--sample-clamp` | Area light with Clamp Direct 0.2: br 1.00, Cycles 0.20 | Measured |
-| B6 | Glossy closures do not raise a shading normal that reflects below the surface | Metal with a 55° tilted normal under a unit world: br 0.002, Cycles about 0.5 | Measured, Cycles value estimated |
+| B6 (fixed) | Glossy closures do not raise a shading normal that reflects below the surface | Metal with a 55° tilted normal under a unit world: br 0.002, Cycles about 0.5 | Measured, Cycles value estimated |
 | B8 | Glossy BSDF exports as a Schlick metal | Colour 0.3 at cos 0.2: br 0.53, Cycles 0.30 (+77%) | Source |
-| B10 | The pixel filter is never exported | Default Blackman-Harris 1.5 px puts 11.9% of an edge into the next pixel. br puts 0 | Source |
+| B10 (fixed) | The pixel filter is never exported | Default Blackman-Harris 1.5 px puts 11.9% of an edge into the next pixel. br puts 0 | Source |
 | B4 (fixed) | `--pass depth` stored ray distance and averaged samples | Plane 5 units away at 90° field of view: br up to 8.29, Cycles 5 | Measured |
 | B5 (fixed) | `--pass normal` stored the triangle's winding normal | Back face seen from +z: br −1, Cycles +1. Smooth and bumped normals are lost too | Measured |
 | B13 | Sheen uses a Charlie lobe where Cycles uses the LTC microfiber model | White Sheen BSDF under a unit world, normal view, roughness 0.5: br 0.083, Cycles 0.019. At roughness 1: br 0.141, Cycles 0.342 | Measured |
-| B11 | Area light Spread is ignored with a warning | Spread 90°: br 4.66× too dark on axis and lit beyond 45°, where Cycles is black | Source |
+| B11 (fixed) | Area light Spread is ignored with a warning | Spread 90°: br 4.66× too dark on axis and lit beyond 45°, where Cycles is black | Source |
 | B14 | Metallic BSDF conductor Fresnel becomes Schlick from F0 | Iron (n 2.9, k 3.0) at cos 0.2: br 0.678, Cycles 0.527 (+29%) | Source |
-| B15 | Portal lights export as emitters. Cast Shadow off, camera-visible area and spot lights and light Max Bounces are dropped | A portal adds its default 10 W to the room. A shadowless lamp casts shadows | Source |
+| B15 (fixed on CPU) | Portal lights export as emitters. Cast Shadow off, camera-visible area and spot lights and light Max Bounces are dropped | A portal adds its default 10 W to the room. A shadowless lamp casts shadows | Source |
 | B16 | Subsurface radius and entry differ by method | Random Walk free path longer by 1/(1 − g). Burley and Legacy lack the 0.25/π radius scale (about 12.6×). Skin has no radius or entry rule | Source for g, Likely for the rest |
-| B7 | A portal crossing uses the bounce budget | Emitter behind two portals at depth 1: br 0, Cycles 0.75 | Measured |
-| B17 | Translucent scatter counts as a diffuse bounce | Differs when Transmission and Diffuse bounces differ, and leaks a world hidden from transmission | Source |
-| B18 | The bump shadowing term scales glossy closures | 30° tilt at cos 0.1: glossy darker by a factor 0.61, Cycles 1 | Source |
-| B9 | Polygonal aperture is turned by π/n | Three blades: blur skewness +0.54 in br, −0.54 in Cycles (corner on the opposite side) | Measured |
+| B7 (fixed) | A portal crossing uses the bounce budget | Emitter behind two portals at depth 1: br 0, Cycles 0.75 | Measured |
+| B17 (fixed) | Translucent scatter counts as a diffuse bounce | Differs when Transmission and Diffuse bounces differ, and leaks a world hidden from transmission | Source |
+| B18 (fixed) | The bump shadowing term scales glossy closures | 30° tilt at cos 0.1: glossy darker by a factor 0.61, Cycles 1 | Source |
+| B9 (fixed) | Polygonal aperture is turned by π/n | Three blades: blur skewness +0.54 in br, −0.54 in Cycles (corner on the opposite side) | Measured |
 | B19 | Specular Tint scales the whole dielectric Fresnel, and metallic edge tint is dropped | Tint 0 at cos 0.1: br 0, Cycles about 0.39 | Likely |
-| B12 | A spot sphere light applies its cone to points inside the sphere | Floor point inside the sphere, outside the cone: br 0.041, Cycles 0.159 | Measured |
-| B20 | Small node differences | Scalar Map Range with equal From values: br `to_min`, Cycles 0. Constant Color Ramp switches up to 1/255 early. Legacy tangent normal maps normalize the interpolated normal. Negative Bump strength is not clamped | Source |
-| B21 | Film and camera gaps | Far clip, denoising albedo and normal definitions, adaptive stopping rule, panorama shift on the short axis, 16-step shutter, aperture blades 1 or 2 rejected | Source |
+| B12 (fixed) | A spot sphere light applies its cone to points inside the sphere | Floor point inside the sphere, outside the cone: br 0.041, Cycles 0.159 | Measured |
+| B20 (partly fixed) | Small node differences | Scalar Map Range with equal From values: br `to_min`, Cycles 0. Constant Color Ramp switches up to 1/255 early. Legacy tangent normal maps normalize the interpolated normal. Negative Bump strength is not clamped | Source |
+| B21 (partly fixed) | Film and camera gaps | Far clip, denoising albedo and normal definitions, adaptive stopping rule, panorama shift on the short axis, 16-step shutter, aperture blades 1 or 2 rejected | Source |
 
 Corrections should land with the matching case moved from `OPEN` to `CONTROLS` in the [test](../tests/cycles_correctness.py).
+
+Status after the parity pass: B1, B2, B6, B7, B9, B10, B11, B12, B17 and B18 are fixed on CPU, CUDA and Metal sources and
+pass live Cycles cases in `tests/cycles_live.py` or controls in `tests/cycles_correctness.py`. B6 measures Cycles 0.7261
+and br 0.7258 (`tests/cycles_correctness_blender.py`). B15 is fixed on CPU; CUDA and Metal refuse Cast Shadow off and light
+Max Bounces with a diagnostic. For B20, live Cycles renders `to_min` for equal From values and clamps a negative Bump
+strength, as br does; the Constant ramp now steps on the 256-entry table; legacy tangent frames remain. For B21, Clip End
+and 1- or 2-blade apertures are fixed. B3, B8, B13, B14, B16 and B19 remain open; `tests/cycles_live.py` reports B8, B14
+and B19 as `OPEN`.
 
 ### Where each difference lives
 
