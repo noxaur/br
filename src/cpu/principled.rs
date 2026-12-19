@@ -36,6 +36,8 @@ pub struct Bsdf {
     aspect: f64,
     coat_ior: f64,
     sheen: Option<f64>,
+    pub conductor: Option<[V; 2]>,
+    pub beckmann: bool,
     coat: Option<CoatLobe>,
     pub base: V,
     pub metallic: f64,
@@ -77,6 +79,8 @@ impl Bsdf {
             aspect: 1.,
             coat_ior: 0.,
             sheen: None,
+            conductor: None,
+            beckmann: false,
             coat: None,
             base,
             metallic,
@@ -108,7 +112,7 @@ impl Bsdf {
         if sheen {
             self.singular = false;
             self.a2 = 1.;
-            self.sheen = Some(roughness.max(0.05));
+            self.sheen = Some(roughness.max(0.001));
         }
         self
     }
@@ -125,7 +129,7 @@ impl Bsdf {
         if self.metallic == 0. {
             return fd * cd;
         }
-        let fm = br::coat::iridescence(c, self.film, Some(self.base));
+        let fm = br::coat::metal_film(c, self.film, self.base, self.conductor);
         fm * cm * self.metallic + fd * ((1. - self.metallic) * cd)
     }
     fn film_diffuse(&self, c: f64, rest: f64) -> V {
@@ -133,6 +137,27 @@ impl Bsdf {
             return V::splat(rest);
         }
         V::splat(1.) - br::coat::iridescence(c, self.film, None)
+    }
+    fn metal(&self, c: f64) -> V {
+        let Some([eta, k]) = self.conductor else {
+            return self.base + (V::splat(1.) - self.base) * schlick(c);
+        };
+        let channel = |n: f64, k: f64| {
+            // Unpolarized Fresnel for the complex index n + i k.
+            let s2 = 1. - c * c;
+            let t = n * n - k * k - s2;
+            let q = t.hypot(2. * n * k);
+            let a = (0.5 * (q + t)).max(0.).sqrt();
+            let b = 2. * a * c;
+            let rs = (q + c * c - b) / (q + c * c + b).max(1e-30);
+            let p = q * c * c + s2 * s2;
+            0.5 * rs * (1. + (p - b * s2) / (p + b * s2).max(1e-30))
+        };
+        V(
+            channel(eta.0, k.0),
+            channel(eta.1, k.1),
+            channel(eta.2, k.2),
+        )
     }
     fn fresnel(&self, c: f64) -> f64 {
         if self.coat_ior > 0. {
@@ -174,7 +199,7 @@ impl Bsdf {
             return None;
         }
         let nv = n.dot(v).clamp(0., 1.);
-        let metal = self.base + (V::splat(1.) - self.base) * schlick(nv);
+        let metal = self.metal(nv);
         let fd = self.fresnel(nv);
         let (fresnel, rest) = match self.ms {
             None => (
@@ -337,16 +362,23 @@ impl Bsdf {
         let nv = n.dot(v).max(0.);
         let (nh, vh) = (n.dot(h), v.dot(h));
         if let Some(r) = self.sheen {
-            // Charlie NDF with Neubelt masking. Sample it by cosine so it
-            // also participates in indirect transport and area-light MIS.
-            let inv = 1. / r;
-            let d = (2. + inv) * (1. - nh * nh).max(0.).powf(0.5 * inv) / (2. * PI);
+            // The layer weight already includes the directional albedo.
+            // Evaluate the transformed cosine against our cosine proposal.
+            let [a, b, _] = br::sheen_ltc(nv, r);
+            let tangent = v - n * nv;
+            let x = if tangent.dot(tangent) > 1e-14 {
+                tangent.unit().dot(l)
+            } else {
+                0.
+            };
+            let length2 =
+                (a * x + b * nl).powi(2) + a * a * (1. - nl * nl - x * x).max(0.) + nl * nl;
             return (
-                self.base * (0.25 * d / (nl + nv - nl * nv).max(1e-10)),
+                self.base * ((a / length2).powi(2) * FRAC_1_PI),
                 nl * FRAC_1_PI,
             );
         }
-        let metal = self.base + (V::splat(1.) - self.base) * schlick(vh);
+        let metal = self.metal(vh);
         let fd = self.fresnel(vh);
         let fresnel = match self.ms {
             None => metal * self.metallic + V::splat(fd * (1. - self.metallic)),
@@ -364,6 +396,18 @@ impl Bsdf {
         } else {
             (0., 0.)
         };
+        // Keep the GGX proposal PDF. Only the physical distribution and
+        // correlated Smith masking change for Beckmann conductors.
+        let d = if self.beckmann && nh > 0. {
+            let s2 = if self.aspect == 1. {
+                (1. - nh * nh).max(0.)
+            } else {
+                self.ellipse(n, h, self.aspect)
+            };
+            (-s2 / (self.a2 * nh * nh)).exp() / (PI * self.a2 * nh.powi(4))
+        } else {
+            d
+        };
         let vis = if nv <= 0. {
             0.
         } else {
@@ -377,7 +421,24 @@ impl Bsdf {
             };
             let gv = nl * smith(v, nv);
             let gl = nv * smith(l, nl);
-            0.5 / (gv + gl)
+            if self.beckmann {
+                let lambda = |w, c: f64| {
+                    let sin2 = if self.aspect == 1. {
+                        (1. - c * c).max(0.)
+                    } else {
+                        self.ellipse(n, w, self.aspect.recip())
+                    };
+                    let a = c / (a2 * sin2).sqrt().max(1e-12);
+                    if a >= 1.6 {
+                        0.
+                    } else {
+                        (1. - 1.259 * a + 0.396 * a * a) / (3.535 * a + 2.181 * a * a)
+                    }
+                };
+                0.25 / (nv * nl * (1. + lambda(v, nv) + lambda(l, nl)))
+            } else {
+                0.5 / (gv + gl)
+            }
         };
         let rest = match self.ms {
             None => 1. - fd,
@@ -410,7 +471,7 @@ impl Bsdf {
         let nv = n.dot(v).clamp(0., 1.);
         let (cm, _, rest) = self.ms.unwrap_or((V::splat(1.), 1., 1. - dielectric(nv)));
         let mean = |c: V| (c.0 + c.1 + c.2) / 3.;
-        let metal = self.base + (V::splat(1.) - self.base) * schlick(nv);
+        let metal = self.metal(nv);
         let glossy =
             self.metallic * mean(metal * cm) * self.energy + (1. - self.metallic) * (1. - rest);
         let diffuse = (1. - self.metallic) * mean(self.base) * rest;

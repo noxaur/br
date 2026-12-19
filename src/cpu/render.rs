@@ -94,6 +94,7 @@ fn direction_about(axis: V, z: f64, v: f64) -> V {
 /// GGX glass with an optional Filter Glossy lower bound on alpha. The opaque
 /// Principled layer still uses the original Fresnel to attenuate diffuse.
 struct GlassFilter {
+    beckmann_refraction: bool,
     sheet_reflection: Option<bool>,
     tangent: V,
     aspect: f64,
@@ -206,6 +207,36 @@ impl GlassFilter {
         let nl = self.n.dot(l);
         if nv <= 0. || nl == 0. {
             return (V::ZERO, 0.);
+        }
+        if self.beckmann_refraction {
+            if nl >= 0. || !self.refract || !transmission {
+                return (V::ZERO, 0.);
+            }
+            // Walter et al. transmission half-vector and change of measure.
+            // The sampling proposal is the projected Beckmann NDF.
+            let h = self.view + l * self.eta;
+            let h2 = h.dot(h);
+            if h2 < 1e-20 {
+                return (V::ZERO, 0.);
+            }
+            let h = h * h2.sqrt().recip().copysign(self.n.dot(h));
+            let (nh, vh, lh) = (self.n.dot(h), self.view.dot(h), l.dot(h));
+            if nh <= 0. || vh <= 0. || lh >= 0. {
+                return (V::ZERO, 0.);
+            }
+            let a2 = self.alpha.powi(2);
+            let d = ((1. - nh.powi(-2)) / a2).exp() / (PI * a2 * nh.powi(4));
+            let jac = -self.eta.powi(2) * lh / h2;
+            let lambda = |c: f64| {
+                let a = c / (self.alpha * (1. - c * c).max(0.).sqrt()).max(1e-12);
+                if a >= 1.6 {
+                    0.
+                } else {
+                    (1. - 1.259 * a + 0.396 * a * a) / (3.535 * a + 2.181 * a * a)
+                }
+            };
+            let g = (1. + lambda(nv) + lambda(-nl)).recip();
+            return (self.tint * (d * jac * vh * g / nv), d * nh * jac);
         }
         if let Some(reflect) = self.sheet_reflection {
             if (nl > 0.) != reflect
@@ -332,6 +363,19 @@ impl GlassFilter {
         let nv = n.dot(self.view);
         if nv <= 0. {
             return None;
+        }
+        if self.beckmann_refraction {
+            let z = (1. - self.alpha.powi(2) * (1. - u).max(1e-12).ln())
+                .sqrt()
+                .recip();
+            let h = direction_about(n, z, v);
+            let vh = self.view.dot(h);
+            let k = self.eta.powi(2) + vh * vh - 1.;
+            if k <= 0. || vh <= 0. {
+                return None;
+            }
+            let l = (h * (vh - k.sqrt()) - self.view) * self.eta.recip();
+            return (l.dot(n) < 0.).then_some((l, false, 0.));
         }
         let [wd, wr, _] = if self.sheet_reflection.is_some() {
             [0., 1., 0.]
@@ -630,12 +674,12 @@ fn cap_hit(rgb: V, limit: f64) -> V {
     }
     // Above three times the largest allowed limit, the clamp always binds.
     // Normalize extreme values before summing to avoid overflow.
-    let peak = rgb.largest();
+    let peak = rgb.map(f64::abs).largest();
     if peak > 3e12 {
         let unit = rgb.map(|v| v / peak);
-        return unit * (3. * limit / (unit.0 + unit.1 + unit.2));
+        return unit * (3. * limit / (unit.0.abs() + unit.1.abs() + unit.2.abs()));
     }
-    let mean = (rgb.0 + rgb.1 + rgb.2) / 3.;
+    let mean = (rgb.0.abs() + rgb.1.abs() + rgb.2.abs()) / 3.;
     if mean > limit {
         rgb * (limit / mean)
     } else {
@@ -653,10 +697,113 @@ fn hemisphere(n: V, angle: f64, r2: f64) -> V {
     let r = r2.sqrt();
     (u * (angle.cos() * r) + n.cross(u) * (angle.sin() * r) + n * (1. - r2).max(0.).sqrt()).unit()
 }
+// Cycles bssrdf_setup_radius inverts the dipole reflectance per channel.
+fn skin_radius(c: f64, eta: f64) -> f64 {
+    let f = (0.710 - 1.440 / eta) / eta + 0.668 + 0.0636 * eta;
+    let a = 4. / 3. * (1. + f) / (1. - f);
+    let (mut lo, mut hi) = (0., 1.);
+    let mut mid = 0.;
+    for _ in 0..12 {
+        mid = (lo + hi) * 0.5;
+        let s = f64::sqrt(3. * (1. - mid));
+        if 0.5 * mid * (1. + (-a * s).exp()) * (-s).exp() < c {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    if c < 1e-4 {
+        mid = 0.;
+    } else if c >= 0.995 {
+        mid = 0.999999;
+    }
+    (3. * (1. - mid)).sqrt()
+}
+
+// Cycles subsurface_random_walk_remap for Legacy and Skin.
+fn legacy_albedo(albedo: f64, g: f64) -> f64 {
+    let g2 = g * g;
+    let g3 = g2 * g;
+    let g4 = g3 * g;
+    let g5 = g4 * g;
+    let g6 = g5 * g;
+    let g7 = g6 * g;
+
+    let a = 1.8260523782
+        + -1.28451056436 * g
+        + -1.79904629312 * g2
+        + 9.19393289202 * g3
+        + -22.8215585862 * g4
+        + 32.0234874259 * g5
+        + -23.6264803333 * g6
+        + 7.21067002658 * g7;
+    let b = 4.98511194385
+        + 0.127355959438
+            * f64::exp(
+                31.1491581433 * g
+                    + -201.847017512 * g2
+                    + 841.576016723 * g3
+                    + -2018.09288505 * g4
+                    + 2731.71560286 * g5
+                    + -1935.41424244 * g6
+                    + 559.009054474 * g7,
+            );
+    let c = 1.09686102424
+        + -0.394704063468 * g
+        + 1.05258115941 * g2
+        + -8.83963712726 * g3
+        + 28.8643230661 * g4
+        + -46.8802913581 * g5
+        + 38.5402837518 * g6
+        + -12.7181042538 * g7;
+    let d = 0.496310210422
+        + 0.360146581622 * g
+        + -2.15139309747 * g2
+        + 17.8896899217 * g3
+        + -55.2984010333 * g4
+        + 82.065982243 * g5
+        + -58.5106008578 * g6
+        + 15.8478295021 * g7;
+    let e = 4.23190299701
+        + 0.00310603949088
+            * f64::exp(
+                76.7316253952 * g
+                    + -594.356773233 * g2
+                    + 2448.8834203 * g3
+                    + -5576.68528998 * g4
+                    + 7116.60171912 * g5
+                    + -4763.54467887 * g6
+                    + 1303.5318055 * g7,
+            );
+    let f = 2.40602999408
+        + -2.51814844609 * g
+        + 9.18494908356 * g2
+        + -79.2191708682 * g3
+        + 259.082868209 * g4
+        + -403.613804597 * g5
+        + 302.85712436 * g6
+        + -87.4370473567 * g7;
+
+    let blend = f64::powf(albedo, 0.25);
+
+    let alpha = (1.0 - blend) * a * f64::powf(f64::atan(b * albedo), c)
+        + blend * d * f64::powf(f64::atan(e * albedo), f);
+    alpha.clamp(0., 0.999999)
+}
+
 impl World<'_> {
     /// Whether triangle `j` blocks a light-sampling shadow ray.
     fn occludes(&self, j: usize) -> bool {
         self.no_shadow.is_empty() || !self.no_shadow[j]
+    }
+    fn blocks(&self, j: usize, group: u32) -> bool {
+        self.occludes(j)
+            && (group == 0
+                || self
+                    .scene
+                    .visibility
+                    .get(&self.scene.triangles[j].object)
+                    .is_none_or(|v| v[0] & group == 0))
     }
     /// The media a path segment sees: the global ones, plus the interior ones `inside`
     /// a `medium` glass boundary.
@@ -940,6 +1087,14 @@ impl World<'_> {
         } else {
             1.
         };
+        let flags = s.visibility.get(&t.object).map_or(0, |v| v[2]);
+        let f = if flags & 6 != 0 {
+            let share = bsdf.map_or(1., |b| b.diffuse_share(at.n, at.view, dir));
+            f * (if flags & 2 == 0 { share } else { 0. }
+                + if flags & 4 == 0 { 1. - share } else { 0. })
+        } else {
+            f
+        };
         let light_pdf = density * r2 / facing;
         let mut le = e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf);
         if self.shadow_glass || MEDIA && at.inside != 0 {
@@ -958,12 +1113,13 @@ impl World<'_> {
     fn in_scatter(
         &self,
         parent: PathState,
+        throughput: V,
         seg: Segment,
         st: &Sampler,
         si: u32,
-        bounce: usize,
-        depth: usize,
+        bounces: std::ops::Range<usize>,
     ) -> V {
+        let (bounce, depth) = (bounces.start, bounces.end);
         let crossings = parent.transparent;
         let Segment {
             o,
@@ -991,6 +1147,33 @@ impl World<'_> {
         };
         let m = &media[sc.medium];
         let x = o + d * sc.t;
+        let limits = s.hit_clamp.unwrap_or_default();
+        let scattering = medium::transmittance_active(
+            media,
+            medium::Ray {
+                inside,
+                kind: ray_kind,
+            },
+            o,
+            d,
+            sc.t,
+        ) * m.scattering_at(x);
+        let initial = throughput * scattering * sc.pdf.recip();
+        // Test the full path weight before the common factors are taken
+        // outside the sum. Each sampled connection has its own clamp.
+        let clamp = |value: V, weight: V, depth: usize| {
+            let cap = limits[usize::from(depth > 0)];
+            if cap <= 0. {
+                return value;
+            }
+            let [r, g, b] = (value * weight).map(f64::abs).array();
+            let total = r + g + b;
+            if total > 3. * cap {
+                value * (3. * cap / total)
+            } else {
+                value
+            }
+        };
         let mesh = self.volume_emitters.as_ref().unwrap_or(&self.emitters);
         // Point and spot lights also get a distance proposal centered on each light. The
         // density of that proposal at distance t along this segment, within [a, b]:
@@ -1021,8 +1204,10 @@ impl World<'_> {
                       inside: u32,
                       m: &Medium,
                       order: usize,
+                      reflections: usize,
                       crossings: usize,
                       receiver: Option<usize>,
+                      path_weight: V,
                       scale: &dyn Fn(&Light) -> f64| {
             let excluded = receiver
                 .and_then(|i| s.exclusions.get(&s.triangles[i].object))
@@ -1041,11 +1226,13 @@ impl World<'_> {
                 mesh
             };
             let path = PathState {
-                depth: parent.depth + order + usize::from(receiver.is_some()),
+                depth: parent.depth + order + reflections + usize::from(receiver.is_some()),
+                glossy: parent.glossy + reflections as u32,
                 volume: receiver.is_none(),
                 transparent: crossings,
                 ..parent
             };
+            let contribution = |rgb| clamp(rgb, initial * path_weight, path.depth);
             // Keep first-event samples unchanged and decorrelate subsequent light
             // samples with the same 32-bit dimension offset as the GPU backends.
             let offset = ((order as u32) + u32::from(receiver.is_some()) * 0x10000)
@@ -1090,13 +1277,15 @@ impl World<'_> {
                         crossings,
                     },
                     false,
-                    |j| self.occludes(j),
+                    |j| self.blocks(j, l.blocker),
                 ) else {
                     continue;
                 };
                 let attenuation = medium::transmittance(self.media(0), x, dir, r) * pass;
                 sum = sum
-                    + intensity * attenuation * (geometry * angular(d.dot(dir)) / r2 * scale(l));
+                    + contribution(
+                        intensity * attenuation * (geometry * angular(d.dot(dir)) / r2 * scale(l)),
+                    );
             }
             for (k, sun) in s.suns.iter().enumerate() {
                 if receiver.map_or(!sun.volume, |_| !sun.diffuse || sun.link & excluded != 0) {
@@ -1117,15 +1306,17 @@ impl World<'_> {
                         crossings,
                     },
                     true,
-                    |j| self.occludes(j),
+                    |j| self.blocks(j, sun.blocker),
                 ) {
                     let c = (0.5 * sun.angle).cos();
                     let trans = medium::transmittance(self.media(0), x, dir, f64::INFINITY) * pass;
                     sum = sum
-                        + sun.irradiance
-                            * domains::sun(s, k, dir, path)
-                            * trans
-                            * (2. / (1. + c) * angular(d.dot(dir)));
+                        + contribution(
+                            sun.irradiance
+                                * domains::sun(s, k, dir, path)
+                                * trans
+                                * (2. / (1. + c) * angular(d.dot(dir))),
+                        );
                 }
             }
             // Phase rays collect volume emission and world light only. A surface emitter therefore
@@ -1135,7 +1326,13 @@ impl World<'_> {
                 let (i, p, density, e) = self.emitter_point(mesh, u, v, x, path);
                 let w = p - x;
                 let r2 = w.dot(w);
-                if r2 > 0. && r2.is_finite() && e != V::ZERO {
+                let [_, group, hidden] = s
+                    .visibility
+                    .get(&s.triangles[i].object)
+                    .copied()
+                    .unwrap_or_default();
+                let kind = if receiver.is_some() { 2 } else { 64 };
+                if hidden & kind == 0 && r2 > 0. && r2.is_finite() && e != V::ZERO {
                     let r = r2.sqrt();
                     let dir = w * r.recip();
                     let facing = s.triangles[i].normal.dot(dir).abs();
@@ -1150,11 +1347,14 @@ impl World<'_> {
                                 crossings,
                             },
                             false,
-                            |j| j != i && self.occludes(j),
+                            |j| j != i && self.blocks(j, group),
                         )
                     {
                         let tr = medium::transmittance(self.media(0), x, dir, r) * pass;
-                        sum = sum + e * tr * (angular(d.dot(dir)) * facing / (density * r2));
+                        sum = sum
+                            + contribution(
+                                e * tr * (angular(d.dot(dir)) * facing / (density * r2)),
+                            );
                     }
                 }
             }
@@ -1174,17 +1374,18 @@ impl World<'_> {
                     |j| self.occludes(j),
                 ) {
                     sum = sum
-                        + pass
-                            * medium::transmittance(self.media(0), x, wi, f64::INFINITY)
-                            * domains::world(
-                                s,
-                                wi,
-                                PathState {
-                                    depth: path.depth + 1,
-                                    from_diffuse: true,
-                                    ..path
-                                },
-                            );
+                        + contribution(
+                            pass * medium::transmittance(self.media(0), x, wi, f64::INFINITY)
+                                * domains::world(
+                                    s,
+                                    wi,
+                                    PathState {
+                                        depth: path.depth + 1,
+                                        from_diffuse: true,
+                                        ..path
+                                    },
+                                ),
+                        );
                 }
             }
             sum
@@ -1216,7 +1417,7 @@ impl World<'_> {
                 }
             },
         );
-        let mut sum = direct(x, d, inside, m, 0, crossings, None, &|l| {
+        let mut sum = direct(x, d, inside, m, 0, 0, crossings, None, V::splat(1.), &|l| {
             if !local(l) {
                 return 1.;
             }
@@ -1264,6 +1465,11 @@ impl World<'_> {
                     transparent: crossings,
                     ..parent
                 };
+                let phase_visible = |j: usize| {
+                    s.visibility
+                        .get(&s.triangles[j].object)
+                        .is_none_or(|v| v[2] & 64 == 0)
+                };
                 let escape = self.walk_shadow(
                     ShadowRay {
                         path,
@@ -1274,7 +1480,7 @@ impl World<'_> {
                         crossings,
                     },
                     true,
-                    |j| self.occludes(j),
+                    phase_visible,
                     |o, t, inside, tint, used| {
                         let media = self.media(inside);
                         if emission {
@@ -1348,13 +1554,16 @@ impl World<'_> {
                             },
                         );
                 }
+                incoming = clamp(incoming, initial * weight * correction, path.depth);
                 // Direct mesh sampling already covers emission on the
                 // phase hit. A glossy return can reach a different emitter
                 // or contribute another scattering interval.
                 if (indirect || glossy)
                     && order < extra
                     && bounce + order + reflections + 1 < depth
-                    && let Some(hit) = self.bvh.trace(&s.triangles, x, dir, 1e300, false, |_| true)
+                    && let Some(hit) =
+                        self.bvh
+                            .trace(&s.triangles, x, dir, 1e300, false, phase_visible)
                 {
                     let tri = &s.triangles[hit.index];
                     if s.special[tri.material].is_none() {
@@ -1417,7 +1626,11 @@ impl World<'_> {
                                 ) * w
                                     * (1. - fraction);
                                 let target =
-                                    self.bvh.trace(&s.triangles, p, wi, 1e300, false, |_| true);
+                                    self.bvh.trace(&s.triangles, p, wi, 1e300, false, |i| {
+                                        s.visibility
+                                            .get(&s.triangles[i].object)
+                                            .is_none_or(|v| v[2] & 4 == 0)
+                                    });
                                 let end = target.map_or(1e300, |h| h.t);
                                 let arrival = PathState {
                                     depth: path.depth + 2,
@@ -1439,9 +1652,14 @@ impl World<'_> {
                                 };
                                 incoming = incoming
                                     + throughput
-                                        * (medium::emission_active(media, ray, p, wi, end)
-                                            + medium::transmittance_active(media, ray, p, wi, end)
-                                                * le);
+                                        * clamp(
+                                            medium::emission_active(media, ray, p, wi, end)
+                                                + medium::transmittance_active(
+                                                    media, ray, p, wi, end,
+                                                ) * le,
+                                            initial * weight * correction * throughput,
+                                            arrival.depth,
+                                        );
                                 // The pre- and post-reflection chords compete for the
                                 // same next-event slot, with one vote per chord.
                                 let (u, v) = st.light(si, 0x7200_0000 + dim);
@@ -1492,8 +1710,10 @@ impl World<'_> {
                                 inside,
                                 m,
                                 order,
+                                reflections,
                                 crossings,
                                 Some(hit.index),
+                                weight * correction * tr * albedo * fraction,
                                 &|_| 1.,
                             );
                             incoming = incoming + tr * albedo * reflected * fraction;
@@ -1511,21 +1731,23 @@ impl World<'_> {
                 reflections += usize::from(reflected_segment);
                 (x, d, inside, m) = (p, selected_dir, interior, material);
                 crossings = used;
-                sum = sum + weight * direct(x, d, inside, m, order + 1, crossings, None, &|_| 1.);
+                sum = sum
+                    + weight
+                        * direct(
+                            x,
+                            d,
+                            inside,
+                            m,
+                            order + 1,
+                            reflections,
+                            crossings,
+                            None,
+                            weight,
+                            &|_| 1.,
+                        );
             }
         }
-        let mut total = medium::transmittance_active(
-            media,
-            medium::Ray {
-                inside,
-                kind: ray_kind,
-            },
-            o,
-            d,
-            sc.t,
-        ) * m.scattering_at(o + d * sc.t)
-            * sum
-            * sc.pdf.recip();
+        let mut total = scattering * sum * sc.pdf.recip();
         // The light-centered proposal, once per light. Sum the media at the drawn
         // point, each balanced against its own distance density.
         if interval.1 > interval.0 {
@@ -1571,7 +1793,7 @@ impl World<'_> {
                         crossings: parent.transparent,
                     },
                     false,
-                    |j| self.occludes(j),
+                    |j| self.blocks(j, l.blocker),
                 ) else {
                     continue;
                 };
@@ -1607,11 +1829,15 @@ impl World<'_> {
                         t,
                     );
                 total = total
-                    + l.power
-                        * domains::lamp(s, k, x, w, path)
-                        * attenuation
-                        * scattering
-                        * (geometry / r2);
+                    + clamp(
+                        l.power
+                            * domains::lamp(s, k, x, w, path)
+                            * attenuation
+                            * scattering
+                            * (geometry / r2),
+                        throughput,
+                        parent.depth,
+                    );
             }
         }
         total
@@ -1776,7 +2002,7 @@ impl World<'_> {
     /// points into, weighted like [`Self::lights_seen`]. Cycles shows a Sun of angle a > 0 to
     /// glossy and transmission rays with uniform radiance E / (pi sin^2(a / 2)), so the
     /// disk carries irradiance E; a zero angle is a delta no ray sees.
-    /// The segment must escape: its tend is not read.
+    /// A blocked ray can still escape for a Sun that excludes all intervening blockers.
     fn suns_seen<const MEDIA: bool>(
         &self,
         seg: Segment,
@@ -1799,6 +2025,19 @@ impl World<'_> {
             let visible = ray.excluded & sun.link == 0
                 && ray.visible(sun.diffuse, sun.glossy, sun.transmission);
             if !visible || half <= 0. || d.dot(sun.direction) < half.cos() {
+                continue;
+            }
+            if seg.tend.is_finite()
+                && (sun.blocker == 0
+                    || self
+                        .bvh
+                        .trace(&s.triangles, o, d, f64::INFINITY, false, |j| {
+                            s.visibility
+                                .get(&s.triangles[j].object)
+                                .is_none_or(|v| v[0] & sun.blocker == 0)
+                        })
+                        .is_some())
+            {
                 continue;
             }
             let mut le = sun.irradiance
@@ -2025,11 +2264,27 @@ impl World<'_> {
         entry: Surface,
         color: V,
         radii: V,
-        settings: V,
+        (settings, mode): (V, br::WalkMethod),
         incident: V,
         mut sample: impl FnMut() -> (f64, f64),
     ) -> Option<(Surface, V)> {
-        let g = settings.0.clamp(-0.99, 0.99);
+        let g = settings.0.clamp(
+            -0.99,
+            if mode == br::WalkMethod::RandomWalk {
+                0.99
+            } else {
+                0.9
+            },
+        );
+        let skin = mode == br::WalkMethod::Skin;
+        let legacy = mode != br::WalkMethod::RandomWalk && g >= 0.;
+        let mut radii = radii;
+        if skin {
+            radii = radii * color.map(|c| skin_radius(c, settings.1.clamp(1.01, 3.8)));
+        }
+        if legacy {
+            radii = radii * (1. - g);
+        }
         let ts = &self.scene.triangles;
         let object = ts[entry.hit.index].object;
         let (u, az) = sample();
@@ -2048,12 +2303,27 @@ impl World<'_> {
         }
         // d'Eon, A Hitchhiker's Guide to Multiple Scattering, Eq. 53.7.
         let alpha = color.map(|c| {
+            if legacy {
+                return legacy_albedo(c, g);
+            }
             let x = 4.20863 * c - (9.59217 + 41.6808 * c + 17.7126 * c * c).sqrt() + 4.09712;
             ((1. - x * x) / (1. - g * x * x)).clamp(0., 1.)
         });
-        let mut dir = if settings.1 > 0. {
+        let diffuse_entry = skin && az < 0.5;
+        let az = if skin && az < 0.5 {
+            2. * az
+        } else if skin {
+            2. * az - 1.
+        } else {
+            az
+        };
+        let mut dir = if settings.1 > 0. && !diffuse_entry {
             let n = entry.ns;
-            let alpha = settings.2.clamp(0., 1.).powi(2);
+            let alpha = if skin {
+                1.
+            } else {
+                settings.2.clamp(0., 1.).powi(2)
+            };
             let stretch = |w: V| w * alpha + n * ((1. - alpha) * n.dot(w));
             let view = stretch(-incident).unit();
             let z = 1. - az * (1. + view.dot(n));
@@ -2066,7 +2336,7 @@ impl World<'_> {
             }
             ray.unit()
         } else {
-            direction_about(-entry.ng, (3. * u).fract().sqrt(), az)
+            direction_about(-entry.ns, (3. * u).fract().sqrt(), az)
         };
         let mut p = entry.p;
         for step in 0..256 {
@@ -2187,6 +2457,9 @@ impl World<'_> {
             let limit = s
                 .hit_clamp
                 .map_or(0., |v| v[usize::from(bounce - state.portals > 1)]);
+            let sample_limit = s
+                .hit_clamp
+                .map_or(0., |v| v[usize::from(bounce > state.portals)]);
             let primary = bounce == glass_depth;
             if !primary
                 && (alpha || (!split && matches!(s.pass, Pass::Reference | Pass::Background)))
@@ -2379,7 +2652,7 @@ impl World<'_> {
                     inside,
                 };
                 let mut sum = self.lights_seen::<MEDIA>(seg, ray, state.path, throughput, limit);
-                if hit.is_none() && !ray.local_mis {
+                if !ray.local_mis {
                     sum = sum + self.suns_seen::<MEDIA>(seg, ray, state.path, throughput, limit);
                 }
                 light = light + if limit > 0. { sum } else { throughput * sum };
@@ -2417,21 +2690,25 @@ impl World<'_> {
                         kind: ray_kind,
                     };
                     light = light
-                        + throughput * self.in_scatter(state.path, seg, st, si, bounce, depth);
+                        + throughput
+                            * self.in_scatter(state.path, throughput, seg, st, si, bounce..depth);
                 }
                 // Emission remains visible on the last segment, including inside glass.
                 light = light
-                    + throughput
-                        * medium::emission_active(
-                            self.media(inside),
-                            medium::Ray {
-                                inside,
-                                kind: ray_kind,
-                            },
-                            o,
-                            d,
-                            tend,
-                        );
+                    + cap_hit(
+                        throughput
+                            * medium::emission_active(
+                                self.media(inside),
+                                medium::Ray {
+                                    inside,
+                                    kind: ray_kind,
+                                },
+                                o,
+                                d,
+                                tend,
+                            ),
+                        limit,
+                    );
                 throughput = throughput
                     * medium::transmittance_active(
                         self.media(inside),
@@ -2495,10 +2772,14 @@ impl World<'_> {
                     for (k, sun) in s.suns.iter().enumerate() {
                         let half = 0.5 * sun.angle;
                         if sun.camera && half > 0. && d.dot(sun.direction) >= half.cos() {
-                            sky = sky
-                                + sun.irradiance
-                                    * domains::sun(s, k, d, state.path)
-                                    * (PI * half.sin().powi(2)).recip();
+                            let disk = sun.irradiance
+                                * domains::sun(s, k, d, state.path)
+                                * (PI * half.sin().powi(2)).recip();
+                            if limit > 0. {
+                                light = light + cap_hit(throughput * disk, limit);
+                            } else {
+                                sky = sky + disk;
+                            }
                         }
                     }
                 }
@@ -2621,7 +2902,10 @@ impl World<'_> {
                 if s.pass == Pass::Direct && bounce > 0 {
                     break;
                 }
-                if let Some(mut ior) = lobe.ior {
+                let rough_refraction = lobe
+                    .refraction
+                    .filter(|&eta| (eta - 1.).abs() >= 1e-4 && lobe.roughness.powi(4) > 2e-10);
+                if let Some(mut ior) = lobe.ior.or(rough_refraction.map(|eta| eta as f32)) {
                     if lobe.inv_abbe > 0. {
                         // Sample one RGB band for the entire path, so a parallel
                         // slab uses the same refractive index at both interfaces.
@@ -2790,6 +3074,7 @@ impl World<'_> {
                             table.compensate(tint, n.dot(-d), geometric.dot(d) < 0., refract)
                         });
                     let filter = GlassFilter {
+                        beckmann_refraction: graph_lobe.is_some_and(|g| g.refraction.is_some()),
                         sheet_reflection,
                         film,
                         tangent: graph_lobe.map_or(V::ZERO, |g| g.tangent),
@@ -2835,6 +3120,7 @@ impl World<'_> {
                                       allow_diffuse: bool,
                                       glossy: bool,
                                       transmission: bool,
+                                      blocker: u32,
                                       inv_pdf: f64| {
                             let back = ng.dot(l) < 0.;
                             let origin = p + ng
@@ -2850,7 +3136,7 @@ impl World<'_> {
                                     crossings,
                                 },
                                 true,
-                                |j| self.occludes(j),
+                                |j| self.blocks(j, blocker),
                             ) else {
                                 return V::ZERO;
                             };
@@ -2862,7 +3148,7 @@ impl World<'_> {
                                 value =
                                     value * medium::transmittance(self.media(0), origin, l, dist);
                             }
-                            value
+                            cap_hit(throughput * value, sample_limit)
                         };
                         for (k, lamp) in s.lights.iter().enumerate() {
                             if excluded & lamp.link != 0 {
@@ -2919,16 +3205,16 @@ impl World<'_> {
                             }
                             if w.dot(w) > 0. {
                                 light = light
-                                    + throughput
-                                        * direct(
-                                            w.unit(),
-                                            w.length(),
-                                            power * w.dot(w).recip(),
-                                            lamp.diffuse,
-                                            lamp.glossy,
-                                            lamp.transmission,
-                                            inv_pdf,
-                                        );
+                                    + direct(
+                                        w.unit(),
+                                        w.length(),
+                                        power * w.dot(w).recip(),
+                                        lamp.diffuse,
+                                        lamp.glossy,
+                                        lamp.transmission,
+                                        lamp.blocker,
+                                        inv_pdf,
+                                    );
                             }
                         }
                         for (k, sun) in s.suns.iter().enumerate() {
@@ -2943,18 +3229,18 @@ impl World<'_> {
                             let cos = (0.5 * sun.angle).cos();
                             let toward = sun_direction(sun.direction, sun.angle, a, b);
                             light = light
-                                + throughput
-                                    * direct(
-                                        toward,
-                                        f64::INFINITY,
-                                        sun.irradiance
-                                            * domains::sun(s, k, toward, path)
-                                            * (2. / (1. + cos)),
-                                        sun.diffuse,
-                                        sun.glossy,
-                                        sun.transmission,
-                                        TAU * (1. - cos),
-                                    );
+                                + direct(
+                                    toward,
+                                    f64::INFINITY,
+                                    sun.irradiance
+                                        * domains::sun(s, k, toward, path)
+                                        * (2. / (1. + cos)),
+                                    sun.diffuse,
+                                    sun.glossy,
+                                    sun.transmission,
+                                    sun.blocker,
+                                    TAU * (1. - cos),
+                                );
                         }
                         let (a, b) = draw.map_or_else(
                             || st.light(si, 0x4900_0000 + bounce as u64),
@@ -3258,6 +3544,9 @@ impl World<'_> {
                     .multiscatter(e, eavg, ed)
                     .with_sun_disk(self.sun_disk || graph_lobe.is_some());
                 let base = if let Some(g) = graph_lobe {
+                    let mut base = base;
+                    base.conductor = g.conductor;
+                    base.beckmann = g.beckmann;
                     base.graph_lobe(g.tangent, g.aspect, g.coat_ior, g.sheen, r)
                         .with_film(g.film)
                 } else {
@@ -3484,13 +3773,7 @@ impl World<'_> {
                         crossings,
                     },
                     true,
-                    |j| {
-                        self.occludes(j)
-                            && (l.blocker == 0
-                                || s.visibility
-                                    .get(&s.triangles[j].object)
-                                    .is_none_or(|v| l.blocker & v[0] == 0))
-                    },
+                    |j| self.blocks(j, l.blocker),
                 ) else {
                     continue;
                 };
@@ -3560,6 +3843,8 @@ impl World<'_> {
                         continue;
                     }
                     direct = cap_hit(direct, cap);
+                } else {
+                    direct = cap_hit(direct, sample_limit);
                 }
                 light = light + direct;
             }
@@ -3586,7 +3871,7 @@ impl World<'_> {
                             crossings,
                         },
                         true,
-                        |j| self.occludes(j),
+                        |j| self.blocks(j, sun.blocker),
                     )
                 } else {
                     None
@@ -3609,7 +3894,7 @@ impl World<'_> {
                     if self.shadow_glass || MEDIA && inside != 0 {
                         direct = direct * pass;
                     }
-                    light = light + direct;
+                    light = light + cap_hit(direct, sample_limit);
                 }
             }
             if !self.emitters.is_empty() {
@@ -3627,8 +3912,18 @@ impl World<'_> {
                     inside,
                 };
                 light = light
-                    + throughput
-                        * self.next_event::<MEDIA>(crossings, &at, bsdf.as_ref(), st, si, bounce);
+                    + cap_hit(
+                        throughput
+                            * self.next_event::<MEDIA>(
+                                crossings,
+                                &at,
+                                bsdf.as_ref(),
+                                st,
+                                si,
+                                bounce,
+                            ),
+                        sample_limit,
+                    );
             }
             if throughput.largest() <= 0.
                 || !cfg!(feature = "trace-black")

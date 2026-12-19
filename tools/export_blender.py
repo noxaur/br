@@ -13,7 +13,7 @@ Format (whitespace separated, one record per line, '#' comments):
   clip_start distance  (camera rays begin on the near plane, or that far along a panoramic ray)
   fisheye fov_deg | equiangular | cylindrical left_deg right_deg bottom_height top_height
   mirror_x
-  object id [exclude receiver_mask] [unblock shadow_mask] [blocker group] [nocamera] [nodiffuse] [noglossy] [notransmission]
+  object id [exclude receiver_mask] [unblock shadow_mask] [blocker group] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
       (rays of a hidden type pass through: diffuse or glossy by the scatter that produced the ray, and a
        transmitted ray also sees objects visible to transmission)
   pixel_aspect width_over_height
@@ -26,11 +26,10 @@ Format (whitespace separated, one record per line, '#' comments):
       (Camera and Volume Scatter visibility, optionally multiply RGB by a preceding equirectangular texture;
        poles stops latitude filtering at the first and last rows instead of wrapping, for a baked Sky Texture.
        projective samples a repeating tile at mapped ray coordinates (x/z, y/z) with nearest filtering.)
-  hit_clamp direct indirect [uniform|tree]  (only with --sample-clamp and a nonzero Cycles Clamp Direct or Indirect;
-      without a suffix it limits ray hits and world escape only; uniform (Light Tree off) or tree (Light Tree on,
-      at most two lights) also limits each sampled point light at its selection probability times the limit. The
-      suffix is written only when sample_clamp_issues finds nothing; otherwise the plain record and a warning)
-  sun dx dy dz angle Er Eg Eb [disc (bottom rgb) (top rgb) horizon] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
+  hit_clamp direct indirect [uniform|tree]  (exported for nonzero Cycles limits)
+      Limits hits, world escape, sampled lights and volume contributions. The optional suffix
+      accounts for point selection probabilities. --sample-clamp reports selection differences.
+  sun dx dy dz angle Er Eg Eb [disc (bottom rgb) (top rgb) horizon] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume] [link group] [blocker group]
       (one per Blender Sun; direction
       toward the source; angle in [0, pi] is the full angular diameter in radians; RGB is perpendicular irradiance,
       Strength x Color, times pi sin^2(angle/2) when Normalize is off; a finite disk has radiance
@@ -592,9 +591,8 @@ class ShaderGraph:
             return leaf("glass" + multi + medium, read(inputs["Color"]), read(inputs["IOR"]), read(rough), *normal,
                         *optics("Anisotropy", "Rotation"))
         if node.type == "BSDF_METALLIC":
-            if active("Thin Film Thickness"):
-                raise ValueError("metal thin film requires a complex refractive index")
-            if node.fresnel_type != "F82":
+            physical = node.fresnel_type != "F82"
+            if physical:
                 eta, k = read(inputs["IOR"]), read(inputs["Extinction"])
                 kk = self.emit("mul", k, k)
                 def power(op):
@@ -606,12 +604,14 @@ class ShaderGraph:
                     raise ValueError("colored conductor edge tint")
                 base = read(inputs["Base Color"])
             rough = read(inputs["Roughness"])
-            if node.distribution == "BECKMANN":
-                # Match the half-width of the central lobe with an equivalent GGX alpha.
-                rough = self.emit("mul", rough, self.constant(1.137))
+            optics = ("conductor", node.distribution.lower(), eta, k) if physical else (
+                ("beckmann",) if node.distribution == "BECKMANN" else ())
+            if active("Thin Film Thickness"):
+                optics += ("film", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), self.constant(1))
             if active("Anisotropy"):
-                return anisotropic(base, self.constant(1), rough, "Anisotropy", "Rotation")
-            return leaf("principled" + multi, base, self.constant(1), rough, *normal)
+                return leaf("anisotropic" + multi, base, self.constant(1), rough,
+                            read(inputs["Anisotropy"]), read(inputs["Rotation"]), tangent_axis(), *normal, *optics)
+            return leaf("principled" + multi, base, self.constant(1), rough, *normal, *optics)
         if node.type == "BSDF_GLOSSY":
             if node.distribution not in {"GGX", "MULTI_GGX"}:
                 raise ValueError("unsupported Glossy distribution " + node.distribution)
@@ -623,19 +623,22 @@ class ShaderGraph:
             return leaf("sheen", leaf("empty").id, read(inputs["Color"]), self.constant(1),
                         read(inputs["Roughness"]), *normal)
         def subsurface(base, prefix, method):
-            # Preserve the projected disk for explicitly selected Burley materials.
-            walk = () if method == "BURLEY" else ("walk", read(inputs[prefix + "Anisotropy"]),
-                                                  read(inputs["IOR"]), read(inputs["Roughness"]))
-            if method == "RANDOM_WALK_LEGACY":
-                # Legacy uses diffuse entry instead of a refracted GGX direction.
-                walk = ("walk", read(inputs[prefix + "Anisotropy"]), self.constant(0), self.constant(0))
-            elif method == "RANDOM_WALK_SKIN":
-                walk = ("walk", read(inputs[prefix + "Anisotropy"]),
-                        read(inputs[prefix + "IOR"]), read(inputs["Roughness"]))
-            elif method not in {"RANDOM_WALK", "BURLEY"}:
-                raise ValueError("unknown subsurface method " + method)
-            return leaf("subsurface", base, read(inputs[prefix + "Scale"]), read(inputs[prefix + "Radius"]),
-                        *walk, *normal)
+            scale = read(inputs[prefix + "Scale"])
+            walk = ()
+            if method in {"BURLEY", "RANDOM_WALK_LEGACY"}:
+                scale = self.emit("mul", scale, self.constant(.25 / math.pi))
+            if method != "BURLEY":
+                mode = {"RANDOM_WALK": "walk", "RANDOM_WALK_SKIN": "skin",
+                        "RANDOM_WALK_LEGACY": "legacy"}.get(method)
+                if not mode:
+                    raise ValueError("unknown subsurface method " + method)
+                ior = read(inputs[prefix + "IOR" if mode == "skin" else "IOR"])
+                roughness = read(inputs["Roughness"])
+                if not prefix:
+                    # The standalone socket specifies microfacet alpha directly.
+                    roughness = self.emit("sqrt", roughness)
+                walk = (mode, read(inputs[prefix + "Anisotropy"]), ior, roughness)
+            return leaf("subsurface", base, scale, read(inputs[prefix + "Radius"]), *walk, *normal)
 
         if node.type == "SUBSURFACE_SCATTERING":
             return subsurface(read(inputs["Color"]), "", node.falloff)
@@ -1276,7 +1279,10 @@ class ShaderGraph:
         if node.invert:
             distance = self.emit("mul", distance, self.constant(-1))
         width = read(inputs["Filter Width"]) if "Filter Width" in inputs else self.constant(.1)
-        return self.emit("bump", height, strength, distance, width, n)
+        # Cycles 5.3 reuses the inner normal at both displaced samples.
+        # Only a height graph depending on an earlier Bump can observe this.
+        mode = ("center_normals",) if any(op == "bump" for op, *_ in self.nodes) else ()
+        return self.emit("bump", height, strength, distance, width, n, *mode)
 
     def normal_map(self, node, read):
         rgb, strength = read(node.inputs["Color"]), read(node.inputs["Strength"])
@@ -6171,9 +6177,6 @@ def receiver_groups(dg, shadows=False):
         if not links:
             continue
         c = links.blocker_collection if shadows else links.receiver_collection
-        if shadows and c and ob.type == "LIGHT" and ob.data.type == "SUN":
-            warn("Sun %s: shadow blocker collection is unsupported" % ob.name)
-            continue
         if not c or c in groups:
             continue
         if len(groups) >= (7 if shadows else 16):
@@ -6203,6 +6206,8 @@ def link_options(ob, groups, shadows, inst):
     for kind in ("camera", "diffuse", "glossy", "transmission"):
         if not getattr(ob, "visible_" + kind, True):
             options += " no" + kind
+    if not getattr(ob, "visible_volume_scatter", True):
+        options += " novolume"
     parent = inst.parent if inst.is_instance and inst.parent else ob
     if ob.is_shadow_catcher or parent.is_shadow_catcher:
         options += " shadow_catcher"
@@ -6330,10 +6335,10 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             links = getattr(ob.original, "light_linking", None)
             group = groups.get(links.receiver_collection) if links else None
             linked = " link %d" % group[0] if group else ""
+            blocker = shadows.get(links.blocker_collection) if links else None
+            if blocker:
+                linked += " blocker %d" % blocker[0]
             if ob.data.type != "SUN":
-                blocker = shadows.get(links.blocker_collection) if links else None
-                if blocker:
-                    linked += " blocker %d" % blocker[0]
                 if not ob.data.cycles.use_multiple_importance_sampling:
                     linked += " nomis"
             CLAMP_FACTS["lights"].append(light_clamp_issue(ob))
@@ -6692,7 +6697,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         mirrored = mw.to_3x3().determinant() < 0
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers) or any(
-            op == "closure_subsurface" and "walk" in args
+            op == "closure_subsurface" and any(mode in args for mode in ("walk", "skin", "legacy"))
             for n in names if n in graphs for op, *args in graphs[n].nodes)
         options = link_options(ob, groups, shadows, inst)
         tagged = tagged or bool(options)
@@ -6920,7 +6925,7 @@ def sun_issues(ob):
 
 
 def light_clamp_issue(ob):
-    """Why --sample-clamp cannot clamp this light as a selected sample, or None for a positive zero-radius point
+    """Why the point selection model excludes this light, or None for a positive zero-radius point
     light that every ray sees, without nodes, temperature or light linking. Reads the Blender light itself, since
     the point record preserves the authored radius."""
     light = ob.data
@@ -6945,7 +6950,7 @@ def light_clamp_issue(ob):
 
 
 def surface_clamp_issue(mt):
-    """Why --sample-clamp cannot clamp lighting on this material, or None for a Lambertian surface: no material,
+    """Why the point selection model excludes this material, or None for a Lambertian surface: no material,
     no nodes, or a Diffuse BSDF of roughness 0 connected directly to Surface with Normal and Displacement unlinked
     and no Volume. Glass and Ray Portal records are checked in special_slot."""
     if mt is None:
@@ -7693,23 +7698,17 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         lines.append("glass_caustics %d %d" % (cy.caustics_reflective, cy.caustics_refractive))
     limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
     if any(limits):
+        suffix, issues = sample_clamp_issues(scene, world, mats, tris, lights)
+        lines.append("hit_clamp " + f(*limits) + (suffix or ""))
         if sample_clamp:
-            suffix, issues = sample_clamp_issues(scene, world, mats, tris, lights)
-            lines.append("hit_clamp " + f(*limits) + (suffix or ""))
             if suffix:
                 warn("Cycles clamp (direct %g, indirect %g) applies to ray hits, world escape and each sampled "
                      "point light at its %s selection probability times the limit. Roulette can differ."
                      % (*limits, suffix.strip()))
             else:
-                # One line, so runners that accept only the clamp warning still accept the fallback.
-                warn("Partial Cycles clamp (direct %g, indirect %g) applies only to ray hits and world escape. "
-                     "Sampled lights and volume scattering remain unclamped (%s). MIS and roulette can differ."
+                warn("Cycles clamp (direct %g, indirect %g) applies per contribution. "
+                     "Light selection probabilities can differ (%s). MIS and roulette can differ."
                      % (*limits, "; ".join(issues)))
-        elif has_glass(mats, tris) and (any(" glass " in m for m in mats.values())
-                                        or any(l.startswith(("area ", "ellipse ", "point ", "spot ", "sun "))
-                                               for l in lights)):
-            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
-                 "all contributions remain unclamped, including bright lights seen through glass" % limits)
     media = [line.split(None, 20) for line in lights if line.startswith("medium ")]
     source = (world_volume and any(world)) or any("emission" in m for m in media) or any(
         not line.startswith(("medium ", "volume_node ", "shade ")) and not line.endswith(" novolume") for line in lights)
@@ -7982,8 +7981,6 @@ def compatibility_report(path, scene_path):
                         zero_nodes.discard(key)
                 if " closure_subsurface " in line:
                     issue("subsurface", "approximated", "RGB distance sampling and finite transport limits")
-                if " closure_sheen " in line:
-                    issue("sheen", "approximated", "Charlie sheen distribution")
                 if " thin_film " in line or " film " in line:
                     issue("thin_film", "approximated", "RGB interference model")
                 if " optics " in line:

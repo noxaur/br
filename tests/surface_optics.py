@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 N = 12
-CASES = ("shell", "curved", "film", "film-glass", "uv-layers", "abbe", "glass-axis",
+CASES = ("copper-film", "copper-grazing", "copper-tail", "skin-slots", "film-metal", "film-stack", "abbe-stack", "refract-sun", "refract-point", "sheen-grazing", "shell", "curved", "film", "film-glass", "uv-layers", "abbe", "glass-axis",
          "sheet", "sheet-back", "sheet-film", "sheet-coat", "sheet-spec", "sheet-rough", "sheet-light",
          "sheet-shadow", "sheet-edge")
 
@@ -28,6 +28,28 @@ def public(render, folder, seed):
         return mean(render.file(path, 8, 8, samples, 6, seed))
 
     rng = random.Random(seed)
+    # The inner exit sees the enclosing glass. At sin(theta)=.8 it
+    # transmits into eta=1.45, but undergoes TIR into eta=1.2.
+    from water_paths import interior
+    for outer in (1.2, 1.45, 1.6):
+        scene = "camera 0 0 0 4 0 -3 0 1 0 .01\n"
+        for index, (eta, height) in enumerate(((outer, 3), (1.6, 1)), 1):
+            lo, hi = (-12,-12,-height), (12,12,height)
+            name = f"shell{index}"
+            scene += "\n".join([f"mat {name} 1 1 1 glass {eta} medium", f"boundary {name} {index} closed",
+                                interior(lo,hi,(0,0,0)), *box(name,lo,hi)]) + "\n"
+        scene += "mat e 0 0 0 emission 1 1 1\n" + "\n".join(plane("e",-2)) + "\n"
+        path = folder / f"nested-{outer}.br"
+        path.write_text(scene)
+        got = mean(render.file(path, 4, 4, 2048, 1, seed))
+        eta = outer/1.6
+        ct = math.sqrt(max(0, 1-(.8/eta)**2))
+        f = .5*(((.6-eta*ct)/(.6+eta*ct))**2+((eta*.6-ct)/(eta*.6+ct))**2)
+        compare(f"nested exit {outer}", got, (1-f,)*3, .002)
+    for angle in (35, 60, 83):
+        cam = f"camera {-math.tan(math.radians(angle))} 0 -1 0 0 0 0 1 0 .01\n"
+        result = run(f"tir-{angle}", "refraction_beckmann white eta zero", cam=cam)
+        compare(f"glass-to-air refraction {angle}", result, (float(angle<40),)*3, .0001)
     # A Thin Wall sums internal reflections but never bends the transmitted
     # ray. Separate glossy and transmission worlds expose each side.
     for i, angle in enumerate((0, rng.uniform(38, 69))):
@@ -82,6 +104,10 @@ def public(render, folder, seed):
             # An unrelated interior sheet must never become an exit point.
             other = "object 8\nmat block 0 0 0 noshadow\n"+"\n".join(plane("block", -thickness/2))+"\n"
             compare("object-local walk", run("embedded", walk, geometry=geometry+other, lights=back), result, .001)
+            # Cycles traces same-object subsurface exits locally, even when
+            # the object is hidden from subsequent scene rays.
+            masked = geometry.replace("object 7", "object 7 nodiffuse noglossy novolume")
+            compare("local exit visibility", run("masked", walk, geometry=masked, lights=back), result, .001)
         previous = result
     if not previous[0] < previous[1] < previous[2]:
         raise AssertionError(f"loss of wavelength-dependent absorption {previous}")
@@ -145,7 +171,7 @@ def create(folder, seed):
         sc.cycles.blur_glossy = 0
         sc.world = bpy.data.worlds.new("World")
         sc.world.use_nodes = True
-        sky = 1 if name in {"film", "film-glass", "uv-layers"} or (
+        sky = 1 if name in {"copper-film", "copper-grazing", "film", "film-glass", "uv-layers", "film-metal", "film-stack"} or (
             name.startswith("sheet") and name not in {"sheet-light", "sheet-shadow", "sheet-edge"}) else 0
         sc.world.node_tree.nodes["Background"].inputs["Color"].default_value = (sky, sky, sky, 1)
         bpy.ops.object.camera_add(location=(0, 0, 3))
@@ -154,7 +180,7 @@ def create(folder, seed):
         if name == "curved":
             bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12)
             bpy.context.object.scale = (.72, .72, .055)
-        elif name.startswith("sheet") or name in {"film", "film-glass", "glass-axis", "abbe"}:
+        elif name.startswith(("sheet","refract","sheen","copper")) or name in {"film", "film-glass", "glass-axis", "abbe", "film-metal", "film-stack", "abbe-stack"}:
             bpy.ops.mesh.primitive_plane_add(size=10)
         else:
             bpy.ops.mesh.primitive_cube_add()
@@ -222,7 +248,56 @@ def create(folder, seed):
                 sun.rotation_euler = (math.pi, .18, 0)
                 sun.data.angle = 0
                 sun.data.energy = .03
-        if name in {"shell", "curved"}:
+        if name.startswith("copper"):
+            node = new("ShaderNodeBsdfMetallic")
+            node.fresnel_type = "PHYSICAL_CONDUCTOR"
+            node.inputs["IOR"].default_value = (.22, .92, 1.1)
+            node.inputs["Extinction"].default_value = (3.6, 2.45, 2.15)
+            node.distribution = "BECKMANN"
+            node.inputs["Roughness"].default_value = .5 if name == "copper-tail" else 0
+            link(node.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+            sc.camera.data.lens = 450
+            if name == "copper-film":
+                node.inputs["Thin Film Thickness"].default_value = 420
+                node.inputs["Thin Film IOR"].default_value = 1.38
+            if name in {"copper-grazing", "copper-film"}:
+                sc.camera.location = (-6, 0, 2)
+                sc.camera.rotation_euler = (0, -math.atan2(6,2), 0)
+            else:
+                bpy.ops.object.light_add(type="SUN")
+                bpy.context.object.rotation_euler = (0, .88, 0)
+                bpy.context.object.data.angle = 0
+                bpy.context.object.data.energy = 3
+        if name == "shell":
+            # Probe the scale conversion through the public exporter for
+            # methods available in this Blender build.
+            s["Subsurface Weight"].default_value = 1
+            s["Subsurface Scale"].default_value = 1
+            saved = bsdf.subsurface_method
+            for method in ("BURLEY", "RANDOM_WALK_LEGACY"):
+                try:
+                    bsdf.subsurface_method = method
+                except TypeError:
+                    continue
+                bpy.ops.wm.save_as_mainfile(filepath=str(folder / f"{method}.blend"))
+            bsdf.subsurface_method = saved
+        if name == "skin-slots":
+            bsdf.subsurface_method = "RANDOM_WALK_SKIN"
+            s["Subsurface IOR"].default_value = 1.35
+            xyz = new("ShaderNodeSeparateXYZ")
+            link(new("ShaderNodeNewGeometry").outputs["Position"], xyz.inputs[0])
+            gradient = new("ShaderNodeMath")
+            gradient.operation = "MULTIPLY_ADD"
+            gradient.inputs[1].default_value = .35
+            gradient.inputs[2].default_value = .42
+            link(xyz.outputs[0], gradient.inputs[0])
+            link(gradient.outputs[0], s["Subsurface Radius"])
+            # The exit triangle has another material. Intersection is
+            # object-local, and the scattering law belongs to the entry.
+            obj.data.materials.append(bpy.data.materials.new("Exit"))
+            for face in obj.data.polygons:
+                face.material_index = int(face.normal.z < 0)
+        if name in {"shell", "curved", "skin-slots"}:
             s["Subsurface Weight"].default_value = 1
             s["Subsurface Radius"].default_value = (.3, .26, .19)
             s["Subsurface Scale"].default_value = 1
@@ -232,8 +307,13 @@ def create(folder, seed):
             sun.rotation_euler = (math.pi, 0, 0)
             sun.data.angle = 0
             sun.data.energy = math.pi
-        if name in {"film", "film-glass"}:
-            if name == "film-glass":
+        if name in {"film-stack","abbe-stack"}:
+            other = obj.copy()
+            sc.collection.objects.link(other)
+            other.location.z = -.3
+            other.rotation_euler.x = math.pi
+        if name in {"film", "film-glass", "film-metal", "film-stack"}:
+            if name in {"film-glass","film-stack"}:
                 s = new("ShaderNodeBsdfGlass")
                 link(s.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
                 s = s.inputs
@@ -247,7 +327,10 @@ def create(folder, seed):
                 dark.node_tree.nodes.get("Emission").inputs["Color"].default_value = (0, 0, 0, 1)
                 bpy.context.object.data.materials.append(dark)
             else:
-                s["Base Color"].default_value = (0, 0, 0, 1)
+                if name == "film-metal":
+                    s["Metallic"].default_value = 1
+                else:
+                    s["Base Color"].default_value = (0, 0, 0, 1)
             s["Roughness"].default_value = 0
             s["IOR"].default_value = 1.5
             s["Thin Film IOR"].default_value = 1.32
@@ -264,7 +347,7 @@ def create(folder, seed):
             link(tex.outputs["Color"], s["Coat Tint"])
             s["Coat Weight"].default_value = .35
             s["Coat Roughness"].default_value = .28
-        if name == "abbe":
+        if name in {"abbe","abbe-stack"}:
             sc.camera.location = (-3, 0, 3)
             sc.camera.rotation_euler = (0, -math.pi/4, 0)
             sc.camera.data.lens = 250
@@ -273,12 +356,36 @@ def create(folder, seed):
             s["Transmission Weight"].default_value = 1
             s["Transmission Dispersion Scale"].default_value = 1
             s["Transmission Dispersion Abbe Number"].default_value = 8
-            bpy.ops.mesh.primitive_plane_add(size=10, location=(5.53, 0, -1))
+            bpy.ops.mesh.primitive_plane_add(size=10, location=(5.53 if name=="abbe" else 5.86, 0, -1))
             emit = bpy.data.materials.new("White")
             emit.use_nodes = True
             emit.node_tree.links.new(emit.node_tree.nodes.new("ShaderNodeEmission").outputs[0],
                                      emit.node_tree.nodes["Material Output"].inputs["Surface"])
             bpy.context.object.data.materials.append(emit)
+        if name.startswith(("refract", "sheen")):
+            reflection = name.startswith("sheen")
+            node = new("ShaderNodeBsdfSheen" if reflection else "ShaderNodeBsdfRefraction")
+            if reflection:
+                sc.camera.location = (-5, 0, 3)
+                sc.camera.rotation_euler = (0, -math.atan2(5,3), 0)
+            else:
+                node.distribution = "BECKMANN"
+                node.inputs["IOR"].default_value = 1.5
+            node.inputs["Color"].default_value = (.9, .55, .25, 1)
+            node.inputs["Roughness"].default_value = .65
+            link(node.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+            sc.camera.data.lens = 400
+            if name == "refract-point":
+                bpy.ops.object.light_add(type="POINT", location=(.12, 0, -2))
+                lamp = bpy.context.object.data
+                lamp.shadow_soft_size = 0
+                lamp.energy = 2
+            else:
+                bpy.ops.object.light_add(type="SUN")
+                lamp = bpy.context.object.data
+                bpy.context.object.rotation_euler = (0, .45 if reflection else math.pi-.08, 0)
+                lamp.angle = 0
+                lamp.energy = 3 if reflection else .04
         if name == "glass-axis":
             glass = new("ShaderNodeBsdfGlass")
             glass.distribution = "GGX"
@@ -307,6 +414,20 @@ def live(render, folder, args):
     if proc.returncode:
         raise AssertionError(proc.stdout[-1000:]+proc.stderr[-1000:])
     failures = []
+    for method in ("BURLEY", "RANDOM_WALK_LEGACY"):
+        scene = folder / f"{method}.blend"
+        if not scene.exists():
+            continue
+        path = scene.with_suffix(".br")
+        code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py", scene, path)
+        if code or warnings:
+            raise AssertionError((method, warnings, log[-500:]))
+        nodes = {row[2]: row[3:] for row in map(str.split, path.read_text().splitlines()) if row[:1] == ["node"]}
+        closure = next(row for row in nodes.values() if row[0] == "closure_subsurface")
+        scale = nodes[closure[2]]
+        if scale[0] != "mul" or abs(float(nodes[scale[2]][1]) - .25/math.pi) > 1e-8:
+            raise AssertionError((method, closure, scale))
+        print(f"{method} exported radius scale 0.25/pi")
     for name in CASES:
         path = folder / f"{name}.br"
         code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py", folder / f"{name}.blend", path)

@@ -7,6 +7,7 @@ struct GlassFilter {
     bool principled, allowReflect, allowRefract;
     BR_VEC tangent, film;
     float aspect;
+    bool beckmannRefraction;
     int sheet; // +1 reflection, -1 transmission, zero ordinary glass
 };
 BR_FN float dispersedIndex(float ior,float inverseAbbe,int channel) {
@@ -135,6 +136,22 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
     Principled e = {};
     float nv = dot(g.n,g.view), nl = dot(g.n,l);
     if (nv <= 0 || nl == 0) return e;
+    if(g.beckmannRefraction) {
+        if(nl>=0 || (hidden&2) || !g.allowRefract) return e;
+        BR_VEC h=g.view+l*g.eta;
+        float h2=dot(h,h);
+        if(h2<1e-20f) return e;
+        h=h*((dot(g.n,h)<0 ? -1.f : 1.f)/sqrt(h2));
+        float nh=dot(g.n,h),vh=dot(g.view,h),lh=dot(l,h);
+        if(nh<=0 || vh<=0 || lh>=0) return e;
+        float a2=g.alpha*g.alpha, c2=nh*nh;
+        float D=exp((1-1/c2)/a2)*.318309886f/(a2*c2*c2);
+        float jac=-g.eta*g.eta*lh/h2;
+        float G=1/(1+beckmannLambda(nv,g.alpha)+beckmannLambda(-nl,g.alpha));
+        e.f=g.tint*(D*jac*vh*G/nv);
+        e.pdf=D*nh*jac;
+        return e;
+    }
     if(g.sheet!=0) {
         bool mirror=g.sheet>0;
         if((nl>0)!=mirror || (mirror ? !g.allowReflect || (hidden&1) : !g.allowRefract || (hidden&2))) return e;
@@ -190,6 +207,15 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     GlassSample s = {};
     float nv = dot(g.n,g.view);
     if (!(nv > 0)) return s;
+    if(g.beckmannRefraction) {
+        float z=1/sqrt(1-g.alpha*g.alpha*log(1-u>1e-12f ? 1-u : 1e-12f));
+        BR_VEC h=directionAbout(g.n,z,v);
+        float vh=dot(g.view,h), k=g.eta*g.eta+vh*vh-1;
+        if(k<=0 || vh<=0) return s;
+        s.l=(h*(vh-sqrt(k))-g.view)*(1/g.eta);
+        s.valid=dot(g.n,s.l)<0;
+        return s;
+    }
     BR_VEC weights = g.sheet!=0 ? BR_VEC{0,1,0} : glassWeights(g);
     if (pick < weights.x) {
         s.l = directionAbout(g.n,sqrt(1-v),u);

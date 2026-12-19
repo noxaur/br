@@ -12,7 +12,6 @@
 
 ## Corpus
 
-- Isolate light linking with receiver masks across seeds.
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Distinguish optional simulation caches from missing dependencies.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
@@ -21,15 +20,15 @@
 
 ## Shading and lights
 
+- Preserve mesh Emission Sampling None so the mesh_nomis clamp replay distinguishes it from mesh_mis.
+- Regenerate the roulette_on clamp replay with the Cycles roulette setting and check the survivor weights against both seeds.
 - Test mixed Multiscatter GGX with grazing caustic suppression.
-- Validate anisotropic skin walks with textured radii across material slots.
 - Check grazing Charlie sheen and tint against microfiber.
 - Test independent bump normals in metal/glass mixes.
 - Preserve exact 32-bit integer values across shader nodes beyond float32 precision.
 - Match embedded texture remapping, clipping and normal transforms.
 - Check Light Path flags after phase connections and tinted shadows.
 - Validate pixel Wireframe at grazing silhouettes.
-- Propagate second derivatives through nested bump heights.
 - Check mirrored UV tangents with split normals and nonuniform scaling.
 - Support independent Coat Normal.
 - Verify linked Coat Tint on grazing rough metal.
@@ -38,12 +37,8 @@
 - Match mixed-lobe visibility under mapped skies.
 - Extend exact mirrors beyond powered Suns with legacy controls.
 - Preserve finite GPU means across float32 sample overflow.
-- Extend blocker linking to Suns, volume samples and filtered glass connections.
-- Match Beckmann conductor tails and complex-IOR angular reflectance beyond the equivalent GGX fit.
 - Compare per-hit Ambient Occlusion against the vertex bake on coarse meshes.
-- Add direct lamp sampling for rough Refraction BSDF and test grazing total internal reflection.
 - Validate photometric IES textures against calibrated Cycles lights.
-- Validate film and dispersion on conductors and stacked glass.
 
 ## Cycles correctness
 
@@ -51,13 +46,10 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Apply Reflective and Refractive Caustics to Principled, Glossy, Metallic and coat lobes, and export the switches without glass (B1).
 - Remove the 0.01 alpha floor of the principled lobe on CPU, CUDA and Metal (B2).
-- Clamp every sampled light and volume contribution as `film_clamp_light` does, and export Clamp Direct and Indirect by default (B3).
 - Raise shading normals that reflect below the surface for glossy closures instead of ending the path (B6).
 - Give Glossy BSDF a Fresnel-free lobe and its own anisotropy mapping (B8).
 - Write `--pass depth` as camera z from the first sample and `--pass normal` as the viewer-facing shading normal (B4, B5).
-- Replace the Charlie sheen lobe and its attenuation fit with the Cycles LTC model and albedo table (B13).
 - Export area light Spread, portal lights, Cast Shadow off, camera-visible area and spot lights and light Max Bounces (B11, B15).
-- Match subsurface radius scaling per method and the Skin entry rule (B16).
 - Stop charging portal crossings to the bounce budget (B7).
 - Count Translucent scatter as a transmission bounce with transmission visibility (B17).
 - Apply the bump shadowing term to diffuse closures only (B18).
@@ -80,11 +72,9 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Test linked transmission on nested absorbing shells.
 - Support Generated coordinates in layered glass Noise Bump.
-- Match `lit_caustics` at 2° Sun, roughness 0.021, both switches on.
 - Compare filtered glass with hidden transmission and Light Tree on/off.
 - Test sharp glass across slab diagonals and offset controls.
 - Move a thin lens across nested glass during exposure.
-- Check nested relative IOR and total internal reflection.
 - Extend portal masks beyond binary radial depth mixes.
 - Verify fractional emissive mixes and endpoints.
 - Check bounced squared emission across portal thresholds.
@@ -96,7 +86,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
-- Apply object ray visibility to mesh-light sampling, volume phase rays and subsurface walks.
 - Export Clip End and stop camera rays there.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
 

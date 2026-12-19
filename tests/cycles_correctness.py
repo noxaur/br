@@ -287,6 +287,8 @@ def sheen(roughness, albedo):
 
 
 CONTROLS = {
+    "sheen-albedo-1": sheen(1., .3419),
+    "sheen-albedo-0.5": sheen(.5, .0186),
     "depth-perspective": depth_pass(90),
     "normal-back": normal_pass(False),
     "point-lambert": point_lambert,
@@ -300,6 +302,7 @@ CONTROLS = {
     "light-nodiffuse": diffuse_only_light,
     "bokeh-side": bokeh_side,
     "area-lambert": area_unclamped,
+    "clamp-area-direct": area_clamped,
     "clamp-point-direct": point_clamped,
     "portals-depth-3": portals(3),
     "glossy-normal-20deg": tilted_normal(20, 1., .06, "about 1: the reflection clears the surface"),
@@ -311,9 +314,6 @@ OPEN = {
     "ggx-peak-0.03": (ggx_peak(.03), "B2"),
     "caustics-off-metal": (caustics_off, "B1"),
     "bokeh-polygon": (bokeh, "B9"),
-    "sheen-albedo-0.5": (sheen(.5, .0186), "B13"),
-    "sheen-albedo-1": (sheen(1., .3419), "B13"),
-    "clamp-area-direct": (area_clamped, "B3"),
     "portals-depth-1": (portals(1), "B7"),
     "glossy-normal-55deg": (tilted_normal(55, .5, .3, "about half the lobe, 0.2 to 0.8"), "B6"),
     "spot-inside-sphere": (inside_sphere("spot 0 0 .5 1 0 0 0 1 0 0 0 -1 60 0 1 1 1 radius 1 sphere\n"), "B12"),

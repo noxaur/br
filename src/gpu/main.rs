@@ -659,6 +659,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
     }
     let shadow_glass = scene.visibility.values().any(|v| v[0] != 0 || v[1] != 0)
         || scene.lights.iter().any(|l| l.blocker != 0)
+        || scene.suns.iter().any(|l| l.blocker != 0)
         || scene
             .shaders
             .iter()
@@ -839,7 +840,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         data[header][0] = volume;
     }
     // data[5].w points at the hit limits {direct, indirect, point mode, 0}. Keep the original
-    // layout when both are off. Point mode (scene.rs PointClamp): 0 hit clamp only, 1 uniform,
+    // layout when both are off. Point mode (scene.rs PointClamp): 0 per contribution, 1 uniform,
     // 2 tree; br_render also clamps each sampled point light at selection probability * limit.
     if let Some([direct, indirect]) = scene.hit_clamp.filter(|v| *v != [0., 0.]) {
         data[5][3] = bits(count(data.len())?);
@@ -870,7 +871,12 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 | (2 * u8::from(!sun.transmission))
                 | (4 * u8::from(!sun.diffuse))) as f32
                 + (sun.link << 4) as f32;
-            let flags = [sun.volume as u8 as f32, sun.camera as u8 as f32, 0., 0.];
+            let flags = [
+                sun.volume as u8 as f32,
+                sun.camera as u8 as f32,
+                sun.blocker as f32,
+                0.,
+            ];
             data.extend([direction, irradiance, flags]);
         }
         for sun in scene.suns.iter().filter(|_| profiled) {
@@ -965,14 +971,7 @@ fn use_bvh(n: i32) -> Result<bool> {
 fn run() -> Result<()> {
     let start = Instant::now();
     let opts = Options::parse(false)?;
-    opts.develop(true, |mut scene, opts| {
-        // The point clamp is br_render's alone: the grouped estimator keeps the hit clamp only.
-        if scene.point_clamp.is_some() && opts.grouped_lights {
-            eprintln!(
-                "warning: hit_clamp uniform/tree ignored with --grouped-lights; clamping hits only"
-            );
-            scene.point_clamp = None;
-        }
+    opts.develop(true, |scene, opts| {
         let mut job = Job {
             width: opts.width as i32,
             height: opts.height as i32,
@@ -999,7 +998,9 @@ fn run() -> Result<()> {
             #[cfg(feature = "cuda")]
             fp64_accum: opts.fp64_accum as i32,
         };
-        let grouped_lights = opts.grouped_lights && !scene.lights.iter().any(|l| l.blocker != 0);
+        let grouped_lights = opts.grouped_lights
+            && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
+            && !scene.lights.iter().any(|l| l.blocker != 0);
         let mut data = pack(scene, &mut job)?;
         if !opts.film.converged.is_empty() {
             data[job.camera_offset as usize + 4][0] = f32::from_bits(count(data.len())? as u32);
