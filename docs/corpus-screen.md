@@ -167,3 +167,11 @@ for case in sorted(Path('build/witness').iterdir()):
                                           for root in (Path(sys.argv[1]), Path.cwd())])
 PY
 ```
+
+### Connecting the controls to the original files
+
+These interventions use the original renderer and exporter. Keep the corpus protocol and seeds above, with the long edge set to 16 px. Only change the indicated Blender property or material link before **both** export and Cycles rendering. Each intervention pair produced identical br export bytes, so reuse the candidate image. At this size the absolute RMSE can differ from the 64 px screen.
+
+- For each of the seven bake files, link a new default Diffuse BSDF to every unconnected active Surface. RMSE falls from 0.10574 to 0.000481 on all five multires files, from 0.10837 to 0.00374 on `bake_cage`, and from 0.09320 to 0.00390 on `bake_from_selected`. This isolates the material fallback across the group.
+- In each of the [14 catcher or denoise inputs](../results/quality/corpus-catchers.tsv), disable `is_shadow_catcher` on all non-light objects. Thirteen fall below 0.001 RMSE. This includes both Cornell boxes, all four denoise files and all three volume densities.
+- In `transparent_glass`, disabling the receiver alone lowers RMSE from 0.04682 to 0.03447, still above 0.02724. Repeat with the Glass BSDF replaced by a default Transparent BSDF at Surface. RMSE is 0.03751 with the receiver on and 0.000185 with it off. The plane control explains only part of this case. A transmission-dependent error remains in the original renderer.
