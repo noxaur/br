@@ -105,11 +105,57 @@ def replay(run):
                    spp32=draws, **extra)
 
 
+def rescore(archives, runs):
+    from corpus_bias import seeds, sweep
+    from corpus_images import compare
+
+    a, b = map(sweep, archives)
+    if (a[1], b[1]) != ((237, 237, 32, 32, 64, 9, False), (1237, 9631, 32, 32, 64, 9, False)):
+        raise ValueError("unexpected historical settings")
+    records = {}
+    renderers = set()
+    for run in runs:
+        doc = json.loads((run / "report.json").read_text())
+        current = {r["id"]: r for r in doc["results"] if r["backend"] == "cpu"}
+        for result in replay(run):
+            renderers.add(result["renderer"])
+            scene = result["id"]
+            if scene in records:
+                raise ValueError(f"duplicate input: {scene}")
+            row = current[scene]
+            reference = run / row["folder"] / "cycles.pfm"
+            errors = []
+            for backend in ("cpu", "cuda"):
+                for rows, settings in (a, b):
+                    old, case = rows[scene, backend]
+                    seeds(old, settings[:2])
+                    if (old["input_sha256"] != row["input_sha256"] or
+                            old.get("sidecar_sha256", {}) != row.get("sidecar_sha256", {})):
+                        raise ValueError(f"source or sidecars differ: {scene}")
+                    for field in ("build", "camera", "frame", "view_layer", "pixel_filter", "cycles_max_bounces",
+                                  "transparent", "working_space", "mutations"):
+                        if old["metadata"][field] != row["metadata"][field]:
+                            raise ValueError(f"{field} differs: {scene}")
+                    errors.append(compare(reference, case / (backend + ".pfm"))["rmse"])
+            records[scene] = [result["status"], int(result["ingest"]), *errors, result["spp32"]["rmse"][0],
+                              result["limit"], result["spp32"]["candidate_means"][0], result["reference_mean"],
+                              result["export"], result["reference"]]
+    if len(renderers) != 1:
+        raise ValueError("expected a single follow-up CPU binary")
+    print("id\tstatus\tingest\told_a_rmse\told_b_rmse\tcuda_a_rmse\tcuda_b_rmse\trmse\tlimit\tmean_br\tmean_cycles"
+          "\texport_sha256\treference_sha256")
+    for scene, values in sorted(records.items()):
+        print(scene, *(f"{x:.9g}" if isinstance(x, float) else x for x in values), sep="\t")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, nargs="+", help="one corpus_bias JSON or CPU run directories")
+    parser.add_argument("--rescore", nargs=2, type=Path, metavar=("A", "B"), help="rescore archived sweeps")
     args = parser.parse_args()
-    if len(args.inputs) == 1 and args.inputs[0].is_file():
+    if args.rescore:
+        rescore(args.rescore, args.inputs)
+    elif len(args.inputs) == 1 and args.inputs[0].is_file():
         screen(json.loads(args.inputs[0].read_text()))
     else:
         for folder in args.inputs:

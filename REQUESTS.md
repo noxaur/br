@@ -73,7 +73,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
 - Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
-- Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
+- Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 - Render a set of corpus inputs on two workers to test worker agreement.
 
 ## Glass and portals

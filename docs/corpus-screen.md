@@ -2,6 +2,37 @@
 
 The [original measurements](cycles-correctness.md#two-seed-screen-of-failures-and-passes) describe br at `50d679b`. The [219 recorded rows](../corpus/screen.tsv) retain that selection, including the controls. Each row is one pinned input. Some inputs produce identical frames.
 
+## Confirming the original screen
+
+**All 219 inputs have a 2048 spp Cycles reference.** The follow-up CPU build at `12a7353` reports 178 passes, 40 failures and one omission. Later renderer commits are outside this study.
+
+The table counts images over the unchanged limit. It groups all columns by the historical CPU label, including the two CUDA columns. A and B denote archived br seeds 237 and 1237 respectively.
+
+| Original CPU label | Inputs | CPU A | CPU B | CUDA A | CUDA B | Follow-up CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| bias-above-limit | 40 | 40 | 40 | 40 | 40 | 17 |
+| bias-below-limit | 5 | 2 | 2 | 1 | 2 | 2 |
+| ambiguous | 54 | 21 | 16 | 17 | 20 | 21 |
+| bias-detected | 66 | 0 | 0 | 0 | 0 | 1 |
+| no-bias-detected | 54 | 0 | 0 | 0 | 0 | 0 |
+| Total | 219 | 63 | 58 | 58 | 62 | 41 |
+
+The 41 over-limit follow-up images include one volume-only omission. `attribute_volume_element_mesh` went from a historical CPU RMSE of 0.03668 to a black image with RMSE 0.26326 against 0.07265. Omission takes precedence over the RGB verdict. Of the original 67 failures, 27 now pass. Of 152 original passes, 151 still pass.
+
+The [recheck ledger](../results/quality/corpus-2048.tsv) scores the archived 32 spp CPU and CUDA candidates from both original sweeps against the same fresh 2048 spp Cycles image used for the Mac CPU candidate. Every original above-limit row still exceeds the limit on both historical seeds and both backends. Of those 40 rows, 23 now pass on Mac CPU. Those are all seven bake files, all 14 catcher and denoise files, `openvdb_overlap` and `smoke_sim_offset`. The other 17 still fail. These comparisons do not establish present-day CUDA or Metal status.
+
+The original CPU and CUDA renders ran on the Windows workers described in the [audit](cycles-correctness.md#corpus-mismatches). Only their saved linear images were used. The new references and CPU candidates ran on the Mac. Rechecking matches the source and sidecar digests, Blender build, frame, camera, view layer, dimensions, bounce budget, filter, transparency and working space. The renderer and exporter changed between studies. Seed 9631 was also the short second sweep's reference seed. This diagnostic replaces the short reference and is not an independent third pair.
+
+The ledger records historical CPU errors in `old_a_rmse` and `old_b_rmse`, historical CUDA errors in `cuda_a_rmse` and `cuda_b_rmse`, and the follow-up CPU error in `rmse`. All five share `limit`. The status, ingestion flag, export hash and linear means describe the follow-up run. Its executable SHA-256 was `95cf346bfc6f74d840a606e761bab3bbdcc30811ea9700ba037777817dfd2ab8`. A better reference cannot remove noise in a 32 spp candidate. An above-limit single draw alone cannot establish bias.
+
+To repeat a row on the recorded tree, substitute the ID from the ledger. Append `--ingest` for rows marked 1. The six focused inputs used direct export. Other inputs outside `corpus/expanded.txt` used exact ingestion. Keep one run per ID for the rescore, with each historical sweep containing both archived backends. Provide the two run lists in the format accepted by `tools/corpus_bias.py`. Count identical repeated captures only once.
+
+```sh
+python3 tools/corpus.py run blender/pointcloud/points_volume --backend cpu --ingest \
+    --size 64 --depth 9 --seed 237 --spp 32 --reference-seed 9631 --reference-spp 2048 --timeout 600
+python3 tools/corpus_screen.py --rescore SWEEP_A SWEEP_B RUN_DIRECTORY... > corpus-2048.tsv
+```
+
 ## Dark images
 
 **Keep the score and report relative error alongside it.** The absolute allowance exceeds the relative allowance when reference RMS is below 0.1. At or below 0.025, even an all-black prediction meets `RMSE <= 0.02 + 0.20 × RMS`. Report the ratio for nonzero signal and retain the absolute error for black references.
@@ -119,7 +150,7 @@ The panorama difference persists without shift and almost disappears without the
 
 ## Three minimal controls
 
-[Generate the six inputs](../tests/corpus_witnesses.py) with Blender 5.3. Each scene has an orthographic camera, one point light and one subject filling the view. The two columns use the original exporter and renderer source at `50d679b` and the follow-up at `12a7353`. The cached Mac executables came from `7443803` and `03c6512` respectively, with matching renderer source. Both use the same 16 × 16 Cycles image per input, 2048 spp on both sides, depth 9, candidate seed 237 and reference seed 9631.
+[Generate the six inputs](../tests/corpus_witnesses.py) with Blender 5.3. Each scene has an orthographic camera, one point light and one subject filling the view. The two error columns use the original exporter and renderer source at `50d679b` and the follow-up at `12a7353`. The cached Mac executables came from `7443803` and `03c6512` respectively, with matching renderer source. Both use the same 16 × 16 Cycles image per input, 2048 spp on both sides, depth 9, candidate seed 237 and reference seed 9631.
 
 | Input | Cycles mean | Original RMSE | Follow-up RMSE |
 | --- | ---: | ---: | ---: |
@@ -136,7 +167,7 @@ The panorama difference persists without shift and almost disappears without the
 
 ### Reproduce the controls
 
-Use separate trees with built CPU executables. From the follow-up checkout, set `old` to the original tree's absolute path. Run in a fresh output directory through the local queue.
+Use separate trees with built CPU executables. From the follow-up checkout, set `old` to the original tree's absolute path. Use fresh output directories under each build tree and run through the local queue.
 
 ```sh
 blender_run() {
