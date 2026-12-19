@@ -7,9 +7,9 @@
   python3 tools/corpus.py agree RUN_A RUN_B --pair cpu:cuda                compare two finished runs
 
 With --farm, trusted workers export each scene in Blender, render its Cycles reference and render cpu and
-cuda (tools/corpus_farm.py says exactly what may leave this machine). Metal always renders here, on the scene
-and reference the worker returned. Without --farm nothing is sent anywhere. Every row keeps a replay
-command that reproduces it on one machine, and its provenance names the host of each stage.
+cuda (tools/corpus_farm.py says exactly what may leave this machine). Metal uses the returned scene and
+reference locally unless --farm-metal sends the entire job to a Mac. Without --farm nothing is sent anywhere.
+Every row keeps a replay command that reproduces it on one machine, and its provenance names the host of each stage.
 --memory-mib and --disk-reserve-mib set the per-step safety limits (tools/corpus_host.py); the defaults
 follow the host that runs the step.
 """
@@ -450,6 +450,7 @@ def main():
         selection.add_argument("--broad", action="store_true", help="all public compatibility scenes including the original 104")
         p.add_argument("-v", "--verbose", action="store_true", help="show every scene result")
         p.add_argument("--compact", action="store_true", help="keep images, logs, hashes and replays, discard temporary scene copies")
+        p.add_argument("--queue-prepare", action="store_true", help=argparse.SUPPRESS)
         p.add_argument("--farm-metal", action="store_true", help="dispatch a Metal-only scene run to trusted Mac workers")
         p.add_argument("--backend", choices=BACKENDS, action="append")
         p.add_argument("--seed", type=int, default=237)
@@ -568,7 +569,8 @@ def main():
         case.mkdir()
         if shutil.disk_usage(case).free < GUARD["disk"]:
             raise SystemExit("stopped before exhausting the disk reserve (--disk-reserve-mib)")
-        base = prepare(args, items[key], case, mutation)
+        with (check.queued("cpu") if args.queue_prepare else nullcontext()):
+            base = prepare(args, items[key], case, mutation)
         return [render(args, case, base, device) for device in devices]
 
     def local(i, key, devices=None):

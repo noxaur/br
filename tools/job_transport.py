@@ -22,7 +22,7 @@ terminal and its last line goes into the error. Setting run's cancel event stops
 host and raises RuntimeError. A probe reports 'missing' and no backends when the worker lacks make
 or cargo.
 
-A corpus job is args ['--corpus', OUTPUT, SPEC] on an SSH host: the worker runs the commit's
+A corpus job is args ['--corpus', OUTPUT, SPEC] on an SSH or reverse-bridge host: the worker runs the commit's
 tools/corpus.py on the scenes SPEC names (compact JSON, see corpus_spec) and returns its run folder
 as one gzip tar at OUTPUT. Only such a job may carry files: (name, bytes) pairs whose names start
 with corpus-inputs/, placed beside the supplied worker and never over the commit. The caller alone
@@ -703,7 +703,7 @@ def _job(sha, backend, args, backends, local, in_commit):
         return {"args": []}, None
     if args[0] == CORPUS:
         if local or backend not in ("cpu", "cuda", "metal") or len(args) != 3:
-            _fail("a corpus job is ['--corpus', OUTPUT, SPEC] on an SSH worker's cpu, metal or cuda backend")
+            _fail("a corpus job is ['--corpus', OUTPUT, SPEC] on a remote worker's cpu, metal or cuda backend")
         corpus_spec(args[2])
         for tool in ("tools/corpus.py", "tools/corpus_catalog.py", "corpus/sources.json"):
             if not in_commit(tool):
@@ -1017,7 +1017,7 @@ def local_probe(timeout):
     return _probe(command, where, _timeout(timeout))
 
 
-def local_run(archive, sha, backend, args, timeout, *, cancel=None):
+def local_run(archive, sha, backend, args, timeout, *, cancel=None, files=None):
     """Run a job on this machine from archive, the bytes of archive_commit(sha) on any clone.
 
     The commit need not be in this checkout. Paths in args are local to this machine. The
@@ -1031,15 +1031,20 @@ def local_run(archive, sha, backend, args, timeout, *, cancel=None):
     if not isinstance(archive, (bytes, bytearray)) or not archive:
         _fail("archive must be the non-empty bytes of archive_commit(sha)")
     archive = bytes(archive)
+    corpus = files is not None
+    if corpus:
+        if not args or args[0] != CORPUS or backend != "metal":
+            _fail("only a reverse Metal corpus job may carry files")
+        files = _corpus_files(files)
     try:
-        job, output = _job(sha, backend, args, BACKENDS, True, _archive_has(archive))
+        job, output = _job(sha, backend, args, BACKENDS, not corpus, _archive_has(archive))
     except tarfile.TarError as e:
         _fail(f"archive is not a tar: {e}")
     view = memoryview(archive)
     chunks = (view[i:i + CHUNK] for i in range(0, len(view), CHUNK))
     command, where = _local_command()
     return cache_status(_exchange(command, where, dict(job, mode="run", sha=sha, backend=backend),
-                                  chunks, timeout, output, cancel))
+                                  chunks, timeout, output, cancel, extra=files or ()))
 
 
 def _reverse():
@@ -1068,12 +1073,12 @@ def run(host, sha, backend, args, timeout, *, cancel=None, shell=None, files=Non
     """Run one job; return its cache result ('hit', 'miss' or 'bypass') or None.
 
     Setting the optional cancel event stops the job wherever it runs and raises RuntimeError.
-    shell is as for probe. files is only for a corpus job on an SSH host (see the module text).
+    shell is as for probe. files is only for a corpus job on an SSH or reverse-bridge host (see the module text).
     """
     corpus = list(args[:1]) == [CORPUS] if isinstance(args, (list, tuple)) else False
     if files and not corpus:
         _fail("only a corpus job may carry files")
-    if corpus and (host is None or (isinstance(host, str) and host.startswith("unix:"))):
+    if corpus and host is None:
         _fail("a corpus job runs on an SSH worker; run tools/corpus.py without --farm on this machine")
     files = _corpus_files(files) if corpus else []
     if host is None:
@@ -1081,6 +1086,10 @@ def run(host, sha, backend, args, timeout, *, cancel=None, shell=None, files=Non
     if isinstance(host, str) and host.startswith("unix:"):
         if FP64 in args:  # the reverse bridge serves the Mac, which has no CUDA renderer
             _fail(f"{FP64} needs a cuda worker; {host} is the reverse bridge")
+        if corpus:
+            _commit(sha)
+            _job(sha, backend, args, BACKENDS, False, _git_has(sha))
+            return _reverse().run(host, sha, backend, args, timeout, cancel=cancel, files=files)
         if cancel is None:
             status = _reverse().run(host, sha, backend, args, timeout)
         else:

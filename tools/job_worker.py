@@ -7,7 +7,7 @@
   python3 tools/job_worker.py run BACKEND TIMEOUT [--grouped-lights] --sample-range START TOTAL scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run cuda TIMEOUT [--grouped-lights] --fp64-accum [--sample-range START TOTAL] scene.br frame.pfm width height spp depth seed
   python3 tools/job_worker.py run BACKEND TIMEOUT --fixture NAME
-  python3 tools/job_worker.py run cpu|cuda TIMEOUT --corpus OUTPUT.tar.gz SPEC
+  python3 tools/job_worker.py run cpu|cuda|metal TIMEOUT --corpus OUTPUT.tar.gz SPEC
 
 probe prints one JSON object: the backends this machine runs, waiting plus running jobs per compute
 queue slot, and current load as fractions of capacity, for example
@@ -118,7 +118,7 @@ USAGE = ("usage: job_worker.py probe\n"
          "       job_worker.py run cuda TIMEOUT [--grouped-lights] --fp64-accum [--sample-range START TOTAL] "
          "scene.br frame.pfm width height spp depth seed\n"
          "       job_worker.py run BACKEND TIMEOUT --fixture NAME\n"
-         "       job_worker.py run cpu|cuda TIMEOUT --corpus OUTPUT.tar.gz SPEC")
+         "       job_worker.py run cpu|cuda|metal TIMEOUT --corpus OUTPUT.tar.gz SPEC")
 
 # Each check is (script, extra args). Missing scripts (older commits) are skipped.
 # tests/verify.py is left out: it needs Cycles references, which need Blender.
@@ -759,15 +759,23 @@ class Job:
         if spec["memory_mib"]:
             cmd += ["--memory-mib", str(spec["memory_mib"])]
         cmd += ["--" + flag for flag in ("aux", "baseline", "ingest") if spec[flag]]
-        self.phase = "waiting in the cpu queue for the corpus scenes"
+        options = dict(cwd=ROOT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
         def started():
             self.phase = "running corpus scenes"
 
-        result, seconds = compute_queue.run_job(
-            "cpu", cmd, interactive=True, on_start=started, cwd=ROOT,
-            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # A Metal job may wait behind a long GPU fixture. Queue Blender separately
+        # so that wait doesn't occupy the Mac's CPU slot. Older snapshots still
+        # need the outer ticket because they can't queue preparation themselves.
+        if spec["backends"] == ["metal"] and b"--queue-prepare" in (ROOT / "tools/corpus.py").read_bytes():
+            started()
+            start = time.monotonic()
+            result = subprocess.run([*cmd, "--queue-prepare"], **options)
+            seconds = time.monotonic() - start
+        else:
+            self.phase = "waiting in the cpu queue for the corpus scenes"
+            result, seconds = compute_queue.run_job("cpu", cmd, interactive=True, on_start=started, **options)
         out = result.stdout.decode(errors="replace")
         first = out.splitlines()[0].strip() if out.strip() else ""
         folder = Path(first) if first.startswith("/") else None

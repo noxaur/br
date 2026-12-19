@@ -23,7 +23,6 @@
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
 - Print a Metal stage on stderr the way `cuda stage=` does, so a black-box timeout names kernel compile or render.
 - Apply the black-box slow-first-call rule (`tests/blackbox.py --cold-timeout`) to the other Metal gates. `tests/camera_shift.py`, `tests/metal_dense.py` and the parity scripts keep fixed per-call timeouts.
-- Decide whether to restore or remove `com.apple.metal.aside-parity100-20261218` in the Darwin user cache directory. An earlier run set the 284 MiB Metal cache aside there; nothing reads it now.
 
 ## Shading and lights
 
@@ -71,7 +70,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Skip the spot cone for points inside a sphere spot light (B12).
 - Match Specular Tint at grazing angles and the metallic edge tint (B19).
 - Match scalar Map Range with equal From values, the 256-entry Color Ramp table, unnormalized legacy tangent frames and the Bump strength clamp (B20).
-- Run `./br run --fixture cycles_correctness_open --device mac --backend metal` once the Mac bridge is connected.
 - Confirm B6 with a live Cycles render of `tests/cycles_correctness/glossy-normal-55deg.br` and tighten its tolerance.
 - Add Blender-side cases for the exporter findings (B8, B10, B11, B14, B15, B19, B20).
 - Fix the 16-bit and 8-bit `image_texture_limit_byte*` rows: br is 19% and 16% brighter than Cycles on CPU and CUDA (docs/cycles-correctness.md#corpus-mismatches).
@@ -81,7 +79,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Decide whether dark corpus images need a relative term in the score: the 0.02 absolute term passes rows that are 87% too dark.
 - Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
 - Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
-- Find why the renderer binary hash differs between worker builds of the same source.
 - Render a set of corpus inputs on two workers to test worker agreement.
 
 ## Glass and portals
@@ -149,7 +146,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Keep a farm job's finished build when the connection drops, so a flapping link does not rebuild both backends.
 - Install Linux Blender 5.3 with NumPy inside WSL on pc1–pc5, so corpus references stop depending on the Windows install.
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
-- Run corpus farm jobs through the Mac reverse bridge, so a Linux controller can route Metal as well.
 - Write `scene.br` with LF line endings on Windows, so exports hash the same on every host.
 - Run `tests/scene_tests.py` and `tests/corpus_farm.py` on the Omarchy controller. Their throwaway checkouts inherit the real `*-omarchy` kernel name, so `tools/corpus.py` refuses to render in them.
 - Let `tests/corpus_farm.py` find `git` and the shell tools when Blender is installed in `/usr/bin`. It drops every `PATH` folder that holds a `blender`.

@@ -38,7 +38,7 @@ on every device, a scene inside this checkout is read from the commit (only
 its path travels); a scene outside the checkout is shipped. Failures raise RuntimeError; a passed deadline
 raises TimeoutError. run returns the Mac build's executable cache result, or
 None when the Mac's worker predates that report; nothing else from the Mac's
-worker travels back.
+worker travels back for fixtures and renders.
 
 Probes are answered while jobs run; each connection is its own SSH channel.
 
@@ -57,7 +57,7 @@ one more step: Omarchy sends no payload until the Mac acknowledges the header.
           <- {"ok": true, "ready": true}  (or an error, and nothing more)
           -> N + M bytes  <- the run reply above
 v2 means exactly that and nothing else, and every other request but a
-sample-range render (v3, below) stays v1 byte for byte. A Mac worker from before v2 answers any v but 1 with a version
+sample-range render (v3) or corpus job (v4) stays v1 byte for byte. A Mac worker from before v2 answers any v but 1 with a version
 mismatch right after the header and closes without reading on; because nothing
 was sent yet, Omarchy always reads that answer, however large the job, and the
 grouped job fails loudly instead of rendering exhaustively. This worker refuses
@@ -77,6 +77,11 @@ ordinary render. This worker refuses "sample_range" on v1 and v2, v3 without a
 valid range or with a non-boolean "grouped", and v3 for a probe, --check or a
 fixture, all before the acknowledgement. The Mac passes both flags to its
 renderer literally, so a commit whose renderer predates --sample-range fails.
+
+A v4 "corpus" request carries a Metal-only SPEC and [name, size] pairs.
+After acknowledgement the archive is followed by those files in order.
+The reply streams the gzip report instead of a frame. Older workers reject
+v4 before the controller sends the snapshot or any scene data.
 """
 import argparse
 import json
@@ -104,6 +109,8 @@ GROUPED_VERSION = 2
 GROUPED = "--grouped-lights"
 # Sent only for --sample-range renders, grouped or not; v1 and v2 workers reject it outright.
 RANGE_VERSION = 3
+CORPUS_VERSION = 4
+REPORT_MAX = 4 << 30
 SAMPLE_RANGE = "--sample-range"
 MAX_SPP = 1_000_000
 HEADER_MAX = 64 * 1024
@@ -409,7 +416,7 @@ def _scene(value):
     return str(rel), b""
 
 
-def run(host, sha, backend, args, timeout, *, cancel=None):
+def run(host, sha, backend, args, timeout, *, cancel=None, files=None):
     """Run one job on the Mac. Returns its cache result or None; raises RuntimeError or TimeoutError.
 
     Setting the optional cancel event hangs up, which stops the Mac's job, and raises RuntimeError.
@@ -419,18 +426,26 @@ def run(host, sha, backend, args, timeout, *, cancel=None):
         raise RuntimeError(f"the Mac runs only the metal backend, not {backend!r}")
     if not isinstance(sha, str) or not SHA.match(sha):
         raise RuntimeError(f"commit must be a full 40-hex SHA, got {sha!r}")
-    numbers, fixture, grouped, sample_range, render = _job(args)
+    corpus = files is not None
+    if corpus:
+        if len(args) != 3 or args[0] != "--corpus" or transport().corpus_spec(args[2])["backends"] != ["metal"]:
+            raise RuntimeError("the Mac accepts only Metal corpus jobs")
+        numbers = fixture = sample_range = None
+        grouped = False
+    else:
+        numbers, fixture, grouped, sample_range, render = _job(args)
     output = in_commit = None
     payload = b""
-    if numbers is not None:
-        output = Path(os.path.abspath(render[1]))
+    if corpus or numbers is not None:
+        output = Path(os.path.abspath(args[1] if corpus else render[1]))
         if output.is_dir():
             raise RuntimeError(f"output {output} is a directory; name a .pfm file")
         if os.path.lexists(output):
             raise RuntimeError(f"output {output} already exists; remove it or pick a new path")
         if not output.parent.is_dir():
             raise RuntimeError(f"output directory {output.parent} does not exist")
-        in_commit, payload = _scene(render[0])
+        if not corpus:
+            in_commit, payload = _scene(render[0])
     archive = transport().archive_commit(sha)
     if not isinstance(archive, (bytes, bytearray)) or len(archive) > ARCHIVE_MAX:
         raise RuntimeError(f"archive of {sha[:12]} is missing or too large to ship")
@@ -457,12 +472,18 @@ def run(host, sha, backend, args, timeout, *, cancel=None):
                   "timeout": server_timeout,
                   "archive": len(archive), "input": len(payload)}
         flag = SAMPLE_RANGE if sample_range else GROUPED
-        if sample_range:
+        if corpus:
+            flag = "--corpus"
+            header = dict(header, op="corpus", v=CORPUS_VERSION, spec=args[2],
+                          files=[[name, len(data)] for name, data in files])
+            if len(json.dumps(header, separators=(",", ":"))) > HEADER_MAX:
+                raise RuntimeError("Mac corpus manifest exceeds the header limit")
+        elif sample_range:
             header = dict(header, v=RANGE_VERSION, grouped=grouped, sample_range=sample_range)
         elif grouped:
             header = dict(header, v=GROUPED_VERSION, grouped=True)
         _send_header(sock, header, deadline)
-        if grouped or sample_range:
+        if corpus or grouped or sample_range:
             ack = _recv_header(sock, deadline)
             if not ack.get("ok"):
                 if str(ack.get("error", "")).startswith("protocol version mismatch"):
@@ -475,6 +496,8 @@ def run(host, sha, backend, args, timeout, *, cancel=None):
                                    "job; update the Mac checkout and restart its worker")
         _send(sock, archive, deadline)
         _send(sock, payload, deadline)
+        for _, data in files or ():
+            _send(sock, data, deadline)
         reply = _recv_header(sock, deadline)
         if not reply.get("ok"):
             _raise_reply(reply, "Mac job")
@@ -482,6 +505,11 @@ def run(host, sha, backend, args, timeout, *, cancel=None):
         if not isinstance(size, int) or size < 0:
             raise RuntimeError("Mac job: bad output size in reply")
         status = _cache_status(reply.get("cache"))
+        if corpus:
+            if type(size) is not int or not 0 < size <= REPORT_MAX:
+                raise RuntimeError("Mac job: bad corpus report size")
+            _receive_frame(sock, size, output, deadline)
+            return status
         if numbers is None:
             if size:
                 raise RuntimeError("Mac job: unexpected output for a job without a frame")
@@ -604,7 +632,9 @@ class _Handler(socketserver.BaseRequestHandler):
         try:
             op, version = header.get("op"), header.get("v")
             # bool is an int subclass: True == 1 must not pass for v1.
-            if type(version) is not int or version not in (VERSION, GROUPED_VERSION, RANGE_VERSION):
+            if op == "corpus" and type(version) is int and version == CORPUS_VERSION:
+                self._run(header, corpus=True)
+            elif type(version) is not int or version not in (VERSION, GROUPED_VERSION, RANGE_VERSION):
                 self._reply({"ok": False, "error": f"protocol version mismatch: Omarchy "
                              f"{version!r}, Mac {VERSION}; update both checkouts"})
             elif version != RANGE_VERSION and "sample_range" in header:
@@ -643,7 +673,7 @@ class _Handler(socketserver.BaseRequestHandler):
         info["backends"] = [b for b in info.get("backends", []) if b == "metal"]
         self._reply({"ok": True, "info": info})
 
-    def _run(self, header, grouped=False, sample_range=None):
+    def _run(self, header, grouped=False, sample_range=None, corpus=False):
         server = self.server
         sha, backend, numbers = header.get("sha"), header.get("backend"), header.get("numbers")
         fixture, in_commit = header.get("fixture"), header.get("in_commit")
@@ -657,7 +687,20 @@ class _Handler(socketserver.BaseRequestHandler):
         if not (isinstance(n_archive, int) and 0 < n_archive <= ARCHIVE_MAX
                 and isinstance(n_input, int) and 0 <= n_input <= INPUT_MAX):
             return self._reply({"ok": False, "error": "bad payload sizes"})
-        if numbers is not None:
+        if corpus:
+            api = server.api()
+            if (numbers is not None or fixture is not None or in_commit is not None or n_input
+                    or "grouped" in header or "sample_range" in header
+                    or api.corpus_spec(header.get("spec"))["backends"] != ["metal"]):
+                raise RuntimeError("expected a Metal-only corpus job")
+            manifest = header.get("files")
+            if not isinstance(manifest, list) or not all(
+                    isinstance(pair, list) and len(pair) == 2 and type(pair[1]) is int and pair[1] >= 0
+                    for pair in manifest) or sum(size for _, size in manifest) > api.MAX_CORPUS_BYTES:
+                raise RuntimeError("bad corpus file manifest")
+            # Check all names and duplicates before accepting any bytes.
+            api._corpus_files([(name, b"") for name, _ in manifest])
+        elif numbers is not None:
             if not (isinstance(numbers, list) and len(numbers) == 5
                     and all(type(n) is int for n in numbers)
                     and all(n > 0 for n in numbers[:4]) and numbers[4] >= 0):
@@ -682,14 +725,20 @@ class _Handler(socketserver.BaseRequestHandler):
             return self._reply({"ok": False, "error": "bad fixture name"})
         deadline = time.monotonic() + timeout
         receive_deadline = deadline + REPORT_MARGIN
-        if grouped or sample_range is not None:
+        if corpus or grouped or sample_range is not None:
             # Omarchy holds the payload until this arrives; see the module docstring.
             self._reply({"ok": True, "ready": True}, receive_deadline)
         archive = _recv_bytes(self.request, n_archive, receive_deadline)
         scratch = Path(tempfile.mkdtemp(prefix="job-", dir=server.scratch))
         try:
             args = [] if fixture is None else ["--fixture", fixture]
-            if numbers is not None:
+            extra = {}
+            if corpus:
+                extra["files"] = [(name, _recv_bytes(self.request, size, receive_deadline))
+                                  for name, size in manifest]
+                frame = scratch / "report.tar.gz"
+                args = ["--corpus", str(frame), header["spec"]]
+            elif numbers is not None:
                 scene, frame = in_commit, scratch / "frame.pfm"
                 if scene is None:
                     scene = scratch / "scene.br"
@@ -702,14 +751,14 @@ class _Handler(socketserver.BaseRequestHandler):
                     args = [GROUPED, *args]
             kind = ("grouped " * grouped + "sample-range " * (sample_range is not None)
                     + "render") if numbers else \
-                f"fixture {fixture}" if fixture else "check"
+                f"fixture {fixture}" if fixture else "corpus" if corpus else "check"
             server.log(f"job {sha[:12]} metal {kind}")
             started = time.monotonic()
             cancel = threading.Event()
             watcher = _HangupWatcher(self.request, cancel)
             try:
                 status = _cache_status(server.api().local_run(
-                    archive, sha, backend, args, _remaining(deadline), cancel=cancel))
+                    archive, sha, backend, args, _remaining(deadline), cancel=cancel, **extra))
             except TimeoutError as exc:
                 return self._reply({"ok": False, "timeout": True,
                                     "error": f"Mac deadline passed: {exc}"})
@@ -728,9 +777,8 @@ class _Handler(socketserver.BaseRequestHandler):
             done = {"ok": True, "output": 0}
             if status:
                 done["cache"] = status
-            if numbers is None:
+            if numbers is None and not corpus:
                 return self._reply(done)
-            frame = scratch / "frame.pfm"
             if not frame.is_file():
                 return self._reply({"ok": False, "error": "the Mac job produced no frame"})
             done["output"] = frame.stat().st_size
