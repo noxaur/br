@@ -1,5 +1,4 @@
-"""Optional Cycles control for the default export and the --sample-clamp opt-in (hit-only fallback for these area
-lights). Run python3 tests/glass_paths/clamp.py build/br."""
+"""Live Cycles control for default and verbose clamp exports."""
 from pathlib import Path
 import sys
 import tempfile
@@ -58,11 +57,10 @@ def check(exe):
                 stem = Path(tmp) / f"{case}-{cap}"
                 target = stem.with_suffix(".br")
                 ref = list(map(float, stem.with_suffix(".txt").read_text().split()))
-                off = list(map(float, (Path(tmp) / f"{case}-0.txt").read_text().split()))
-                for flags, want in (([], off), (["--sample-clamp"], ref)):
+                for flags, want in (([], ref), (["--sample-clamp"], ref)):
                     log = blender(str(stem.with_suffix(".blend")), "--python", str(EXPORTER), "--", str(target), *flags)
-                    assert ("sample clamping is unsupported" in log) == (bool(cap) and not flags)
-                    assert ("Sampled lights and volume scattering remain unclamped" in log) == bool(cap and flags)
+                    assert ("hit_clamp " in target.read_text()) == bool(cap)
+                    assert ("Light selection probabilities can differ" in log) == bool(cap and flags)
                     pixels = render.file(target, scene.W, scene.H, 32, scene.DEPTH, 7)
                     roi = [pixels[(scene.H - 1 - y) * scene.W + x] for y in range(y0, y1) for x in range(x0, x1)]
                     got = [sum(c) / len(roi) for c in zip(*roi)]

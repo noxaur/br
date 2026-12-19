@@ -81,11 +81,14 @@ Graph images accept `closest`, `linear` or `cubic` with an explicit `_repeat`, `
 - Voronoi uses W alone in 1D and XYZ plus W in 4D. The 1D lattice hashes floating-point coordinates. Using integer PCG there changes the pattern.
 - Linear HSV/HSL ramps use a 257-entry lookup. Check narrow transitions against Cycles.
 - Camera-visible point lights evaluate Is Camera Ray as false in Blender 5.3. Treating them like mesh emitters inverted the red/green [control](../tests/transport.py).
-- Translucent scatters into the opposite hemisphere. Diffuse Toon uses a cone with angular falloff. Beckmann Refraction samples only transmission and omits explicit lamp sampling.
+- Translucent scatters into the opposite hemisphere. Diffuse Toon uses a cone with angular falloff. Rough Beckmann Refraction combines explicit lamp samples with transmitted rays using the projected microfacet density and refraction Jacobian.
 - Hair BSDF and Chiang Principled Hair scatter around the strand in every direction, so no hemisphere is culled. Keep Cycles' Coat sampling: it draws the primary lobe with Roughness and gains energy under broad light. Filter Glossy widens Chiang only. See [hair checks](../tests/hair.py).
 - Ambient Occlusion is baked at vertices. Small occluders between vertices can disappear.
-- Preserve branch normals when mixing closures. A single averaged normal changes both highlights. Second derivatives through nested bump heights remain approximate.
+- Preserve branch normals when mixing closures. A single averaged normal changes both highlights. Nested bump heights replay the inner normal at each offset, including its own height samples through second order. Blender 5.3 holds the inner normal fixed in the live curvature control. Exported layers use the optional `center_normals` suffix to reproduce this behavior.
 - Clamp individual diffuse colors before adding them. Clamping the sum loses valid energy. The double-diffuse Cycles control returns red 1.75.
 - Transparent crossings preserve direction and scattering depth. Camera and shadow paths share the crossing budget.
 - Graph emission participates in light sampling. Small bright regions can be noisy with area sampling. Legacy portal-dependent image emission remains hit-only.
-- RGB dispersion and thin film are approximations. Validate stacked interfaces separately from a single layer.
+- Physical Metallic BSDF graphs carry `conductor DISTRIBUTION ETA K` before any film suffix. ETA and K are RGB nodes. Beckmann evaluates the exponential distribution and Smith masking with a GGX sampling proposal.
+- Sheen uses the Cycles LTC tables. The directional albedo determines how much light reaches the layers below.
+- Subsurface graphs use `walk`, `legacy` or `skin` before anisotropy, IOR and roughness. Burley omits the walk parameters. The exporter scales Burley and Legacy radii by 0.25/π. Skin computes its radius per channel at the entry point.
+- RGB dispersion and dielectric thin film remain approximations. Metallic films integrate three Airy orders against the Cycles color matching functions. See the [stacked and conductor controls](../tests/surface_optics.py).

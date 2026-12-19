@@ -33,12 +33,82 @@ pub fn fresnel(c: f64, eta: f64) -> f64 {
     0.5 * a * a * (1. + b * b)
 }
 
+// Belcour and Barla's Fourier-domain Airy summation. For Principled
+// metallic F0, recover the complex index from F0 and F82 as in Cycles.
+pub fn metal_film(c: f64, film: Vec3, base: Vec3, physical: Option<[Vec3; 2]>) -> Vec3 {
+    static CMF: [f32; 3072] = include!("film_cmf.rs");
+    let nf = film.1.clamp(1e-5, 1e5);
+    let s2 = 1. - c * c;
+    if nf * nf <= s2 {
+        return Vec3::splat(1.);
+    }
+    let cf = (nf * nf - s2).sqrt();
+    let ct = cf / nf;
+    let channel = |id: usize, f0: f64| {
+        let r = f0.min(0.999);
+        let f = 6_f64 / 7.;
+        let g = f0 + (1. - f0) * f.powi(5);
+        let n = (1. - g) * (1. + r.sqrt()) / (1. - r.sqrt()) + g * (1. - r) / (1. + r);
+        let k2 = ((r * (n + 1.).powi(2) - (n - 1.).powi(2)) / (1. - r)).max(0.);
+        let (n, k2) = physical.map_or((n, k2), |[eta, k]| (eta.array()[id], k.array()[id].powi(2)));
+        let q = n * n - k2;
+        let nk = 2. * n * k2.sqrt();
+        let t = q - s2;
+        let len = t.hypot(nk);
+        let u = ((len + t) * 0.5).max(0.).sqrt();
+        let v = ((len - t) * 0.5).max(0.).sqrt();
+        let f0 = ((n - nf).powi(2) + k2) / ((n + nf).powi(2) + k2);
+        let b = 7. * (f0 + (1. - f0) * f.powi(5) - g) / f.powi(6);
+        let r23 = (f0 + (1. - f0 - b * ct * (1. - ct)) * (1. - ct).powi(5)).clamp(0., 1.);
+        let (rs, rp) = if physical.is_some() {
+            let z = ((n * n + k2) * ct).powi(2) + nf * nf * len;
+            let y = 2. * cf * (q * u + nk * v);
+            (
+                ((cf - u).powi(2) + v * v) / ((cf + u).powi(2) + v * v).max(1e-15),
+                (z - y) / (z + y).max(1e-15),
+            )
+        } else {
+            (r23, r23)
+        };
+        let airy = |a: f64, r23: f64, re: f64, im: f64| {
+            let r12 = a * a;
+            let rs = (1. - r12).powi(2) * r23 / (1. - r12 * r23).max(1e-15);
+            let mut value = rs + r12;
+            let mut cm = rs + r12 - 1.;
+            let phase = im.atan2(re) + if a >= 0. { PI } else { 0. };
+            for m in 1..=3 {
+                let x = (m as f64 * 4. * PI * cf * film.0 * 511. / 60000.).clamp(0., 511.);
+                let i = (x as usize).min(510);
+                let lookup = |j: usize| {
+                    let k = j * 512 + i;
+                    CMF[k] as f64 + (CMF[k + 1] as f64 - CMF[k] as f64) * (x - i as f64)
+                };
+                let (sin, cos) = (m as f64 * phase).sin_cos();
+                cm *= (r12 * r23).sqrt();
+                value += 2. * cm * (cos * lookup(id) + sin * lookup(id + 3));
+            }
+            value
+        };
+        let s = airy((c - cf) / (c + cf), rs, cf * cf - len, -2. * cf * v);
+        let p = airy(
+            (nf * c - ct) / (nf * c + ct),
+            rp,
+            ((n * n + k2) * ct).powi(2) - nf * nf * len,
+            2. * cf * (nk * u - q * v),
+        );
+        (0.5 * (s + p)).clamp(0., 1.)
+    };
+    Vec3(channel(0, base.0), channel(1, base.1), channel(2, base.2))
+}
+
 /// Airy reflectance of a lossless thin film, integrated over three broad
 /// Gaussian bands in reciprocal wavelength. Film = (nm, film IOR, substrate
-/// IOR) relative to the incident medium. For metallic F0 use the equivalent
-/// real refractive index, since RGB alone does not identify complex IOR.
+/// IOR) relative to the incident medium. Metallic films use the spectral table.
 pub fn iridescence(c: f64, film: Vec3, metal: Option<Vec3>) -> Vec3 {
     let c = c.clamp(0., 1.);
+    if let Some(base) = metal {
+        return metal_film(c, film, base, None);
+    }
     let nf = film.1.clamp(1e-5, 1e5);
     let s2 = 1. - c * c;
     if nf * nf <= s2 {
@@ -71,10 +141,7 @@ pub fn iridescence(c: f64, film: Vec3, metal: Option<Vec3>) -> Vec3 {
         );
         ((s + p) * 0.5).clamp(0., 1.)
     };
-    let eta = metal.map_or_else(
-        || Vec3::splat(film.2.clamp(1e-5, 1e5)),
-        |base| base.map(|f| (1. + f.sqrt()) / (1. - f.sqrt()).max(1e-5)),
-    );
+    let eta = Vec3::splat(film.2.clamp(1e-5, 1e5));
     Vec3(
         channel(eta.0, 610., 0.052),
         channel(eta.1, 545., 0.05),

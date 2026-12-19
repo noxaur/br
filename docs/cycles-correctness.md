@@ -31,17 +31,17 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 | --- | --- | --- | --- |
 | B1 | Reflective and Refractive Caustics switches reach glass only | Floor lit through a metal ceiling: br 0.42, Cycles 0 | Measured |
 | B2 | Principled GGX alpha has a floor of 0.01 | Highlight peak at roughness 0.05: br 88.4, Cycles 1415 (16×). At 0.03: 123× | Measured |
-| B3 | Clamp Direct and Indirect skip sampled area, spot, Sun and mesh lights, and the exporter drops the clamp without `--sample-clamp` | Area light with Clamp Direct 0.2: br 1.00, Cycles 0.20 | Measured |
+| B3 | Direct and indirect clamps apply to each sampled contribution and export by default. Light selection probabilities can still differ outside point-only scenes. | Area and point controls both return 0.2 | Controls |
 | B6 | Glossy closures do not raise a shading normal that reflects below the surface | Metal with a 55° tilted normal under a unit world: br 0.002, Cycles about 0.5 | Measured, Cycles value estimated |
 | B8 | Glossy BSDF exports as a Schlick metal | Colour 0.3 at cos 0.2: br 0.53, Cycles 0.30 (+77%) | Source |
 | B10 | The pixel filter is never exported | Default Blackman-Harris 1.5 px puts 11.9% of an edge into the next pixel. br puts 0 | Source |
 | B4 (fixed) | `--pass depth` stored ray distance and averaged samples | Plane 5 units away at 90° field of view: br up to 8.29, Cycles 5 | Measured |
 | B5 (fixed) | `--pass normal` stored the triangle's winding normal | Back face seen from +z: br −1, Cycles +1. Smooth and bumped normals are lost too | Measured |
-| B13 | Sheen uses a Charlie lobe where Cycles uses the LTC microfiber model | White Sheen BSDF under a unit world, normal view, roughness 0.5: br 0.083, Cycles 0.019. At roughness 1: br 0.141, Cycles 0.342 | Measured |
+| B13 | Sheen uses the Cycles LTC lobe and directional albedo | White sheen under a unit world returns 0.01865 at roughness 0.5 and 0.34187 at 1 | Controls |
 | B11 | Area light Spread is ignored with a warning | Spread 90°: br 4.66× too dark on axis and lit beyond 45°, where Cycles is black | Source |
-| B14 | Metallic BSDF conductor Fresnel becomes Schlick from F0 | Iron (n 2.9, k 3.0) at cos 0.2: br 0.678, Cycles 0.527 (+29%) | Source |
+| B14 | Metallic BSDF preserves the complex IOR and Beckmann distribution | Copper grazing and tail controls have RMSE at most 0.000003 | Live controls |
 | B15 | Portal lights export as emitters. Cast Shadow off, camera-visible area and spot lights and light Max Bounces are dropped | A portal adds its default 10 W to the room. A shadowless lamp casts shadows | Source |
-| B16 | Subsurface radius and entry differ by method | Random Walk free path longer by 1/(1 − g). Burley and Legacy lack the 0.25/π radius scale (about 12.6×). Skin has no radius or entry rule | Source for g, Likely for the rest |
+| B16 | Burley and Legacy scale the radius by 0.25/π. Skin uses dipole inversion and splits diffuse and rough refracted entry equally. Current Random Walk uses the d’Eon mapping. | Textured Skin across material slots has RMSE 0.02453 | Live control |
 | B7 | A portal crossing uses the bounce budget | Emitter behind two portals at depth 1: br 0, Cycles 0.75 | Measured |
 | B17 | Translucent scatter counts as a diffuse bounce | Differs when Transmission and Diffuse bounces differ, and leaks a world hidden from transmission | Source |
 | B18 | The bump shadowing term scales glossy closures | 30° tilt at cos 0.1: glossy darker by a factor 0.61, Cycles 1 | Source |
@@ -59,7 +59,7 @@ Corrections should land with the matching case moved from `OPEN` to `CONTROLS` i
 | --- | --- | --- |
 | B1 | `kernel/svm/closure.h` `svm_node_closure_bsdf`: `!kernel_data.integrator.caustics_reflective && (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE)` at lines 251, 500, 604, 676, 719, 830 | `src/cpu/render.rs:2266` reads `glass_caustics` only in `Special::Glass`. `tools/export_blender.py:6672` writes it only when the scene has glass |
 | B2 | `kernel/closure/bsdf_microfacet.h` `bsdf_microfacet_ggx_setup` (1181): `alpha_x = saturatef(alpha_x)`, singular only when `alpha_x * alpha_y <= 2e-10` | `src/cpu/principled.rs:72` `(roughness * roughness).max(0.01)`, `src/gpu/cuda/cuda_trace.cuh:1646` |
-| B3 | `kernel/film/light_passes.h` `film_clamp_light` (126), called for direct light at 495 and for emission and background at 638, 668, 688. `scene/integrator.cpp:319` multiplies the setting by 3 for the RGB sum. Clamp Indirect defaults to 10 (`:133`) | `src/cpu/render.rs:618` `cap_hit` on hits and world escape. Sampled point lights only with `hit_clamp D I uniform\|tree`. `tools/export_blender.py:6674` |
+| B3 | `kernel/film/light_passes.h` `film_clamp_light` (126), called for direct light at 495 and for emission and background at 638, 668, 688. `scene/integrator.cpp:319` multiplies the setting by 3 for the RGB sum. Clamp Indirect defaults to 10 (`:133`) | `src/cpu/render.rs` applies the absolute RGB limit after throughput to hits, volume terms and direct samples. `uniform` and `tree` account for point selection. |
 | B4 | `kernel/film/data_passes.h:55` `camera_z_depth`, written once with `film_overwrite_pass_float`. `kernel/camera/camera.h:550` | `src/cpu/render.rs:1925` `h.t + ray.clip` |
 | B5 | `kernel/film/data_passes.h:77` `surface_shader_average_normal` | `src/cpu/render.rs:1926` `geometric(d)`, `src/scene/geometry.rs:129` |
 | B6 | `kernel/closure/bsdf_util.h` `ensure_valid_specular_reflection` (322) through `maybe_ensure_valid_specular_reflection` (399) | `src/cpu/render.rs:3153` ends the path: `if smooth && ng.dot(d) <= 0. { break; }` |
@@ -69,8 +69,8 @@ Corrections should land with the matching case moved from `OPEN` to `CONTROLS` i
 | B10 | `scene/film.cpp` `filter_table` (43), Blackman-Harris with `width *= 2` (58) | `src/cpu/camera.rs:92` box jitter. `tools/export_blender.py` has no pixel filter record or warning |
 | B11 | `scene/light.cpp:264` `normalize_spread`, `kernel/light/area.h` `area_light_spread_attenuation` (106) | `tools/export_blender.py:5548` warns and exports 180° |
 | B12 | `kernel/light/spot.h:101` `if (d_sq > r_sq) eval_fac *= spot_light_attenuation`, and `:190` | `src/cpu/render.rs:2895` `cosine *= projection * l.spot(-w)` |
-| B13 | `kernel/closure/bsdf_sheen.h` `bsdf_sheen_setup` with the `table_sheen_ltc` albedo | `src/cpu/principled.rs:339`, attenuation fit in `src/shader/closure.rs:289` |
-| B14 | `kernel/svm/closure.h:564` `bsdf_microfacet_setup_fresnel_conductor` | `tools/export_blender.py:543` folds n and k into F0. Beckmann becomes GGX at roughness × 1.137 (`:554`) |
+| B13 | `kernel/closure/bsdf_sheen.h` `bsdf_sheen_setup` with the `table_sheen_ltc` albedo | `src/materials/sheen_ltc.rs` supplies both the transform and the albedo for layer attenuation |
+| B14 | `kernel/svm/closure.h:564` `bsdf_microfacet_setup_fresnel_conductor` | `tools/export_blender.py` exports RGB n and k with the distribution. `src/cpu/principled.rs` evaluates complex Fresnel and the Beckmann lobe. |
 | B15 | `scene/light.cpp:389` a portal has no contribution. `kernel/integrator/state_util.h:459` `SHADER_CAST_SHADOW`. `kernel/light/light.h` `light_select_reached_max_bounces` | `tools/export_blender.py:5527` has no portal test. `use_shadow` is read only for warnings (`:5985`) |
 | B16 | `kernel/integrator/subsurface_random_walk.h:73` `sigma_t = sigma_t_prime / (1 − g)`. `kernel/closure/bssrdf.h:66` `bssrdf_setup_radius` scales Burley and Legacy by `0.25 / π` and treats Skin apart (73, 305) | `src/cpu/render.rs:1755` `random_walk`, `:2794` disk sampling, `tools/export_blender.py:570` |
 | B17 | `kernel/closure/bsdf_diffuse.h:124` `LABEL_TRANSMIT \| LABEL_DIFFUSE` | `src/cpu/render.rs:3132` `state.scatter(s, true, true)`, `src/cpu/transport.rs:99` |
@@ -92,7 +92,7 @@ Checked against the same revision. The last column names the control in the new 
 | Point light | L = ρ I cos / (π d²). A sphere light seen from inside reads ρ I / (π r²) | `kernel/light/point.h`, `scene/light.cpp` | `point-lambert`, `point-inside-sphere` |
 | Area light | L = ρ P / (π² d²) below a small rectangle. Ellipse area is π/4 of its box | `kernel/light/area.h` | `area-lambert` |
 | Sun, spot, visibility | Disk radiance E / (π sin²(angle/2)), spot smoothstep cone, per-closure light visibility | `kernel/light/distant.h`, `spot.h`, `common.h` | `light-nodiffuse`, rest read |
-| Clamp | Mean RGB at most the setting on ray hits, and on a sampled point light with `uniform` or `tree` | `kernel/film/light_passes.h` | `clamp-point-direct` |
+| Clamp | Mean absolute RGB at most the setting per contribution | `kernel/film/light_passes.h` | `clamp-point-direct` and `clamp-area-direct` |
 | GGX | D, height-correlated Smith G and the peak at roughness 0.1 and 0.2. Multiscatter factor and LUTs match | `kernel/closure/bsdf_microfacet.h` | `ggx-peak-0.1`, `ggx-peak-0.2`, `glossy-normal-20deg` |
 | Principled layering | Sheen over coat over emission, metallic, transmission, specular, diffuse, with albedo scaling | `kernel/svm/closure.h` | read |
 | Glass | Rough refraction Jacobian, 1/ior when backfacing, alpha 1 behind glass on a transparent film | `bsdf_microfacet.h`, `path_state.h:159` | `alpha-glass` |

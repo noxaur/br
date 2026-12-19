@@ -11,7 +11,7 @@ Ripple cases isolate refraction through two world-space noise Bumps with submerg
 volume_overflow checks the exported records and warnings for 33 interiors and 17 global volumes without rendering.
 Each lit case changes one property of the Is Shadow Ray glass/transparent mix used by real water materials.
 Lit cases use a delta Sun, smooth glass and Cycles caustics off, so no caustic path exists; lit_caustics
-(rough glass, 2 degree Sun, caustics on) is reported but not asserted.
+(rough glass, 2 degree Sun, caustics on) uses the same 12-bounce budget as its Cycles reference.
 """
 import json
 from pathlib import Path
@@ -29,18 +29,19 @@ SPP = 256
 DEPTH = 6
 SEED = 17
 BACKDROP = ("mixed", "glass", "volume", "many_interiors")
-# Reported only: rough real-water glass under a 2 degree Sun, where paths refracted through the glass also
-# reach the Sun (Cycles caustics, on by default).
-REPORT = ("lit_caustics",)
+# Caustic paths can cross both interfaces repeatedly. Keep the short
+# diagnostic render and compare at the full reference depth.
+CAUSTIC_DEPTH = 12
+CAUSTIC_SPP = 2048
 # br must match Cycles on these: the Is Shadow Ray mix, its tint and a box volume are what real water uses.
 # Plain glass is the dark control: Cycles blocks its shadow rays, and with a delta Sun, smooth glass and
 # Cycles caustics off no caustic path exists.
-STRICT = ("lit_glass", "lit_shadow", "lit_tint", "lit_volume", "lit_bump0")
+STRICT = ("lit_glass", "lit_shadow", "lit_tint", "lit_volume", "lit_bump0", "lit_caustics")
 # br must match Cycles on these or the exporter must warn about the water material; silent divergence fails.
 MATCH_OR_WARN = ("lit_scatter", "lit_coeffs", "lit_bump", "lit_reversed", "lit_wavy")
 EXPORT_ONLY = ("volume_overflow",)
 RIPPLES = ("ripples_flat", "ripples_fine", "ripples_coarse", "ripples_both")
-CASES = BACKDROP + RIPPLES + REPORT + STRICT + MATCH_OR_WARN + EXPORT_ONLY
+CASES = BACKDROP + RIPPLES + STRICT + MATCH_OR_WARN + EXPORT_ONLY
 TINT = (0.858, 0.939, 0.967)
 ABSORB = (0.342, 0.082, 0.102)
 SCATTER = (0.024, 0.061, 0.07)
@@ -184,6 +185,14 @@ def check_renderer(renderer, root, cases, failures):
         frame = root / f"{case}-{tag}.pfm"
         run([renderer, scene, frame, SIZE, SIZE, SPP, DEPTH, SEED])
         ref, got = read_pfm(root / f"{case}.pfm"), read_pfm(frame)
+        if case == "lit_caustics":
+            print(f"{tag} {case} depth {DEPTH} diagnostic RMSE {rmse(got, ref):.5g}")
+            mask = json.loads((root / f"{case}.mask.json").read_text())
+            if not close(region_mean(got, mask, "f"), region_mean(ref, mask, "f"), .05, .01):
+                failures.append(f"{tag} {case}: short-path floor control failed")
+            frame = root / f"{case}-{tag}-full.pfm"
+            run([renderer, scene, frame, SIZE, SIZE, CAUSTIC_SPP, CAUSTIC_DEPTH, SEED])
+            got = read_pfm(frame)
         images[case] = got
         stats[case] = rmse(got, ref)
         if case in RIPPLES:
@@ -283,8 +292,6 @@ def main(argv):
         first, *rest = renderers
         for other in rest:
             for case in cases:
-                if case in REPORT:
-                    continue  # caustic fireflies; reported, not compared
                 d = rmse(results[first][case], results[other][case])
                 if d > 0.05:
                     failures.append(f"{case}: {Path(first).name} and {Path(other).name} differ by RMSE {d:.4g}")

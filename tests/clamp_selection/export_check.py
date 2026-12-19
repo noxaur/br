@@ -7,11 +7,11 @@ zero-radius point lights, a camera and a black world. Some cases set Cycles Ligh
 Clamp Direct / Indirect. The script then exports the scene with tools/export_blender.py, with or without
 --sample-clamp. It checks the hit_clamp record and the clamp warning against the expected exporter behaviour:
 
-  default export          no hit_clamp record and no clamp warning, even with limits set
+  default export          export nonzero limits without warnings
   both limits 0           no record and no warning, with or without --sample-clamp
   --sample-clamp          `hit_clamp D I uniform` (Light Tree off) or `hit_clamp D I tree` (on, at most two
                           lights) and the selection warning, unless a reason below applies; then the plain
-                          `hit_clamp D I` record and one "Partial Cycles clamp" warning naming exactly the reasons:
+                          `hit_clamp D I` record and one "Cycles clamp" warning naming exactly the reasons:
     Light Tree off, Light Threshold t > 0 and a limit c with 0 < c < t (c = t and c > t stay uniform)
     Light Tree on with more than two lights (Light Threshold does not matter with the tree on)
     no lights
@@ -61,7 +61,7 @@ CASES.update({
 def expected(case):
     """(record words or None, warning or None) the exporter should produce."""
     lights, tree, threshold, direct, indirect, opt_in = CASES[case]
-    if not opt_in or not (direct or indirect):
+    if not (direct or indirect):
         return None, None
     reasons = []
     if not lights:
@@ -71,12 +71,12 @@ def expected(case):
     if not tree and any(0 < c < threshold for c in (direct, indirect)):
         reasons.append("Light Threshold %g exceeds an enabled clamp limit" % threshold)
     if reasons:
-        return ["hit_clamp", direct, indirect], (
-            "Partial Cycles clamp (direct %g, indirect %g) applies only to ray hits and world escape. Sampled "
-            "lights and volume scattering remain unclamped (%s). MIS and roulette can differ."
+        return ["hit_clamp", direct, indirect], None if not opt_in else (
+            "Cycles clamp (direct %g, indirect %g) applies per contribution. "
+            "Light selection probabilities can differ (%s). MIS and roulette can differ."
             % (direct, indirect, "; ".join(reasons)))
     mode = "tree" if tree else "uniform"
-    return ["hit_clamp", direct, indirect, mode], (
+    return ["hit_clamp", direct, indirect, mode], None if not opt_in else (
         "Cycles clamp (direct %g, indirect %g) applies to ray hits, world escape and each sampled point light at "
         "its %s selection probability times the limit. Roulette can differ." % (direct, indirect, mode))
 
@@ -170,7 +170,7 @@ def check(case, tmp):
         problems.append(f"clamp warnings {warnings!r}, expected {[want_warning] if want_warning else []!r}")
     if problems:
         return False, "; ".join(problems)
-    return True, got + (" + fallback warning" if want_warning and want_warning.startswith("Partial")
+    return True, got + (" + fallback warning" if want_warning and "per contribution" in want_warning
                         else " + selection warning" if want_warning else "")
 
 

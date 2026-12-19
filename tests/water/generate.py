@@ -122,6 +122,8 @@ def lit_setup(kind):
     sun = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))
     scene.collection.objects.link(sun)
     sun.data.energy = 3
+    if kind == "lit_caustics":
+        scene.cycles.max_bounces = 12
     sun.data.angle = math.radians(2) if kind == "lit_caustics" else 0
     scene.cycles.caustics_refractive = scene.cycles.caustics_reflective = kind == "lit_caustics"
     sun.rotation_euler = Euler((math.radians(25), math.radians(10), 0))

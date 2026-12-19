@@ -119,6 +119,44 @@ def create(folder, seed):
     emission = next(n for n in tree.nodes if n.type == "EMISSION")
     tree.links.new(mix.outputs[2], emission.inputs["Color"])
     reference("camera_lamp")
+    bpy.data.objects.remove(lamp, do_unlink=True)
+    receiver = next(obj for obj in sc.objects if obj.type == "MESH")
+    bpy.ops.mesh.primitive_plane_add(size=8, location=(0, 0, 1))
+    panel = bpy.context.object
+    panel.visible_camera = False
+    blockers = bpy.data.collections.new("Excluded panel")
+    blockers.objects.link(panel)
+    blockers.collection_objects[0].light_linking.link_state = "EXCLUDE"
+    receivers = bpy.data.collections.new("Excluded floor")
+    receivers.objects.link(receiver)
+    receivers.collection_objects[0].light_linking.link_state = "EXCLUDE"
+    for color in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+        bpy.ops.object.light_add(type="SUN")
+        sun = bpy.context.object
+        sun.data.angle = 0
+        sun.data.energy = math.pi
+        sun.data.color = color
+        if not color[2]:
+            sun.light_linking.blocker_collection = blockers
+        if color[1]:
+            sun.light_linking.receiver_collection = receivers
+    reference("linked_suns")
+    for obj in list(sc.objects):
+        if obj.type == "LIGHT" and not obj.data.color[0]:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    sc.cycles.sample_clamp_direct = .125
+    reference("clamped_sun")
+    sc.cycles.sample_clamp_direct = 0
+    for obj in list(sc.objects):
+        if obj.type == "LIGHT":
+            bpy.data.objects.remove(obj, do_unlink=True)
+    panel.visible_diffuse = panel.visible_volume_scatter = False
+    emitter = bpy.data.materials.new("Hidden mesh light")
+    panel.data.materials.append(emitter)
+    emitter.use_nodes = True
+    tree = emitter.node_tree
+    tree.links.new(tree.nodes.new("ShaderNodeEmission").outputs[0], tree.nodes["Material Output"].inputs[0])
+    reference("hidden_mesh")
 
 
 def live(folder, args, render):
@@ -130,7 +168,7 @@ def live(folder, args, render):
             raise AssertionError(log[-2500:])
 
     run("cycles", args.blender, "-b", "--factory-startup", "--python-exit-code", 1, "-P", __file__, "--", folder, args.seed)
-    for name in ("nested", "inside", "instances", "radius", "hidden", "camera_lamp"):
+    for name in ("nested", "inside", "instances", "radius", "hidden", "camera_lamp", "linked_suns", "clamped_sun", "hidden_mesh"):
         scene = folder / (name + ".br")
         run(name, args.blender, "-b", scene.with_suffix(".blend"), "--python-exit-code", 1,
             "-P", ROOT / "tools/export_blender.py", "--", scene)
@@ -141,7 +179,17 @@ def live(folder, args, render):
             placements = [r for r in lines if r.startswith("instance ")]
             if len(assets) != 1 or len(placements) != 2 or " boundary " not in placements[1]:
                 raise AssertionError(lines)
-        if name in ("radius", "hidden", "camera_lamp"):
+        if name == "hidden_mesh":
+            if not any("nocamera nodiffuse novolume" in line for line in lines):
+                raise AssertionError(lines)
+        elif name == "clamped_sun":
+            if "hit_clamp 0.125 0" not in lines:
+                raise AssertionError(lines)
+        elif name == "linked_suns":
+            suns = [line for line in lines if line.startswith("sun ")]
+            if sum(" blocker " in line for line in suns) != 2 or sum(" link " in line for line in suns) != 1:
+                raise AssertionError(lines)
+        elif name in ("radius", "hidden", "camera_lamp"):
             points = [r for r in lines if r.startswith("point ")]
             if len(points) != 1 or " radius 1" not in points[0] or (" nodiffuse" in points[0]) != (name != "radius"):
                 raise AssertionError(points)
@@ -149,6 +197,12 @@ def live(folder, args, render):
                 or "roulette 8" not in lines):
             raise AssertionError(lines)
         expected = json.loads(scene.with_suffix(".json").read_text())
+        if name == "linked_suns" and any(abs(r-1) > .005 or g or b for r,g,b in expected):
+            raise AssertionError(f"invalid Cycles linking control {expected[0]}")
+        if name == "hidden_mesh" and any(max(rgb) > .0001 for rgb in expected):
+            raise AssertionError(f"invalid Cycles mesh visibility control {expected[0]}")
+        if name == "clamped_sun" and abs(expected[0][0] - .375) > .005:
+            raise AssertionError((lines, expected[0]))
         got = render.file(scene, 8, 8, 2048, 1, args.seed) if not bounds else render.file(scene, 8, 8, 128, 8, args.seed)
         rmse = math.sqrt(sum((x-y)**2 for a,b in zip(got, expected) for x,y in zip(a,b)) / 192)
         print(f"{name}: Cycles RMSE {rmse:.6g}, br {got[0]}, Cycles {expected[0]}")
@@ -211,6 +265,68 @@ def controls(args, render):
         panel = f"object 3 unblock {mask} nocamera\nmat block 0 0 0\n" + plane("block", 1)
         check(floor + panel + pair, rgb, depth=1)
         check(floor + panel.replace(" nocamera", "") + pair, (0,)*3, depth=1)
+    # Neither receiver membership nor shadow exclusions may bleed into
+    # another light. Exercise both mask endpoints and an unrestricted light.
+    for seed in (args.seed, args.seed + 1, args.seed + 37):
+        pair = ("point 0 0 2 12.5663706 0 0 link 1\n"
+                "sun 0 0 1 0 0 3.14159265 0 link 16\n"
+                "sun 0 0 1 0 0 0 3.14159265\n")
+        for mask in (1, 32768, 32769, 2):
+            scene = floor.replace("tri floor", f"object 2 exclude {mask}\ntri floor") + pair
+            rgb = (not mask & 1, not mask & 32768, 1)
+            for pixel in render(scene, 2, 2, 32, 1, seed):
+                if max(abs(x-y) for x,y in zip(pixel, rgb)) > .0005:
+                    raise AssertionError((seed, mask, pixel, rgb))
+    panel = "object 3 unblock 1 nocamera\nmat block 0 0 0\n" + plane("block", 1)
+    for source in ("sun 0 0 1 0", "point 0 0 2"):
+        pair = f"{source} 4 0 0 blocker 1\n{source} 0 4 0 blocker 2\n"
+        for medium in ("", "medium -2 -2 .1 2 2 .9 .4 .4 .4 0 0 0 0 0\n"):
+            for mat in ("1 1 1", "1 1 1 glass 1.5 roughness .5"):
+                scene = floor.replace("mat floor 1 1 1", "mat floor " + mat) + panel + pair + medium
+                for r,g,b in render(scene, 2, 2, 64, 1, args.seed):
+                    if r <= .001 or g or b:
+                        raise AssertionError((scene, r,g,b))
+    # The finite disk is reached by a delta transmission ray, with no
+    # direct light sample to compensate a missed connection.
+    glass = CAM + "world 0 0 0\nmat clear 1 1 1 glass 1\n" + plane("clear", 3)
+    disk = math.pi * math.sin(.25)**2
+    check(glass + panel + f"sun 0 0 -1 .5 {disk} 0 0 blocker 1\nsun 0 0 -1 .5 0 {disk} 0 blocker 2\n",
+          (1, 0, 0), depth=1)
+    # A per-light cap preserves chromaticity, even when two bright
+    # connections land in the same film sample.
+    bright = "sun 0 0 1 0 200 100 0\nsun 0 0 1 0 0 0 300\n"
+    cap = "hit_clamp .2 0\n"
+    check(floor + bright + cap, (.4, .2, .6), depth=1)
+    check(CAM + "world 0 30 0\n" + bright.replace("0 0 1 0 ", "0 0 -1 .5 ") + cap,
+          (.4, .8, .6), depth=1)
+    fog = CAM + "world 0 0 0\nmedium -2 -2 .1 2 2 .9 .4 .4 .4 0 0 0 0 0\n"
+    check(fog + bright + cap, (.4, .2, .6), spp=64, depth=1)
+    check(CAM + "world 0 0 0\nmedium -2 -2 .1 2 2 .9 0 0 0 0 0 0 0 0 emission 20 10 0\n" + cap,
+          (.4, .2, 0), depth=1)
+    # Separate volume emission sampling from a phase ray escaping to the world.
+    for suffix in ("", " novolume"):
+        emitter = f"object 4 nocamera{suffix}\nmat e 0 0 0 emission 1 1 1\n" + plane("e", 2)
+        for pixel in render(fog + emitter, 2, 2, 2048, 1, args.seed):
+            if (max(pixel) != 0 if suffix else min(pixel) < .02):
+                raise AssertionError((suffix, pixel))
+    phase = fog.replace("world 0 0 0", "world 1 1 1 nocamera")
+    wall = "object 5 nocamera\nmat block 0 0 0\n" + plane("block", 1)
+    def phase_mean(scene):
+        return sum(r for r, _, _ in render(scene, 2, 2, 2048, 1, args.seed))/4
+    clear = phase_mean(phase)
+    if clear < .1 or phase_mean(phase + wall) > .8*clear:
+        raise AssertionError("phase blocker failed")
+    if abs(phase_mean(phase + wall.replace("nocamera", "nocamera novolume")) - clear) > .001:
+        raise AssertionError("phase ray hit an excluded object")
+    # Mesh-light and BSDF proposals must agree on the emitter's ray mask.
+    for suffix in ("", " nodiffuse", " noglossy"):
+        emitter = f"object 4 nocamera{suffix}\nmat e 0 0 0 emission 1 1 1\n" + plane("e",2)
+        for glossy in (False, True):
+            material = floor.replace("mat floor 1 1 1", "mat floor 1 1 1 principled 1 .5") if glossy else floor
+            hidden = suffix == (" noglossy" if glossy else " nodiffuse")
+            for pixel in render(material+emitter, 2, 2, 1024, 2, args.seed):
+                if (max(pixel) != 0 if hidden else min(pixel) < .1):
+                    raise AssertionError((suffix,glossy,pixel))
     # A unit-radiance disk of angular radius pi/4. For roughness 1 and
     # white metal, the single-scatter GGX BRDF is 1/(2 pi (1+cos theta)).
     # Integrate it over the disk independently of both sampling strategies.
