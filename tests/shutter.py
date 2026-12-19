@@ -68,7 +68,17 @@ def public(args, folder, render):
     scene.write_text(body)
     for pixel in render.file(scene, 8, 8, 32, 1, args.seed):
         assert max(abs(a-b) for a, b in zip(pixel, (1., .25, .125))) < .001, pixel
+    # Readout starts at the top. The bottom scanline samples the end.
+    rolling = folder / "rolling.br"
+    rolling.write_text(body.replace("shutter 2", "shutter 2 rolling 0 .25 .75"))
+    pixels = render.file(rolling, N, N, 32, 1, args.seed)
+    for i, pixel in enumerate(pixels):
+        expected = (1., 0., 0.) if i // N <= N // 2 else (1., .5, .25)
+        assert max(abs(a-b) for a, b in zip(pixel, expected)) < .001, (i, pixel)
+    split(args, folder, rolling, pixels, 32)
     for i, bad in enumerate([
+            *(body.replace("shutter 2", "shutter 2 rolling " + tail)
+              for tail in ("nan .25 .75", "1.1 .25 .75", ".5 .25", ".5 .75 .25", ".5 .25 .75 1")),
             body.replace("shutter 2", "shutter 3"), body.replace("stratum 0", "stratum 1"),
             body.replace("copy 0 2", "copy 0 3"), body.replace("copy 0 2", "copy 0 0"),
             body.replace("copy 0 2", "copy 0 1\ncopy 0 2"), body.replace("copy 0 2", "copy 1 18446744073709551615"),
@@ -186,6 +196,10 @@ def create(folder, seed):
     texture = tree.nodes.new("ShaderNodeTexCoord")
     tree.links.new(texture.outputs["Generated"], light.inputs["Color"])
     save("generated")
+    subdiv = panel.modifiers.new("Subdivide", "SUBSURF")
+    subdiv.subdivision_type, subdiv.render_levels = "SIMPLE", 2
+    save("rest_topology")
+    panel.modifiers.remove(subdiv)
     tree.links.new(paint.outputs["Color"], light.inputs["Color"])
 
     # Animate camera optics and a linked surface in phase. Cycles can hold
@@ -229,6 +243,65 @@ def create(folder, seed):
         r.keyframe_insert("film_transparent", frame=frame)
     save("film", False)
 
+    # A collection instance crosses several cells during a shaped exposure.
+    # Its source is outside the scene, so only the animated instance contributes.
+    for ob in list(s.objects):
+        if ob != cam:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    s.animation_data_clear()
+    cam.data.animation_data_clear()
+    cam.data.dof.use_dof = False
+    cam.data.lens = 36
+    cam.location.y = 0
+    r.film_transparent = False
+    s.cycles.film_exposure = 1.6
+    s.cycles.samples = 512
+    bars = bpy.data.collections.new("grid")
+    grid = bpy.data.meshes.new("bars")
+    verts, faces = [], []
+    for x in (-.6, -.2, .2, .6):
+        for y in (-.8, -.4, 0, .4, .8):
+            i = len(verts)
+            verts.extend((x+dx, y+dy, 0) for dx, dy in ((-.09,-.15),(.09,-.15),(.09,.15),(-.09,.15)))
+            faces.append((i, i+1, i+2, i+3))
+    grid.from_pydata(verts, [], faces)
+    source = bpy.data.objects.new("tiles", grid)
+    bars.objects.link(source)
+    grid.materials.append(mat)
+    tree.animation_data_clear()
+    tree.links.remove(light.inputs["Color"].links[0])
+    light.inputs["Color"].default_value = (1, .5, .25, 1)
+    light.inputs["Strength"].default_value = 1
+    mover = bpy.data.objects.new("fast", None)
+    mover.instance_type, mover.instance_collection = "COLLECTION", bars
+    s.collection.objects.link(mover)
+    source.cycles.motion_steps = mover.cycles.motion_steps = 4
+    for frame, x in ((1.5, -.58), (2.5, .58)):
+        mover.location.x = x
+        mover.keyframe_insert("location", frame=frame)
+    save("fast")
+    s.cycles.rolling_shutter_type = "TOP"
+    s.cycles.rolling_shutter_duration = .55
+    save("rolling")
+    s.cycles.rolling_shutter_type = "NONE"
+    # A Build modifier changes the visible triangle set. Integrate independent
+    # static Cycles snapshots because Cycles itself freezes changing topology.
+    build = source.modifiers.new("Reveal", "BUILD")
+    build.frame_start, build.frame_duration = 1., 2.
+    save("topology", False)
+    r.use_motion_blur = False
+    s.cycles.samples = 64
+    total = [0.] * (N*N*4)
+    for k in range(16):
+        t = (math.sqrt(.05**2 + 2*.95*.525*(k+.5)/16)-.05)/.95
+        s.frame_set(math.floor(1.5+t), subframe=(1.5+t)%1)
+        r.filepath = str(folder / "topology.exr")
+        bpy.ops.render.render(write_still=True)
+        image = bpy.data.images.load(r.filepath, check_existing=False)
+        total = [a+b/16 for a, b in zip(total, image.pixels[:])]
+        bpy.data.images.remove(image)
+    (folder / "topology.json").write_text(json.dumps([total[i:i+3] for i in range(0, len(total), 4)]))
+
 
 def live(args, folder, render):
     def run(label, *cmd, warnings=False):
@@ -247,12 +320,14 @@ def live(args, folder, render):
     assert "emit tri " not in text, "stationary geometry drifted during exposure"
     frame = render.file(scene, N, N, 16, 2, args.seed)
     assert max(map(max, frame)) > .6, "stationary mesh disappeared"
-    for name in ("fold", "armature", "generated", "optics"):
+    for name in ("fold", "armature", "generated", "rest_topology", "optics"):
         scene = folder / (name + ".br")
         run(name, scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene)
         text = scene.read_text()
         assert text.startswith("shutter 16\n") and "graph_attr" in text
         assert text.count("\nstratum ") == 16
+        if name == "rest_topology":
+            assert text.split("\nstratum ", 1)[0].count("\ntri ") >= 32
         if name == "optics":
             assert len({row for row in text.splitlines() if row.startswith("emit lens ")}) == 16
         frame = render.file(scene, N, N, 256, 3, args.seed)
@@ -262,6 +337,21 @@ def live(args, folder, render):
         print(f"{name} seed {args.seed} Cycles linear RGB RMSE {rmse:.6f}", flush=True)
         assert rmse < .015, rmse
         if name == "optics":
+            split(args, folder, scene, frame, 256)
+    for name in ("fast", "rolling", "topology"):
+        scene = folder / (name + ".br")
+        run(name, scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene)
+        text = scene.read_text()
+        assert (" rolling " in text.splitlines()[0]) == (name == "rolling")
+        assert "film_exposure 1.6" in text and text.count("\nstratum ") == 16
+        frame = render.file(scene, N, N, 256, 3, args.seed)
+        ref = json.loads(scene.with_suffix(".json").read_text())
+        rmse = math.sqrt(sum((a-b)**2 for p, q in zip(frame, ref) for a, b in zip(p, q))/(N*N*3))
+        print(f"{name} seed {args.seed} Cycles linear RGB RMSE {rmse:.6f}", flush=True)
+        assert max(map(max, ref)) > .45 and rmse < (.045 if name == "rolling" else .03), rmse
+        if name == "rolling":
+            global_ref = json.loads((folder / "fast.json").read_text())
+            assert sum(abs(p[0]-q[0]) for p, q in zip(frame, global_ref))/(N*N) > .10
             split(args, folder, scene, frame, 256)
     scene = folder / "film.br"
     report = folder / "film.report.json"

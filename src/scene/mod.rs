@@ -1243,7 +1243,7 @@ impl Parser {
             }
             "mirror_x" if !s.mirror_x => s.mirror_x = true,
             mode @ ("fisheye" | "equiangular" | "cylindrical")
-                if s.ortho_height.is_none() && s.panorama.is_none() && s.lens.is_none() =>
+                if s.ortho_height.is_none() && s.panorama.is_none() =>
             {
                 let (kind, bounds) = match mode {
                     "fisheye" => {
@@ -1265,7 +1265,7 @@ impl Parser {
                 s.projection = kind;
                 s.panorama = Some(bounds);
             }
-            "panorama" if s.ortho_height.is_none() && s.panorama.is_none() && s.lens.is_none() => {
+            "panorama" if s.ortho_height.is_none() && s.panorama.is_none() => {
                 let bounds = f.numbers();
                 let [left, right, bottom, top] = bounds;
                 if !(left < right
@@ -1279,7 +1279,7 @@ impl Parser {
                 }
                 s.panorama = Some(bounds.map(f64::to_radians));
             }
-            "lens" if s.lens.is_none() && s.panorama.is_none() => {
+            "lens" if s.lens.is_none() => {
                 let lens = f.numbers();
                 if lens.iter().any(|v| !(1e-9..=1e12).contains(v)) {
                     return Err(error("invalid lens"));
