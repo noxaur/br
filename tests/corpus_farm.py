@@ -595,6 +595,29 @@ def check_fallback(w):
     assert got[ids[1], "cuda"]["status"] == "pass" and got[ids[1], "cuda"]["provenance"]["device"] == "w1"
     assert got[ids[1], "metal"]["status"] == "skipped" and "only on the Mac" in got[ids[1], "metal"]["detail"]
     assert not list(folder.glob("*/metal.pfm"))
+    # Retries stay on workers: a controller whose only worker drops mid-job, or that has no usable worker,
+    # skips those scenes rather than rendering, exporting or building them itself.
+    builds = {exe: (w.repo / "build" / exe).stat().st_mtime_ns for exe in ("br", "br-cuda", "br-metal")}
+    for hosts in ((("flaky", dict(drop_after=2)),), (("down1", dict(down="")),)):
+        w.reset()
+        for name, files in hosts:
+            w.host(name, **files)
+        result = w.run("run", *ids, "--farm", "--farm-wait", "0", "--farm-batch", "1", "--backend", "cpu",
+                       env=controller, code=1)
+        folder, report = w.report(result)
+        assert len(report["results"]) == len(ids), report["results"]
+        for row in report["results"]:
+            assert row["status"] in ("skipped", "pass", "fail"), row
+            if row["status"] == "skipped":
+                assert "controller renders nothing" in row["detail"] and "metrics" not in row, row
+            else:
+                assert row["provenance"]["device"] != "local" and row["provenance"].get("route") != "local-fallback", row
+        skipped = [ids.index(r["id"]) for r in report["results"] if r["status"] == "skipped"]
+        assert skipped, report["results"]
+        for i in skipped:  # nothing of a skipped scene was made here
+            assert not [p for p in folder.glob("%04d-*/*" % i) if p.suffix in (".pfm", ".br", ".exr")], i
+        # Nor did it build a renderer of its own.
+        assert builds == {exe: (w.repo / "build" / exe).stat().st_mtime_ns for exe in builds}, "the controller built"
 
 
 def check_safeguards(w):
