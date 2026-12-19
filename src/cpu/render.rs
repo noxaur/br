@@ -3124,10 +3124,7 @@ impl World<'_> {
             }
             let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
             let toon = graph_lobe.and_then(|g| g.toon);
-            let oren = graph_lobe.and_then(|g| {
-                g.oren
-                    .map(|r| (r, V(g.color.0 as f64, g.color.1 as f64, g.color.2 as f64)))
-            });
+            let oren = graph_lobe.and_then(|g| g.oren.map(|r| (r, g.color)));
             let translucent = graph_lobe.is_some_and(|g| g.translucent);
             if translucent {
                 ng = -ng;
