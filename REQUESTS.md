@@ -12,7 +12,6 @@
 - Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
 - Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
-- Validate propagated rest coordinates through shape keys combined with topology changes.
 
 ## Corpus
 
@@ -105,11 +104,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Test multiple scattering from subpixel graph lights.
 - Quantify high-frequency Noise loss on the 65³ density grid.
 - Support repeated phase and glossy surface connections.
-- Test changing topology and fast instances under shaped shutters.
-- Dice adaptive subdivision for a panoramic dicing camera. It needs Cycles' ray differentials at the film centre.
-- Dice adaptive subdivision on linked objects, meshes with shape keys or a user `rest_position`, and objects with particle systems.
-- Keep one dicing across shutter samples for deformation motion blur. Each sample is diced separately today.
-- Compare smooth shading on displaced adaptive meshes with Cycles. `tests/dicing.py` checks edges, displaced positions and undisplaced normals only.
 - Add a curve primitive so 800,000-segment hair (hair/hair_reflection) fits in memory. Tessellation needs 6.4 million triangles.
 - Export Hair and Principled Hair closures on Curves objects. `hair_geometry` passes no shader graph, so they keep the fallback material.
 - Follow the strand axis for hair closures on tessellated tubes. Thick curves use triangle edges today and the exporter warns.
@@ -123,14 +117,11 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Export Clip End and stop camera rays there.
 - Add the light-centered volume proposal to grouped light selection.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
-- Match adaptive displacement across UV seams and material slots.
 - Match curved, tapered ribbons and round strands with Hair BSDF.
 - Support animated VDB density, temperature and color together.
 
 ## Camera and input
 
-- Test rolling shutter and exposure on a moving grid.
-- Add fisheye and panoramic depth of field.
 - Match OCIO looks, displays and Blender gamma.
 - Check guided OIDN through glossy and transparent edges.
 - Verify EXR normals, depth edges and transparency thresholds.
