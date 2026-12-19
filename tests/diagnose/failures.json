@@ -1,0 +1,427 @@
+{
+  "renderer_revision": "101ae17",
+  "renderer_sha256": "29ac4c566645fb8c211756f6c630a7af091eb3eb0da5da39b793b90221f2cabe",
+  "blender": "02f0899d78e3",
+  "settings": {
+    "size": 24,
+    "spp": 16,
+    "depth": 9,
+    "seed": 237,
+    "backend": "cpu",
+    "reference_spp": 16,
+    "reference_seed": 238,
+    "region": null
+  },
+  "seeds": [
+    [
+      237,
+      238
+    ],
+    [
+      239,
+      8158
+    ],
+    [
+      16077,
+      23996
+    ]
+  ],
+  "repeat": [
+    237,
+    238
+  ],
+  "holdout": [
+    31915,
+    39834
+  ],
+  "results": [
+    {
+      "id": "blender/opengl/input_light_pass_ray_length",
+      "input_sha256": "b540a0884d6d63a75af82c5d87c5819a98c47d4f8bb7993e2c8744cbaba99afb",
+      "backend": "cpu",
+      "status": "fail",
+      "replay": "./br diagnose blender/opengl/input_light_pass_ray_length --size 24 --spp 16 --depth 9 --seed 237 --reference-seed 238 --budget 14",
+      "region": [
+        6,
+        12,
+        6,
+        6
+      ],
+      "channel": "B",
+      "floor": 0.27079864798320663,
+      "original": {
+        "objects": 3,
+        "lights": 1,
+        "nodes": 7,
+        "links": 4,
+        "images": 0,
+        "edits": 12
+      },
+      "reduced": {
+        "objects": 3,
+        "lights": 1,
+        "nodes": 6,
+        "links": 3,
+        "images": 0,
+        "edits": 10
+      },
+      "accepted": [
+        [
+          [
+            "nodes",
+            "worlds",
+            "World",
+            "Background"
+          ]
+        ]
+      ],
+      "original_effects": [
+        -0.5416706336869134,
+        -0.5415239582459132,
+        -0.54149705502722
+      ],
+      "reduced_effects": [
+        -0.28258853447106147,
+        -0.282442830916908,
+        -0.2824219999214013,
+        -0.28227776454554665
+      ],
+      "clean_replay_effects": [
+        -0.28258853447106147,
+        -0.282442830916908,
+        -0.2824219999214013,
+        -0.28227776454554665
+      ],
+      "packed_sha256": "00067d18e7847c93879a59fb96cae08dabcef580ec58739e5eb71c580da9777f",
+      "original_rmse": [
+        0.3554738176644063,
+        0.3557138062236544,
+        0.3557834259151499
+      ],
+      "reduced_rmse": [
+        0.23981112092599693,
+        0.2400270142772043,
+        0.2400490560141793,
+        0.23994152313172035
+      ],
+      "probes": {
+        "emission": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "material-inputs": [
+          -3.277241355843014e-05,
+          1.4247165785895453e-05,
+          2.5639103518591986e-05
+        ],
+        "lighting": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "attempts": 14
+    },
+    {
+      "id": "blender/mesh/texture_space_mesh_modifier",
+      "input_sha256": "0e049c1e7694324066138de62acc9f18b8050cd57b22604b6f175ff9166a2566",
+      "backend": "cpu",
+      "status": "fail",
+      "replay": "./br diagnose blender/mesh/texture_space_mesh_modifier --size 24 --spp 16 --depth 9 --seed 237 --reference-seed 238 --budget 10",
+      "region": [
+        18,
+        12,
+        6,
+        6
+      ],
+      "channel": "R",
+      "floor": 0.5749897660894526,
+      "original": {
+        "objects": 4,
+        "lights": 1,
+        "nodes": 6,
+        "links": 3,
+        "images": 0,
+        "edits": 10
+      },
+      "reduced": {
+        "objects": 2,
+        "lights": 0,
+        "nodes": 3,
+        "links": 1,
+        "images": 0,
+        "edits": 2
+      },
+      "accepted": [
+        [
+          [
+            "objects",
+            "Text.001"
+          ]
+        ],
+        [
+          [
+            "lights",
+            "Lamp"
+          ]
+        ],
+        [
+          [
+            "nodes",
+            "worlds",
+            "World",
+            "Background"
+          ]
+        ],
+        [
+          [
+            "settings",
+            "cycles",
+            "glossy_bounces",
+            0
+          ],
+          [
+            "settings",
+            "cycles",
+            "transmission_bounces",
+            0
+          ],
+          [
+            "settings",
+            "cycles",
+            "diffuse_bounces",
+            0
+          ]
+        ]
+      ],
+      "original_effects": [
+        -1.1605475289333198,
+        -1.1394115354244907,
+        -1.172040435899463
+      ],
+      "reduced_effects": [
+        -1.1605475289333198,
+        -1.1394115354244907,
+        -1.172040435899463,
+        -1.1743497777109344
+      ],
+      "clean_replay_effects": [
+        -1.1605475289333198,
+        -1.1394115354244907,
+        -1.172040435899463,
+        -1.1743497777109344
+      ],
+      "packed_sha256": "25b2fa0ff6e85a54b49b8366b47460815a09b51cfdbb9345b92bfbd819a3fd64",
+      "original_rmse": [
+        0.3416755025135413,
+        0.339859527982439,
+        0.3411399756200023
+      ],
+      "reduced_rmse": [
+        0.3206959934619821,
+        0.3188676994713868,
+        0.3197103154140037,
+        0.31767466774685327
+      ],
+      "probes": {
+        "emission": [
+          -0.003472222222222222,
+          0.006944444444444444,
+          -0.003472222222222222
+        ],
+        "material-inputs": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lighting": [
+          -1.1605475289333198,
+          -1.1394115354244907,
+          -1.172040435899463
+        ]
+      },
+      "attempts": 10
+    },
+    {
+      "id": "blender/opengl/converter_backbody",
+      "input_sha256": "2e53f7c09501c90c0e2a50f4b5350d909a6665d52bbca7e472eec3f5a84f9d40",
+      "backend": "cpu",
+      "status": "fail",
+      "replay": "./br diagnose blender/opengl/converter_backbody --size 24 --spp 16 --depth 9 --seed 237 --reference-seed 238 --budget 12",
+      "region": [
+        12,
+        6,
+        6,
+        6
+      ],
+      "channel": "R",
+      "floor": 0.1690944939230879,
+      "original": {
+        "objects": 3,
+        "lights": 1,
+        "nodes": 7,
+        "links": 4,
+        "images": 0,
+        "edits": 12
+      },
+      "reduced": {
+        "objects": 3,
+        "lights": 1,
+        "nodes": 6,
+        "links": 3,
+        "images": 0,
+        "edits": 10
+      },
+      "accepted": [
+        [
+          [
+            "nodes",
+            "worlds",
+            "World",
+            "Background"
+          ]
+        ]
+      ],
+      "original_effects": [
+        -0.3383525469236904,
+        -0.33802542876866126,
+        -0.3379809533556302
+      ],
+      "reduced_effects": [
+        -0.32840892755322987,
+        -0.32808180732859504,
+        -0.3280373323294852,
+        -0.3279499150812626
+      ],
+      "clean_replay_effects": [
+        -0.32840892755322987,
+        -0.32808180732859504,
+        -0.3280373323294852,
+        -0.3279499150812626
+      ],
+      "packed_sha256": "7a8f47e5e2cab01297ccfa17633d7ac8ab0b2e83265dd9a072199a3a5b3e9158",
+      "original_rmse": [
+        0.158875423941038,
+        0.15900750693266427,
+        0.15901257847313283
+      ],
+      "reduced_rmse": [
+        0.15397308784550034,
+        0.15410378760741733,
+        0.1541082633595165,
+        0.1540538301087882
+      ],
+      "probes": {
+        "emission": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "material-inputs": [
+          -4.695211019780901e-05,
+          1.043660773171319e-05,
+          3.7672619024912514e-05
+        ],
+        "lighting": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "attempts": 12
+    },
+    {
+      "id": "blender/principled_bsdf/principled_bsdf_thin_subsurface",
+      "input_sha256": "77ada39214828f652fe7d72c40635103596cd1517658ae6568e887f0dcdd60e1",
+      "backend": "cpu",
+      "status": "fail",
+      "replay": "./br diagnose blender/principled_bsdf/principled_bsdf_thin_subsurface --size 24 --spp 16 --depth 9 --seed 237 --reference-seed 238 --budget 12",
+      "region": [
+        12,
+        12,
+        6,
+        6
+      ],
+      "channel": "R",
+      "floor": 0.2705720898229629,
+      "original": {
+        "objects": 7,
+        "lights": 2,
+        "nodes": 24,
+        "links": 16,
+        "images": 0,
+        "edits": 73
+      },
+      "reduced": {
+        "objects": 5,
+        "lights": 2,
+        "nodes": 19,
+        "links": 13,
+        "images": 0,
+        "edits": 50
+      },
+      "accepted": [
+        [
+          [
+            "objects",
+            "Leaf"
+          ]
+        ],
+        [
+          [
+            "objects",
+            "Plane"
+          ]
+        ]
+      ],
+      "original_effects": [
+        -0.5333124002855685,
+        -0.548975959006283,
+        -0.5704965024358697
+      ],
+      "reduced_effects": [
+        -0.574382835223029,
+        -0.5724212686634726,
+        -0.605566510827177,
+        -0.5288701522319267
+      ],
+      "clean_replay_effects": [
+        -0.574382835223029,
+        -0.5724212686634726,
+        -0.605566510827177,
+        -0.5288701522319267
+      ],
+      "packed_sha256": "aaf45ca976d7b862ec51852d96d7e82fb2065e80db2ebd0f6e469f4952822502",
+      "original_rmse": [
+        0.20084749782300101,
+        0.1992390753205828,
+        0.19766006815874504
+      ],
+      "reduced_rmse": [
+        0.20408645268245512,
+        0.19911147869634166,
+        0.19909705001929584,
+        0.19629940896160408
+      ],
+      "probes": {
+        "emission": [
+          -0.8159722222222222,
+          -0.8107638888888888,
+          -0.8107638888888888
+        ],
+        "material-inputs": [
+          -0.5794695656643145,
+          -0.5754558355030086,
+          -0.6084430462991198
+        ],
+        "lighting": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "attempts": 12
+    }
+  ]
+}
