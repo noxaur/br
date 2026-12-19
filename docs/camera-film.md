@@ -8,7 +8,7 @@ Use the saved aspect ratio and [sensor shift](camera-shift.md). Camera and objec
 ```
 
 `clip_start N` starts camera rays on the near plane, as Cycles does. Closer geometry is invisible to them.
-The orthographic corpus scene failed only on the floor edge that Clip Start cuts. Far clipping is not exported.
+The orthographic corpus scene failed only on the floor edge that Clip Start cuts. `clip_end N` ends camera rays at Clip End, measured as Cycles does along the view axis for perspective cameras.
 
 Use `lens radius focus_distance` with `panorama`, `fisheye`, `equiangular` or `cylindrical` to focus at a constant radial distance from the camera. The aperture lies perpendicular to each viewing direction.
 The Blender exporter supports equidistant fisheye for the render camera.
@@ -43,7 +43,7 @@ output = matte.rgb + (1 - matte.a) * shadow.rgb * plate.rgb
 
 Catcher layers are written when a catcher is present. The standalone matte EXR also has alpha. Film exposure affects matte RGB once and cancels out of the multiplier. Use linear output with no view transform for compositing. The separate `direct` and `indirect` diagnostics partition raw radiance before catcher processing and film exposure. Direct includes camera emission, background and single-scatter lighting. These aggregate diagnostics do not split out individual Cycles BSDF passes.
 
-Scene records use `object ID shadow_catcher` or `object ID holdout` after any visibility options. Holdout takes precedence. A Holdout material can also be a weighted `closure_holdout` in a surface graph. `shadow_catcher_pass` selects the separate pass behavior. `transparent_glass R` preserves background eligibility for refracted paths up to the roughness threshold. The exporter records non-default minimum transparent bounces with `transparent_roulette N`. Matte alpha integrates the survival probability at the catcher before throughput compensation, as in Cycles. Use `pass_alpha_threshold A` for data passes (default 0.5). Depth uses the first sample of the requested range, axial distance for perspective and orthographic cameras, radial distance for panoramas and zero for misses. Normal uses facing, smooth or bumped shading normals.
+Scene records use `object ID shadow_catcher` or `object ID holdout` after any visibility options. Holdout takes precedence. A Holdout material can also be a weighted `closure_holdout` in a surface graph. `shadow_catcher_pass` selects the separate pass behavior. `transparent_glass R` preserves background eligibility for refracted paths up to the roughness threshold. The exporter records non-default minimum transparent bounces with `transparent_roulette N`. Matte alpha integrates the survival probability at the catcher before throughput compensation, as in Cycles. Use `pass_alpha_threshold A` for data passes (default 0.5). As in Cycles, a sample passes a surface whose alpha is below the threshold only with the weight of its transparent closure. Otherwise it scatters there, writes no normal, and its depth stays at that surface. `tests/cycles_passes.py` compares depth and normal with live Cycles. Depth uses the first sample of the requested range, axial distance for perspective and orthographic cameras, radial distance for panoramas and zero for misses. Normal uses facing, smooth or bumped shading normals.
 
 The renderer replays each camera sample with the same random draws up to the split. The reference continuation sees catcher geometry, analytic lights and the world. The ordinary continuation sees the full scene. The film subtracts the foreground from the full sum, divides by the reference sum channel by channel, and blends toward white by uncovered area. A zero denominator returns one. This follows Cycles 5.3 `kernel/integrator/shadow_catcher.h`, `kernel/film/light_passes.h` and `kernel/film/read.h`. Resolve a complete sample range together. Averaging already divided shadow images from separate runs generally gives a different result.
 
@@ -82,7 +82,7 @@ The RGB limits do not measure coverage. On the same 32-sample CPU renders, alpha
 
 `BR_FILM_PYTHON` selects the bridge interpreter (default `python3`).
 
-- `--view agx` requires NumPy, PyOpenColorIO and an `OCIO` config with scene_linear and AgX on sRGB. Blender looks and view gamma require separate checks.
+- `--view agx` requires NumPy, PyOpenColorIO and an `OCIO` config with scene_linear and an AgX view. `--look NAME` and `--display NAME` select Blender's Look and Display Device for it (default sRGB). `--gamma G` is Blender's view Gamma, a power of 1/G on display values after `--view srgb` or `agx`, and `--exposure` is its Exposure. `tests/production_film.py --external` compares them with Blender's own display output.
 - `--oidn` requires Open Image Denoise 2 and its CPU plugin. Set `BR_OIDN_LIBRARY` if needed. `--denoise` uses a separate bilateral filter.
 
-On macOS the bridge also searches Blender 5.3's app bundle. Verify with `python3 tests/production_film.py build/br --external`.
+Without `OCIO` or a system library, the bridge uses the config and OIDN library of the Blender 5.3 on `PATH`, a system install under `share/blender`, or the macOS app bundle. Verify with `python3 tests/production_film.py build/br --external`, which also checks that guided OIDN lowers the error across a glossy and a transparent edge without moving it.

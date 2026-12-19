@@ -79,7 +79,7 @@ class Runner:
                                       env=dict(os.environ, BR_CUDA_DIAGNOSTICS="1"))
             except subprocess.TimeoutExpired as exc:
                 entry["stderr"] = exc.stderr or b""
-                stages = re.findall(rb"cuda stage=([a-z-]+)", entry["stderr"])
+                stages = re.findall(rb"(?:cuda|metal) stage=([a-z-]+)", entry["stderr"])
                 stage = stages[-1].decode() if stages else "no device stage reported"
                 again = "" if first is None else f" when repeated after a first call of {first:.0f} s"
                 raise Fault("timeout", f"no exit within {limit:g} s{again} ({stage})") from None

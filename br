@@ -10,7 +10,7 @@
          [--fp64-accum] [--split N | --split-sequence N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
   br [cpu|cuda|metal] [--sample-range START TOTAL] [--pass combined|alpha|depth|normal|albedo|shading-normal|samples|shadow-catcher|matte|matte-alpha|direct|indirect]
-         [--transparent] [--multilayer] [--denoise|--oidn] [--adaptive ERROR] [--exposure STOPS] [--view linear|srgb|agx]
+         [--transparent] [--multilayer] [--denoise|--oidn] [--adaptive ERROR] [--exposure STOPS] [--view linear|srgb|agx] [--look NAME] [--display NAME] [--gamma G]
          scene.br frame.pfm|frame.exr width height spp depth seed
   br (cuda|metal) --grouped-lights scene.br frame.pfm width height spp depth seed
   br cuda [--grouped-lights] --fp64-accum scene.br frame.pfm width height spp depth seed
@@ -32,6 +32,7 @@ Run br bench --help for benchmark options.
 """
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -331,6 +332,18 @@ def report(samples, opt, w, h):
     print("\n".join(out), flush=True)
 
 
+
+def cli_int(text):
+    """An integer the renderer accepts: optional leading blanks, an optional +, then ASCII digits only.
+
+    int() would also take 4_0, non-ASCII digits and trailing blanks, which the renderer rejects."""
+    body = text.lstrip()
+    if not re.fullmatch(r"\+?[0-9]+", body):
+        raise argparse.ArgumentTypeError("invalid integer %r: use ASCII digits" % text)
+    digits = body.lstrip("+").lstrip("0") or "0"
+    # Larger than every limit; also avoids Python's cap on decimal conversion length.
+    return int(digits) if len(digits) <= 20 else 10 ** 20
+
 def bench(args):
     parser = argparse.ArgumentParser(prog="br bench",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -344,14 +357,14 @@ def bench(args):
                         help="benchmark only this backend; repeat to compare several "
                              "(default: every installed backend)")
     parser.add_argument("--size", default="640x480", metavar="WxH")
-    parser.add_argument("--spp", type=int, default=32)
-    parser.add_argument("--depth", type=int, default=4)
-    parser.add_argument("--seed", type=int, default=37)
-    parser.add_argument("--runs", type=int, default=3, help="timed runs after one warmup")
+    parser.add_argument("--spp", type=cli_int, default=32)
+    parser.add_argument("--depth", type=cli_int, default=4)
+    parser.add_argument("--seed", type=cli_int, default=37)
+    parser.add_argument("--runs", type=cli_int, default=3, help="timed runs after one warmup")
     opt = parser.parse_args(args)
     try:
-        w, h = map(int, opt.size.lower().split("x"))
-    except ValueError:
+        w, h = map(cli_int, opt.size.lower().split("x"))
+    except (ValueError, argparse.ArgumentTypeError):
         parser.error("expected --size WIDTHxHEIGHT")
     if not (1 <= w <= 16384 and 1 <= h <= 16384 and 1 <= opt.spp <= 1000000
             and 1 <= opt.depth <= 128 and opt.runs >= 1

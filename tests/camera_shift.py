@@ -36,6 +36,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cycles_parity import provenance, read_pfm, require_match  # noqa: E402
+import cold_call  # noqa: E402
 
 HERE = Path(__file__).resolve().parent / "camera_shift"
 TIMEOUT = 1800  # seconds per frame, GPU queue wait included
@@ -126,11 +127,14 @@ class Runner:
         self.calls += 1
         out = self.root / f"frame-{self.calls}.pfm"
         try:
-            proc = subprocess.run([str(self.exe), str(Path(scene).resolve()), str(out), str(width), str(height),
-                                   str(spp), str(depth), str(seed)], stdin=subprocess.DEVNULL, capture_output=True,
-                                  text=True, errors="replace", timeout=TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise AssertionError(f"renderer did not finish within {TIMEOUT} s") from None
+            # The first call may compile GPU kernels (tests/cold_call.py); later calls get the ordinary limit.
+            proc = cold_call.run([str(self.exe), str(Path(scene).resolve()), str(out), str(width), str(height),
+                                  str(spp), str(depth), str(seed)], TIMEOUT, cold=max(TIMEOUT, cold_call.COLD) + 300,
+                                 retry=lambda: out.unlink(missing_ok=True), stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"renderer did not finish within {exc.timeout:g} s "
+                                 f"({cold_call.stage(exc.stderr)})") from None
         return proc, out
 
     def frame(self, scene_text, width, height, spp, depth, seed):

@@ -18,6 +18,8 @@ pub(super) enum Closure {
     Diffuse([u8; 3], Normal, bool),
     Translucent([u8; 3], Normal),
     Toon([u8; 3], u8, u8, Normal),
+    // Color, roughness sigma: Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h).
+    OrenNayar([u8; 3], u8, Normal),
     Refraction([u8; 3], u8, u8, Normal),
     Transparent([u8; 3]),
     Emission([u8; 3], Option<u8>),
@@ -104,6 +106,7 @@ impl Closure {
             Diffuse(_, n, _)
             | Translucent(_, n)
             | Toon(_, _, _, n)
+            | OrenNayar(_, _, n)
             | Refraction(_, _, _, n)
             | Principled(_, _, _, _, n)
             | Glass(_, _, _, n, _)
@@ -125,6 +128,7 @@ impl Closure {
             Diffuse(c, _, weight) => (1, c, u8::from(weight), 0, 0),
             Translucent(c, _) => (12, c, 0, 0, 0),
             Toon(c, a, b, _) => (13, c, a, b, 0),
+            OrenNayar(c, a, _) => (17, c, a, 0, 0),
             Refraction(c, a, b, _) => (14, c, a, b, 0),
             Transparent(c) => (2, c, 0, 0, 0),
             Emission(c, s) => (3, c, s.unwrap_or_default(), u8::from(s.is_none()), 0),
@@ -230,6 +234,8 @@ pub struct Scattering {
     pub pass: bool,
     pub translucent: bool,
     pub toon: Option<[f64; 2]>,
+    /// Oren-Nayar roughness sigma, with `color` as the albedo.
+    pub oren: Option<f64>,
     pub refraction: Option<f64>,
     pub attenuation: Vec3,
     pub medium: bool,
@@ -403,6 +409,7 @@ pub(super) fn interpret(
             Diffuse(_, Some(_), _)
             | Translucent(..)
             | Toon(..)
+            | OrenNayar(..)
             | Refraction(..)
             | Glass(..)
             | Principled(..)
@@ -422,7 +429,8 @@ pub(super) fn interpret(
             | Transparent(c)
             | Glass(c, ..)
             | Refraction(c, ..)
-            | Toon(c, ..) = node
+            | Toon(c, ..)
+            | OrenNayar(c, ..) = node
             {
                 for j in 0..3 {
                     weight[j] *= read(c[j]).max(0.);
@@ -487,6 +495,11 @@ pub(super) fn interpret(
                         }
                         _ => selected.translucent = true,
                     }
+                }
+                OrenNayar(c, a, n) => {
+                    normal = n;
+                    selected.color = c.map(unit).into();
+                    selected.oren = Some(unit(a) as f64);
                 }
                 Diffuse(c, Some(n), weight) => {
                     normal = Some(n);

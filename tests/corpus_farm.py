@@ -136,6 +136,10 @@ import os, sys
 if os.environ.get("FAKE_PLATFORM"):
     sys.platform = os.environ["FAKE_PLATFORM"]
 import platform
+# The real kernel and host names of the machine running this test never decide its role: an Omarchy
+# controller (release *-omarchy) would refuse to render. Only FAKE_NODE=omarchy makes a controller.
+platform.release = lambda: "6.0-generic"
+platform.node = lambda: "farm-test"
 if os.environ.get("FAKE_HOST"):
     platform.node = lambda: os.environ["FAKE_HOST"]
 if os.environ.get("FAKE_NODE"):
@@ -249,9 +253,24 @@ class World:
         self.workers.chmod(0o600)
         (tmp / "home").mkdir()
         (tmp / "queue").mkdir(mode=0o700)
-        # No real Blender: each machine here has only the one this test gives it.
-        system = [d for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
-                  if d and not (Path(d) / "blender").exists()]
+        # No real Blender: each machine here has only the one this test gives it. A PATH folder that holds a
+        # `blender` (such as /usr/bin) is replaced by links to its other executables, so git and the shell
+        # tools stay reachable.
+        system = []
+        for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep):
+            if d and (Path(d) / "blender").exists():
+                tools = tmp / ("system-%d" % len(system))
+                tools.mkdir()
+                for entry in os.scandir(d):
+                    if entry.name.lower() != "blender" and not (tools / entry.name).exists():
+                        try:
+                            if entry.is_file() and os.access(entry.path, os.X_OK):
+                                (tools / entry.name).symlink_to(entry.path)
+                        except OSError:
+                            pass
+                d = str(tools)
+            if d:
+                system.append(d)
         path = os.pathsep.join([str(fake), *system])
         self.env = {"PATH": path, "FAKE_PATH": path,
                     "HOME": str(tmp / "home"), "PYTHONPATH": str(tmp / "site"), "PYTHONDONTWRITEBYTECODE": "1",
@@ -576,6 +595,29 @@ def check_fallback(w):
     assert got[ids[1], "cuda"]["status"] == "pass" and got[ids[1], "cuda"]["provenance"]["device"] == "w1"
     assert got[ids[1], "metal"]["status"] == "skipped" and "only on the Mac" in got[ids[1], "metal"]["detail"]
     assert not list(folder.glob("*/metal.pfm"))
+    # Retries stay on workers: a controller whose only worker drops mid-job, or that has no usable worker,
+    # skips those scenes rather than rendering, exporting or building them itself.
+    builds = {exe: (w.repo / "build" / exe).stat().st_mtime_ns for exe in ("br", "br-cuda", "br-metal")}
+    for hosts in ((("flaky", dict(drop_after=2)),), (("down1", dict(down="")),)):
+        w.reset()
+        for name, files in hosts:
+            w.host(name, **files)
+        result = w.run("run", *ids, "--farm", "--farm-wait", "0", "--farm-batch", "1", "--backend", "cpu",
+                       env=controller, code=1)
+        folder, report = w.report(result)
+        assert len(report["results"]) == len(ids), report["results"]
+        for row in report["results"]:
+            assert row["status"] in ("skipped", "pass", "fail"), row
+            if row["status"] == "skipped":
+                assert "controller renders nothing" in row["detail"] and "metrics" not in row, row
+            else:
+                assert row["provenance"]["device"] != "local" and row["provenance"].get("route") != "local-fallback", row
+        skipped = [ids.index(r["id"]) for r in report["results"] if r["status"] == "skipped"]
+        assert skipped, report["results"]
+        for i in skipped:  # nothing of a skipped scene was made here
+            assert not [p for p in folder.glob("%04d-*/*" % i) if p.suffix in (".pfm", ".br", ".exr")], i
+        # Nor did it build a renderer of its own.
+        assert builds == {exe: (w.repo / "build" / exe).stat().st_mtime_ns for exe in builds}, "the controller built"
 
 
 def check_safeguards(w):

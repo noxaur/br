@@ -12,6 +12,14 @@ RGB = "mat paint .1 .2 .3"
 PRINCIPLED = RGB + " principled .1 .9 multiscatter\n"
 
 
+def equal_length_zip(*channels):
+    """Keep strict length checks on workers running Python 3.9."""
+    lengths = tuple(map(len, channels))
+    if len(set(lengths)) != 1:
+        raise ValueError(f"mismatched channel lengths: {lengths}")
+    return zip(*channels)
+
+
 def color(values):
     return " ".join(map(str, values))
 
@@ -332,7 +340,7 @@ bind paint emission_color c
 
     ref = render(receiver + "mat paint 0 0 0 emission .25 1 .5\n" + lamp + "\n", spp=8, depth=1, seed=seed)
     assert min(ref) > 0
-    for i, (a, b, c) in enumerate(zip(ref, light(1), light(power), strict=True)):
+    for i, (a, b, c) in enumerate(equal_length_zip(ref, light(1), light(power))):
         assert abs(a-b) < 2e-5 and abs(c-power*a) < 3e-5, (i, a, b, c)
 
     # At every sampled point on the lamp x is in [1,3] and z is exactly
@@ -348,7 +356,7 @@ bind paint emission_color c
 """
     lit = render(gradient + lamp + "\n", spp=8, depth=1, seed=seed)
     ratios = []
-    for r, g, b in zip(lit[::3], lit[1::3], lit[2::3], strict=True):
+    for r, g, b in equal_length_zip(lit[::3], lit[1::3], lit[2::3]):
         assert b > 0 and b <= r <= 3*b and abs(r + g - 4*b) < 2e-5, (r, g, b)
         ratios.append(r/b)
     assert max(ratios) - min(ratios) > .05, ratios
@@ -362,7 +370,7 @@ bind paint emission_color c
     for flag in ("", " novolume"):
         material = "mat paint 0 0 0 emission 0 0 0" + flag + "\n"
         got = render(fog + material + graph + panel, **samples)
-        for a, b in zip(got, expected, strict=True):
+        for a, b in equal_length_zip(got, expected):
             assert abs(a - (0 if flag else b)) < 3e-5, (flag, a, b)
 
 
@@ -409,7 +417,7 @@ bind paint base_color rgb
         legacy += f"{tri} noise_ramp {detail + .5} {rough} 0 .125 .75 .5 1 1 .25 .875 {color(points)}\n"
     got, want = (render(s, seed=case["seed"], depth=1) for s in (graph, legacy))
     assert max(want[::3]) - min(want[::3]) > .02
-    for a, b in zip(got, want, strict=True):
+    for a, b in equal_length_zip(got, want):
         assert abs(a-b) < 3e-5, (a, b)
 
     # A projected coordinate drives distortion. The three channels should
@@ -425,7 +433,7 @@ bind paint emission_color rgb
 """ + PLANE
     values = render(channels, seed=case["seed"], depth=1)
     assert max(values) - min(values) > .02
-    for a, b, c in zip(values[::3], values[1::3], values[2::3], strict=True):
+    for a, b, c in equal_length_zip(values[::3], values[1::3], values[2::3]):
         assert abs((a+c)/2 - b) < 2e-5, (a, b, c)
 
     # Blender 5.3 Cycles, 32-bit EXR. Three constant Fac outputs through

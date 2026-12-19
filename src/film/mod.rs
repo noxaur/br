@@ -36,11 +36,29 @@ pub struct Film {
     pub converged: std::sync::Arc<[bool]>,
     pub exposure: f32,
     pub multilayer: bool,
+    /// OCIO look and display for `--view agx` (Blender's Look and Display Device).
+    pub look: Option<String>,
+    pub display: Option<String>,
+    /// Blender's view Gamma: display values are raised to 1 / gamma after the view transform.
+    pub gamma: f32,
 }
 
 impl Film {
     pub(crate) fn parse(args: &mut Vec<std::ffi::OsString>) -> Result<Self> {
-        let mut film = Self::default();
+        let mut film = Self {
+            gamma: 1.,
+            ..Self::default()
+        };
+        // An OCIO name: printable ASCII, so it can travel as one bridge argument.
+        let name = |value: &str, what: &str| -> Result<String> {
+            if value.is_empty()
+                || value.len() > 128
+                || !value.chars().all(|c| (' '..='~').contains(&c))
+            {
+                return Err(format!("expected {what} NAME, a printable OCIO name"));
+            }
+            Ok(value.to_string())
+        };
         while let Some(flag) = args.get(1).and_then(|a| a.to_str()) {
             let value = args.get(2).and_then(|s| s.to_str()).unwrap_or("");
             let n = match flag {
@@ -97,6 +115,22 @@ impl Film {
                     };
                     2
                 }
+                "--look" => {
+                    film.look = Some(name(value, "--look")?);
+                    2
+                }
+                "--display" => {
+                    film.display = Some(name(value, "--display")?);
+                    2
+                }
+                "--gamma" => {
+                    film.gamma = value
+                        .parse()
+                        .ok()
+                        .filter(|v: &f32| *v > 0. && *v <= 5.)
+                        .ok_or("expected --gamma in (0,5]")?;
+                    2
+                }
                 "--exposure" => {
                     film.exposure = value
                         .parse()
@@ -112,8 +146,19 @@ impl Film {
         if film.oidn && film.denoise {
             return Err("select either --oidn or --denoise".into());
         }
+        if (film.look.is_some() || film.display.is_some()) && !film.agx {
+            return Err("--look and --display apply to --view agx".into());
+        }
+        if film.gamma != 1. && !(film.agx || film.srgb) {
+            return Err("--gamma applies to --view srgb or agx".into());
+        }
         if film.pass != Pass::Combined
-            && (film.oidn || film.agx || film.denoise || film.srgb || film.exposure != 0.)
+            && (film.oidn
+                || film.agx
+                || film.denoise
+                || film.srgb
+                || film.exposure != 0.
+                || film.gamma != 1.)
         {
             return Err("display transforms and denoising require --pass combined".into());
         }
@@ -443,6 +488,15 @@ impl Options {
                 }
                 rgb = filtered;
             }
+            // Blender's view Gamma acts on display values (see film_bridge.py for AgX).
+            let inverse = 1. / self.film.gamma;
+            let gamma = |y: f32| {
+                if inverse == 1. {
+                    y
+                } else {
+                    y.max(0.).powf(inverse)
+                }
+            };
             if self.film.srgb || self.film.exposure != 0. || film_gain != 1. {
                 let gain = film_gain * self.film.exposure.exp2();
                 for (i, px) in rgb.iter_mut().enumerate() {
@@ -454,10 +508,14 @@ impl Options {
                         let x = x * gain;
                         if !self.film.srgb {
                             x
-                        } else if x <= 0.0031308 * scale {
-                            12.92 * x
                         } else {
-                            scale * (1.055 * (x / scale).powf(1. / 2.4) - 0.055)
+                            let x = x / scale;
+                            let y = if x <= 0.0031308 {
+                                12.92 * x
+                            } else {
+                                1.055 * x.powf(1. / 2.4) - 0.055
+                            };
+                            scale * gamma(y)
                         }
                     });
                 }
@@ -554,6 +612,15 @@ impl Options {
             .args(["-c", include_str!("film_bridge.py"), mode])
             .arg(self.width.to_string())
             .arg(self.height.to_string())
+            .args(if mode == "agx" {
+                vec![
+                    self.film.display.clone().unwrap_or_else(|| "sRGB".into()),
+                    self.film.look.clone().unwrap_or_default(),
+                    self.film.gamma.to_string(),
+                ]
+            } else {
+                Vec::new()
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

@@ -259,6 +259,10 @@ pub struct Light {
     pub camera_power: V,
     pub blocker: u32,
     pub no_mis: bool,
+    /// False for `noshadow` (Cast Shadow off): no shadow ray, nothing occludes or attenuates the light.
+    pub shadow: bool,
+    /// `max_bounces N`: light sampling skips the light at path vertices after more than N bounces.
+    pub max_bounces: usize,
     pub link: u32,
     pub position: V,
     pub power: V,
@@ -376,6 +380,17 @@ impl Light {
         }
     }
 
+    /// The cone factor seen from the shading point `x`. kernel/light/spot.h applies the
+    /// cone only to points outside a sphere light (`d_sq > r_sq`).
+    pub fn spot_at(&self, x: V, ray: V) -> f64 {
+        let c = self.position - x;
+        if self.sphere && self.radius > 0. && c.dot(c) <= self.radius * self.radius {
+            1.
+        } else {
+            self.spot(ray)
+        }
+    }
+
     /// Cycles spot_attenuation for a ray leaving the light: smoothstep of the
     /// local cone cosine, without an extra cosine factor.
     pub fn spot(&self, ray: V) -> f64 {
@@ -412,6 +427,8 @@ pub struct Scene {
     pub ortho_height: Option<f64>,
     /// Camera rays start this far along the view axis, as Cycles Clip Start.
     pub clip_start: f64,
+    /// Cycles Clip End: camera rays stop at this camera-space depth (distance for panoramas); 0 is none.
+    pub clip_end: f64,
     pub pixel_aspect: Option<f64>,
     pub mirror_x: bool,
     pub projection: u8,
@@ -430,6 +447,13 @@ pub struct Scene {
     pub shift: [f64; 2],
     /// Cycles Pixel Jitter, with the deterministic guiding update cadence when true.
     pub pixel_jitter: Option<bool>,
+    /// `pixel_jitter ... offset X Y`: Cycles' override_pixel_jitter_sample, one subpixel jitter for
+    /// every sample in place of the Halton sequence.
+    pub pixel_jitter_offset: Option<[f32; 2]>,
+    /// `pixel_filter box|gaussian|blackman_harris WIDTH`: Cycles' importance-sampled pixel filter.
+    pub pixel_filter: Option<(PixelFilter, f32)>,
+    /// [`filter_table`] of `pixel_filter`, empty without one.
+    pub filter_table: Vec<f32>,
     /// Opt into the Cycles 5.3 background Automatic sequence and Box filter.
     pub cycles_box: bool,
     pub world: V,
@@ -548,6 +572,18 @@ impl<'a> Fields<'a> {
             return 0;
         }
         1 << (id as u32 - 1)
+    }
+    /// Optional `max_bounces N`, N in 0..=1024; absent means every bounce.
+    fn max_bounces(&mut self) -> usize {
+        if !self.flag("max_bounces") {
+            return usize::MAX;
+        }
+        let n = self.number();
+        if !integer(n, 0., 1024.) {
+            self.bad = true;
+            return 0;
+        }
+        n as usize
     }
     fn volume(&mut self) -> bool {
         !self.flag("novolume")
@@ -1222,6 +1258,13 @@ impl Parser {
                 }
                 if f.rest.starts_with(space) && f.flag("pixel_jitter") {
                     s.pixel_jitter = Some(f.flag("guided"));
+                    if f.rest.starts_with(space) && f.flag("offset") {
+                        let offset: [f64; 2] = f.numbers();
+                        if f.bad || offset.iter().any(|v| !v.is_finite() || v.abs() > 1000.) {
+                            return Err(error("invalid pixel jitter offset"));
+                        }
+                        s.pixel_jitter_offset = Some(offset.map(|v| (v + 0.) as f32));
+                    }
                 }
                 self.camera = true;
             }
@@ -1251,6 +1294,13 @@ impl Parser {
                     return Err(error("invalid clip start"));
                 }
                 s.clip_start = near;
+            }
+            "clip_end" if s.clip_end == 0. => {
+                let far = f.number();
+                if !(far > 0. && far <= 1e30) {
+                    return Err(error("invalid clip end"));
+                }
+                s.clip_end = far;
             }
             "mirror_x" if !s.mirror_x => s.mirror_x = true,
             mode @ ("fisheye" | "equiangular" | "cylindrical")
@@ -1298,7 +1348,8 @@ impl Parser {
                 if f.flag("aperture") {
                     let shape = f.numbers();
                     let [blades, rotation, ratio] = shape;
-                    if !(blades == 0. || integer(blades, 3., 64.))
+                    // Cycles treats fewer than three blades as a circular aperture.
+                    if !(blades == 0. || integer(blades, 1., 64.))
                         || rotation.abs() > 1e4
                         || !(0.01..=100.).contains(&ratio)
                     {
@@ -1897,6 +1948,8 @@ impl Parser {
                     link: f.link(),
                     blocker: f.blocker(),
                     no_mis: f.flag("nomis"),
+                    shadow: !f.flag("noshadow"),
+                    max_bounces: f.max_bounces(),
                     radius,
                     sphere,
                     diffuse,
@@ -2231,6 +2284,8 @@ impl Parser {
                     return Err(error("invalid spot radius"));
                 }
                 let sphere = radius > 0. && f.flag("sphere");
+                // Cycles shows a spot light of nonzero radius to camera rays, masked by its cone.
+                let camera = radius > 0. && f.flag("camera");
                 let det = axes[0].cross(axes[1]).dot(axes[2]);
                 if f.bad
                     || !(angle > 0. && angle <= 180. && (0. ..=1.).contains(&blend))
@@ -2244,7 +2299,7 @@ impl Parser {
                 s.lights.push(Light {
                     position,
                     power,
-                    camera_power: V::ZERO,
+                    camera_power: if camera { power } else { V::ZERO },
                     u: axes[0],
                     v: axes[1],
                     back: axes[2],
@@ -2261,9 +2316,42 @@ impl Parser {
                     link: f.link(),
                     blocker: f.blocker(),
                     no_mis: f.flag("nomis"),
+                    shadow: !f.flag("noshadow"),
+                    max_bounces: f.max_bounces(),
                     radius,
                     sphere,
                 });
+            }
+            "pixel_filter" if s.pixel_filter.is_none() => {
+                let kind = match f.word() {
+                    "box" => PixelFilter::Box,
+                    "gaussian" => PixelFilter::Gaussian,
+                    "blackman_harris" => PixelFilter::BlackmanHarris,
+                    _ => return Err(error("invalid pixel filter")),
+                };
+                let width = f.number();
+                // Blender limits Filter Width to 0.01..10 pixels.
+                if f.bad || !(0.01..=10.).contains(&width) {
+                    return Err(error("invalid pixel filter"));
+                }
+                s.pixel_filter = Some((kind, width as f32));
+                s.filter_table = filter_table(kind, width as f32);
+            }
+            // Guarded single-use records reach here only when repeated.
+            "camera"
+            | "pixel_filter"
+            | "clip_start"
+            | "clip_end"
+            | "pixel_aspect"
+            | "mirror_x"
+            | "camera_motion"
+            | "film_exposure"
+            | "shadow_catcher_pass"
+            | "pass_alpha_threshold"
+            | "transparent_glass"
+            | "film_transparent"
+            | "hit_clamp" => {
+                return Err(format!("line {ln}: duplicate {kind} record"));
             }
             _ => return Err(format!("line {ln}: unknown record {kind}")),
         }
@@ -2276,11 +2364,95 @@ impl Parser {
         Ok(())
     }
 }
+/// The Cycles Film pixel filter types (scene/film.cpp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PixelFilter {
+    Box,
+    Gaussian,
+    BlackmanHarris,
+}
+/// FILTER_TABLE_SIZE in kernel/types.h.
+pub const FILTER_TABLE_SIZE: usize = 1024;
+/// scene/film.cpp filter_table with util/math_cdf.h: the symmetric inverse CDF of the separable filter,
+/// in float32 as Cycles builds it. Entry i is the raster offset, in [0.5 - w/2, 0.5 + w/2], of draw
+/// i / (size - 1).
+pub fn filter_table(kind: PixelFilter, width: f32) -> Vec<f32> {
+    let width = match kind {
+        PixelFilter::Box => width,
+        PixelFilter::Gaussian => width * 3.,
+        PixelFilter::BlackmanHarris => width * 2.,
+    };
+    let function = |v: f32| -> f32 {
+        match kind {
+            PixelFilter::Box => 1.,
+            PixelFilter::Gaussian => {
+                let v = v * (6. / width);
+                (-2. * v * v).exp()
+            }
+            PixelFilter::BlackmanHarris => {
+                let v = std::f32::consts::TAU * (v / width + 0.5);
+                0.35875 - 0.48829 * v.cos() + 0.14128 * (2. * v).cos() - 0.01168 * (3. * v).cos()
+            }
+        }
+    };
+    let range = width * 0.5;
+    // util_cdf_evaluate(FILTER_TABLE_SIZE - 1, 0, width / 2, ...)
+    let resolution = FILTER_TABLE_SIZE - 1;
+    let mut cdf = vec![0f32; resolution + 1];
+    for i in 0..resolution {
+        let x = range * i as f32 / (resolution - 1) as f32;
+        cdf[i + 1] = cdf[i] + function(x).abs();
+    }
+    let fac = if cdf[resolution] == 0. {
+        0.
+    } else {
+        1. / cdf[resolution]
+    };
+    for c in &mut cdf {
+        *c *= fac;
+    }
+    cdf[resolution] = 1.;
+    // util_cdf_invert(FILTER_TABLE_SIZE, ..., make_symmetric = true)
+    let size = FILTER_TABLE_SIZE;
+    let mut table = vec![0f32; size];
+    let half = (size - 1) / 2;
+    for i in 0..=half {
+        let x = i as f32 / half as f32;
+        let mut index = cdf.partition_point(|&c| c <= x);
+        let t = if index < cdf.len() - 1 {
+            (x - cdf[index]) / (cdf[index + 1] - cdf[index])
+        } else {
+            index = cdf.len() - 1;
+            0.
+        };
+        let y = ((index as f32 + t) / (size - 1) as f32) * (2. * range);
+        table[half + i] = 0.5 * (1. + y);
+        table[half - i] = 0.5 * (1. - y);
+    }
+    table
+}
+/// kernel/util/lookup_table.h lookup_table_read on a filter table.
+pub fn filter_offset(table: &[f32], u: f32) -> f32 {
+    let x = u.clamp(0., 1.) * (table.len() - 1) as f32;
+    let index = (x as usize).min(table.len() - 1);
+    let next = (index + 1).min(table.len() - 1);
+    let t = x - index as f32;
+    if t == 0. {
+        table[index]
+    } else {
+        (1. - t) * table[index] + t * table[next]
+    }
+}
 /// Bottom-up raster offsets shared by every pixel in a Cycles Pixel Jitter update.
 /// The first render update starts at Halton index 2. With deterministic path
 /// guiding, the next update covers samples 1..=4, then 5..=8, etc. Without
 /// guiding, approximate a single batch after the initial sample.
-pub fn pixel_offset(sample: u32, guided: bool) -> [f32; 2] {
+/// The raster offset of a Pixel Jitter sample: minus Cycles' jitter (scene/integrator.cpp), either
+/// the fixed custom jitter or the Halton sequence on its update schedule.
+pub fn pixel_offset(sample: u32, guided: bool, custom: Option<[f32; 2]>) -> [f32; 2] {
+    if let Some([x, y]) = custom {
+        return [-x + 0., -y + 0.];
+    }
     fn radical_inverse(mut n: u32, base: u32) -> f32 {
         let (mut a, mut b) = (0, 1);
         while n > 0 {

@@ -2,9 +2,22 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
+
+
+def cli_int(text):
+    """An integer the renderer accepts: optional leading blanks, an optional +, then ASCII digits only.
+
+    int() would also take 4_0, non-ASCII digits and trailing blanks, which the renderer rejects."""
+    body = text.lstrip()
+    if not re.fullmatch(r"\+?[0-9]+", body):
+        raise argparse.ArgumentTypeError("invalid integer %r: use ASCII digits" % text)
+    digits = body.lstrip("+").lstrip("0") or "0"
+    # Larger than every limit; also avoids Python's cap on decimal conversion length.
+    return int(digits) if len(digits) <= 20 else 10 ** 20
 
 
 def launch(args, root, backends):
@@ -17,13 +30,13 @@ def launch(args, root, backends):
     parser.add_argument("--image", choices=["auto", "kitty", "sixel", "blocks"], default="auto",
                         help="terminal image protocol for the live preview")
     parser.add_argument("--size", default="640x480", metavar="WxH", help="frame size")
-    parser.add_argument("--spp", type=int, default=32, help="samples per pixel")
-    parser.add_argument("--depth", type=int, default=4, help="path depth")
-    parser.add_argument("--seed", type=int, default=37, help="sampling seed")
+    parser.add_argument("--spp", type=cli_int, default=32, help="samples per pixel")
+    parser.add_argument("--depth", type=cli_int, default=4, help="path depth")
+    parser.add_argument("--seed", type=cli_int, default=37, help="sampling seed")
     opt = parser.parse_args(args)
     try:
-        width, height = map(int, opt.size.lower().split("x"))
-    except ValueError:
+        width, height = map(cli_int, opt.size.lower().split("x"))
+    except (ValueError, argparse.ArgumentTypeError):
         parser.error("expected --size WIDTHxHEIGHT")
     if not (1 <= width <= 16384 and 1 <= height <= 16384 and 1 <= opt.spp <= 1000000
             and 1 <= opt.depth <= 128 and 0 <= opt.seed < 2**31):

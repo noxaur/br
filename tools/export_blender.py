@@ -7,10 +7,15 @@ Usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clam
 
 Format (whitespace separated, one record per line, '#' comments):
   shutter count [rolling duration quantile_1 ... quantile_count]  (optional first line, see docs/geometry.md for stratum, copy and emit records)
-  camera ex ey ez tx ty tz ux uy uz vfov_deg [shift x y] [pixel_jitter [guided]]  (shift: Blender lens shift as the image center offset in
-      fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6)
+  camera ex ey ez tx ty tz ux uy uz vfov_deg [shift x y] [pixel_jitter [guided] [offset x y]]  (shift: Blender lens shift as the image center offset in
+      fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6.
+      offset: Cycles' override_pixel_jitter_sample, one jitter in pixels for every sample; |x|, |y| <= 1000)
   orthographic vertical_height | panorama left_deg right_deg bottom_deg top_deg
   clip_start distance  (camera rays begin on the near plane, or that far along a panoramic ray)
+  pixel_filter box|gaussian|blackman_harris width  (Cycles Film pixel filter in pixels, 0.01 to 10: each sample's
+      raster offset is drawn from the filter, as Cycles' importance table does; absent is a box of width 1)
+  clip_end distance  (camera rays end on the far plane, that far along an orthographic or panoramic ray,
+      and see the world beyond it; a ray through a portal is no longer limited)
   fisheye fov_deg | equiangular | cylindrical left_deg right_deg bottom_height top_height
   mirror_x
   object id [exclude receiver_mask] [unblock shadow_mask] [blocker group] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
@@ -76,15 +81,19 @@ Format (whitespace separated, one record per line, '#' comments):
        inverse world 3x3 so dp = rows @ dP_world; distance is signed, negative when inverted)
   point x y z Ir Ig Ib [radius R [sphere]]  (radiant intensity, W/sr; positive radius samples a disk facing the vertex,
        or with sphere a uniformly emitting sphere, which also lights points inside it)
-  spot x y z ux uy uz vx vy vz dx dy dz angle_deg blend Ir Ig Ib [radius R [sphere]]  (point intensity masked by a cone
-       around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size)
+  spot x y z ux uy uz vx vy vz dx dy dz angle_deg blend Ir Ig Ib [radius R [sphere] [camera]]  (point intensity masked
+       by a cone around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size;
+       camera shows the disk of radius R to camera rays with radiance I / (pi R^2) times the cone)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
       (point, spot, ellipse and area then end with "nodiffuse", "noglossy" and "notransmission" when the light object is hidden
        from diffuse, glossy or transmission rays respectively; point, spot, ellipse and
        area end with "novolume" when the light is hidden from volume scattering)
       (analytic lights including Suns may end in link N, group 1..16, see docs/medium-fields.md)
-  glass_caustics R T (allow glass reflection and refraction after diffuse scattering, each 0 or 1, default 1)
+      (point, spot, ellipse and area then end with "noshadow" when Cast Shadow is off, which sends no shadow
+       ray, and "max_bounces N" when Max Bounces is below 1024: light sampling skips the light at vertices
+       after more than N bounces, as Cycles does. The CUDA and Metal renderers refuse both.)
+  glass_caustics R T (allow glossy reflection and refraction after diffuse scattering, each 0 or 1, default 1)
   filter_glossy amount (Cycles Filter Glossy in [0, 10], zero or absent disables)
   transparent_bounces N (Cycles transparent crossings including tinted shadows, 0..1024)
   roulette N (begin Russian roulette after N guaranteed surface scatters, 0..1024)
@@ -241,6 +250,56 @@ def safe(name):
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "_"
 
 
+def texture_scale(width, height):
+    """Return the power-of-two factor Cycles' Simplify texture limit applies."""
+    import math
+    import bpy
+    scene = bpy.context.scene
+    if not scene.render.use_simplify:
+        return 1.0
+    cycles = getattr(scene, "cycles", None)
+    if cycles is None:
+        return 1.0
+    resolution = min(float(getattr(cycles, "texture_resolution_render", 1.0)), 1.0)
+    limit = getattr(cycles, "texture_limit_render", "OFF")
+    limit = 0 if limit == "OFF" else int(limit)
+    size = max(width, height)
+    if limit > 0 and size > limit:
+        resolution = min(resolution, limit / size)
+    if resolution >= 1.0 or resolution <= 0.0:
+        return 1.0
+    return 2.0 ** math.floor(math.log2(resolution))
+
+
+def texture_limited(image, rgba):
+    """Box-downscale pixels in their storage encoding as Cycles' image loader does."""
+    import numpy as np
+
+    h, w = rgba.shape[:2]
+    scale = texture_scale(w, h)
+    if scale >= 1.0:
+        return rgba
+    if not image.is_float:
+        # Cycles averages the stored bytes and rounds the mean back to a byte.
+        rgba = np.round(np.clip(rgba, 0, 1) * 255) / 255
+    k = int(1 / scale + 0.5)
+    ow, oh = max(int(w * scale), 1), max(int(h * scale), 1)
+    out = np.zeros((oh, ow, 4), dtype=np.float64)
+    count = np.zeros((oh, ow, 1))
+    for dy in range(k):
+        for dx in range(k):
+            ys = np.arange(oh) * k + dy
+            xs = np.arange(ow) * k + dx
+            yv, xv = ys < h, xs < w
+            block = rgba[ys[yv]][:, xs[xv]]
+            out[:yv.sum(), :xv.sum()] += block
+            count[:yv.sum(), :xv.sum()] += 1
+    out /= np.maximum(count, 1)
+    if not image.is_float:
+        out = np.where(out > 1 - 0.5 / 255, 255, np.floor(255 * np.clip(out, 0, 1) + 0.5)) / 255
+    return out.astype(np.float32)
+
+
 def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
@@ -249,6 +308,7 @@ def image_pixels(image, *, environment=False, channel=None):
         raise ValueError("missing or unreadable image")
     rgba = np.empty((h, w, 4), dtype=np.float32)
     image.pixels.foreach_get(rgba.ravel())
+    rgba = texture_limited(image, rgba)
     rgb = np.ascontiguousarray(rgba[:, :, :3])
     # Blender exposes float buffers in scene space, but byte buffers retain
     # their input encoding. Cycles filters byte sRGB before decoding the sample.
@@ -547,7 +607,8 @@ class ShaderGraph:
             return leaf("refraction_beckmann", read(inputs["Color"]), read(inputs["IOR"]), read(inputs["Roughness"]), *normal)
         if node.type == "BSDF_DIFFUSE":
             if inputs["Roughness"].is_linked or inputs["Roughness"].default_value != 0:
-                raise ValueError("%s requires constant zero Roughness" % node.name)
+                # kernel/svm/closure.h: a nonzero Roughness selects the Oren-Nayar closure.
+                return leaf("oren_nayar", read(inputs["Color"]), read(inputs["Roughness"]), *normal)
             return leaf("diffuse", read(inputs["Color"]), *normal)
         def active(name, default=0):
             return name in inputs and (inputs[name].is_linked or inputs[name].default_value != default)
@@ -1007,6 +1068,11 @@ class ShaderGraph:
             return self.constant(stop.color[3] if socket.identifier == "Alpha" else stop.color)
 
         x = read(node.inputs["Fac"])
+        if ramp.interpolation == "CONSTANT":
+            # Cycles reads a Constant ramp from its RAMP_TABLE_SIZE table, so each step lands on the next
+            # multiple of 1/256 at or above its stop (measured against pinned Cycles, tests/cycles_live.py).
+            x = self.emit("div", self.emit("floor", self.emit("mul", self.saturate(x), self.constant(256))),
+                          self.constant(256))
         value = color(stops[0])
         for a, b in zip(stops, stops[1:]):
             if ramp.interpolation == "CONSTANT":
@@ -3623,6 +3689,9 @@ def glass_params(shader):
         try:
             bumps = glass_bumps(shader.inputs["Normal"])
         except ValueError as e:
+            if "coordinates" in str(e):
+                # Other noise coordinates, such as Generated, need the general Bump of a surface program.
+                raise ValueError("Bump coordinates require a surface program") from None
             notes.append("Normal link (%s) is ignored, so its bump or normal map ripples are not rendered (%s)"
                          % ({"BUMP": "Bump", "NORMAL_MAP": "Normal Map"}.get(kind, kind.title()), e))
     if not all(0 <= c <= 1 for c in color):
@@ -3772,7 +3841,10 @@ def material_params(mat, images, special_warned=False, graph=None):
                     for k, off in UNMODELLED_LAYERS) or
                 ((shader.inputs["Coat Weight"].default_value or shader.inputs["Coat Weight"].is_linked) and
                  (emits(shader) or any(shader.inputs[k].is_linked for k in ("Coat Tint", "Coat IOR", "Coat Normal")))))
-            if graph and not special_warned and (layered or shader.type in {
+            # A Diffuse BSDF with Roughness is Oren-Nayar, which only a surface program carries.
+            rough_diffuse = shader.type == "BSDF_DIFFUSE" and (
+                shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0)
+            if graph and not special_warned and (layered or rough_diffuse or shader.type in {
                     "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
                     "BSDF_GLASS", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
                 try:
@@ -3812,6 +3884,10 @@ def material_params(mat, images, special_warned=False, graph=None):
             if composition_error or (link.is_valid and not link.is_muted and not shader.mute and link.from_socket.type == "SHADER"):
                 issues.append("unsupported Surface shader %s (%s), using the legacy material fallback"
                               % (shader.name, composition_error or shader.bl_idname))
+        if shader and shader.type == "BSDF_DIFFUSE" and (
+                shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0):
+            issues.append("Diffuse BSDF Roughness (Oren-Nayar) is not exported%s, using Lambert" %
+                          (" (%s)" % composition_error if composition_error else ""))
         if dropped:
             issues.append("emission from %s is not exported" % ", ".join(dropped))
         if issues:
@@ -4002,6 +4078,27 @@ def sky_render(world, size, longitude, latitude):
     return rgb
 
 
+def sky_vector(node):
+    """Check the Sky Texture's Vector. Cycles bakes the world with its links, so the baked texture holds any
+    mapping of the ray direction: Generated coordinates, directly or through a Mapping with constant inputs.
+    Blender 5.3 makes the input unavailable on the Nishita skies; a link to it there is ignored by one session
+    and applied after reloading the file, and the Sun model assumes an unmapped sky, so it is refused."""
+    vector = node.inputs[0]  # Blender 5.3 does not find this input by name
+    if not vector.is_linked:
+        return
+    if not vector.enabled:
+        raise ValueError("Sky Texture %s has no Vector input, but one is linked" % node.sky_type)
+    source = active_link(vector)
+    mapping = source.from_node
+    if mapping.type == "MAPPING":
+        if (source.from_socket.name != "Vector" or not mapping.inputs["Vector"].is_linked
+                or any(k.is_linked for k in mapping.inputs if k.name != "Vector")):
+            raise ValueError("Sky Texture Vector mapping with linked inputs")
+        source = active_link(mapping.inputs["Vector"])
+    if source.from_node.type != "TEX_COORD" or source.from_socket.name != "Generated":
+        raise ValueError("Sky Texture Vector other than Generated coordinates")
+
+
 def sky_sun(world, node, strength):
     """Measure the Sky Texture Sun from Cycles: direction, angular diameter, the radiance factors
     of the kernel's bottom-to-top gradient and the elevation below which the Earth hides it."""
@@ -4083,8 +4180,9 @@ def sky_world(scene, node, strength, images):
     WORLD_SUNS.clear()
     if images is None:
         raise ValueError("Sky Texture requires image export")
-    if any(socket.is_linked for socket in node.inputs) or not default_mapping(node) or node.mute:
-        raise ValueError("Sky Texture with a custom Vector or mapping")
+    if not default_mapping(node) or node.mute:
+        raise ValueError("Sky Texture with a texture mapping")
+    sky_vector(node)
     if not (math.isfinite(strength) and strength >= 0):
         raise ValueError("unsupported Sky Texture strength")
     if strength == 0:
@@ -4281,10 +4379,22 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         if any(shift):
             line += " shift " + f(*shift)
     if getattr(scene.cycles, "use_pixel_jitter", False):
-        if scene.get("override_pixel_jitter_sample") is not None:
-            warn("custom Pixel Jitter override is unsupported, using the standard sequence")
+        # blender/sync.cpp: a two-float override_pixel_jitter_sample replaces the Halton jitter.
+        custom = scene.get("override_pixel_jitter_sample")
+        try:
+            custom = [float(v) for v in custom] if custom is not None else None
+        except (TypeError, ValueError):
+            custom = None
+        if custom is not None and len(custom) == 0:
+            custom = None
+        if custom is not None and (len(custom) != 2 or not all(math.isfinite(v) and abs(v) <= 1000 for v in custom)):
+            warn("Pixel Jitter override is not two finite values within 1000 pixels, using the standard sequence")
+            custom = None
         line += " pixel_jitter"
-        if scene.cycles.use_guiding and scene.cycles.use_deterministic_guiding:
+        if custom is not None:
+            # A fixed jitter makes the update schedule irrelevant.
+            line += " offset " + f(*custom)
+        elif scene.cycles.use_guiding and scene.cycles.use_deterministic_guiding:
             line += " guided"
         else:
             warn("Pixel Jitter update timing approximated by a single batch after the first sample")
@@ -4298,6 +4408,15 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     # Cycles starts camera rays on the near plane. Closer geometry is invisible to them.
     if 0 < cam.clip_start <= 1e12:
         line += "\nclip_start " + f(cam.clip_start)
+    # Cycles stops camera rays at camera depth Clip End (kernel/camera/camera.h cliplength).
+    if 0 < cam.clip_end <= 1e30:
+        line += "\nclip_end " + f(cam.clip_end)
+    # The film pixel filter (B10). blender/sync.cpp gives Box a width of 1 whatever Filter Width says, and a
+    # unit box is br's own jitter, so Box needs no record.
+    cy = scene.cycles
+    kind = {"GAUSSIAN": "gaussian", "BLACKMAN_HARRIS": "blackman_harris"}.get(cy.pixel_filter_type)
+    if kind:
+        line += "\npixel_filter %s %s" % (kind, f(min(max(cy.filter_width, .01), 10.)))
     if cam.type == "PANO":
         if cam.panorama_type == "FISHEYE_EQUIDISTANT":
             line += "\nfisheye " + f(min(360, math.degrees(cam.fisheye_fov)))
@@ -6341,6 +6460,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             if ob.data.type != "SUN":
                 if not ob.data.cycles.use_multiple_importance_sampling:
                     linked += " nomis"
+                # Cast Shadow off sends no shadow ray; Max Bounces limits light sampling (B15).
+                if not getattr(ob.data, "use_shadow", True):
+                    linked += " noshadow"
+                bounces = getattr(ob.data.cycles, "max_bounces", 1024)
+                if 0 <= bounces < 1024:
+                    linked += " max_bounces %d" % bounces
             CLAMP_FACTS["lights"].append(light_clamp_issue(ob))
             # Cycles leaves a light out of volume scattering when its object is hidden from volume scatter rays.
             novolume = "" if getattr(ob, "visible_volume_scatter", True) else " novolume"
@@ -6415,7 +6540,14 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     record += " radius " + f(radius)
                     if not getattr(light, "use_soft_falloff", True):
                         record += " sphere"
+                    # Cycles shows a spot of nonzero radius to camera rays, masked by its cone (B15).
+                    if getattr(ob, "visible_camera", False):
+                        record += " camera"
                 add_light(record + visibility + novolume + linked)
+            elif ob.data.type == "AREA" and getattr(ob.data.cycles, "is_portal", False):
+                # scene/light.cpp: a portal emits nothing. It only guides world sampling, which br's
+                # unbiased world estimate does not need.
+                continue
             elif ob.data.type == "AREA" and ob.data.shape in {"SQUARE", "RECTANGLE", "DISK", "ELLIPSE"}:
                 light = ob.data
                 axes = mw.to_3x3()
@@ -6496,13 +6628,18 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
-            message = "object %s: Grease Pencil strokes are not exported" % ob.name
+            message = "object %s: Grease Pencil skipped, its strokes are not exported" % ob.name
             if message not in EXPORT_WARNINGS:
                 warn(message)
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
                                      link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample))
+            continue
+        if ob.type == "LIGHT_PROBE":
+            message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name
+            if message not in EXPORT_WARNINGS:
+                warn(message)
             continue
         if ob.type not in {"MESH", "CURVE", "SURF", "META", "FONT"}:
             continue
@@ -6921,6 +7058,8 @@ def sun_issues(ob):
     light, issues = ob.data, []
     if not getattr(light, "use_shadow", True):
         issues.append("Cast Shadow off is not represented; it casts shadows")
+    if getattr(light.cycles, "max_bounces", 1024) < 1024:
+        issues.append("Max Bounces is not represented; every bounce samples it")
     return issues
 
 
@@ -7694,7 +7833,9 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         lines.append("roulette %d" % max(1, cy.min_light_bounces))
     lines.append("surface_bounces %d %d %d" % (cy.diffuse_bounces, cy.glossy_bounces, cy.transmission_bounces))
     lines.append("filter_glossy " + f(cy.blur_glossy))
-    if not (cy.caustics_reflective and cy.caustics_refractive) and has_glass(mats, tris):
+    # Cycles applies both switches to every glossy and refractive closure after a diffuse scatter, so
+    # they matter for metals and specular layers as much as for glass.
+    if not (cy.caustics_reflective and cy.caustics_refractive):
         lines.append("glass_caustics %d %d" % (cy.caustics_reflective, cy.caustics_refractive))
     limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
     if any(limits):
@@ -7927,7 +8068,8 @@ def main(out, sample_clamp=False):
     scene = bpy.context.scene
     tmp = out + ".tmp"
     try:
-        with open(tmp, "w") as fh:
+        # newline="\n": a scene written on Windows hashes the same as on macOS and Linux.
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             if scene.render.use_motion_blur and scene.render.motion_blur_shutter > 0:
                 counts = write_shutter(fh, scene, sample_clamp)
             else:
@@ -8005,7 +8147,7 @@ def compatibility_report(path, scene_path):
                   display=dict(device=scene.display_settings.display_device, view=view.view_transform,
                                exposure=view.exposure, gamma=view.gamma, look=view.look))
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as stream:
+    with open(tmp, "w", encoding="utf-8", newline="\n") as stream:
         json.dump(report, stream, indent=2, sort_keys=True)
         stream.write("\n")
     os.replace(tmp, path)

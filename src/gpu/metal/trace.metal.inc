@@ -604,7 +604,7 @@ bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,floa
     float r2=dot(l,l);
     r=sqrt(r2);
     l/=r;
-    float g=area ? target.projection*max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAttenuation(light,-l) : target.projection;
+    float g=area ? target.projection*max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAt(light,x,-l) : target.projection;
     if(!(r2>0 && finiteBits(r2) && g>0)) return false;
     // Angular factor: 0 the phase of m, 1 a diffuse receiver, 2 none (the caller sums its media).
     q=g*(angular==2 ? 1.f : angular ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))/r2;
@@ -1219,16 +1219,21 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float jx,jy;
         bool cyclesBoxMode=j.jitter_offset<0;
         uint sequence=0;
+        // kernel/camera/camera.h camera_sample: a pixel filter table maps each draw to a raster offset.
+        int filterAt=as_type<int>(data[j.camera_offset+5].z);
         if(cyclesBoxMode) {
             sequence=cyclesIndex(id%j.width,id/j.width,uint(j.seed),uint(j.sample_total),uint(s));
             float3 jitter=s==0 ? float3(.5f) : cyclesDraw(sequence,0);
-            jx=cyclesBox(jitter.x);
-            jy=cyclesBox(jitter.y);
+            jx=filterAt ? filterLookup(data+filterAt,jitter.x) : cyclesBox(jitter.x);
+            jy=filterAt ? filterLookup(data+filterAt,jitter.y) : cyclesBox(jitter.y);
         } else if(j.jitter_offset) {
             float2 offset=data[j.jitter_offset+s-j.sample_start].xy;
             jx=offset.x;
             jy=offset.y;
-        } else strata(key,mask,uint(s),0,jx,jy);
+        } else {
+            strata(key,mask,uint(s),0,jx,jy);
+            if(filterAt) { jx=filterLookup(data+filterAt,jx); jy=filterLookup(data+filterAt,jy); }
+        }
         float x=(id%j.width+jx)*2.f/j.width-1.f;
         float y=(id/j.width+jy)*2.f/j.height-1.f;
         float4 camera=data[j.camera_offset], axis=data[j.camera_offset+2];
@@ -1294,17 +1299,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             lightPdf=0;
             lightRay=0;
             // Non-portal scatters 0 and 1 clamp as direct, 2 and more as indirect.
-            float sampleCap=limits ? (bounce>portals ? data[limits].y : data[limits].x) : 0.f;
-            float cap=limits ? (bounce-portals>1 ? data[limits].y : data[limits].x) : 0.f;
+            float sampleCap=limits ? (bounce>0 ? data[limits].y : data[limits].x) : 0.f;
+            float cap=limits ? (bounce>1 ? data[limits].y : data[limits].x) : 0.f;
             float dist=INFINITY;
             float2 uv;
+            // Clip End limits the camera ray through transparent crossings, not past a portal.
+            if(bounce==0 && portals==0 && primary.far<3.0e38f) dist=max(primary.far-passedDistance,0.f);
             int i=HIT(o,d,dist,false);
             int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
             bool cameraPath=bounce==glassDepth;
             if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
             int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
             if(rayHidden(data,i,visibilityKind)) {
-                dist=INFINITY;
+                dist=bounce==0 && portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance,0.f) : INFINITY;
                 i=LINK_RAY(o,d,dist,-visibilityKind,uv);
             }
             int role=filmRole(data,i);
@@ -1312,10 +1319,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if((camera.w==2 || filmPass==FILM_NORMAL) && i>=0) {
                 path.distance=passedDistance+dist;
                 path.transparent=crossings;
+                float pick, unused;
+                strata(key,mask,uint(s),0x5d000000u+uint(crossings),pick,unused);
                 int action=filmDataHit(data,corners,j.ntri,i,uv,o+d*dist,d,rayDP+dist*rayDD,path,
-                                       data[j.camera_offset+4].w,crossings);
-                if(action<0) break;
-                if(action>0) {
+                                       data[j.camera_offset+4].w,crossings,pick);
+                if(action<0 || (action==2 && filmPass==FILM_NORMAL)) break;
+                if(action==1) {
                     o=o+d*(dist+1e-4f);
                     passedDistance=path.distance;
                     ++crossings;
@@ -1342,6 +1351,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float t=cameraLampDistance(lamp,o,d);
                     if(!(t>0 && (i<0 || t<dist))) continue;
                     float3 le=cameraLampPower(lamp,t)*lampFactor(data,lamp,k,o,d,t,path);
+                    if(lamp[0].w==3) le*=spotAt(lamp,o,-d);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t,inside,rayKind));
 #endif
@@ -1371,7 +1381,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             float t=ball.t, solid=ball.solid;
                             if(!(t>0 && t<stop)) continue;
                             float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/(M_PI_F*radius*radius);
-                            if(light[0].w==3) le*=spotAttenuation(light,-d);
+                            if(light[0].w==3) le*=spotAt(light,o,-d);
                             if(hitPdf>0) le*=misPower(hitPdf*solid,1.f);
 #ifdef BR_MEDIA
                             if(nm) le=attenuate(le,transmittance(media,nm,o,d,t, inside,rayKind));
@@ -1390,7 +1400,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float3 off=d*t-c;
                         if(!(dot(off,off)<=radius*radius)) continue;
                         float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/(M_PI_F*radius*radius);
-                        if(light[0].w==3) le*=spotAttenuation(light,-d);
+                        if(light[0].w==3) le*=spotAt(light,o,-d);
                         if(hitPdf>0) le*=misPower(hitPdf*(M_PI_F*radius*radius*facing/(t*t)),1.f);
 #ifdef BR_MEDIA
                         if(nm) le=attenuate(le,transmittance(media,nm,o,d,t, inside,rayKind));
@@ -1816,13 +1826,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     break;
                 } else {
                     // Portal: the hit point times the mirror signs plus sp.xyz, the direction times the signs,
-                    // throughput times the tint. It takes a depth step but no diffuse depth, no light sample
-                    // and no scattering.
-                    if(bounce==j.depth) break;
-                    rayDP+=dist*rayDD;
+                    // throughput times the tint. As in Cycles it counts as a transparent bounce, not a depth
+                    // step: no diffuse depth, no light sample and no scattering. gate[1].w is the crossing
+                    // budget + 1, negative with a radial mix.
                     device const float4 *gate=corners+3*(-special-1);
+                    if(crossings+1>=int(abs(gate[1].w))) break;
+                    rayDP+=dist*rayDD;
                     float3 x=o+dist*d, mirror=gate[1].xyz, offset=sp.xyz, tint=tris[4*i+3].xyz;
-                    if(gate[1].w!=0) {
+                    if(gate[1].w<0) {
                         // Portal Depth counts prior crossings. Only odd sectors beyond the scaled radius switch.
                         if(portals>0) tint=gate[2].xyz;
                         float3 p=x-gate[3].xyz;
@@ -1842,6 +1853,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!(max3(weight.x,weight.y,weight.z)>0)) break;
                     noMis=true;
                     path.portals=++portals;
+                    ++crossings;
+                    --bounce;
                     continue;
                 }
             }
@@ -1927,6 +1940,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float metallic=-1,a2=0;
             bool mirror=false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
             PrincipledMs ms={};
+            bool glossyOnly=false;  // every lobe glossy: bump shadowing keeps only its side test (B18)
 #define BR_SURFACE_EVAL(dir) principledEval(albedo,metallic,a2,n,wo,dir,ms)
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
@@ -1982,7 +1996,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     metallic=clamp(metallic,0.f,1.f);
                     rough=clamp(rough,0.f,1.f);
                     mirror=principledSingular(rough);
-                    float alpha=max(.01f,rough*rough);
+                    float alpha=rough*rough;
                     int ci=as_type<int>(pr.w);
                     device const float4 *coat=ci<0 ? corners+3*(-ci-1) : nullptr;
                     bool multi=coat ? coat[1].w!=0 : pr.w!=0;
@@ -2014,6 +2028,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             ms.graphIor=1;
                         }
                     }
+                    // Reflective Caustics off after a diffuse scatter (kernel/svm/closure.h): drop the metallic lobe,
+                    // which still attenuates the layers below, and the specular lobe, which then does not.
+                    if(path.fromDiffuse && (worldFlags&256) && !(ms.graphIor>0) && !(ms.sheen>0) && !ms.hair.kind) {
+                        ms.conductor=float3(0);
+                        ms.dielectric=0;
+                        ms.diffuse=1;
+                        ms.film.x=0;
+                    }
                     if(coat) {
                         device const float4 *pixels=data+as_type<int>(data[4].w);
                         device const float4 *table=corners+3*(as_type<int>(coat[2].z)-1);
@@ -2028,6 +2050,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         ms.coatA2=max(ms.coatA2,alphaFloor*alphaFloor);
                     }
                     a2=mirror && (composed || ms.film.x>0 || ms.graphIor>0 || ms.coatScale>0 || (j.sun_offset && data[j.sun_offset].y!=0)) ? 0.f : alpha*alpha;
+                    // A fully metallic lobe is all glossy: raise a shading normal that reflects below the surface.
+                    if(metallic>=1 && !ms.hair.kind && !(ms.sheen>0)) {
+                        float3 up=dot(ng,d)>0 ? -ng : ng;
+                        if(distance_squared(n,up)>1e-12f) n=validSpecularNormal(up,-d,n);
+                    }
+                    glossyOnly=!ms.hair.kind && !(ms.sheen>0) && (metallic>=1 || ms.graphIor>0);
                 }
             }
             if(camera.w>=4) { guide=camera.w==4 ? albedo : n; break; }
@@ -2160,17 +2188,18 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float cosine=(ms.hair.kind ? 1.f : dot(n,l))*target.projection;
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
-                    if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
+                    if(spot && cosine>0) cosine*=spotAt(light,o,-l);
                     if(int(light[3].w)&excluded) continue;
                     if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
                         cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
-                    if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                    if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0))) continue;
                     // f=a*power*geo, the same products as the exhaustive loop.
                     float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
                     float geo=principled ? cosine/(r*r) : cosine/(M_PI_F*r*r);
-                    float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path);
+                    // Lambert terms carry the Oren-Nayar weight with the power (closure 17).
+                    float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path)*(principled ? float3(1) : orenWeight(lobe,n,wo,l));
                     float3 f=a*lampPower*geo;
                     gf[m]=f; gl[m]=l; gr[m]=r;
                     // Fast math may fold any finiteness test of f, so decide from its finite factors.
@@ -2234,7 +2263,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             // scatter takes the direct cap, later ones the indirect cap. Mode 0 leaves sum's arithmetic as is.
             float pointCap=0, pointP[2]={0,0};
             int pointMode=limits ? int(data[limits].z) : 0;
-            if(pointMode==1 || pointMode==2) pointCap=bounce-portals>0 ? data[limits].y : data[limits].x;
+            if(pointMode==1 || pointMode==2) pointCap=bounce>0 ? data[limits].y : data[limits].x;
             bool pair=cyclesBoxMode && pointCap==0 && j.nlight==2 && lights[0].w==0 && lights[5].w==0
                       && !finiteLight(lights) && !finiteLight(lights+5);
             float3 lightDraw=cyclesBoxMode ? cyclesDraw(sequence,17+16*(bounce+crossings)) : float3(0);
@@ -2294,17 +2323,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!(dot(light[4].xyz,l)>0)) continue;
                 } else if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(area) cosine*=areaFalloff(light,r*r);
-                if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
+                if(spot && cosine>0) cosine*=spotAt(light,o,-l);
                 if(int(light[3].w)&excluded) continue;
                 if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))
                     cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
-                if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
                 if(cosine>0 && !principled && sphereMis)
                     cosine*=localLightWeight(light,target.projection,l,r,dot(n,l)*M_1_PI_F);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
-                float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path);
+                float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path)*(principled ? float3(1) : orenWeight(lobe,n,wo,l));
                 if(pointCap>0) {
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (shadowGroup(light) || HIT(o,l,r,true)<0))) continue;
                     // Point clamp: the Lambert contribution, capped at p*cap after the weight. The parser admits
@@ -2361,10 +2390,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float limit=3.4e38f;
                     if(sun[2].z || HIT(o,l,limit,true)<0) {
                         float c=cos(.5f*sun[0].w);
-                        float3 f=!principled ? float3(1.f/M_PI_F) : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
+                        float3 f=!principled ? orenWeight(lobe,n,wo,l)/M_PI_F : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
                             : BR_SURFACE_EVAL(l).f;
                         float3 direct=weight*f*sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*(2.f/(1.f+c)*cosine);
-                        if(mapped) direct*=bumpShadowing(ns,n,l);
+                        if(mapped) direct*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
 #ifdef BR_MEDIA
                         if(nmOut) direct*=transmittance(media,nmOut,o,l,3.4e38f);
 #endif
@@ -2388,7 +2417,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 e=li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
                     float facing=abs(dot(triNormal(lt),l)),cosine=ms.hair.kind ? 1.f : dot(n,l);
-                    float shadow=mapped && cosine>0 ? bumpShadowing(ns,n,l) : 1.f;
+                    float shadow=mapped && cosine>0 ? (glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l)) : 1.f;
                     // Visible when the closest hit up to just past the sample is the sampled triangle itself,
                     // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
                     // distance in front of the emitter is the closest hit, so it shadows without a margin.
@@ -2406,7 +2435,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             f=pe.f;
                             bp=pe.pdf;
                         } else {
-                            f=M_1_PI_F*toonWeight(lobe,cosine);
+                            f=M_1_PI_F*toonWeight(lobe,cosine)*orenWeight(lobe,n,wo,l);
                             bp=cosine*M_1_PI_F;
                         }
 #ifdef BR_MEDIA
@@ -2473,11 +2502,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(cyclesBoxMode && special>=0) d=cyclesDiffuse(n,cyclesDraw(sequence,19+16*(bounce+crossings)));
                 else d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
                 if((index || mapped) && dot(ng,d)<=0) break;
-                worldMask=worldVisibility(worldFlags,32);
+                worldMask=worldVisibility(worldFlags,lobe.translucent ? 32|128 : 32);  // translucent: diffuse and transmitted
                 bsdfPdf=dot(n,d)*M_1_PI_F;
-                weight*=toonWeight(lobe,dot(n,d));
+                weight*=orenWeight(lobe,n,wo,d)*toonWeight(lobe,dot(n,d));
             }
-            if(mapped) {
+            // A sampled glossy lobe takes no bump shadowing term (B18).
+            if(mapped && diffuseLobe) {
                 weight*=bumpShadowing(ns,n,d);
                 if(all(weight<=0)) break;
             }
@@ -2490,6 +2520,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 lightPdf=bsdfPdf;
             }
             path=advancePath(path,diffuseLobe,hairReflect);
+            // Translucent scatter is LABEL_TRANSMIT | LABEL_DIFFUSE: a transmission bounce (B17).
+            if(lobe.translucent && diffuseLobe) { --path.diffuse; ++path.transmission; }
             path.transmitted=lobe.translucent || !hairReflect;
             path.singular=lightRay==1;
         }

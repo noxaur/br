@@ -62,11 +62,26 @@ def blender():
 
 
 def blender_path(env):
-    """The Sun, Sun visibility and water gates run plain `blender`; put the BLENDER executable's folder first on PATH."""
+    """The Sun, Sun visibility and water gates run plain `blender`; make BLENDER the first `blender` on PATH.
+
+    Prepending the executable's own folder (for example /usr/bin) would put every other tool there ahead of the
+    user's, so a folder under build/ that holds only a `blender` link goes first instead."""
     found = shutil.which(env.get("BLENDER", "blender"), path=env.get("PATH"))
     # A case-insensitive name match also covers /Applications/Blender.app/Contents/MacOS/Blender.
-    if found and Path(found).name.lower() == "blender":
-        env["PATH"] = os.pathsep.join([str(Path(found).parent), env.get("PATH", "")])
+    if not found or Path(found).name.lower() != "blender":
+        return
+    first = shutil.which("blender", path=env.get("PATH"))
+    if first and Path(first).resolve() == Path(found).resolve():
+        return
+    shim = ROOT / "build/check-blender"
+    shim.mkdir(parents=True, exist_ok=True)
+    link = shim / "blender"
+    if not (link.is_symlink() and os.readlink(link) == str(Path(found).resolve())):
+        temporary = shim / (".blender-%d" % os.getpid())
+        temporary.unlink(missing_ok=True)
+        temporary.symlink_to(Path(found).resolve())
+        os.replace(temporary, link)
+    env["PATH"] = os.pathsep.join([str(shim), env.get("PATH", "")])
 
 
 def blender_cli():
@@ -153,6 +168,9 @@ CHECKS = [
           "rerun with python3 -m unittest discover -v -s tests/regression/tests"),
     Check("silhouette", [PY, "-m", "unittest", "discover", "-q", "-s", "tests/silhouette/tests"], ["numpy"],
           "rerun with python3 -m unittest discover -v -s tests/silhouette/tests"),
+    Check("exporter-regression", [PY, "tests/exporter_regression.py"], ["blender-cli"],
+          "tools/export_blender.py changed render visibility, line endings or skip warnings; rerun "
+          "python3 tests/exporter_regression.py"),
     Check("bump-exports", [PY, "tests/bump_exports.py"], ["blender"],
           "tools/export_blender.py changed Bump export; rerun python3 tests/bump_exports.py"),
     Check("principled-exports", [PY, "tests/principled_exports.py", "--synthetic"], ["blender-cli"],
@@ -250,6 +268,18 @@ def public_checks(exe, suffix="", queue=""):
         out.append(Check("cycles-correctness" + suffix, [PY, "tests/cycles_correctness.py", exe], [],
                          "a closed-form Cycles contract failed (docs/cycles-correctness.md); rerun python3 "
                          "tests/cycles_correctness.py %s" % exe, queue=queue))
+    if (ROOT / "tests/cycles_correctness_blender.py").is_file():
+        out.append(Check("cycles-correctness-live" + suffix, [PY, "tests/cycles_correctness_blender.py", exe],
+                         ["blender-cli"], "a live Cycles value moved (docs/cycles-correctness.md); rerun python3 "
+                         "tests/cycles_correctness_blender.py %s --keep DIR" % exe, queue=queue))
+    if (ROOT / "tests/cycles_live.py").is_file():
+        out.append(Check("cycles-live" + suffix, [PY, "tests/cycles_live.py", exe], ["blender-cli"],
+                         "a Blender scene rendered by br diverged from live Cycles; rerun python3 "
+                         "tests/cycles_live.py %s --only CASE --keep DIR" % exe, 5400, queue=queue))
+    if (ROOT / "tests/cycles_passes.py").is_file():
+        out.append(Check("cycles-passes" + suffix, [PY, "tests/cycles_passes.py", exe], ["blender-cli"],
+                         "a depth or normal pass diverged from live Cycles; rerun python3 tests/cycles_passes.py "
+                         "%s --keep DIR" % exe, 1800, queue=queue))
     if (ROOT / "tests/water.py").is_file():
         out.append(Check("water" + suffix, [PY, "tests/water.py", exe], ["blender-cli"],
                          "glass, volume or glass-with-volume export or shading diverged from Cycles; rerun "

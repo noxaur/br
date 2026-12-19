@@ -55,7 +55,8 @@ impl LightRay {
         if self.local_mis {
             diffuse && glossy
         } else if self.diffuse {
-            diffuse
+            // A translucent ray is diffuse and transmitted: a light hidden from either misses it.
+            diffuse && (self.reflected || transmission)
         } else if self.reflected {
             glossy
         } else {
@@ -490,10 +491,54 @@ fn toon_weight(params: Option<[f64; 2]>, cosine: f64) -> f64 {
     };
     falloff / (2. * (1. - limit.cos()) * cosine)
 }
+/// Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h) relative to
+/// cosine-weighted Lambert: pi f / cos(l). `oren` holds sigma and the closure color.
+fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
+    let Some((roughness, color)) = oren else {
+        return V::splat(1.);
+    };
+    let g = |c: f64| {
+        if c < 1e-6 {
+            return std::f64::consts::FRAC_PI_2 - 2. / 3. - c;
+        }
+        let s = (1. - c * c).max(0.).sqrt();
+        s * (c.clamp(-1., 1.).acos() - 2. / 3. - s * c) + 2. / 3. * (s / c) * (1. - s * s * s)
+    };
+    let sigma = roughness.clamp(0., 1.);
+    let a = 1. / (PI + sigma * (std::f64::consts::FRAC_PI_2 - 2. / 3.));
+    let b = sigma * a;
+    let nl = n.dot(dir).max(0.);
+    if nl <= 0. {
+        return V::ZERO;
+    }
+    if b <= 0. {
+        return V::splat(1.);
+    }
+    let nv = n.dot(view).max(0.);
+    let mut t = view.dot(dir) - nl * nv;
+    if t > 0. {
+        t /= nl.max(nv) + f64::MIN_POSITIVE;
+    }
+    let eavg = a * PI + ((TAU - 5.6) / 3.) * b;
+    let ev = a * PI + b * g(nv);
+    let el = a * PI + b * g(nl);
+    let ms = |albedo: f64| {
+        let albedo = albedo.clamp(0., 1.);
+        FRAC_1_PI * albedo * (eavg / (1. - eavg)) / (1. - albedo * (1. - eavg))
+    };
+    let single = a + b * t;
+    let k = (1. - ev) * (1. - el);
+    V(
+        single + ms(color.0) * k,
+        single + ms(color.1) * k,
+        single + ms(color.2) * k,
+    ) * PI
+}
 /// A shaded path vertex: lifted origin, geometric, unmapped and final shading
 /// normals, and whether directions below ng are cut off and bump shadowing applies.
 struct Vertex {
     toon: Option<[f64; 2]>,
+    oren: Option<(f64, V)>,
     path: PathState,
     index: usize,
     o: V,
@@ -1077,13 +1122,15 @@ impl World<'_> {
         };
         let (f, bsdf_pdf) = match bsdf {
             None => (
-                V::splat(FRAC_1_PI * toon_weight(at.toon, cosine)),
+                V::splat(FRAC_1_PI * toon_weight(at.toon, cosine))
+                    * oren_weight(at.oren, at.n, at.view, dir),
                 cosine * FRAC_1_PI,
             ),
             Some(b) => b.eval(at.n, at.view, dir),
         };
         let shadow = if at.mapped {
-            texture::shadow(at.ns, at.n, dir)
+            // The softening of bump_shadowing_term is for diffuse closures only (B18).
+            texture::shadow_for(bsdf.is_some_and(|b| b.glossy_only()), at.ns, at.n, dir)
         } else {
             1.
         };
@@ -1240,6 +1287,10 @@ impl World<'_> {
             let mut sum = V::ZERO;
             let mut dim = 129 + bounce as u64;
             for (li, l) in s.lights.iter().enumerate() {
+                // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                if bounce > l.max_bounces {
+                    continue;
+                }
                 let (u, v) = if finite_light(l) {
                     let pair = st.light(si, (0x0800_0000 + dim + offset) & 0xffff_ffff);
                     dim += 128;
@@ -1260,7 +1311,7 @@ impl World<'_> {
                 let r = r2.sqrt();
                 let geometry = match l.shape {
                     Shape::Point => projection,
-                    Shape::Spot => projection * l.spot(-w),
+                    Shape::Spot => projection * l.spot_at(x, -w),
                     _ => projection * (l.back.dot(w) / r).max(0.),
                 };
                 if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
@@ -1272,7 +1323,7 @@ impl World<'_> {
                         path,
                         o: x,
                         d: dir,
-                        tmax: r * (1. - 1e-7),
+                        tmax: if l.shadow { r * (1. - 1e-7) } else { 0. }, // Cast Shadow off: no shadow ray
                         inside,
                         crossings,
                     },
@@ -1756,6 +1807,10 @@ impl World<'_> {
                 ..parent
             };
             for (k, l) in s.lights.iter().enumerate().filter(|(_, l)| local(l)) {
+                // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                if bounce > l.max_bounces {
+                    continue;
+                }
                 let dim = (0x6a00_0000 + bounce as u64 + 128 * k as u64) & 0xffff_ffff;
                 let (u, _) = st.light(si, dim);
                 let (t, proposal) = equiangular(l, interval.0, interval.1, None, u);
@@ -1775,7 +1830,7 @@ impl World<'_> {
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
                 let geometry = if l.shape == Shape::Spot {
-                    projection * l.spot(-w)
+                    projection * l.spot_at(x, -w)
                 } else {
                     projection
                 };
@@ -1788,7 +1843,7 @@ impl World<'_> {
                         path,
                         o: x,
                         d: dir,
-                        tmax: r * (1. - 1e-7),
+                        tmax: if l.shadow { r * (1. - 1e-7) } else { 0. }, // Cast Shadow off: no shadow ray
                         inside,
                         crossings: parent.transparent,
                     },
@@ -1935,7 +1990,7 @@ impl World<'_> {
                                     * (PI * r2).recip()
                                     * ray.weight(solid)
                                     * if l.shape == Shape::Spot {
-                                        l.spot(-d)
+                                        l.spot_at(o, -d)
                                     } else {
                                         1.
                                     },
@@ -1963,7 +2018,7 @@ impl World<'_> {
                                 * area.recip()
                                 * ray.weight(area * facing / (t * t))
                                 * if l.shape == Shape::Spot {
-                                    l.spot(-d)
+                                    l.spot_at(o, -d)
                                 } else {
                                     1.
                                 },
@@ -2454,35 +2509,41 @@ impl World<'_> {
             let previous_light = state.analytic;
             let prior_distance = std::mem::take(&mut state.passed_distance);
             let can_scatter = state.can_scatter(s, depth);
-            let limit = s
-                .hit_clamp
-                .map_or(0., |v| v[usize::from(bounce - state.portals > 1)]);
-            let sample_limit = s
-                .hit_clamp
-                .map_or(0., |v| v[usize::from(bounce > state.portals)]);
+            let limit = s.hit_clamp.map_or(0., |v| v[usize::from(bounce > 1)]);
+            let sample_limit = s.hit_clamp.map_or(0., |v| v[usize::from(bounce > 0)]);
             let primary = bounce == glass_depth;
             if !primary
                 && (alpha || (!split && matches!(s.pass, Pass::Reference | Pass::Background)))
             {
                 break;
             }
+            // Clip End limits the camera ray through transparent crossings, not past a portal.
+            let reach = if bounce == 0 && state.portals == 0 && ray.far.is_finite() {
+                (ray.far - prior_distance).max(0.)
+            } else {
+                1e300
+            };
             let hit = if bounce == 0 {
-                self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
+                self.bvh.trace(&s.triangles, o, d, reach, false, |j| {
                     !(split && s.reference_hidden(s.triangles[j].object))
                         && s.visibility
                             .get(&s.triangles[j].object)
                             .is_none_or(|v| v[2] & 1 == 0)
                 })
             } else if self.typed_visibility || split && s.pass == Pass::Reference {
-                // Cycles tests an object against the scatter that produced the ray: diffuse
-                // or glossy, and additionally transmission when it crossed the surface.
+                // Cycles path_state_ray_visibility: a reflected ray tests diffuse or glossy
+                // visibility, a transmitted ray transmission visibility only.
                 let kind = if state.path.from_diffuse { 2 } else { 4 };
                 let transmitted = state.path.transmitted;
                 self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
                     !(split && s.reference_hidden(s.triangles[j].object))
-                        && s.visibility
-                            .get(&s.triangles[j].object)
-                            .is_none_or(|v| v[2] & kind == 0 || (transmitted && v[2] & 8 == 0))
+                        && s.visibility.get(&s.triangles[j].object).is_none_or(|v| {
+                            if transmitted {
+                                v[2] & 8 == 0
+                            } else {
+                                v[2] & kind == 0
+                            }
+                        })
                 })
             } else {
                 self.bvh.post(&s.triangles, o, d, 1e300, false, |_| true)
@@ -2520,10 +2581,23 @@ impl World<'_> {
                         return V::ZERO;
                     }
                     let threshold = s.pass_alpha_threshold.unwrap_or(0.5);
-                    if threshold > 0.
-                        && data.transparent.dot(V::splat(1. / 3.)) > 1. - f64::from(threshold)
-                    {
+                    let transparency = data.transparent.dot(V::splat(1. / 3.));
+                    if threshold > 0. && transparency > 1. - f64::from(threshold) {
                         if crossings >= max_crossings {
+                            return V::ZERO;
+                        }
+                        // kernel/film/data_passes.h: a surface below the threshold writes nothing, and a
+                        // sample passes it only when its closure pick is the transparent one. Otherwise the
+                        // path scatters there: no normal, and the first sample's depth stays at it.
+                        if st.light(si, 0x5d00_0000 + step as u64).0 >= transparency {
+                            if s.pass == Pass::Depth {
+                                let delta = p - s.eye;
+                                return V::splat(if s.panorama.is_some() {
+                                    delta.length()
+                                } else {
+                                    delta.dot((s.target - s.eye).unit())
+                                });
+                            }
                             return V::ZERO;
                         }
                         o = p + d * 1e-7;
@@ -2587,10 +2661,15 @@ impl World<'_> {
                     if t <= 0. || hit.is_some_and(|h| h.t <= t) {
                         continue;
                     }
+                    let cone = if lamp.shape == Shape::Spot {
+                        lamp.spot_at(o, -d)
+                    } else {
+                        1.
+                    };
                     let mut le = throughput
                         * lamp.camera_power
                         * domains::lamp(s, li, o, d * t, state.path)
-                        * (1. / (PI * r2));
+                        * (cone / (PI * r2));
                     if MEDIA {
                         le = le
                             * medium::transmittance_active(
@@ -3151,6 +3230,10 @@ impl World<'_> {
                             cap_hit(throughput * value, sample_limit)
                         };
                         for (k, lamp) in s.lights.iter().enumerate() {
+                            // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                            if bounce > lamp.max_bounces {
+                                continue;
+                            }
                             if excluded & lamp.link != 0 {
                                 continue;
                             }
@@ -3207,7 +3290,7 @@ impl World<'_> {
                                 light = light
                                     + direct(
                                         w.unit(),
-                                        w.length(),
+                                        if lamp.shadow { w.length() } else { 0. },
                                         power * w.dot(w).recip(),
                                         lamp.diffuse,
                                         lamp.glossy,
@@ -3352,11 +3435,13 @@ impl World<'_> {
                     mut mirror,
                     mix,
                 }) => {
-                    // Translate (and mirror per axis) without scattering. The jump is free, but
-                    // the hit used a depth step, and the next hit is not light sampled.
-                    if bounce == depth {
+                    // Translate (and mirror per axis) without scattering. As in Cycles
+                    // (kernel/integrator/path_state.h), a crossing counts as a transparent bounce
+                    // and leaves the bounce budget alone. The next hit is not light sampled.
+                    if crossings >= max_crossings {
                         break;
                     }
+                    state.path.transparent += 1;
                     dp += h.t * spread;
                     let hit = o + d * h.t;
                     let mut tint = s.materials[tri.material];
@@ -3484,6 +3569,7 @@ impl World<'_> {
             }
             let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
             let toon = graph_lobe.and_then(|g| g.toon);
+            let oren = graph_lobe.and_then(|g| g.oren.map(|r| (r, g.color)));
             let translucent = graph_lobe.is_some_and(|g| g.translucent);
             if translucent {
                 ng = -ng;
@@ -3552,6 +3638,11 @@ impl World<'_> {
                 } else {
                     base
                 };
+                let base = if state.path.from_diffuse && !s.glass_caustics.unwrap_or([true; 2])[0] {
+                    base.without_reflective_caustics()
+                } else {
+                    base
+                };
                 let Some(i) = c.coat else { return base };
                 let coat = &s.coats[i];
                 if coat.weight == 0. && tri.coat_maps[0].is_none() {
@@ -3576,6 +3667,20 @@ impl World<'_> {
             });
             let bsdf = bsdf.map(|b| b.filtered(alpha_floor));
             let view = -d;
+            let glossy_only = bsdf.as_ref().is_some_and(|b| b.glossy_only());
+            // kernel/closure/bsdf_util.h maybe_ensure_valid_specular_reflection: a glossy closure
+            // raises a shading normal whose mirror reflection would fall below the surface. A fully
+            // metallic lobe is all glossy; mixed lobes keep one normal for their diffuse part.
+            if bsdf
+                .as_ref()
+                .is_some_and(|b| b.metallic >= 1. && b.hair.is_none())
+                && graph_lobe.is_none_or(|g| g.hair.is_none() && !g.sheen)
+            {
+                let up = if ng.dot(view) < 0. { -ng } else { ng };
+                if (n - up).dot(n - up) > 1e-18 {
+                    n = valid_specular_normal(up, view, n);
+                }
+            }
             // Hair scatters around the strand in every direction. Its values
             // include the cosine, so no hemisphere of n or ng is culled.
             let hair = graph_lobe.and_then(|g| g.hair).map(|lobe| {
@@ -3692,7 +3797,7 @@ impl World<'_> {
             let point_limit = s
                 .point_clamp
                 .and(s.hit_clamp)
-                .map_or(0., |v| v[usize::from(bounce - state.portals > 0)]);
+                .map_or(0., |v| v[usize::from(bounce > 0)]);
             // A two-point leaf chooses one light by reservoir sampling. The
             // upper bit selects the importance bound (identical for point lights).
             let pair = s.cycles_box
@@ -3722,6 +3827,10 @@ impl World<'_> {
                 if diffuse { share } else { 1. - share }
             };
             for (li, l) in s.lights.iter().enumerate() {
+                // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                if bounce > l.max_bounces {
+                    continue;
+                }
                 if excluded & l.link != 0 {
                     continue;
                 }
@@ -3752,7 +3861,7 @@ impl World<'_> {
                 let mut cosine = if spherical { 1. } else { n.dot(w) / r };
                 match l.shape {
                     Shape::Point => cosine *= projection,
-                    Shape::Spot => cosine *= projection * l.spot(-w),
+                    Shape::Spot => cosine *= projection * l.spot_at(o, -w),
                     _ => cosine *= projection * (l.back.dot(w) / r).max(0.),
                 }
                 if r2 <= 0. || cosine <= 0. || smooth && ng.dot(w) <= 0. {
@@ -3768,7 +3877,7 @@ impl World<'_> {
                         path,
                         o,
                         d: dir,
-                        tmax: r * (1. - 1e-7),
+                        tmax: if l.shadow { r * (1. - 1e-7) } else { 0. }, // Cast Shadow off: no shadow ray
                         inside,
                         crossings,
                     },
@@ -3779,7 +3888,7 @@ impl World<'_> {
                 };
                 let mut shadow = 1.;
                 if mapped {
-                    shadow = texture::shadow(ns, n, dir);
+                    shadow = texture::shadow_for(glossy_only, ns, n, dir);
                     cosine *= shadow;
                 }
                 // Legacy keeps its exact expression; principled uses f(v, l).
@@ -3793,8 +3902,14 @@ impl World<'_> {
                                 * ratio
                                 * FRAC_1_PI
                                 * toon_weight(toon, n.dot(dir)))
+                            * oren_weight(oren, n, view, dir)
                     }
-                    None => throughput * intensity * (cosine / (r2 * PI)),
+                    None => {
+                        throughput
+                            * intensity
+                            * (cosine / (r2 * PI))
+                            * oren_weight(oren, n, view, dir)
+                    }
                     Some(b) => {
                         let (value, pdf) = b.eval(n, view, dir);
                         if self.local_mis && finite_light(l) && l.glossy && l.diffuse {
@@ -3882,11 +3997,11 @@ impl World<'_> {
                     let le = sun.irradiance * domains::sun(s, k, l, path) * (2. / (1. + c));
                     let f = match &bsdf {
                         Some(b) => b.sun(n, view, l),
-                        None => V(1. / PI, 1. / PI, 1. / PI),
+                        None => V(1. / PI, 1. / PI, 1. / PI) * oren_weight(oren, n, view, l),
                     };
                     let mut direct = throughput * f * le * cosine;
                     if mapped {
-                        direct = direct * texture::shadow(ns, n, l);
+                        direct = direct * texture::shadow_for(glossy_only, ns, n, l);
                     }
                     if MEDIA {
                         direct = direct * medium::transmittance(self.media(0), o, l, f64::INFINITY);
@@ -3900,6 +4015,7 @@ impl World<'_> {
             if !self.emitters.is_empty() {
                 let at = Vertex {
                     toon,
+                    oren,
                     path,
                     index: exit_index,
                     o,
@@ -3936,6 +4052,7 @@ impl World<'_> {
             {
                 break;
             }
+            let mut sampled_diffuse = true;
             let (phi, r2) = if glass_diffuse.is_some() {
                 // The regular pair selected the lobe, so sample its direction independently.
                 st.light(si, 0x4800_0000 + bounce as u64)
@@ -3971,6 +4088,7 @@ impl World<'_> {
                 let Some((l, w, pdf, diffuse)) = b.sample_lobe(n, view, phi, r2, hemisphere) else {
                     break;
                 };
+                sampled_diffuse = diffuse;
                 d = l;
                 throughput = throughput * w;
                 state.mesh_pdf = (pdf > 0.).then_some(pdf);
@@ -3996,15 +4114,19 @@ impl World<'_> {
                     };
                 }
             } else {
-                state.scatter(s, true, true);
+                if translucent {
+                    state.scatter_translucent(s);
+                } else {
+                    state.scatter(s, true, true);
+                }
                 d = if s.cycles_box && glass_diffuse.is_none() {
                     let [u, v, _] = st.cycles(si, 19 + 16 * step as u32);
                     crate::cycles_sampling::diffuse(n, u, v)
                 } else {
                     hemisphere(n, phi * TAU, r2)
                 };
-                state.path.transmitted = translucent;
-                throughput = throughput * toon_weight(toon, n.dot(d));
+                throughput =
+                    throughput * toon_weight(toon, n.dot(d)) * oren_weight(oren, n, view, d);
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
                 if sphere_mis {
@@ -4012,7 +4134,7 @@ impl World<'_> {
                         excluded,
                         local_mis: true,
                         diffuse: true,
-                        reflected: true,
+                        reflected: !translucent,
                         pdf,
                     });
                 }
@@ -4021,7 +4143,10 @@ impl World<'_> {
                 break;
             }
             if mapped {
-                throughput = throughput * texture::shadow(ns, n, d);
+                // A sampled glossy lobe takes no bump shadowing term (B18).
+                if sampled_diffuse {
+                    throughput = throughput * texture::shadow(ns, n, d);
+                }
                 if throughput.largest() <= 0. {
                     break;
                 }
@@ -4046,6 +4171,30 @@ impl World<'_> {
             light
         }
     }
+}
+/// kernel/closure/bsdf_util.h ensure_valid_specular_reflection: rotate the shading normal `n`
+/// toward the geometric normal `ng` (facing the view `i`) until the mirror reflection of `i`
+/// clears the surface by a cosine of min(0.9 i.ng, 0.01).
+pub fn valid_specular_normal(ng: V, i: V, n: V) -> V {
+    let r = n * (2. * n.dot(i)) - i;
+    let iz = i.dot(ng);
+    let threshold = (0.9 * iz).min(0.01);
+    if ng.dot(r) >= threshold {
+        return n;
+    }
+    let x = n - ng * n.dot(ng);
+    let x = if x.dot(x) > 0. { x.unit() } else { n };
+    let ix = i.dot(x);
+    let a = ix * ix + iz * iz;
+    let b = 2. * (a + iz * threshold);
+    let c = (threshold + iz).powi(2);
+    let root = (b * b - 4. * a * c).max(0.).sqrt();
+    let nz2 = if ix < 0. {
+        0.25 * (b + root) / a
+    } else {
+        0.25 * (b - root) / a
+    };
+    x * (1. - nz2).max(0.).sqrt() + ng * nz2.max(0.).sqrt()
 }
 pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
     let world = World {
@@ -4309,7 +4458,7 @@ mod tests {
                 let mut lx = V::ZERO;
                 match l.shape {
                     Shape::Point => lx = at(x, l.position, l.power, &|_, _| 1.),
-                    Shape::Spot => lx = at(x, l.position, l.power, &|w, _| l.spot(-w)),
+                    Shape::Spot => lx = at(x, l.position, l.power, &|w, _| l.spot_at(x, -w)),
                     _ => {
                         let k = 48;
                         for a in 0..k {

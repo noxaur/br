@@ -2,7 +2,6 @@
 
 ## Next
 
-- Stop tools/check.py from putting the BLENDER folder (for example /usr/bin) ahead of PATH, which shadows user tools such as make.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
@@ -13,109 +12,60 @@
 ## Corpus
 
 - Match native LuxCore camera, materials, lighting and film before scoring.
-- Distinguish optional simulation caches from missing dependencies.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
-- Print a Metal stage on stderr the way `cuda stage=` does, so a black-box timeout names kernel compile or render.
-- Apply the black-box slow-first-call rule (`tests/blackbox.py --cold-timeout`) to the other Metal gates. `tests/camera_shift.py`, `tests/metal_dense.py` and the parity scripts keep fixed per-call timeouts.
 
 ## Shading and lights
 
 - Preserve mesh Emission Sampling None so the mesh_nomis clamp replay distinguishes it from mesh_mis.
 - Regenerate the roulette_on clamp replay with the Cycles roulette setting and check the survivor weights against both seeds.
-- Test mixed Multiscatter GGX with grazing caustic suppression.
 - Check grazing Charlie sheen and tint against microfiber.
-- Test independent bump normals in metal/glass mixes.
-- Preserve exact 32-bit integer values across shader nodes beyond float32 precision.
+- Preserve exact 32-bit integer values across shader nodes beyond float32 precision. Cycles keeps integer sockets as int bits; br rounds the exported integer constants and every integer result to float32, so `tests/cycles_live.py --only exact-integers --strict` gives 16777217 - 16777216 = 0 and 16777219 mod 4 = 0 where Cycles gives 1 and 3.
 - Match embedded texture remapping, clipping and normal transforms.
-- Check Light Path flags after phase connections and tinted shadows.
-- Validate pixel Wireframe at grazing silhouettes.
-- Check mirrored UV tangents with split normals and nonuniform scaling.
-- Support independent Coat Normal.
-- Verify linked Coat Tint on grazing rough metal.
-- Test textured steel coat under indirect light.
-- Check mixed-lobe diffuse and glossy bounce limits.
-- Match mixed-lobe visibility under mapped skies.
-- Extend exact mirrors beyond powered Suns with legacy controls.
 - Preserve finite GPU means across float32 sample overflow.
-- Compare per-hit Ambient Occlusion against the vertex bake on coarse meshes.
+- Evaluate Ambient Occlusion per hit instead of the vertex bake: `tests/cycles_live.py --only ao-coarse-mesh` gives br 0.915 against Cycles 0.848 on a coarse cube (#27).
 - Validate photometric IES textures against calibrated Cycles lights.
 
 ## Cycles correctness
 
 Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
 
-- Apply Reflective and Refractive Caustics to Principled, Glossy, Metallic and coat lobes, and export the switches without glass (B1).
-- Remove the 0.01 alpha floor of the principled lobe on CPU, CUDA and Metal (B2).
-- Raise shading normals that reflect below the surface for glossy closures instead of ending the path (B6).
 - Give Glossy BSDF a Fresnel-free lobe and its own anisotropy mapping (B8).
-- Write `--pass depth` as camera z from the first sample and `--pass normal` as the viewer-facing shading normal (B4, B5).
-- Export area light Spread, portal lights, Cast Shadow off, camera-visible area and spot lights and light Max Bounces (B11, B15).
-- Stop charging portal crossings to the bounce budget (B7).
-- Count Translucent scatter as a transmission bounce with transmission visibility (B17).
-- Apply the bump shadowing term to diffuse closures only (B18).
-- Turn polygonal apertures by π/n and accept 1 or 2 blades as circular (B9, B21).
-- Skip the spot cone for points inside a sphere spot light (B12).
+- Render lights with Cast Shadow off or a light Max Bounces on CUDA and Metal. Both GPU renderers refuse them today and name the CPU renderer.
 - Match Specular Tint at grazing angles and the metallic edge tint (B19).
-- Match scalar Map Range with equal From values, the 256-entry Color Ramp table, unnormalized legacy tangent frames and the Bump strength clamp (B20).
-- Confirm B6 with a live Cycles render of `tests/cycles_correctness/glossy-normal-55deg.br` and tighten its tolerance.
-- Add Blender-side cases for the exporter findings (B8, B10, B11, B14, B15, B19, B20).
-- Fix the 16-bit and 8-bit `image_texture_limit_byte*` rows: br is 19% and 16% brighter than Cycles on CPU and CUDA (docs/cycles-correctness.md#corpus-mismatches).
+- Match unnormalized legacy tangent frames (B20). Map Range with equal From values, the 256-entry Constant Ramp table and the Bump strength clamp now match live Cycles.
 - Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.
 - Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
-- Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
 - Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 - Render a set of corpus inputs on two workers to test worker agreement.
 
 ## Glass and portals
 
-- Test linked transmission on nested absorbing shells.
-- Support Generated coordinates in layered glass Noise Bump.
-- Compare filtered glass with hidden transmission and Light Tree on/off.
-- Test sharp glass across slab diagonals and offset controls.
-- Move a thin lens across nested glass during exposure.
 - Extend portal masks beyond binary radial depth mixes.
-- Verify fractional emissive mixes and endpoints.
 - Check bounced squared emission across portal thresholds.
 
 ## Media and geometry
 
+- Match a volume box whose face lies in a lit surface: `tests/cycles_live.py --only fog-on-floor --strict` gives br 0.91 against Cycles 0.56.
+- Export Principled BSDF Diffuse Roughness as the Oren-Nayar diffuse lobe. The Diffuse BSDF already does (`tests/cycles_live.py --only oren-nayar`); the Principled export still stops on it.
+- Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
+- Export Sky Texture worlds whose Background Strength depends on the ray, such as a Light Path factor. A mapped Vector on the Preetham and Hosek-Wilkie skies and a constant linked Strength now bake (`tests/cycles_live.py --only sky-mapped`).
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 - Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
-- Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
-- Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
-- Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
-- Export Clip End and stop camera rays there.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
 
 ## Camera and input
 
-- Match OCIO looks, displays and Blender gamma.
-- Check guided OIDN through glossy and transparent edges.
-- Verify EXR normals, depth edges and transparency thresholds.
-- Check Pixel Jitter schedules and support custom offsets.
-- Document numeric boundaries and texture row order with CLI examples.
-- Make `br tui` and `br bench` reject integers the renderer rejects, such as `4_0` and non-ASCII digits.
-- Diagnose duplicate `camera` and `hit_clamp` records.
-- Check adaptive stopping on rare bright paths and low coverage.
+- Stop adaptive sampling with Cycles' half-buffer error (kernel/film/adaptive_sampling.h `film_adaptive_sampling_convergence_check`). A 0.02-unit emitter of 4000 W over a floor, 16x16, `--adaptive .05` at 4096 spp stops every pixel at 256 samples and renders the frame 10% dark (0.370 against 0.412). A partly covered edge pixel stays within 0.5%.
 
 ## Workers
 
-- Preserve last CUDA stage on cancellation (moving asset, seed 37, index 1).
-- Schedule seeded extended CI with failure uploads once it fits.
-- Keep Omarchy controller-only across farm builds, dispatch and retries.
 - Compare split Mac/pc1–pc5 renders with unsplit output after disconnects.
-- Keep a farm job's finished build when the connection drops, so a flapping link does not rebuild both backends.
 - Install Linux Blender 5.3 with NumPy inside WSL on pc1–pc5, so corpus references stop depending on the Windows install.
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
-- Write `scene.br` with LF line endings on Windows, so exports hash the same on every host.
-- Run `tests/scene_tests.py` and `tests/corpus_farm.py` on the Omarchy controller. Their throwaway checkouts inherit the real `*-omarchy` kernel name, so `tools/corpus.py` refuses to render in them.
-- Let `tests/corpus_farm.py` find `git` and the shell tools when Blender is installed in `/usr/bin`. It drops every `PATH` folder that holds a `blender`.
 
 ## Ingestion
 
-- Warn in the exporter when it skips a Grease Pencil or light probe object.
-- Export the Cycles pixel filter. Blackman-Harris edges leave RMSE 0.015 on light_linking/shadow_link_emissive_curves_points, 0.004 with Box.
 
 ## Deferred until performance work resumes
 

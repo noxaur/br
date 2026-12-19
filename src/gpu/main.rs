@@ -122,6 +122,13 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     Ok(index)
 }
 fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
+    // The device light record has no room for these flags yet; refuse rather than ignore them.
+    if scene.lights.iter().any(|l| !l.shadow) {
+        return Err("lights with noshadow need the CPU renderer".into());
+    }
+    if scene.lights.iter().any(|l| l.max_bounces != usize::MAX) {
+        return Err("lights with max_bounces need the CPU renderer".into());
+    }
     let has_sun_disk = scene.has_sun_disk();
     let local_mis = scene.local_light_mis();
     let eye = frame(scene.eye);
@@ -267,9 +274,14 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                             t.2 as f32,
                             (scene.transparent_bounces.unwrap_or(12) + 1) as f32,
                         ],
-                        Special::Portal { mirror: m, .. } => {
-                            [m.0 as f32, m.1 as f32, m.2 as f32, 0.]
-                        }
+                        // w = crossing budget + 1, negative when the portal has a radial mix.
+                        Special::Portal { mirror: m, mix, .. } => [
+                            m.0 as f32,
+                            m.1 as f32,
+                            m.2 as f32,
+                            (scene.transparent_bounces.unwrap_or(8) + 1) as f32
+                                * if mix.is_some() { -1. } else { 1. },
+                        ],
                         _ => [0.; 4],
                     };
                     if let Special::Portal { mix: Some(m), .. } = sp.kind {
@@ -279,7 +291,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                             |v: Vec3, w: f64| [v.0 as f32, v.1 as f32, v.2 as f32, w as f32];
                         let (sin, cos) = m.angle.sin_cos();
                         corners.extend([
-                            [tint[0], tint[1], tint[2], 1.],
+                            tint,
                             field(m.repeat, m.depth_limit),
                             field(m.center, m.radius),
                             field(m.scale, m.sides),
@@ -513,7 +525,13 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             // Scaled axes in u, v and back; cone cosine in power.w, smoothing in u.w.
             Shape::Spot => {
                 center[3] = 3.;
-                power[3] = l.cone as f32;
+                // A cone cosine raised by 4 marks a spot that camera rays see.
+                power[3] = l.cone as f32
+                    + if l.camera_power.largest() > 0. {
+                        4.
+                    } else {
+                        0.
+                    };
                 u[3] = l.smooth as f32;
                 back = frame(l.back);
             }
@@ -933,18 +951,29 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         ],
         [
             (scene.transparent_roulette.unwrap_or(0) + 1) as f32,
-            0.,
+            scene.clip_end as f32,
             0.,
             0.,
         ],
     ]);
+    if !scene.filter_table.is_empty() {
+        // The pixel filter table, four entries per frame; its offset sits in the camera frame 5 z.
+        let at = count(data.len())?;
+        data[job.camera_offset as usize + 5][2] = bits(at);
+        data.extend(
+            scene
+                .filter_table
+                .chunks(4)
+                .map(|c| [c[0], c[1], c[2], c[3]]),
+        );
+    }
     if scene.cycles_box {
         // Negative selects procedural, per-pixel jitter. Positive is a packed table.
         job.jitter_offset = -1;
     } else if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
         for s in job.sample_start..job.sample_start + job.spp {
-            let [x, y] = br::pixel_offset(s as u32, guided);
+            let [x, y] = br::pixel_offset(s as u32, guided, scene.pixel_jitter_offset);
             data.push([x, y, 0., 0.]);
         }
     }

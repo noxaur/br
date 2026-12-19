@@ -33,11 +33,13 @@ BR_FN int unblocked(BR_FRAME data,int i) {
 BR_FN int emitterGroup(BR_FRAME data,int i) {
     return i>=0 && (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-i].z) : 0;
 }
-// Ray kinds: 1 camera, 2 diffuse or 4 glossy, plus 8 after transmission. Cycles shows an
-// object to a transmitted ray when either its scatter type or transmission is visible.
-// -1: full holdout, 0: keep this surface, 1: continue through it.
+// Ray kinds: 1 camera, 2 diffuse or 4 glossy, plus 8 after transmission. Cycles tests a
+// transmitted ray against transmission visibility only (path_state_ray_visibility).
+// -1: full holdout, 0: keep this surface, 1: continue through it, 2: the sample scatters at a
+// surface below the Alpha Threshold (kernel/film/data_passes.h): its first-sample depth stays
+// there and it writes no normal. u picks the transparent closure with its weight.
 BR_FN int filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv,
-                      BR_VEC p, BR_VEC d, float dp, ShaderPath path, float threshold, int crossings) {
+                      BR_VEC p, BR_VEC d, float dp, ShaderPath path, float threshold, int crossings, float u) {
     if(!(int(data[5].z)&1024)) return 0;
     auto entry=data[BR_BITS(data[0].w)+ntri+h];
     int code=BR_BITS(entry.x);
@@ -46,8 +48,11 @@ BR_FN int filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 u
     ShaderSurface lobe=shaderSurface(data+code,data+BR_BITS(data[4].w),corners,BR_BITS(entry.y),
         uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero);
     if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return -1;
-    if(threshold>0 && filmMeanRGB(lobe.transparent)>1-threshold)
-        return crossings+1<int(fabs(entry.w)) ? 1 : -1;
+    float transparency=filmMeanRGB(lobe.transparent);
+    if(threshold>0 && transparency>1-threshold) {
+        if(crossings+1>=int(fabs(entry.w))) return -1;
+        return u<transparency ? 1 : 2;
+    }
     return 0;
 }
 BR_FN int filmRole(BR_FRAME data,int i) {
@@ -57,7 +62,8 @@ BR_FN bool rayHidden(BR_FRAME data,int i,int kind) {
     if (i>=0 && (kind&16) && filmRole(data,i)!=16) return true;
     if(!(i>=0 && (int(data[5].z)&4096))) return false;
     int flags=int(data[BR_BITS(data[3].w)-1-i].w);
-    return (flags&kind&71)!=0 && (!(kind&8) || (flags&8));
+    // Cycles path_state_ray_visibility: a transmitted ray tests transmission visibility only.
+    return (kind&8) ? (flags&8)!=0 : (flags&kind&71)!=0;
 }
 BR_FN bool cameraHidden(BR_FRAME data,int i) {
     return rayHidden(data,i,1);

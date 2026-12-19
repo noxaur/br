@@ -86,7 +86,7 @@ impl Transport {
 
     pub fn can_scatter(&self, s: &Scene, depth: usize) -> bool {
         let [d, g, t] = s.surface_bounces.unwrap_or([depth as u32; 3]);
-        self.path.depth + self.portals < depth
+        self.path.depth < depth
             && self.path.diffuse <= d
             && self.path.glossy <= g
             && self.path.transmission <= t
@@ -109,6 +109,19 @@ impl Transport {
             s.world_no_transmission
         };
         self.world = f64::from(!hidden);
+    }
+
+    /// Translucent scatter: Cycles labels it LABEL_TRANSMIT | LABEL_DIFFUSE (kernel/closure/bsdf_diffuse.h),
+    /// so it counts as a transmission bounce on a ray that is both diffuse and transmitted, and a world
+    /// hidden from either kind of ray is hidden from it.
+    pub fn scatter_translucent(&mut self, s: &Scene) {
+        let p = &mut self.path;
+        p.depth += 1;
+        p.singular = false;
+        p.from_diffuse = true;
+        p.transmitted = true;
+        p.transmission += 1;
+        self.world = f64::from(!(s.world_no_diffuse || s.world_no_transmission));
     }
 
     pub fn survive(

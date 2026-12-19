@@ -18,6 +18,12 @@ BR_FN float spreadRatio(BR_FRAME light,float height,float area) {
 struct LampTarget { BR_VEC w; float projection, ratio; };
 BR_FN float diskRadius(BR_FRAME light) { return fabs(light[4].w); }
 BR_FN bool sphereLight(BR_FRAME light) { return light[4].w<0; }
+// kernel/light/spot.h applies the cone only to points outside a sphere spot light (d_sq > r_sq).
+BR_FN float spotAt(BR_FRAME light, BR_VEC p, BR_VEC ray) {
+    BR_VEC c=BR_GET(light[0])-p;
+    float r=diskRadius(light);
+    return sphereLight(light) && dot(c,c)<=r*r ? 1.f : spotAttenuation(light,ray);
+}
 // Camera rays see the sphere silhouette. Its radiance is independent of
 // the intensity sampled by indirect rays. A zero RGB leaves legacy lights hidden.
 BR_FN float cameraPointDistance(BR_FRAME light, BR_VEC o, BR_VEC d) {
@@ -208,7 +214,7 @@ BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v
         float radius2 = diskRadius(light)*diskRadius(light);
         scale = target.projection;
         s.invPdf = 3.14159265359f*radius2*scale/r2;
-        if(spot) scale*=spotAttenuation(light,s.l*(-1.f));
+        if(spot) scale*=spotAt(light,p,s.l*(-1.f));
     }
     if (scale > 0) s.power = BR_GET(light[1])*(scale/r2);
     return s;

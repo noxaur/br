@@ -33,3 +33,4 @@ Use an [ingestion package](ingestion.md) to keep the source, its files and a sce
 
 Blender can share one subpixel offset across a frame. The guided update schedule was measured on Blender 5.3 CPU.
 Check [coverage](../tests/pixel_jitter.py) before assuming another device uses the same sequence.
+A scene's two-float `override_pixel_jitter_sample` property replaces the sequence with one jitter for every sample. The exporter writes it as `pixel_jitter offset X Y`.

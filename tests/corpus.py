@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -12,10 +13,16 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# The CLI under test runs as a renderer host whatever machine runs this test: on an Omarchy controller
+# (kernel release *-omarchy) tools/corpus.py would otherwise refuse to render.
+SITE = tempfile.mkdtemp(prefix="br-corpus-test-site-")
+Path(SITE, "sitecustomize.py").write_text(
+    "import platform\nplatform.release = lambda: '6.0-generic'\nplatform.node = lambda: 'corpus-test'\n")
+ENV = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [SITE, os.environ.get("PYTHONPATH")])))
 
 
 def run(cli, *args, code=0):
-    result = subprocess.run([sys.executable, cli, *args], capture_output=True, text=True,
+    result = subprocess.run([sys.executable, cli, *args], capture_output=True, text=True, env=ENV,
                             timeout=180 if "--ingest" in args else 20)
     assert result.returncode == code and "Traceback" not in result.stderr, result
     return result.stdout
@@ -204,4 +211,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        shutil.rmtree(SITE, ignore_errors=True)

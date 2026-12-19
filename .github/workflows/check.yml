@@ -4,12 +4,16 @@
 # and the Sun, Sun visibility and water gates; without Blender, Sun runs its frozen Cycles controls, Sun
 # visibility its renderer properties, and water is skipped, each listed by --verbose. Seeds are fixed, so
 # every failure replays from its log line; only the extended cases draw a seed, which the log prints.
-# Run this workflow by hand with "extended" to add the longer generated and fuzz cases for one seed.
+# Run this workflow by hand with "extended" to add the longer generated and fuzz cases for one seed. A weekly
+# scheduled run on the default branch does the same with a seed drawn from the date, printed in the log, and
+# uploads any failure records for replay.
 name: check
 on:
   push:
     branches: [main, feat/cycles-parity-contracts]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       extended:
@@ -78,7 +82,7 @@ jobs:
       # The seed input is untrusted: accept only digits, then pass it to make through the environment.
       - name: Validate extended seed
         id: seed
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
+        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended) }}
         env:
           SEED_INPUT: ${{ inputs.seed }}
         run: |
@@ -93,7 +97,7 @@ jobs:
           echo "extended black-box seed $seed"
           echo "value=$seed" >> "$GITHUB_OUTPUT"
       - name: Extended black-box cases
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.extended }}
+        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended) }}
         env:
           SEED: ${{ steps.seed.outputs.value }}
         run: make blackbox-extended ARTIFACTS=build/blackbox-failures

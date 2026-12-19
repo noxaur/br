@@ -5,7 +5,8 @@
 BR_SHADER(
 BR_FN float spotAttenuation(BR_FRAME light, BR_VEC ray) {
     float x = dot(ray, BR_GET(light[2])), y = dot(ray, BR_GET(light[3])), z = dot(ray, BR_GET(light[4]));
-    float t = (z / sqrt(x*x + y*y + z*z) - light[1].w) * light[2].w;
+    float cone = light[1].w > 2.f ? light[1].w - 4.f : light[1].w;  // +4 marks camera visibility
+    float t = (z / sqrt(x*x + y*y + z*z) - cone) * light[2].w;
     if (!(t > 0.f)) return 0.f;
     if (t >= 1.f) return 1.f;
     return (3.f - 2.f*t)*t*t;

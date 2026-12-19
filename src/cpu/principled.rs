@@ -71,7 +71,7 @@ fn dielectric(c: f64) -> f64 {
 }
 impl Bsdf {
     pub fn new(base: V, metallic: f64, roughness: f64) -> Self {
-        let alpha = (roughness * roughness).max(0.01);
+        let alpha = roughness * roughness;
         Self {
             hair: None,
             tangent: V::ZERO,
@@ -115,6 +115,21 @@ impl Bsdf {
             self.sheen = Some(roughness.max(0.001));
         }
         self
+    }
+    /// kernel/svm/closure.h with Reflective Caustics off on a ray that left a diffuse
+    /// scatter: the metallic lobe is dropped but still attenuates the layers below, and the
+    /// specular lobe is dropped without attenuating the diffuse. Sheen and coat remain.
+    pub fn without_reflective_caustics(mut self) -> Self {
+        if self.coat_ior > 0. || self.sheen.is_some() {
+            return self;
+        }
+        self.ms = Some((V::ZERO, 0., 1.));
+        self.film = V::ZERO;
+        self
+    }
+    /// Every lobe is glossy (Cycles CLOSURE_IS_BSDF_GLOSSY): a full metal or a graph glossy layer.
+    pub fn glossy_only(&self) -> bool {
+        self.hair.is_none() && self.sheen.is_none() && (self.metallic >= 1. || self.coat_ior > 0.)
     }
     pub fn with_film(mut self, film: V) -> Self {
         self.film = film;

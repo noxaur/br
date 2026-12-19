@@ -12,6 +12,8 @@ pub struct PrimaryRay {
     pub dd: f64,
     /// Distance from the lens to the origin, skipped by Clip Start.
     pub clip: f64,
+    /// Distance from the lens at which Clip End stops the ray, or infinity.
+    pub far: f64,
 }
 
 pub struct Camera<'a> {
@@ -89,16 +91,25 @@ impl<'a> Camera<'a> {
             sy,
             has_bumps,
         } = *self;
+        // kernel/camera/camera.h camera_sample: the filter table maps each draw to a raster offset.
+        let filtered = |u: f64| f64::from(br::filter_offset(&s.filter_table, u as f32));
         let (jx, jy) = if s.cycles_box {
             let [u, v, _] = if si == 0 { [0.5; 3] } else { st.cycles(si, 0) };
-            (
-                crate::cycles_sampling::box_offset(u),
-                1. - crate::cycles_sampling::box_offset(v),
-            )
+            if s.filter_table.is_empty() {
+                (
+                    crate::cycles_sampling::box_offset(u),
+                    1. - crate::cycles_sampling::box_offset(v),
+                )
+            } else {
+                (filtered(u), 1. - filtered(v))
+            }
         } else if let Some(guided) = s.pixel_jitter {
-            let [u, v] = br::pixel_offset(si, guided);
+            let [u, v] = br::pixel_offset(si, guided, s.pixel_jitter_offset);
             // CPU rows count down from the top, raster offsets count up.
             (u as f64, 1. - v as f64)
+        } else if !s.filter_table.is_empty() {
+            let (u, v) = st.get(si, 0);
+            (filtered(u), 1. - filtered(v))
         } else {
             st.get(si, 0)
         };
@@ -155,7 +166,8 @@ impl<'a> Camera<'a> {
             let (dx, dy) = if blades >= 3. {
                 let sector = (u * blades).floor();
                 let t = u * blades - sector;
-                let a = rotation + 2. * PI * sector / blades;
+                // kernel/sample/mapping.h regular_polygon_sample: corners at rotation +- pi/n.
+                let a = rotation + PI * (2. * sector - 1.) / blades;
                 let b = a + 2. * PI / blades;
                 (
                     (1. - t) * a.cos() + t * b.cos(),
@@ -217,8 +229,19 @@ impl<'a> Camera<'a> {
         if clip > 0. {
             eye = eye + n * clip;
         }
+        // kernel/camera/camera.h: tmax = cliplength / z, so the far plane is at camera depth Clip End.
+        let far = if s.clip_end > 0. && n != V::ZERO {
+            if s.panorama.is_some() || s.ortho_height.is_some() {
+                s.clip_end
+            } else {
+                s.clip_end / n.dot(fw).max(1e-6)
+            }
+        } else {
+            f64::INFINITY
+        };
         PrimaryRay {
             clip,
+            far,
             window: V((x as f64 + jx) / w, 1. - (y as f64 + jy) / h, 0.),
             origin: eye,
             direction: n,

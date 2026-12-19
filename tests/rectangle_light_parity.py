@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 
+import cold_call
+
 SCRIPT = Path(__file__).resolve()
 REPO = SCRIPT.parents[1]
 if "bpy" not in sys.modules:
@@ -274,8 +276,16 @@ def run(command, log, timeout):
 
 
 def render(executable, scene, output, seed):
-    run([executable, scene, output, str(W), str(H), str(BR_SPP), "1", str(seed)],
-        output.with_suffix(".log"), timeout=120)
+    command = [executable, scene, output, str(W), str(H), str(BR_SPP), "1", str(seed)]
+    log = output.with_suffix(".log")
+    with log.open("w+", encoding="utf-8", errors="replace") as stream:
+        # The first call may compile GPU kernels (tests/cold_call.py).
+        result = cold_call.run(command, 120, retry=lambda: (stream.seek(0), stream.truncate()),
+                               stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+        stream.seek(0)
+        stdout = stream.read()
+    if result.returncode:
+        raise AssertionError(f"{shlex.join(map(str, command))} exited {result.returncode}\n{stdout[-2500:]}")
     return read_frame(output)
 
 

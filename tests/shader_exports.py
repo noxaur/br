@@ -230,8 +230,12 @@ def create(folder):
             for socket in list(shader.inputs)[-2:]:
                 branch = tree.nodes.new("ShaderNodeBsdfDiffuse")
                 branch.inputs["Color"].default_value = (.125, .25, .375, 1)
-                # Rough diffuse is outside the Lambertian closure subset.
-                branch.inputs["Roughness"].default_value = .5
+                # A Roughness driven by an unsupported Math operation keeps the graph out of the
+                # surface program subset, so the legacy fallback still applies.
+                sinh = tree.nodes.new("ShaderNodeMath")
+                sinh.operation = "SINH"
+                sinh.inputs[0].default_value = .5
+                tree.links.new(sinh.outputs[0], branch.inputs["Roughness"])
                 tree.links.new(branch.outputs[0], socket)
         tree.links.new(shader.outputs[0], tree.nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
         for y in (0, 3):

@@ -378,6 +378,20 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
 // roughness^4 <= 2e-10. Suns on such a surface (principled.rs Bsdf::mirror): the reflectance of the
 // mirror direction, the Fresnel above at v.h = n.v = co with its compensation, while light sampling
 // keeps only the Lambert lobe base*(1-metallic)*ms.diffuse/pi.
+// kernel/closure/bsdf_util.h ensure_valid_specular_reflection (render.rs valid_specular_normal): rotate n
+// toward ng, which faces the view i, until the mirror reflection of i clears the surface.
+BR_FN BR_VEC validSpecularNormal(BR_VEC ng, BR_VEC i, BR_VEC n) {
+    BR_VEC r=n*(2*dot(n,i))-i;
+    float iz=dot(i,ng), threshold=.9f*iz<.01f ? .9f*iz : .01f;
+    if(dot(ng,r)>=threshold) return n;
+    BR_VEC x=n-ng*dot(n,ng);
+    x=dot(x,x)>0 ? x*(1/sqrt(dot(x,x))) : n;
+    float ix=dot(i,x), a=ix*ix+iz*iz, b=2*(a+iz*threshold), c=(threshold+iz)*(threshold+iz);
+    float disc=b*b-4*a*c, root=disc>0 ? sqrt(disc) : 0.f;
+    float nz2=ix<0 ? .25f*(b+root)/a : .25f*(b-root)/a;
+    float nx2=1-nz2;
+    return x*sqrt(nx2>0 ? nx2 : 0.f)+ng*sqrt(nz2>0 ? nz2 : 0.f);
+}
 BR_FN bool principledSingular(float rough) { return rough*rough*rough*rough <= 2e-10f; }
 BR_FN BR_VEC principledMirror(BR_VEC base, float metallic, float co, PrincipledMs ms) {
     float s = 1-(co > 0 ? co < 1 ? co : 1.f : 0.f), s5 = s*s*s*s*s;

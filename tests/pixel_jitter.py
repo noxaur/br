@@ -67,7 +67,18 @@ def cli(exe, folder):
     shifted = [reference[((y-1)*16+x+1)*3+k] if y and x < 15 else 0.
                for y in range(16) for x in range(16) for k in range(3)]
     compare(render(exe, scene, 64), shifted, "shift")
-    for bad in (" guided", "pixel_jitter", " pixel_jitter extra", " pixel_jitter pixel_jitter"):
+    # A custom jitter puts every sample at one subpixel position: offset X Y moves the raster by -X, -Y,
+    # so a whole-pixel jitter change of (-1, +1) samples one pixel over in each axis, as the shift above does.
+    scene.write_text(PANEL.format(" pixel_jitter offset -.5 -.5"))
+    centered = render(exe, scene, 4)
+    scene.write_text(PANEL.format(" pixel_jitter offset -1.5 .5"))
+    moved = [centered[((y-1)*16+x+1)*3+k] if y and x < 15 else 0.
+             for y in range(16) for x in range(16) for k in range(3)]
+    compare(render(exe, scene, 4), moved, "custom offset")
+    for bad in (" guided", "pixel_jitter", " pixel_jitter extra", " pixel_jitter pixel_jitter",
+                " pixel_jitter offset", " pixel_jitter offset 1", " pixel_jitter offset nan 0",
+                " pixel_jitter offset 0 inf", " pixel_jitter offset 1001 0", " pixel_jitter offset 0 0 0",
+                " pixel_jitter guided offset 0 0 extra"):
         scene.write_text(PANEL.format(bad))
         render(exe, scene, 1, invalid=True)
 

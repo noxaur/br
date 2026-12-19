@@ -443,6 +443,7 @@ impl Builder {
                 | ("subsurface", [_, _, _, "walk", _, n])
                 | ("diffuse" | "diffuse_weight" | "translucent", [_, n])
                 | ("toon" | "refraction_beckmann", [_, _, _, n])
+                | ("oren_nayar", [_, _, n])
                 | (
                     "glass"
                     | "glass_multi"
@@ -470,6 +471,7 @@ impl Builder {
                 }
                 ("translucent", [c]) => Closure::Translucent(color(c)?, normal),
                 ("toon", [c, a, b]) => Closure::Toon(color(c)?, scalar(a)?, scalar(b)?, normal),
+                ("oren_nayar", [c, a]) => Closure::OrenNayar(color(c)?, scalar(a)?, normal),
                 ("refraction_beckmann", [c, a, b]) => {
                     Closure::Refraction(color(c)?, scalar(a)?, scalar(b)?, normal)
                 }
@@ -938,6 +940,7 @@ impl Program {
                     Closure::Diffuse(_, Some(_), _)
                         | Closure::Translucent(_, Some(_))
                         | Closure::Toon(_, _, _, Some(_))
+                        | Closure::OrenNayar(_, _, Some(_))
                         | Closure::Refraction(_, _, _, Some(_))
                         | Closure::Glass(_, _, _, Some(_), _)
                         | Closure::Anisotropic(_, _, _, _, Some(_), ..)
