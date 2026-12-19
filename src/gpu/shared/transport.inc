@@ -7,6 +7,13 @@ enum FilmPass {
     FILM_ALPHA=1, FILM_NORMAL=3, FILM_MATTE=7, FILM_MATTE_ALPHA=8,
     FILM_REFERENCE=9, FILM_BACKGROUND=10, FILM_DIRECT=13
 };
+// Clamp before summing without applying the common path factors twice.
+BR_FN BR_VEC volumeClamp(BR_VEC value,BR_VEC weight,float cap) {
+    if(!(cap>0)) return value;
+    BR_VEC c=value*weight;
+    float sum=fabs(c.x)+fabs(c.y)+fabs(c.z);
+    return sum>3*cap ? value*(3*cap/sum) : value;
+}
 BR_FN float filmMeanRGB(BR_VEC w) {
     BR_VEC scale={1.f/3,1.f/3,1.f/3};
     return dot(w,scale);
@@ -50,7 +57,7 @@ BR_FN bool rayHidden(BR_FRAME data,int i,int kind) {
     if (i>=0 && (kind&16) && filmRole(data,i)!=16) return true;
     if(!(i>=0 && (int(data[5].z)&4096))) return false;
     int flags=int(data[BR_BITS(data[3].w)-1-i].w);
-    return (flags&kind&7)!=0 && (!(kind&8) || (flags&8));
+    return (flags&kind&71)!=0 && (!(kind&8) || (flags&8));
 }
 BR_FN bool cameraHidden(BR_FRAME data,int i) {
     return rayHidden(data,i,1);

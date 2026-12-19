@@ -3,7 +3,7 @@ pub mod emitters;
 mod film;
 pub use film::{Film, Pass};
 mod materials;
-pub use materials::{GlassEnergy, coat, ggx_energy, pack_glass_table};
+pub use materials::{GlassEnergy, coat, ggx_energy, pack_glass_table, sheen_ltc};
 mod math;
 pub mod medium;
 pub mod noise;
@@ -13,7 +13,7 @@ pub use math::Vec3;
 pub use scene::*;
 pub use shader::{
     ClosureSample, Context as ShaderContext, HairLobe, PathState, ShaderValue, ValueBuilder,
-    ValueProgram, apply_bump,
+    ValueProgram, WalkMethod, apply_bump,
 };
 use std::{
     env,

@@ -284,6 +284,7 @@ pub struct Light {
 /// rays and rays leaving glass see as Cycles does; a zero angle is a delta no ray sees.
 #[derive(Clone, Copy)]
 pub struct Sun {
+    pub blocker: u32,
     pub link: u32,
     pub direction: V,
     pub angle: f64,
@@ -385,7 +386,7 @@ impl Light {
         }
     }
 }
-/// `hit_clamp D I uniform|tree`: also clamp each sampled point light as Cycles clamps one
+/// `hit_clamp D I uniform|tree` weights each sampled point light as Cycles clamps one
 /// selected light sample, at selection probability times the limit. `Uniform` selects with
 /// 1/N (light tree off); `Tree` with normalized mean RGB power * max(0, cos) / d^2 before
 /// occlusion (light tree on, at most two lights).
@@ -396,6 +397,7 @@ pub enum PointClamp {
 }
 #[derive(Default, Clone)]
 pub struct Scene {
+    /// Direct and indirect mean absolute RGB limits per film contribution.
     pub hit_clamp: Option<[f64; 2]>,
     /// Point light selection for hit_clamp; None when absent or both limits are 0.
     pub point_clamp: Option<PointClamp>,
@@ -1405,7 +1407,7 @@ impl Parser {
                     0
                 };
                 let emitter = f.blocker();
-                // Ray types that pass through the object: 1 camera, 2 diffuse, 4 glossy, 8 transmission.
+                // Ray types that pass through the object: 1 camera, 2 diffuse, 4 glossy, 8 transmission, 64 volume.
                 let mut hidden = 0;
                 for (bit, name) in ["nocamera", "nodiffuse", "noglossy", "notransmission"]
                     .into_iter()
@@ -1413,6 +1415,7 @@ impl Parser {
                 {
                     hidden |= u32::from(f.flag(name)) << bit;
                 }
+                hidden |= u32::from(f.flag("novolume")) << 6;
                 // High bits are film roles, independent of ray visibility.
                 hidden |= u32::from(f.flag("shadow_catcher")) << 4;
                 hidden |= u32::from(f.flag("holdout")) << 5;
@@ -1791,6 +1794,7 @@ impl Parser {
                 }
                 s.suns.push(Sun {
                     link: f.link(),
+                    blocker: f.blocker(),
                     direction: direction * length.recip(),
                     angle,
                     irradiance,
