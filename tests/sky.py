@@ -354,7 +354,7 @@ else:
         mapping = nt.nodes.new("ShaderNodeMapping")
         coords = nt.nodes.new("ShaderNodeTexCoord")
         mapping.inputs["Rotation"].default_value = (0.3, 0, 0.5)
-        nt.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
+        nt.links.new(coords.outputs[spec.get("coordinates", "Generated")], mapping.inputs["Vector"])
         nt.links.new(mapping.outputs["Vector"], sky.inputs[0])
     world.cycles_visibility.camera = not spec.get("hidden")
     if spec.get("floor"):
@@ -529,11 +529,13 @@ def live_world(render, exe, exporter, tmp, label, sky, strength):
 
 
 def live_mapping(exe, exporter, tmp):
-    """A Sky Texture the exporter cannot express must be reported, not silently approximated."""
+    """A Sky Texture the exporter cannot express must be reported, not silently approximated. The baked
+    world holds a mapping of the ray direction, but Window coordinates follow the camera. Only the
+    Preetham and Hosek-Wilkie skies have a Vector input in Blender 5.3."""
     folder = tmp / "mapping"
     folder.mkdir()
-    spec = dict(size=[W, H], spp=1, depth=DEPTH, hfov=HFOV, sky={}, strength=None, mapping=True, render=False,
-                views={"view": ([0, 0, 0], [0, 1, 0])})
+    spec = dict(size=[W, H], spp=1, depth=DEPTH, hfov=HFOV, sky=dict(sky_type="PREETHAM"), strength=None,
+                mapping=True, coordinates="Window", render=False, views={"view": ([0, 0, 0], [0, 1, 0])})
     (folder / "spec.json").write_text(json.dumps(spec))
     proc = blender(exe, "--python", tmp / "scene.py", "--", folder / "spec.json", folder)
     if proc.returncode:

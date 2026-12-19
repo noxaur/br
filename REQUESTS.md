@@ -87,7 +87,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Intersect ribbons facing each ray. Camera-facing strips are wrong for shadow and bounce rays.
 - Export Principled BSDF Diffuse Roughness as the Oren-Nayar diffuse lobe. The Diffuse BSDF already does (`tests/cycles_live.py --only oren-nayar`); the Principled export still stops on it.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
-- Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
+- Export Sky Texture worlds whose Background Strength depends on the ray, such as a Light Path factor. A mapped Vector on the Preetham and Hosek-Wilkie skies and a constant linked Strength now bake (`tests/cycles_live.py --only sky-mapped`).
 - Apply object ray visibility to mesh-light sampling, volume phase rays and subsurface walks.
 - Add the light-centered volume proposal to grouped light selection.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.

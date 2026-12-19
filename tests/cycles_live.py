@@ -794,6 +794,50 @@ def pixel_jitter_offset():
     link(tree, emit, out)
 
 
+def mapped_sky(kind, mode):
+    import bpy
+    scene = bpy.context.scene
+    scene.camera.location = (0, -6, 1.6)
+    scene.camera.rotation_euler = (math.radians(78), 0, 0)
+    tree = scene.world.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new("ShaderNodeOutputWorld")
+    background = tree.nodes.new("ShaderNodeBackground")
+    sky = tree.nodes.new("ShaderNodeTexSky")
+    sky.sky_type = kind
+    sky.sun_elevation, sky.sun_rotation = .45, .3
+    mapping = tree.nodes.new("ShaderNodeMapping")
+    mapping.vector_type = mode
+    mapping.inputs["Rotation"].default_value = (.4, -.2, 2.6)
+    mapping.inputs["Scale"].default_value = (1., 1.3, .8)
+    coords = tree.nodes.new("ShaderNodeTexCoord")
+    tree.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
+    tree.links.new(mapping.outputs["Vector"], sky.inputs[0])  # Blender 5.3 does not find it by name
+    tree.links.new(sky.outputs["Color"], background.inputs["Color"])
+    # A constant Strength through a Value node folds to one number.
+    value = tree.nodes.new("ShaderNodeValue")
+    value.outputs[0].default_value = .5
+    tree.links.new(value.outputs[0], background.inputs["Strength"])
+    tree.links.new(background.outputs[0], out.inputs["Surface"])
+    material(plane(40), "BsdfDiffuse", Color=(.6, .6, .6))
+    material(sphere(1., (0, 0, 1.)), "BsdfDiffuse", Color=(.8, .5, .3))
+
+
+@case(depth=4, samples=512, abs_tol=.02, rel_tol=.08, records=("world ",))
+def sky_mapped_preetham():
+    """A Preetham Sky Texture read through a rotating, scaling Mapping of Generated coordinates, with a
+    Value-linked Background Strength. The baked sky holds the mapping (#56)."""
+    mapped_sky("PREETHAM", "VECTOR")
+
+
+@case(depth=4, samples=512, abs_tol=.02, rel_tol=.08, records=("world ",))
+def sky_mapped_hosek_texture():
+    """As sky-mapped-preetham with a Hosek-Wilkie sky and a Texture-type Mapping (#56)."""
+    mapped_sky("HOSEK_WILKIE", "TEXTURE")
+
+
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]

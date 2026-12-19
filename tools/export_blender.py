@@ -4075,6 +4075,27 @@ def sky_render(world, size, longitude, latitude):
     return rgb
 
 
+def sky_vector(node):
+    """Check the Sky Texture's Vector. Cycles bakes the world with its links, so the baked texture holds any
+    mapping of the ray direction: Generated coordinates, directly or through a Mapping with constant inputs.
+    Blender 5.3 makes the input unavailable on the Nishita skies; a link to it there is ignored by one session
+    and applied after reloading the file, and the Sun model assumes an unmapped sky, so it is refused."""
+    vector = node.inputs[0]  # Blender 5.3 does not find this input by name
+    if not vector.is_linked:
+        return
+    if not vector.enabled:
+        raise ValueError("Sky Texture %s has no Vector input, but one is linked" % node.sky_type)
+    source = active_link(vector)
+    mapping = source.from_node
+    if mapping.type == "MAPPING":
+        if (source.from_socket.name != "Vector" or not mapping.inputs["Vector"].is_linked
+                or any(k.is_linked for k in mapping.inputs if k.name != "Vector")):
+            raise ValueError("Sky Texture Vector mapping with linked inputs")
+        source = active_link(mapping.inputs["Vector"])
+    if source.from_node.type != "TEX_COORD" or source.from_socket.name != "Generated":
+        raise ValueError("Sky Texture Vector other than Generated coordinates")
+
+
 def sky_sun(world, node, strength):
     """Measure the Sky Texture Sun from Cycles: direction, angular diameter, the radiance factors
     of the kernel's bottom-to-top gradient and the elevation below which the Earth hides it."""
@@ -4156,8 +4177,9 @@ def sky_world(scene, node, strength, images):
     WORLD_SUNS.clear()
     if images is None:
         raise ValueError("Sky Texture requires image export")
-    if any(socket.is_linked for socket in node.inputs) or not default_mapping(node) or node.mute:
-        raise ValueError("Sky Texture with a custom Vector or mapping")
+    if not default_mapping(node) or node.mute:
+        raise ValueError("Sky Texture with a texture mapping")
+    sky_vector(node)
     if not (math.isfinite(strength) and strength >= 0):
         raise ValueError("unsupported Sky Texture strength")
     if strength == 0:
