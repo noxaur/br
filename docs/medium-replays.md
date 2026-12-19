@@ -95,3 +95,12 @@ These six additional inputs were selected after implementation and measured sepa
 | blender/volume/volume_transparent_shadow | 0.03840 | 0.03840 | 0.04205 | 0.04205 | 0.05485 |
 | blender/volume/overlapping_different_anisotropy | 2.01268 | 1.98913 | 3.56845 | 3.23803 | 0.78008 |
 | blender/volume/principled_bsdf_interior | 0.00974 | 0.00974 | 0.01033 | 0.01033 | 0.03649 |
+
+## Integration with programmable shading
+
+The tables above compare the media changes at `0ea20df` with `101ae17`, before integrating the programmable shading domains from `aa9b03b`. After integration, six inputs were exported again and compared to the same seed 237 references. OpenVDB overlap, smoke color, volume step offset and world volume passed on both backends. Two previously warning-bearing inputs now export without the linked-world warning. Both still exceed their image limits and remain outside the recovery count.
+
+| Input | CPU RMSE | Metal RMSE | Limit |
+| --- | ---: | ---: | ---: |
+| blender/reports/volume_phase_mix_background_mis_161678 | 0.21210 | 0.21736 | 0.10860 |
+| blender/volume/volume_scatter_draine | 1.70612 | 2.24594 | 1.31565 |

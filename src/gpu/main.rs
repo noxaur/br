@@ -495,11 +495,22 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 back = unit(cross(u, v))?;
                 power = scale(power, std::f32::consts::FRAC_1_PI);
                 power[3] = l.falloff as f32;
+                // A negative tangent marks camera visibility. When the
+                // normalization is zero, its magnitude is ignored.
+                u[3] = if l.camera_area {
+                    -l.spread[0].max(1e-8)
+                } else {
+                    l.spread[0]
+                } as f32;
+                // Area lamps have no disk radius.
+                back[3] = l.spread[1] as f32;
             }
         }
         // The spot uses power.w for its cone so store disk radius here.
         // A negative radius marks a uniformly emitting sphere.
-        back[3] = if l.sphere { -l.radius } else { l.radius } as f32;
+        if matches!(l.shape, Shape::Point | Shape::Spot) {
+            back[3] = if l.sphere { -l.radius } else { l.radius } as f32;
+        }
         // Visibility after glass: 1 noglossy + 2 notransmission.
         v[3] = (!l.glossy as u8
             + 2 * !l.transmission as u8
@@ -545,7 +556,17 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         data[4][3] = bits(count(data.len())?);
         data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
     }
+    let domains = scene.world_program.is_some()
+        || !scene.lamp_programs.is_empty()
+        || !scene.sun_programs.is_empty();
     if has_surfaces {
+        if domains {
+            data.resize(
+                data.len() + 1 + scene.lights.len() + scene.suns.len(),
+                [0.; 4],
+            );
+        }
+        let directory_end = data.len();
         // Every principled material reads the GGX energy LUT at data[0].w − 289.
         data.extend(br::ggx_energy::ENERGY);
         data[0][3] = bits(count(data.len())?);
@@ -569,6 +590,18 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                         *scene.boundaries.get(&i).unwrap_or(&1),
                         |out, m| mapping(out, m, false),
                     );
+                }
+            }
+            if domains {
+                let last = directory_end - 1;
+                if let Some(m) = scene.world_program {
+                    data[last][0] = bits(offsets[m]);
+                }
+                for (&k, &m) in &scene.lamp_programs {
+                    data[last - 1 - k][0] = bits(offsets[m]);
+                }
+                for (&k, &m) in &scene.sun_programs {
+                    data[last - 1 - scene.lights.len() - k][0] = bits(offsets[m]);
                 }
             }
             for (i, (m, uv)) in shader_materials.into_iter().enumerate() {
@@ -759,7 +792,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         | (u16::from(local_mis) << 11)
         | (u16::from(!scene.exclusions.is_empty()) << 12)
         | (u16::from(scene.environment_poles) << 13)
-        | (u16::from(scene.environment_projective) << 14)) as f32;
+        | (u16::from(scene.environment_projective) << 14)
+        | (u16::from(domains) << 15)) as f32;
     let surface = pack_emitters(&mut data, &emitters)?;
     data[2][3] = surface;
     if !emitters.is_empty() && !scene.media.is_empty() {

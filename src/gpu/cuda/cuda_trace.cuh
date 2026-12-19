@@ -156,6 +156,7 @@ static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u
 #include "overlay.inc"
 #include "bump.inc"
 #include "shader.inc"
+#include "domains.inc"
 #include "transport.inc"
 #include "cycles_sampling.inc"
 // Separate traversal kernels can fuse opposite terms of x*x + y*y.
@@ -514,7 +515,7 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
       }
       tint = tint * transmittance(media, nm, o, d, end, inside,16);
       // tri = data + 6. Only a phase ray that escapes sees the world.
-      if (h < 0) return world ? incoming + tint * worldRadiance(tri - 6, d) : incoming;
+      if (h < 0) return world ? incoming + tint * worldRadiance(tri - 6, d)*skyFactor(tri - 6,d,path) : incoming;
     } else if (inside && nmAll > nmOut)
       tint = tint * transmittance(media + 6 * nmOut, nmAll - nmOut, o, d, h < 0 ? limit : t, inside);
     // Offsetting the origin at glass can put the sampled emitter inside
@@ -582,10 +583,10 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     float d2 = dot(tl, tl);
     dist = sqrtf(d2);
     wl = tl * (1.0f / dist);
-    float g = area ? fmaxf(0.0f, dot(mk(light[4]), wl))*areaFalloff(light,d2) : spot ? target.projection*spotOnce(light, wl * -1.0f) : target.projection;
+    float g = area ? target.projection*fmaxf(0.0f, dot(mk(light[4]), wl))*areaFalloff(light,d2) : spot ? target.projection*spotOnce(light, wl * -1.0f) : target.projection;
     if (!(d2 > 0.0f && isfinite(d2) && g > 0.0f)) return false;
     q = g * angular(dot(d, wl)) / d2;
-    f = mk(light[1]) * q;
+    f = (mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)) * q;
     return true;
   };
   // Area and ellipse lights advance the pair by 128 whether or not they contribute.
@@ -604,7 +605,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       float share = 1;
       if (distancePdf > 0 && volumeLocalLight(light))
         share = distancePdf / (distancePdf + equiangular(light, segO, segD, segA, segB, segT, 0, false).pdf);
-      sum = sum + (hugeTerm(f) ? exactProduct(mk(light[1]), tr, q, mk(1, 1, 1)) : attenuate(f, tr)) * share;
+      sum = sum + (hugeTerm(f) ? exactProduct((mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)), tr, q, mk(1, 1, 1)) : attenuate(f, tr)) * share;
     }
   } else {
     // Two passes per group keep only the four weights live: the picked member's term is evaluated
@@ -631,7 +632,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
           if (!occluded(scene, x, wl, dist * (1.0f - 1e-4f))) {
             P3 tr = transmittance(media, nmOut, x, wl, dist);
             if (passOn) tr = tr * pass(x, wl, dist * (1.0f - 1e-4f));
-            sum = sum + exactProduct(mk(light[1]), tr, q, mk(1, 1, 1));
+            sum = sum + exactProduct((mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)), tr, q, mk(1, 1, 1));
           }
           continue;
         }
@@ -682,7 +683,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       if (!occluded(scene, x, l, INFINITY)) {
         P3 tr = transmittance(media, nmOut, x, l, INFINITY);
         if (passOn) tr = tr * pass(x, l, INFINITY);
-        sum = sum + mk(sun[1]) * sunTint(data + job.sun_offset, k, l) * tr * (2.0f / (1.0f + cosf(0.5f * sun[0].w)) * angular(dot(d, l)));
+        sum = sum + mk(sun[1]) * sunTint(data + job.sun_offset, k, l)*skyFactor(data,l,path,1+job.nlight+k) * tr * (2.0f / (1.0f + cosf(0.5f * sun[0].w)) * angular(dot(d, l)));
       }
     }
   }
@@ -720,7 +721,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     if (!occluded(scene,x,wi,INFINITY)) {
       P3 tr=transmittance(media,nmOut,x,wi,INFINITY);
       if (passOn) tr=tr*pass(x,wi,INFINITY);
-      sum=sum+tr*worldRadiance(data,wi);
+      sum=sum+tr*worldRadiance(data,wi)*skyFactor(data,wi,path);
     }
   }
   return sum;
@@ -781,7 +782,8 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
       float g = light[0].w == 3 ? target.projection * spotOnce(light, wl * -1.0f) : target.projection;
       if (!(g > 0.0f)) continue;
       float q = g / d2;
-      P3 f = mk(light[1]) * q;
+      P3 power=mk(light[1])*lampFactor(data,light,n,xb,wl,dist,shadowPath);
+      P3 f = power * q;
       if (occluded(scene, xb, wl, dist * (1.0f - 1e-4f))) continue;
       P3 tr = transmittance(media, nmOut, xb, wl, dist);
       if (passOn)
@@ -797,7 +799,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,o,d,a,c,-1,e.t).y;
         local = local + scatteringAt(mi, xb) * (phaseDraine(mi, dot(d, wl)) / (e.pdf + pa));
       }
-      P3 value = hugeTerm(f) ? exactProduct(mk(light[1]), tr, q, mk(1, 1, 1)) : attenuate(f, tr);
+      P3 value = hugeTerm(f) ? exactProduct(power, tr, q, mk(1, 1, 1)) : attenuate(f, tr);
       centered = centered + value * local * transmittance(media, nm, o, d, e.t, initial,kind);
     }
   }
@@ -876,7 +878,7 @@ static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
 // Apply throughput before each active clamp. With the clamp off, the caller weights the sum.
 template<bool ClampHits, class Scene>
 static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int ntri, const V* lit, int nlight, const V* media, int nm, unsigned inside, P3 o, P3 d,
-                                                 float tend, int event, float pdf, P3 T, float cap, int excluded, int rayKind) {
+                                                 float tend, int event, float pdf, P3 T, float cap, int excluded, ShaderPath path, int rayKind) {
   P3 sum = mk(0, 0, 0);
   for (int j = 0; j < nlight; ++j) {
     const V* light = lit + 5 * j;
@@ -895,7 +897,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
         SphereHit ball = sphereLightHit(light, o, d);
         float t = ball.t, solid = ball.solid;
         if (!(t > 0.0f && t < stop)) continue;
-        P3 le = mk(light[1]) * (1.0f / (3.14159265359f * r * r));
+        P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (1.0f / (3.14159265359f * r * r));
         if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
         if (pdf > 0) le = le * misPower(pdf * solid, 1.f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
@@ -911,7 +913,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
       if (!(t > 0.0f && t < stop)) continue;
       P3 w = d * t - c;
       if (!(dot(w, w) <= r * r)) continue;
-      P3 le = mk(light[1]) * (1.0f / (3.14159265359f * r * r));
+      P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (1.0f / (3.14159265359f * r * r));
       if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
       if (pdf > 0) le = le * misPower(pdf * (3.14159265359f*r*r*facing/(t*t)), 1.f);
       if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
@@ -928,8 +930,8 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
     bool onLight = kind == 2.0f ? x * x + y * y <= .25f : fabsf(x) <= .5f && fabsf(y) <= .5f;
     if (!onLight) continue;
     float area = sqrtf(nn2) * (kind == 2.0f ? .785398163397f : 1.0f);
-    P3 le = mk(light[1]) * (areaFalloff(light,t*t) / area);
-    if (pdf > 0) le = le * misPower(pdf * (event == 8 ? area*cd/(t*t) : glassAreaInvPdf(light, o, area, cd, t)), 1.f);
+    P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (areaFalloff(light,t*t) / area);
+    if (pdf > 0) le = le * misPower(pdf * (event == 8 ? spreadRatio(light,t*cd,area)*area*cd/(t*t) : glassAreaInvPdf(light, o, area, cd, t)), 1.f);
     if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
     sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
   }
@@ -1151,10 +1153,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if (b == 0 && camera.w == 0) {
       for (int k = 0; k < job.nlight; ++k) {
         const V* lamp = lit + 5*k;
-        float distance = cameraPointDistance(lamp, o, d);
+        float distance = cameraLampDistance(lamp, o, d);
         if (!(distance > 0 && (h < 0 || distance < t))) continue;
-        float r = diskRadius(lamp);
-        P3 le = mk(lamp[2]) * (1.f / (3.14159265359f*r*r));
+        P3 le = cameraLampPower(lamp,distance)*lampFactor(data,lamp,k,o,d,distance,path);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, distance, inside,rayKind));
         L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap) : T * le);
       }
@@ -1164,14 +1165,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float pathDistance = h < 0 ? 0 : passedDistance + t;
     passedDistance = 0;
     if (lightRay) {
-      P3 hits = glassLightHits<ClampHits>(scene, data, job.ntri, lit, job.nlight, media, nm, inside, o, d, h < 0 ? INFINITY : t, lightRay, lightPdf, T, cap, previousExcluded, rayKind);
+      P3 hits = glassLightHits<ClampHits>(scene, data, job.ntri, lit, job.nlight, media, nm, inside, o, d, h < 0 ? INFINITY : t, lightRay, lightPdf, T, cap, previousExcluded,path,rayKind);
       // Finite Sun disks an escaping segment points into, as Cycles shows them to glossy and
       // transmission rays: radiance E / (pi sin^2(angle / 2)).
       for (int k = 0, nsun = h < 0 && lightRay != 8 && job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {
         const V* sun = data + job.sun_offset + 1 + 3 * k;
         float ha = 0.5f * sun[0].w;
         if ((int(sun[1].w) & (lightRay|previousExcluded)) || !(ha > 0.0f) || dot(d, mk(sun[0])) < cosf(ha)) continue;
-        P3 le = mk(sun[1]) * sunTint(data + job.sun_offset, k, d) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
+        P3 le = mk(sun[1]) * sunTint(data + job.sun_offset, k, d)*skyFactor(data,d,path,1+job.nlight+k) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
         if (lightPdf > 0) le = le * misPower(lightPdf * (6.28318530718f*(1-cosf(ha))), 1.f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, INFINITY, inside,rayKind));
         hits = hits + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
@@ -1194,13 +1195,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if (h < 0) {
       if (camera.w==1) {coverage=1-(T.x+T.y+T.z)/3; break;}
       if (axis.w && b==0) break;
-      P3 sky = worldRadiance(data, d) * worldMask;
+      P3 sky = worldRadiance(data, d)*skyFactor(data,d,path) * worldMask;
       // Camera rays see each camera-visible finite Sun disk: radiance E / (pi sin^2(angle / 2)).
       for (int k = 0, nsun = b == 0 && job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {
         const V* sun = data + job.sun_offset + 1 + 3 * k;
         float ha = 0.5f * sun[0].w;
         if (sun[2].y != 0.0f && ha > 0.0f && dot(d, mk(sun[0])) >= cosf(ha))
-          sky = sky + mk(sun[1]) * sunTint(data + job.sun_offset, k, d) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
+          sky = sky + mk(sun[1]) * sunTint(data + job.sun_offset, k, d)*skyFactor(data,d,path,1+job.nlight+k) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
       }
       L = L + capHit(T * sky, cap); break;
     }  // escape, incl. the ray after the last bounce
@@ -1401,8 +1402,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               u = lightDraw.x; v = lightDraw.y;
             }
             GlassLight src = glassLight(lamp, sun, o + d*t, u, v, cyclesBoxMode);
-            if (sun) src.power = src.power * sunTint(data + job.sun_offset, idx, src.l);
+            if (sun) src.power = src.power * sunTint(data + job.sun_offset, idx, src.l)*skyFactor(data,src.l,path,1+job.nlight+idx);
             if (!(src.dist > 0)) continue;
+            if (!sun) src.power=src.power*lampFactor(data,lamp,k,o+d*t,src.l,src.dist,path);
             P3 origin = o + d*t + ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
             float limit = src.dist*(1-1e-4f);
             if (trace(scene, origin, src.l, limit, true, ts, uv, true) < 0) {
@@ -1814,7 +1816,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
         // surface supplies f(wo, wl) without the cosine. Media attenuate the light over the full
         // distance. They scale an input, not the sum, so scenes without media keep their FMAs.
-        P3 power = mk(light[1]);
+        P3 power = mk(light[1])*lampFactor(data,light,l,p,wl,dist,path);
         if (nmOut) power = attenuate(power, transmittance(media, nmOut, p, wl, dist));
         if (sglass || (inside && nmAll > nmOut)) power = power * lightPass(scene, job.ntri, crossings, tri, corners, media, nmAll, nmOut, p, wl, dist * (1.0f - 1e-4f), inside,0,nullptr,-1,false,path,shadowGroup(light));
         // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
@@ -1851,7 +1853,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             float projection = sqrtf(dot(center, center)) / dist[j];
             c *= localLightWeight(light, projection, wl[j], dist[j], BR_SURFACE_EVAL(wl[j]).pdf);
           }
-          f[j] = unoccluded(light, wl[j], c, d2);
+          P3 factor=lampFactor(data,light,l,p,wl[j],dist[j],path);
+          f[j] = unoccluded(light, wl[j], c, d2)*factor;
           if (hugeTerm(f[j])) {
             // No finite pdf represents an inf or NaN term: shadow-test it on its own, as br_render
             // does, and keep it out of the pick. Its contribution is the exact product of its factors
@@ -1860,7 +1863,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
               P3 a = principled ? T * BR_SURFACE_EVAL(wl[j]).f : T * alb;
               P3 tr = nmOut ? transmittance(media, nmOut, p, wl[j], dist[j]) : mk(1, 1, 1);
               if (sglass || (inside && nmAll > nmOut)) tr = tr * pass(p, wl[j], dist[j] * (1.0f - 1e-4f));
-              L = L + exactProduct(a, mk(light[1]), principled ? c / d2 : c * invPi / d2, tr);
+              L = L + exactProduct(a, mk(light[1])*factor, principled ? c / d2 : c * invPi / d2, tr);
             }
             continue;
           }
@@ -1917,7 +1920,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           P3 f = !principled ? alb * invPi
                  : mirror && ms.coatScale == 0 ? alb * ((1 - metallic) * ms.diffuse * invPi)
                              : BR_SURFACE_EVAL(wl).f;
-          P3 direct = T * f * mk(sun[1]) * sunTint(data + job.sun_offset, k, wl) * (2.0f / (1.0f + c) * cosine);
+          P3 direct = T * f * mk(sun[1]) * sunTint(data + job.sun_offset, k, wl)*skyFactor(data,wl,path,1+job.nlight+k) * (2.0f / (1.0f + c) * cosine);
           if (mapped) direct = direct * bumpShadowingOnce(ns, n, wl);
           if (nmOut) direct = direct * transmittance(media, nmOut, p, wl, INFINITY);
           if (sglass || (inside && nmAll > nmOut)) direct = direct * pass(p, wl, INFINITY);

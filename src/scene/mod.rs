@@ -248,6 +248,9 @@ pub enum Shape {
 pub struct Light {
     /// Quadratic Light Falloff smoothing in squared scene units, area lights only.
     pub falloff: f64,
+    /// Tangent of the half spread and Cycles' normalization. Zero normalization means unrestricted, zero tangent is collimated.
+    pub spread: [f64; 2],
+    pub camera_area: bool,
     /// Radiant intensity of a finite point as seen directly by camera rays.
     pub camera_power: V,
     pub blocker: u32,
@@ -436,6 +439,10 @@ pub struct Scene {
     pub world_no_transmission: bool,
     pub world_no_volume: bool,
     pub materials: Vec<V>,
+    /// Emission programs indexed by domain and analytic light ordinal.
+    pub world_program: Option<usize>,
+    pub lamp_programs: HashMap<usize, usize>,
+    pub sun_programs: HashMap<usize, usize>,
     pub shaders: Vec<Option<crate::shader::Program>>,
     /// Parallel to `materials`; `None` keeps the legacy diffuse BSDF.
     pub principled: Vec<Option<Principled>>,
@@ -1414,6 +1421,23 @@ impl Parser {
                     })
                     .map_err(|e| error(&e));
             }
+            "shade" => {
+                let domain = f.word();
+                let name = f.word();
+                let &m = self
+                    .materials
+                    .get(name)
+                    .ok_or_else(|| error("unknown shader material"))?;
+                let old = match domain {
+                    "world" => s.world_program.replace(m),
+                    "lamp" if !s.lights.is_empty() => s.lamp_programs.insert(s.lights.len() - 1, m),
+                    "sun" if !s.suns.is_empty() => s.sun_programs.insert(s.suns.len() - 1, m),
+                    _ => return Err(error("missing shader target")),
+                };
+                if old.is_some() {
+                    return Err(error("duplicate shader target"));
+                }
+            }
             "node" | "bind" => {
                 let name = f.word();
                 let invalid = |reason: &str| error(&format!("shader {name}: {reason}"));
@@ -1797,10 +1821,33 @@ impl Parser {
                 } else {
                     0.
                 };
+                let spread = if shape != Shape::Point && f.flag("spread") {
+                    let half = 0.5 * f.number();
+                    if f.bad || (half != 0. && !(1e-6..std::f64::consts::FRAC_PI_2).contains(&half))
+                    {
+                        return Err(error("invalid area spread"));
+                    }
+                    let tangent = half.tan();
+                    [
+                        tangent,
+                        if half == 0. {
+                            1.
+                        } else if half > 0.05 {
+                            (tangent - half).recip()
+                        } else {
+                            3. / half.powi(3)
+                        },
+                    ]
+                } else {
+                    [0.; 2]
+                };
+                let camera_area = shape != Shape::Point && f.flag("camera");
                 let diffuse = !f.flag("nodiffuse");
                 let glossy = !f.flag("noglossy");
                 let transmission = !f.flag("notransmission");
                 s.lights.push(Light {
+                    camera_area,
+                    spread,
                     falloff,
                     camera_power,
                     position,
@@ -2157,6 +2204,8 @@ impl Parser {
                     v: axes[1],
                     back: axes[2],
                     shape: Shape::Spot,
+                    spread: [0.; 2],
+                    camera_area: false,
                     falloff: 0.,
                     cone,
                     smooth,
@@ -2304,6 +2353,16 @@ impl Scene {
         if s.cycles_box && s.pixel_jitter.is_some() {
             return Err("sampler cycles_5_3_box conflicts with pixel_jitter".into());
         }
+        for &m in s
+            .world_program
+            .iter()
+            .chain(s.lamp_programs.values())
+            .chain(s.sun_programs.values())
+        {
+            if !p.shaders.contains_key(&m) {
+                return Err("missing radiance program".into());
+            }
+        }
         s.shaders.resize_with(s.materials.len(), || None);
         if !p.shaders.is_empty() {
             let mut names = vec![""; s.materials.len()];
@@ -2333,6 +2392,16 @@ impl Scene {
                     }
                 }
                 s.shaders[m] = Some(shader);
+            }
+            for &m in s
+                .world_program
+                .iter()
+                .chain(s.lamp_programs.values())
+                .chain(s.sun_programs.values())
+            {
+                if !s.shaders[m].as_ref().is_some_and(|p| p.radiance_only()) {
+                    return Err("expected emission-only shader for world or lamp".into());
+                }
             }
             for t in &s.triangles {
                 let Some(shader) = &s.shaders[t.material] else {

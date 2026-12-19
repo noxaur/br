@@ -68,6 +68,12 @@ def generate(folder, seed):
     (folder / "lamp.json").write_text(json.dumps([pixels[i:i+3] for i in range(0,len(pixels),4)]))
     noise = tree.nodes.new("ShaderNodeTexNoise")
     tree.links.new(noise.outputs["Color"], emit.inputs["Color"])
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "noise.blend"))
+    r.filepath = str(folder / "noise.exr")
+    bpy.ops.render.render(write_still=True)
+    pixels = bpy.data.images.load(r.filepath, check_existing=False).pixels[:]
+    (folder / "noise.json").write_text(json.dumps([pixels[i:i+3] for i in range(0,len(pixels),4)]))
+    tree.links.new(tree.nodes.new("ShaderNodeAttribute").outputs["Vector"], noise.inputs["Vector"])
     bpy.ops.wm.save_as_mainfile(filepath=str(folder / "unsupported.blend"))
     # Blender applies its OCIO display transform on save. Reload as data
     # to compare actual display code values independently of PyOpenColorIO.
@@ -134,7 +140,7 @@ tri near -4 -4 1.5 4 -4 1.5 0 4 1.5
         return
     blender = [args.blender, "-b", "--factory-startup", "-t", "4", "--python-exit-code", "1"]
     run([*blender, "-P", __file__, "--", folder, args.seed])
-    for name in ("lamp", "unsupported"):
+    for name in ("lamp", "noise", "unsupported"):
         report, scene = folder / "report.json", folder / "lamp.br"
         log = run([*blender, folder / (name+".blend"), "-P", ROOT/"tools/export_blender.py", "--", scene, "--report", report])
         info = json.loads(report.read_text())
@@ -142,7 +148,7 @@ tri near -4 -4 1.5 4 -4 1.5 0 4 1.5
             assert any("unsupported light graph" in w and w in log for w in info["warnings"])
         else:
             assert not info["warnings"], info
-            ref = json.loads((folder/"lamp.json").read_text())
+            ref = json.loads((folder/(name+".json")).read_text())
             delta = rmse(render(scene.read_text(), spp=256), ref)
             print(f"temperature and linked lamp Cycles RMSE {delta:.7f}")
             assert delta < .004

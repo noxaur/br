@@ -8,7 +8,9 @@
 - Cover spatial Mie diameter and Fournier–Forand phase inputs with analytic angular and energy checks.
 - Reconstruct generated OpenVDB surface boundaries with clipping, active topology and per-grid transforms.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
-- Compile spatially varying world and lamp inputs beyond uniform folding and the direct environment map.
+- Match Cycles mip filtering for projected image textures on finite area emitters.
+- Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
+- Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
 - Validate propagated rest coordinates through shape keys combined with topology changes.
 
 ## Corpus

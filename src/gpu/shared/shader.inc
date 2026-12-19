@@ -344,14 +344,16 @@ BR_FN BR_VEC graphGlassEnergy(BR_FRAME table, BR_VEC tint, float rough, float et
 BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
                                  int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
                                  float metallic, float roughness, BR_VEC emission,
-                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true) {
+                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true, bool domain = false) {
     const int first = 7;
-    float r[first + 3 * 64];
+    float r[256];
     r[0] = 0;
     r[1] = position.x;
     r[2] = position.y;
     r[3] = position.z;
-    r[4] = r[5] = r[6] = 0;
+    r[4] = domain ? hit.x : 0;
+    r[5] = domain ? hit.y : 0;
+    r[6] = 0;
     if (uvIndex) {
         float2 uv = mappedUV(corners + 3 * (uvIndex - 1), hit);
         r[4] = uv.x;
@@ -374,7 +376,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
             float2 db = axis ? ctx.dbdy : ctx.dbdx;
             shifted.bary.x += db.x*width;
             shifted.bary.y += db.y*width;
-            float scratch[first + 3 * 64];
+            float scratch[256];
             for (int k=0; k<first+i; ++k) scratch[k]=r[k];
             BR_VEC p = position + (axis ? ctx.dpdy : ctx.dpdx)*width;
             scratch[1]=p.x; scratch[2]=p.y; scratch[3]=p.z;
