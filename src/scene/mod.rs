@@ -1249,7 +1249,7 @@ impl Parser {
                     s.pixel_jitter = Some(f.flag("guided"));
                     if f.rest.starts_with(space) && f.flag("offset") {
                         let offset: [f64; 2] = f.numbers();
-                        if f.bad || offset.iter().any(|v| !(v.abs() <= 1000.)) {
+                        if f.bad || offset.iter().any(|v| !v.is_finite() || v.abs() > 1000.) {
                             return Err(error("invalid pixel jitter offset"));
                         }
                         s.pixel_jitter_offset = Some(offset.map(|v| (v + 0.) as f32));
