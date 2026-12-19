@@ -260,7 +260,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                             (scene.transparent_bounces.unwrap_or(12) + 1) as f32,
                         ],
                         // w = crossing budget + 1, negative when the portal has a radial mix.
-                        Special::Portal { mirror: m, mix } => [
+                        Special::Portal { mirror: m, mix, .. } => [
                             m.0 as f32,
                             m.1 as f32,
                             m.2 as f32,
