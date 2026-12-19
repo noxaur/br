@@ -49,7 +49,10 @@ def catalog():
         # Candidate sidecars, not a claim of an exact dependency graph.
         scenes = source["scenes"]
         primary = {s[k] for s in scenes.values() for k in ("path", "reference")}
-        sidecars = sorted(set(source.get("blobs", {})) - primary)
+        attachments = set(source.get("attachments", {}))
+        if attachments.intersection(primary | set(source.get("blobs", {}))):
+            raise CatalogError("attachment shadows a repository asset")
+        sidecars = sorted((set(source.get("blobs", {})) | attachments) - primary)
         for key, item in scenes.items():
             path = item["path"]
             assets = []
@@ -219,8 +222,13 @@ def payload(budget, url, path, sha, size):
 def git_asset(family, name, budget):
     check_path(name)
     source = families()[family]
-    blob = source["blobs"][name]
     path = cache_path("cache", family, name)
+    attachment = source.get("attachments", {}).get(name)
+    if attachment:
+        if not attachment["url"].startswith("https://archive.blender.org/developer/"):
+            raise CatalogError("untrusted Blender attachment URL")
+        return payload(budget, attachment["url"], path, attachment["sha256"], attachment["size"])
+    blob = source["blobs"][name]
     pointer = cache_path("pointers", family, name)
 
     def validate(file):
@@ -273,7 +281,8 @@ def verified_dependency(item, relative_path, max_bytes=DEFAULT_BYTES):
     name = str(relative_path)
     check_path(name)
     family = item["family"]
-    if name not in families()[family].get("blobs", {}):
+    source = families()[family]
+    if name not in source.get("blobs", {}) and name not in source.get("attachments", {}):
         raise CatalogError(f"unlisted dependency: {name}")
     try:
         return git_asset(family, name, Budget(max_bytes, offline=True))

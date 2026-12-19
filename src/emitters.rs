@@ -540,6 +540,9 @@ mod tests {
             s.mappings.push(Mapping {
                 image,
                 closest,
+                cubic: false,
+                clip: false,
+                mirror: false,
                 extend: false,
                 uv,
                 overlay: None,
@@ -658,6 +661,9 @@ mod tests {
             s.mappings.push(Mapping {
                 image,
                 closest: true,
+                cubic: false,
+                clip: false,
+                mirror: false,
                 extend: true,
                 uv,
                 overlay: None,

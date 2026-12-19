@@ -2,15 +2,17 @@
 # Copyright (c) 2026 Per William Krogstad-Østensen
 """Lower an ingestion snapshot to .br without Blender. Used by tools/ingest.py export --snapshot-only.
 
-This is a structural preview. It writes the evaluated meshes, the camera, basic lamps and one flat colour per
-material. It does not read node graphs beyond the colour of the surface shader. Everything it skips is returned
-as a lowering entry, so the report cannot overstate it.
+This structural preview writes evaluated meshes, the camera, basic lamps and supported surface programs.
+Unsupported graph dependencies retain the legacy preview and a diagnostic.
 """
 import array
 import math
 from pathlib import Path
 import re
 import sys
+from types import SimpleNamespace
+
+from export_blender import ShaderGraph
 
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
 CODES = {"<f4": "f", "<i4": "i", "?": "b"}
@@ -106,6 +108,82 @@ def constant(node, name, size):
     if isinstance(default, list) and len(default) >= size:
         return [float(value(x)) for x in default[:size]]
     return None
+
+
+class Sockets(list):
+    """Blender sockets have ordered positions and non-unique display names."""
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            for s in self:
+                if s.name == key:
+                    return s
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        return any(s.name == key for s in self) if isinstance(key, str) else super().__contains__(key)
+
+
+class SnapshotSocket:
+    def __init__(self, node, record):
+        self.node = node
+        self.name, self.identifier = record["name"], record["identifier"]
+        self.type, self.enabled = record["type"], record["enabled"]
+        self.is_linked, self.links = record["is_linked"], []
+        self.default_value = record.get("default_value")
+
+
+class SnapshotGraph(ShaderGraph):
+    # Explicitly restrict operations to those with all dependencies in RNA
+    # or in the renderer's hit context. Never dereference a live Blender ID.
+    def output(self, socket, path):
+        kind = socket.node.type
+        if kind not in {"VALUE", "RGB", "MATH", "VECT_MATH", "CLAMP", "MIX", "MIX_RGB", "MAP_RANGE",
+                        "COMBXYZ", "COMBRGB", "COMBINE_COLOR", "SEPXYZ", "SEPRGB", "SEPARATE_COLOR",
+                        "RGBTOBW", "INVERT", "BRIGHTCONTRAST", "HUE_SAT", "REROUTE", "NEW_GEOMETRY",
+                        "LIGHT_PATH", "ADD_SHADER", "MIX_SHADER", "EMISSION", "BSDF_DIFFUSE", "BSDF_GLOSSY",
+                        "BSDF_PRINCIPLED", "BSDF_TRANSLUCENT", "BSDF_TRANSPARENT"}:
+            raise ValueError("snapshot needs " + kind)
+        if (kind, socket.identifier) in {("LIGHT_PATH", "Ray Length"), ("NEW_GEOMETRY", "Tangent")}:
+            raise ValueError("snapshot lacks transform for " + socket.identifier)
+        return super().output(socket, path)
+
+    def radial_tangent(self, axis):
+        raise ValueError("snapshot lacks generated coordinates")
+
+
+def surface_program(block, label):
+    tree = (block.get("node_tree") or {}).get("embedded")
+    if not tree:
+        raise ValueError("no node tree")
+    sockets, outputs = {}, []
+    for i, record in enumerate(tree["nodes"]):
+        node = SimpleNamespace(**{k: v for k, v in record.items() if not k.startswith("_")})
+        for side in ("inputs", "outputs"):
+            items = Sockets(SnapshotSocket(node, s) for s in record[side])
+            setattr(node, side, items)
+            for j, item in enumerate(items):
+                sockets[f"nodes[{i}].{side}[{j}]"] = item
+        if node.type == "OUTPUT_MATERIAL" and node.is_active_output and node.target in {"ALL", "CYCLES"}:
+            outputs.append(node)
+    if len(outputs) != 1 or outputs[0].mute:
+        raise ValueError("ambiguous or inactive material output")
+    for link in tree["links"]:
+        source = sockets[link["from_socket"]["ref"]]
+        target = sockets[link["to_socket"]["ref"]]
+        target.links.append(SimpleNamespace(from_socket=source, from_node=source.node,
+                                            is_muted=link["is_muted"], is_valid=link["is_valid"]))
+    inputs = outputs[0].inputs
+    if any(s.is_linked and s.name != "Surface" for s in inputs):
+        raise ValueError("snapshot needs volume or displacement")
+    # Volume links were rejected above. Preserve the material's transparent
+    # shadow policy when compiling transparent leaves inside a Mix or Add.
+    material = SimpleNamespace(use_nodes=False, use_transparent_shadow=block.get("use_transparent_shadow", True))
+    graph = SnapshotGraph({}, None, None, material)
+    root = graph.bind(inputs["Surface"], "surface")
+    suffix = " emission 1 1 1" if root.emission else ""
+    return [f"mat {label} 0 0 0{suffix}", *graph.records(label)]
 
 
 def material_record(block):
@@ -254,7 +332,7 @@ def lower(package, evaluated, stream):
         entries.append(dict(feature=feature, status=status, detail=detail, retained=True, **numbers))
 
     blocks, geometry = evaluated["datablocks"], evaluated["geometry"]
-    lines = ["# lowered from an ingestion snapshot without Blender: geometry, camera, lamps and flat colours"]
+    lines = ["# lowered from an ingestion snapshot without Blender: geometry, camera, lamps and surface programs"]
     lines += camera_lines(evaluated)
     text, note = world_record(evaluated)
     lines.append(text)
@@ -274,9 +352,18 @@ def lower(package, evaluated, stream):
                 lines.append("mat %s 0.8 0.8 0.8" % label)
                 entry("material." + (name or "default"), "approximated", "No material. Default grey is used")
             else:
-                record, status, detail = material_record(block)
-                lines.append("mat %s %s" % (label, record))
-                entry("material." + name, status, detail)
+                try:
+                    program = surface_program(block, label)
+                except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+                    record, status, detail = material_record(block)
+                    lines.append("mat %s %s" % (label, record))
+                    if block.get("node_tree"):
+                        status = "unsupported"
+                        detail = f"Surface program unavailable ({exc}). {detail}"
+                    entry("material." + name, status, detail)
+                else:
+                    lines.extend(program)
+                    entry("material." + name, "approximated", "Surface graph compiled from evaluated sockets")
         return names[key]
 
     curve_like = {"CURVE", "SURFACE", "FONT", "META"}

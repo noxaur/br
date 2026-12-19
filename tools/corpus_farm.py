@@ -111,8 +111,10 @@ def proven(family, name, budget):
         catalog.check_path(name)
     except catalog.CatalogError as exc:
         raise Stay(str(exc)) from None
-    pin = catalog.families()[family].get("blobs", {}).get(name)
-    if not pin:
+    source = catalog.families()[family]
+    pin = source.get("blobs", {}).get(name)
+    attachment = source.get("attachments", {}).get(name)
+    if not pin and not attachment:
         raise Stay(f"unlisted dependency: {name}")
     if re.search(r"[\x00-\x1f\\:]", name) or len(name) > 400:
         raise Stay(f"{name!r} cannot be sent under its own name")
@@ -121,6 +123,10 @@ def proven(family, name, budget):
         raise Stay(f"offline cache miss: {name}")
     data = read_regular(body, budget)
     out = [(f"corpus-inputs/cache/{family}/{name}", data)]
+    if attachment:
+        if len(data) != attachment["size"] or sha256(data) != attachment["sha256"]:
+            raise Stay(f"{name}: the cached bytes do not match the pinned attachment")
+        return out
     text = read_regular(pointer, 1 << 20)[:1024] if os.path.lexists(pointer) else b""
     match = catalog.LFS.fullmatch(text)
     if match:  # an LFS object: the pinned Git blob is its pointer, which names the bytes
@@ -468,7 +474,9 @@ class Farm:
                     continue
                 number, picked = got
                 name = f"job-{number:03}"
-                files = [f for i in picked for f in self.sendable[i][0]]
+                # Each scene has its own verified manifest, but a shared pinned
+                # texture must occur only once in the transport archive.
+                files = list(dict.fromkeys(f for i in picked for f in self.sendable[i][0]))
                 channels = 1 + len(self.remote) * (4 if args.aux else 1)
                 limit = BUILD_ALLOWANCE + 120 + args.timeout * channels * len(picked)
                 entry = dict(job=name, device=device, ids=[self.ids[i] for i in picked],

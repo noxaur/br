@@ -17,6 +17,9 @@ pub(super) fn signature(op: &str) -> Option<(u8, &'static str, bool)> {
         "gamma" => (37, "vs", true),
         "rotate" => (38, "vvvs", true),
         "blackbody" => (39, "s", true),
+        "rgb_to_hsv" => (40, "v", true),
+        "hsv_to_rgb" => (41, "v", true),
+        "srgb_to_linear" => (42, "v", true),
         _ => return None,
     })
 }
@@ -194,6 +197,41 @@ pub(super) fn evaluate(kind: u8, mode: u16, a: [f32; 18]) -> [f32; 3] {
             }
         }),
         39 => kelvin(x),
+        40 => {
+            let v = x.max(y).max(z);
+            let d = v - x.min(y).min(z);
+            if d == 0. || v == 0. {
+                return [0., 0., v];
+            }
+            let h = if v == x {
+                (y - z) / d
+            } else if v == y {
+                2. + (z - x) / d
+            } else {
+                4. + (x - y) / d
+            } / 6.;
+            [if h < 0. { h + 1. } else { h }, d / v, v]
+        }
+        41 => {
+            // Cycles puts out-of-range sectors in the final case.
+            let h = if x == 1. { 0. } else { x * 6. };
+            if !(0. ..6.).contains(&h) {
+                return [z, z * (1. - y), z * (1. - y * (h - h.floor()))];
+            }
+            [
+                (h - 3.).abs() - 1.,
+                2. - (h - 2.).abs(),
+                2. - (h - 4.).abs(),
+            ]
+            .map(|c| z * (1. + y * (c.clamp(0., 1.) - 1.)))
+        }
+        42 => [x, y, z].map(|c| {
+            if c < 0.04045 {
+                c.max(0.) / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }),
         38 => {
             let p = [x - a[3], y - a[4], z - a[5]];
             let axis = [a[6], a[7], a[8]];

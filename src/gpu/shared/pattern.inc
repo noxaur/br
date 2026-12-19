@@ -14,6 +14,9 @@ BR_FN int patternCell(float v) {
 BR_FN float patternGamma(float x, float g) {
     return g==0 ? 1 : x>0 ? pow(x,g) : x;
 }
+BR_FN float patternSRGB(float c) {
+    return c<.04045f ? higher(c,0.f)/12.92f : pow((c+.055f)/1.055f,2.4f);
+}
 BR_FN BR_VEC shaderPattern(int kind, int mode, BR_LOCAL const float *a) {
     float x=a[0], y=a[1], z=a[2], w=a[3];
     const float tau=6.283185307179586f;
@@ -85,6 +88,20 @@ BR_FN BR_VEC shaderPattern(int kind, int mode, BR_LOCAL const float *a) {
     }
     if (kind==37) return {patternGamma(x,w),patternGamma(y,w),patternGamma(z,w)};
     if (kind==39) return blackbody(x);
+    if (kind==40) {
+        float v=higher(x,higher(y,z)), d=v-lower(x,lower(y,z));
+        if (d==0 || v==0) return {0,0,v};
+        float h=(v==x ? (y-z)/d : v==y ? 2+(z-x)/d : 4+(x-y)/d)/6;
+        return {h<0 ? h+1 : h,d/v,v};
+    }
+    if (kind==41) {
+        float h=x==1 ? 0.f : x*6;
+        if (h<0 || h>=6) return {z,z*(1-y),z*(1-y*(h-floor(h)))};
+        return {z*(1+y*(shaderUnit(fabs(h-3)-1)-1)),
+                z*(1+y*(shaderUnit(2-fabs(h-2))-1)),
+                z*(1+y*(shaderUnit(2-fabs(h-4))-1))};
+    }
+    if (kind==42) return {patternSRGB(x),patternSRGB(y),patternSRGB(z)};
     if (kind==38) {
         float l=sqrt(a[6]*a[6]+a[7]*a[7]+a[8]*a[8]);
         if (l==0) return {x,y,z};

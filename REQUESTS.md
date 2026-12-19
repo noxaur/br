@@ -5,6 +5,7 @@
 - Stop tools/check.py from putting the BLENDER folder (for example /usr/bin) ahead of PATH, which shadows user tools such as make.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
+- Compile spatial volume inputs for the public gradient and denoise_volume scenes and compare their scattering and emission against Cycles.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Compile spatially varying world and lamp inputs beyond uniform folding and the direct environment map.
 - Validate propagated rest coordinates through shape keys combined with topology changes.
@@ -166,7 +167,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
 - Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
 
-- Locate and pin the missing active texture for `reports/big_quad_50452` from a verified upstream source.
 - Investigate deterministic Blender Bevel UV evaluation for the eight texture coordinate scenes while retaining raw evaluated values.
 
 ## Deferred until performance work resumes

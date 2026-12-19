@@ -22,9 +22,10 @@ Format (whitespace separated, one record per line, '#' comments):
   film_transparent
   film_exposure gain
   world r g b [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
-      [environment texture [mapping (x y z offset)*3] [poles]]
+      [environment texture [mapping (x y z offset)*3] [poles|projective]]
       (Camera and Volume Scatter visibility, optionally multiply RGB by a preceding equirectangular texture;
-       poles stops latitude filtering at the first and last rows instead of wrapping, for a baked Sky Texture)
+       poles stops latitude filtering at the first and last rows instead of wrapping, for a baked Sky Texture.
+       projective samples a repeating tile at mapped ray coordinates (x/z, y/z) with nearest filtering.)
   hit_clamp direct indirect [uniform|tree]  (only with --sample-clamp and a nonzero Cycles Clamp Direct or Indirect;
       without a suffix it limits ray hits and world escape only; uniform (Light Tree off) or tree (Light Tree on,
       at most two lights) also limits each sampled point light at its selection probability times the limit. The
@@ -45,7 +46,7 @@ Format (whitespace separated, one record per line, '#' comments):
       novolume disables emission into volume scattering. Use noshadow on a
       NAME_noshadow copy for objects with Ray Visibility > Shadow off, which then cast no shadows)
   node name id operation [arguments...]  (see docs/shader-graphs.md)
-  bind name surface|normal|base_color|transparent_weight|diffuse_weight|metallic|roughness|emission_color|emission_strength id
+  bind name surface|normal|base_color|transparent_weight|diffuse_weight|principled_weight|metallic|roughness|emission_color|emission_strength id
   mat name 0 0 0 image_emission scale bias floor [portal_gain threshold low high]... [noshadow]
       Squared filtered linear RGB times max(floor, bias + scale * Diffuse Depth), then times up to two gains.
       Each gain is high when Portal Depth > threshold and low otherwise. Requires uv. Hit only, no light sampling.
@@ -156,8 +157,12 @@ import os
 import sys
 from collections import Counter, namedtuple
 
-import bpy
-from mathutils import Euler, Matrix, Vector
+# The snapshot reader also compiles the Blender-independent shader subset.
+if "bpy" in sys.modules or __name__ == "__main__":
+    import bpy
+    from mathutils import Euler, Matrix, Vector
+else:
+    bpy = None
 
 # The loader rejects values beyond 1e12; strengths that large already saturate the map.
 STRENGTH_MAX = 1e12
@@ -239,7 +244,7 @@ def safe(name):
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "_"
 
 
-def image_pixels(image, *, environment=False):
+def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
     w, h = image.size
@@ -262,8 +267,21 @@ def image_pixels(image, *, environment=False):
         except ImportError:
             if space.name not in ("Linear", "Linear Rec.709"):
                 raise ValueError("unsupported color space " + space.name)
+    if channel == "Alpha":
+        rgb = np.repeat(rgba[:, :, 3:], 3, axis=2)
+        encoding = "linear"
+    elif channel in {"Color", "Encoded"} and not image.is_float and image.alpha_mode == "STRAIGHT" and not space.is_data:
+        rgb *= rgba[:, :, 3:]
     if not np.isfinite(rgb).all():
         raise ValueError("non-finite image")
+    if channel:
+        if channel == "Encoded":
+            # Filter premultiplied bytes and unassociate before sRGB decoding.
+            encoding = "linear"
+        # Preserve HDR range and signed values through normalized scene textures.
+        lo = min(0., float(rgb.min()))
+        scale = max(1., float(rgb.max()) - lo)
+        return lo, scale, (encoding, ((rgb-lo)/scale).clip(0, 1).astype(">f4"))
     if environment:
         if image.alpha_mode not in {"NONE", "CHANNEL_PACKED"} and not (rgba[:, :, 3] == 1).all():
             raise ValueError("non-opaque environment image")
@@ -311,6 +329,8 @@ class ShaderGraph:
         self.random = None
         self.particle_path = False
         self.particle_index = 0
+        self.instancer = None
+        self.particle_settings = None
         self.strand_random = False
         self.strand_channels = []
         # Modern Curves keep the Cycles per-key Intercept, which follows chord length rather than the key index.
@@ -594,6 +614,7 @@ class ShaderGraph:
             base, metallic, rough = (read(inputs[k]) for k in ("Base Color", "Metallic", "Roughness"))
             level = inputs["Specular IOR Level"]
             custom = custom_specular(node)
+            diffuse = "diffuse_weight" if inputs["Base Color"].is_linked else "diffuse"
             def dielectric(child):
                 eta = read(inputs["IOR"])
                 one = self.constant(1)
@@ -612,16 +633,16 @@ class ShaderGraph:
             if separate:
                 if active("Subsurface Weight"):
                     sss = subsurface(base, "Subsurface ", node.subsurface_method)
-                    result = mix(read(inputs["Subsurface Weight"]), leaf("diffuse", base, *normal), sss)
+                    result = mix(read(inputs["Subsurface Weight"]), leaf(diffuse, base, *normal), sss)
                     if custom:
                         result = dielectric(result)
                     elif level.default_value:
                         result = leaf("coat", result.id, self.constant((1, 1, 1)), self.constant(1), rough,
                                       read(inputs["IOR"]), *normal)
                 elif custom:
-                    result = dielectric(leaf("diffuse", base, *normal))
+                    result = dielectric(leaf(diffuse, base, *normal))
                 else:
-                    result = leaf("diffuse", base, *normal) if not level.default_value else opaque(self.constant(0))
+                    result = leaf(diffuse, base, *normal) if not level.default_value else opaque(self.constant(0))
                 if active("Transmission Weight"):
                     if thin:
                         glass = leaf("sheet", base, read(inputs["IOR"]), rough, read(inputs["Specular Tint"]),
@@ -1070,6 +1091,11 @@ class ShaderGraph:
     def attribute(self, node, socket):
         self.per_instance = True
         mesh = self.ob.data
+        if node.type == "ATTRIBUTE" and node.attribute_type in {"OBJECT", "INSTANCER"}:
+            owners = (self.ob, mesh)
+            if node.attribute_type == "INSTANCER":
+                owners = (self.particle_settings, self.instancer, *owners)
+            return self.constant(numeric_attribute(owners, node.attribute_name, socket.identifier, "Object"))
         cloud = self.ob.type == "POINTCLOUD"
         if self.ob.type != "MESH" and not cloud:
             raise ValueError("attributes require a mesh")
@@ -1461,12 +1487,71 @@ class ShaderGraph:
             v = self.emit("div", self.emit("asin", z), self.constant(math.pi))
             uv = self.emit("add", self.emit("combine", u, v, self.constant(0)), self.constant(.5))
             return self.emit("mul", self.emit("image", self.images[key][0], "linear", uv), self.constant(scale))
-        if kind == "TEX_IMAGE" and socket.identifier == "Color":
+        if kind == "TEX_IMAGE" and socket.identifier in {"Color", "Alpha"}:
+            if node.image is None:
+                # An unassigned socket is Cycles' opaque magenta sentinel.
+                # Assigned but unreadable files still raise an image diagnostic.
+                return self.constant(1 if socket.identifier == "Alpha" else (1, 0, 1))
             vector = node.inputs["Vector"]
             coord = read(vector) if vector.is_linked else self.uv("")
             coord = self.embedded_mapping(node, coord)
-            texture, mode = image_texture(node, self.images, "shader image", graph=True)
-            return self.emit("image", texture, mode, coord)
+            mode = image_filter(node, "shader image", graph=True)
+            image = node.image.original
+            def sample(channel):
+                key = (image, channel)
+                if key not in self.images:
+                    lo, scale, pixels = image_pixels(image, channel=channel)
+                    self.images[key] = ("t%d" % len(self.images), pixels, lo, scale)
+                _, _, lo, scale = self.images[key]
+                if lo and node.extension == "CLIP":
+                    raise ValueError("signed image with Clip extension")
+                rgb = self.emit("image", self.images[key][0], mode, coord)
+                if scale != 1:
+                    rgb = self.emit("mul", rgb, self.constant(scale))
+                return self.emit("add", rgb, self.constant(lo)) if lo else rgb
+
+            if socket.identifier == "Alpha":
+                return self.emit("x", sample("Alpha"))
+            unassociate = (node.outputs["Alpha"].is_linked and image.alpha_mode not in {"NONE", "CHANNEL_PACKED"}
+                           and not image.colorspace_settings.is_data)
+            encoded = unassociate and not image.is_float and image.colorspace_settings.name == "sRGB"
+            color = sample("Encoded" if encoded else "Color")
+            if unassociate:
+                alpha = self.emit("x", sample("Alpha"))
+                color = self.emit("div", color, alpha)
+            return self.emit("srgb_to_linear", "0", color) if encoded else color
+        if kind in {"CURVE_RGB", "CURVE_VEC"}:
+            # Resolve uniform colors through group boundaries without folding
+            # the factor, which may itself vary over the surface.
+            uniform = self if isinstance(self, EvaluatedGraph) else EvaluatedGraph()
+            color = uniform.input(inputs[1], path)
+            mapping = node.mapping
+            if color.ndim != 1 or (kind == "CURVE_RGB" and mapping.tone != "STANDARD"):
+                raise ValueError("unsupported Curves tone or spatial input")
+            mapping.initialize()
+
+            def channel(i, x):
+                if kind == "CURVE_VEC":
+                    return mapping.evaluate(mapping.curves[i], float(x))
+                # Shader curves use the combined and per-channel tables directly.
+                combined = mapping.evaluate(mapping.curves[3], float(x))
+                return mapping.evaluate(mapping.curves[i], combined)
+            adjusted = self.constant(tuple(channel(i, x) for i, x in enumerate(color)))
+            return self.emit("mix", read(inputs[0]), self.constant(tuple(map(float, color))), adjusted)
+        if kind == "HUE_SAT":
+            hue, saturation, value, factor, color = map(read, inputs)
+            hsv = self.emit("rgb_to_hsv", "0", color)
+            h = self.emit("add", self.emit("x", hsv), self.emit("sub", hue, self.constant(.5)))
+            h = self.emit("sub", h, self.emit("floor", h))
+            s = self.saturate(self.emit("mul", self.emit("y", hsv), saturation))
+            v = self.emit("mul", self.emit("z", hsv), value)
+            adjusted = self.emit("hsv_to_rgb", "0", self.emit("combine", h, s, v))
+            return self.emit("max", self.emit("mix", factor, color, adjusted), self.constant(0))
+        if kind == "COMBINE_COLOR" and node.mode == "HSV":
+            return self.emit("hsv_to_rgb", "0", self.emit("combine", *map(read, inputs[:3])))
+        if kind == "SEPARATE_COLOR" and node.mode == "HSV":
+            hsv = self.emit("rgb_to_hsv", "0", read(inputs[0]))
+            return self.emit("xyz"[list(node.outputs).index(socket)], hsv)
         if kind in {"COMBINE_COLOR", "SEPARATE_COLOR"} and node.mode != "RGB":
             raise ValueError("unsupported %s mode %s" % (node.bl_label, node.mode))
         if kind in {"COMBXYZ", "COMBINE_COLOR", "COMBRGB"}:
@@ -1481,6 +1566,52 @@ class ShaderGraph:
                 value = self.emit(self.unary[op], read(inputs[0]))
             elif op in self.arithmetic or op == "SCALE":
                 value = self.emit(self.arithmetic.get(op, "mul"), read(inputs[0]), read(inputs[1]))
+            elif op == "ROUND":
+                value = self.emit("floor", self.emit("add", read(inputs[0]), self.constant(.5)))
+            elif op == "SNAP":
+                a, b = map(read, inputs[:2])
+                value = self.emit("mul", b, self.emit("floor", self.emit("div", a, b)))
+            elif op == "WRAP":
+                a, high, low = map(read, inputs[:3])
+                value = self.emit("add", low, self.emit("floor_mod", self.emit("sub", a, low),
+                                                       self.emit("sub", high, low)))
+            elif op in {"SMOOTH_MIN", "SMOOTH_MAX"}:
+                a, b, k = map(read, inputs[:3])
+                delta = self.emit("max", self.emit("sub", a, b), self.emit("sub", b, a))
+                h = self.emit("div", self.emit("max", self.emit("sub", k, delta), self.constant(0)), k)
+                correction = self.emit("div", self.emit("mul", k, self.emit("pow", h, self.constant(3))),
+                                       self.constant(6))
+                minimum = op == "SMOOTH_MIN"
+                value = self.emit("sub" if minimum else "add", self.emit("min" if minimum else "max", a, b), correction)
+            elif op == "CROSS_PRODUCT":
+                a, b = map(read, inputs[:2])
+                def component(i, j):
+                    return self.emit("sub", self.emit("mul", self.emit(i, a), self.emit(j, b)),
+                                     self.emit("mul", self.emit(j, a), self.emit(i, b)))
+                value = self.emit("combine", component("y", "z"), component("z", "x"), component("x", "y"))
+            elif op in {"PROJECT", "REFLECT", "REFRACT", "FACEFORWARD"}:
+                a, b = map(read, inputs[:2])
+                def dot(x, y):
+                    return self.sum_components(self.emit("mul", x, y))
+                if op == "PROJECT":
+                    value = self.emit("mul", b, self.emit("div", dot(a, b), dot(b, b)))
+                elif op == "FACEFORWARD":
+                    sign = self.emit("ceil", self.saturate(self.emit("mul", self.constant(-1), dot(b, read(inputs[2])))))
+                    value = self.emit("mix", sign, self.emit("mul", a, self.constant(-1)), a)
+                else:
+                    normal = self.unit_vector(b)
+                    cosine = dot(a, normal)
+                    if op == "REFLECT":
+                        value = self.emit("sub", a, self.emit("mul", normal, self.emit("mul", self.constant(2), cosine)))
+                    else:
+                        eta = read(inputs[-1])
+                        one = self.constant(1)
+                        k = self.emit("sub", one, self.emit("mul", self.emit("mul", eta, eta),
+                                      self.emit("sub", one, self.emit("mul", cosine, cosine))))
+                        scale = self.emit("add", self.emit("mul", eta, cosine), self.emit("sqrt", k))
+                        refracted = self.emit("sub", self.emit("mul", eta, a), self.emit("mul", scale, normal))
+                        tir = self.emit("ceil", self.saturate(self.emit("mul", self.constant(-1), k)))
+                        value = self.emit("mul", refracted, self.emit("sub", one, tir))
             elif op == "TRUNC":
                 a = read(inputs[0])
                 value = self.emit("clamp", self.constant(0), self.emit("floor", a), self.emit("ceil", a))
@@ -1568,6 +1699,8 @@ class EvaluatedGraph(ShaderGraph):
             return self.generated
         if node.type == "LIGHT_PATH" and socket.identifier == "Is Camera Ray" and self.camera is not None:
             return self.constant(float(self.camera))
+        if node.type == "OBJECT_INFO" and self.ob is not None:
+            return super().lower(node, socket, path)
         if node.type == "ATTRIBUTE" and self.mesh is not None and node.attribute_type == "GEOMETRY":
             import numpy as np
             attr = self.mesh.attributes.get(node.attribute_name)
@@ -1596,9 +1729,15 @@ class EvaluatedGraph(ShaderGraph):
         if node.type not in {"INPUT_VECTOR", "INPUT_INT", "GROUP", "GROUP_INPUT", "REROUTE", "VALUE", "RGB", "MATH", "VECT_MATH",
                              "CLAMP", "MIX", "MIX_RGB", "MAP_RANGE", "COMBXYZ", "COMBRGB", "COMBINE_COLOR",
                              "SEPXYZ", "SEPRGB", "SEPARATE_COLOR", "RGBTOBW", "INVERT", "BRIGHTCONTRAST",
-                             "MAPPING", "VALTORGB"}:
+                             "MAPPING", "VALTORGB", "HUE_SAT", "TEX_GRADIENT", "TEX_CHECKER",
+                             "CURVE_VEC", "CURVE_RGB", "GAMMA"}:
             raise ValueError("unsupported uniform graph node " + node.name)
         return super().lower(node, socket, path)
+
+    def local_position(self, generated):
+        if generated and self.generated is not None:
+            return self.generated
+        raise ValueError("texture requires spatial coordinates")
 
     def compose(self, node, path):
         if node.type == "BACKGROUND":
@@ -1624,6 +1763,35 @@ class EvaluatedGraph(ShaderGraph):
 
     def emit(self, op, *args):
         import numpy as np
+        if op == "gamma":
+            _, rgb, gamma = args
+            return np.where(gamma == 0, 1, np.where(rgb > 0, np.maximum(rgb, 0)**gamma, rgb))
+        if op == "checker":
+            _, xyz, scale = args
+            cells = np.abs(np.floor((xyz*scale + 1e-6)*.999999))
+            return (np.sum(cells, axis=-1, keepdims=True) % 2 == 0).astype(np.float32)
+        if op == "gradient":
+            mode, xyz = args
+            x, y = xyz[..., :1], xyz[..., 1:2]
+            t = np.clip(x, 0, 1)
+            if mode in {"5", "6"}:
+                r = np.maximum(.999999 - np.linalg.norm(xyz, axis=-1, keepdims=True), 0)
+                return r*r if mode == "5" else r
+            return np.clip((x, t*t, t*t*(3-2*t), (x+y)*.5, np.arctan2(y, x)/math.tau+.5)[int(mode)], 0, 1)
+        if op == "rgb_to_hsv":
+            rgb = args[1]
+            r, g, b = np.moveaxis(rgb, -1, 0)
+            v = np.max(rgb, axis=-1)
+            d = v - np.min(rgb, axis=-1)
+            h = np.where(v == r, (g-b)/d, np.where(v == g, 2+(b-r)/d, 4+(r-g)/d))
+            valid = (v != 0) & (d != 0)
+            return np.stack((np.where(valid, (h/6)%1, 0), np.where(valid, d/v, 0), v), axis=-1)
+        if op == "hsv_to_rgb":
+            h, s, v = np.split(args[1], 3, axis=-1)
+            h = np.where(h == 1, 0, h)*6
+            h = np.where((h < 0) | (h >= 6), 5 + (h - np.floor(h)), h)
+            channels = np.concatenate((np.abs(h-3)-1, 2-np.abs(h-2), 2-np.abs(h-4)), axis=-1)
+            return v*(1+s*(np.clip(channels, 0, 1)-1))
         if op == "closure_radiance":
             return args[0]
         if op == "closure_empty":
@@ -1638,8 +1806,11 @@ class EvaluatedGraph(ShaderGraph):
             return (1-t)*a + t*b
         if op == "clamp":
             return np.clip(*args)
-        if op == "div":
+        if op in {"div", "floor_mod", "mod"}:
             a, b = np.broadcast_arrays(*args)
+            if op != "div":
+                fn = np.mod if op == "floor_mod" else np.fmod
+                return fn(a, b, out=np.zeros_like(a), where=b != 0)
             return np.divide(a, b, out=np.zeros_like(a), where=b != 0)
         if op == "sqrt":
             return np.sqrt(np.maximum(args[0], 0))
@@ -1647,8 +1818,7 @@ class EvaluatedGraph(ShaderGraph):
             return args[0] - np.floor(args[0])
         fn = {"add": np.add, "closure_add": np.add, "sub": np.subtract, "mul": np.multiply,
               "closure_emission": np.multiply, "min": np.minimum, "max": np.maximum, "abs": np.abs,
-              "floor": np.floor, "ceil": np.ceil, "sin": np.sin, "cos": np.cos, "pow": np.power,
-              "mod": np.fmod, "floor_mod": np.mod}.get(op)
+              "floor": np.floor, "ceil": np.ceil, "sin": np.sin, "cos": np.cos, "pow": np.power}.get(op)
         if fn is None:
             raise ValueError("unsupported export-time operation " + op)
         return fn(*args)
@@ -1667,7 +1837,12 @@ class EvaluatedGraph(ShaderGraph):
 
 def view_layer_value(name, output):
     # Only RNA property lookup is allowed. Never evaluate a path as Python.
-    for owner in (bpy.context.view_layer, bpy.context.scene, bpy.context.scene.world):
+    return numeric_attribute((bpy.context.view_layer, bpy.context.scene, bpy.context.scene.world),
+                             name, output, "View Layer")
+
+
+def numeric_attribute(owners, name, output, domain):
+    for owner in owners:
         if owner is None:
             continue
         try:
@@ -1676,15 +1851,19 @@ def view_layer_value(name, output):
             continue
         if isinstance(value, (int, float)):
             rgb, alpha = (float(value),)*3, 1.
-        elif not isinstance(value, str) and hasattr(value, "__len__") and len(value) in (3, 4):
+        elif not isinstance(value, str) and hasattr(value, "__len__") and 1 <= len(value) <= 4:
             if not all(isinstance(x, (float, int)) for x in value):
                 continue
-            rgb, alpha = tuple(value[:3]), value[3] if len(value) == 4 else 1.
+            rgb = tuple(value[:3]) + (0.,)*max(0, 3-len(value))
+            alpha = value[3] if len(value) == 4 else 1.
         else:
             continue
         if output == "Alpha":
             return alpha
         return sum(rgb)/3 if output == "Fac" else rgb
+    if domain == "Object":
+        # Cycles supplies zero for missing per-object custom properties.
+        return 0. if output in {"Alpha", "Fac"} else (0., 0., 0.)
     raise ValueError("missing numeric View Layer attribute %r" % name)
 
 
@@ -1744,16 +1923,24 @@ def image_link(socket, images, role="base color"):
     return (*image_texture(node, images, role), layer)
 
 
-def image_texture(node, images, role, *, graph=False):
+def image_filter(node, role, *, graph=False):
     if ((not graph and not default_mapping(node)) or
             not node.image or node.image.source not in {"FILE", "GENERATED"} or
-            node.projection != "FLAT" or node.extension not in {"REPEAT", "EXTEND"} or
-            node.interpolation not in {"Linear", "Closest"}):
+            node.projection != "FLAT" or
+            node.extension not in ({"REPEAT", "EXTEND", "CLIP", "MIRROR"} if graph else {"REPEAT", "EXTEND"}) or
+            node.interpolation not in ({"Linear", "Closest", "Cubic"} if graph else {"Linear", "Closest"})):
         raise ValueError("unsupported %s link" % role)
+    mode = node.interpolation.lower()
+    if node.extension != "REPEAT" or mode == "cubic":
+        mode += "_" + node.extension.lower()
+    return mode
+
+
+def image_texture(node, images, role):
+    mode = image_filter(node, role)
     image = node.image.original
     if image not in images:
         images[image] = ("t%d" % len(images), image_pixels(image))
-    mode = node.interpolation.lower() + ("_extend" if node.extension == "EXTEND" else "")
     return images[image][0], mode
 
 
@@ -2625,9 +2812,13 @@ def medium_params(mat, *, box=False):
             return constant_input(n, key)
         return tuple(map(float, EvaluatedGraph().input(n.inputs[key], path)))
 
-    stack = [(root, ())]
+    stack = [(root, (), 1.)]
+    remaining = 4096
     while stack:
-        link, path = stack.pop()
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError("volume graph exceeds 4096 expanded closures")
+        link, path, weight = stack.pop()
         n = link.from_node
         while n.type == "REROUTE":
             link = active_link(n.inputs[0])
@@ -2639,9 +2830,17 @@ def medium_params(mat, *, box=False):
                        for i in out.inputs if i.identifier == link.from_socket.identifier and i.is_linked]
             if len(sockets) != 1:
                 raise ValueError("missing volume group output")
-            stack.append((active_link(sockets[0]), path + (n,)))
+            stack.append((active_link(sockets[0]), path + (n,), weight))
         elif n.type == "ADD_SHADER":
-            stack.extend((active_link(i), path) for i in n.inputs if i.is_linked)
+            stack.extend((active_link(i), path, weight) for i in n.inputs if i.is_linked)
+        elif n.type == "MIX_SHADER":
+            factor = float(EvaluatedGraph().input(n.inputs[0], path)[0])
+            if not math.isfinite(factor):
+                raise ValueError("non-finite volume mix factor")
+            factor = min(1., max(0., factor))
+            for branch, share in zip(n.inputs[1:3], (1-factor, factor)):
+                if share and branch.is_linked:
+                    stack.append((active_link(branch), path, weight*share))
         elif n.bl_idname == "ShaderNodeVolumePrincipled":
             if uniform(n, "Blackbody Intensity")[0] > 0:
                 raise ValueError("Principled Volume blackbody is unsupported")
@@ -2649,8 +2848,8 @@ def medium_params(mat, *, box=False):
                 raise ValueError("Principled Volume color attributes are unsupported")
             color = uniform(n, "Color")
             absorption = uniform(n, "Absorption Color")
-            density = max(0., uniform(n, "Density")[0])
-            strength = max(0., uniform(n, "Emission Strength")[0])
+            density = weight * max(0., uniform(n, "Density")[0])
+            strength = weight * max(0., uniform(n, "Emission Strength")[0])
             tint = uniform(n, "Emission Color")
             if min(color + absorption + tint) < 0:
                 raise ValueError("Principled Volume has a negative color")
@@ -2664,9 +2863,9 @@ def medium_params(mat, *, box=False):
         elif n.bl_idname == "ShaderNodeVolumeCoefficients":
             if n.phase not in {"HENYEY_GREENSTEIN", "DRAINE"}:
                 raise ValueError("%s phase %s is not supported" % (n.name, n.phase.lower()))
-            absorb = uniform(n, "Absorption Coefficients")
-            scatter = uniform(n, "Scatter Coefficients")
-            emit = uniform(n, "Emission Coefficients")
+            absorb = tuple(weight*c for c in uniform(n, "Absorption Coefficients"))
+            scatter = tuple(weight*c for c in uniform(n, "Scatter Coefficients"))
+            emit = tuple(weight*c for c in uniform(n, "Emission Coefficients"))
             if any(c < 0 for c in absorb + scatter + emit):
                 raise ValueError("%s has a negative coefficient" % n.name)
             emission = [a + c for a, c in zip(emission, emit)]
@@ -2693,6 +2892,7 @@ def medium_params(mat, *, box=False):
                         density, field = generated_density(n.inputs["Density"])
                     except ValueError as error:
                         raise ValueError("%s Density is linked (%s, %s)" % (n.name, noise_error, error)) from error
+            density *= weight
             if n.bl_idname == "ShaderNodeVolumeAbsorption":
                 if not all(0 <= c <= 1 for c in color):
                     raise ValueError("%s Color is outside [0, 1]" % n.name)
@@ -3307,6 +3507,11 @@ def material_params(mat, images, special_warned=False, graph=None):
                     for note in notes:
                         warn("material %s: %s" % (mat.name, note))
                     principled = (values, mr, n.distribution == "MULTI_GGX", coat) if values else None
+                    # A dielectric's diffuse weight can exceed one. Keep legacy
+                    # base_color saturation for conductor reflectance.
+                    if (direct_graph and principled and not values[0] and not n.inputs["Metallic"].is_linked
+                            and "base_color" in direct_graph.bindings):
+                        direct_graph.bindings["principled_weight"] = direct_graph.bindings.pop("base_color")
                     if n == shader:
                         emission, notes = emission_params(n, surface, mr if values else None, direct_graph)
                         for note in notes:
@@ -3567,6 +3772,40 @@ def environment_pixels(socket):
     return image_pixels(node.image.original, environment=True), transform
 
 
+def window_checker(scene, socket):
+    """Represent an infinite Window checker by a projective two-by-two tile."""
+    import numpy as np
+    link = active_link(socket)
+    node = link.from_node
+    camera = scene.camera
+    if (node.type != "TEX_CHECKER" or link.from_socket.identifier != "Color" or not default_mapping(node)
+            or not camera or camera.data.type != "PERSP" or scene.render.use_motion_blur
+            or camera.data.dof.use_dof):
+        raise ValueError("expected a perspective Window checker")
+    source = active_link(node.inputs["Vector"])
+    if source.from_node.type != "TEX_COORD" or source.from_socket.identifier != "Window":
+        raise ValueError("expected Window coordinates")
+    graph = EvaluatedGraph()
+    a, b = (graph.read(node.inputs[key]) for key in ("Color1", "Color2"))
+    scale = float(graph.read(node.inputs["Scale"])[0])
+    pixels = np.array([[b, a], [a, b]], dtype=np.float32)
+    if pixels.min() < 0:
+        raise ValueError("negative checker radiance")
+    peak = max(1., float(pixels.max()))
+    frame = camera.data.view_frame(scene=scene)
+    view = camera.matrix_world.normalized().inverted().to_3x3()
+    rows = []
+    for axis in (0, 1):
+        edges = [p[axis]/-p.z for p in frame]
+        span = max(edges)-min(edges)
+        row = (view.row[axis] + min(edges)*view.row[2]) * (.5*scale/span)
+        rows.extend((*row, 0.))
+    rows.extend((*(-view.row[2]), 0.))
+    if not all(abs(x) <= 1e12 for x in rows):
+        raise ValueError("checker projection out of range")
+    return (peak, ("linear", (pixels/peak).astype(">f4"))), " mapping " + f(*rows) + " projective"
+
+
 def world_rgb(scene, images=None):
     w = scene.world
     if not w:
@@ -3617,7 +3856,10 @@ def world_rgb(scene, images=None):
             try:
                 if images is None:
                     raise ValueError("environment requires constant Strength and image export")
-                (scale, pixels), transform = environment_pixels(color)
+                if color.links[0].from_node.type == "TEX_CHECKER":
+                    (scale, pixels), transform = window_checker(scene, color)
+                else:
+                    (scale, pixels), transform = environment_pixels(color)
                 images.append(("environment", pixels, transform))
                 return (s * scale,) * 3
             except ValueError as error:
@@ -3824,6 +4066,27 @@ def vertex_field(group, ob, socket):
             raise ValueError("muted field")
         if node.type == "TEX_COORD" and src.identifier == "Generated" and not node.from_instancer:
             result = generated()
+        elif node.type == "TEX_IMAGE":
+            if (not node.image or node.image.source not in {"FILE", "GENERATED"}
+                    or node.projection != "FLAT" or not default_mapping(node)
+                    or node.interpolation not in {"Linear", "Closest", "Cubic"}):
+                raise ValueError("unsupported displacement image")
+            sampler = new("GeometryNodeImageTexture")
+            sampler.inputs["Image"].default_value = node.image
+            sampler.extension, sampler.interpolation = node.extension, node.interpolation
+            vector = node.inputs["Vector"]
+            if vector.is_linked:
+                uv = clone(active_link(vector).from_socket)
+            else:
+                layer = next((layer for layer in ob.data.uv_layers if layer.active_render), None)
+                if not layer:
+                    raise ValueError("missing displacement UV layer")
+                attr = new("GeometryNodeInputNamedAttribute")
+                attr.data_type = "FLOAT_VECTOR"
+                attr.inputs["Name"].default_value = layer.name
+                uv = attr.outputs["Attribute"]
+            link(uv, sampler.inputs["Vector"])
+            result = sampler.outputs[src.identifier]
         elif node.type == "REROUTE":
             result = clone(active_link(node.inputs[0]).from_socket)
         else:
@@ -5443,7 +5706,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             mw = frozen.setdefault(("transform", instance_key(inst)), mw.copy())
         if ob.type == "LIGHT":
             falloff = area_falloff(ob.data) if ob.data.type == "AREA" else None
-            lamp_color = lamp_rgb(ob, False if ob.data.type == "POINT" else None, falloff)
+            lamp_color = lamp_rgb(ob, False if ob.data.type == "POINT" else None, falloff, inst)
             links = getattr(ob.original, "light_linking", None)
             group = groups.get(links.receiver_collection) if links else None
             linked = " link %d" % group[0] if group else ""
@@ -5678,8 +5941,11 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     graphs[n] = ShaderGraph(images, ob, mw, mt, motion_keys.camera() if motion_keys else None)
                     graphs[n].random = object_random(inst)
                     graphs[n].render_mesh = me
-                if inst.is_instance and inst.particle_system:
-                    graphs[n].particle_index = inst.persistent_id[0]
+                if inst.is_instance:
+                    graphs[n].instancer = inst.parent
+                    if inst.particle_system:
+                        graphs[n].particle_settings = inst.particle_system.settings
+                        graphs[n].particle_index = inst.persistent_id[0]
                 graphs[n].depsgraph = dg
                 color, mappings[n], normals[n], bumps[n], principled, emission = material_params(
                     mt, images, special_warned=mt is not None and specials.get(mt) is False, graph=graphs[n])
@@ -5908,7 +6174,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             tris.append("object -1")
         ob.to_mesh_clear()
     tris[:0] = [line for name, graph in graphs.items() for line in graph.records(name)]
-    return mats, tris, lights, list(images.values())
+    return mats, tris, lights, [record[:2] for record in images.values()]
 
 
 CLAMP_FACTS = {"lights": [], "surfaces": {}, "omitted": False}
@@ -5918,12 +6184,15 @@ LIGHT_VISIBILITY = ("visible_diffuse", "visible_glossy", "visible_transmission",
                     "visible_shadow")
 
 
-def lamp_emission(tree, camera=None):
+def lamp_emission(tree, camera=None, instance=None):
     output = tree.get_output_node("CYCLES") if tree else None
     if not output:
         return (1.,) * 3
     try:
-        rgb = tuple(map(float, EvaluatedGraph(camera=camera).read(output.inputs["Surface"])))
+        graph = EvaluatedGraph(camera=camera)
+        if instance is not None:
+            graph.ob, graph.world, graph.random = instance.object, instance.matrix_world, object_random(instance)
+        rgb = tuple(map(float, graph.read(output.inputs["Surface"])))
         if len(rgb) != 3 or min(rgb) < 0:
             raise ValueError("invalid light emission")
         return rgb
@@ -5955,12 +6224,12 @@ def area_falloff(light):
     return None
 
 
-def lamp_rgb(ob, camera=None, falloff=None):
+def lamp_rgb(ob, camera=None, falloff=None, instance=None):
     light = ob.data
     temperature = light.temperature_color if getattr(light, "use_temperature", False) else (1.,) * 3
     try:
         emission = falloff[0] if falloff else (
-            lamp_emission(light.node_tree, camera) if getattr(light, "use_nodes", False) else (1.,) * 3)
+            lamp_emission(light.node_tree, camera, instance) if getattr(light, "use_nodes", False) else (1.,) * 3)
     except ValueError as error:
         warn("light %s: %s, using lamp power without nodes" % (ob.name, error))
         emission = (1.,) * 3
@@ -6497,7 +6766,7 @@ def medium_records(ob, me, mw, names, co, records):
     return reasons
 
 
-class _CollectEngine(bpy.types.RenderEngine):
+class _CollectEngine(bpy.types.RenderEngine if bpy else object):
     """Receives the depsgraph that a render would use (render visibility, render modifier levels)."""
 
     bl_idname = "BR_EXPORT_COLLECT"

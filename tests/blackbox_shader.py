@@ -190,6 +190,50 @@ bind paint roughness r
             assert abs(a-b) < 3e-5 * max(1, b), (filt, i, a, b)
 
 
+def image_edges(case, render):
+    """A one-texel image at the corner keeps half a linear or cubic kernel on each axis."""
+    rng = random.Random(case["seed"])
+    rgb = [rng.randrange(1, 16)/16 for _ in range(3)]
+    row = struct.pack(">3f", *rgb).hex()
+    head = CAMERA + RGB + f" emission 1 1 1\ntex t 1 1 linear\nrow {row}\n"
+    for mode, u, coverage in (("linear_clip", 0, .25), ("cubic_clip", 0, (23/48)**2),
+                              ("closest_clip", -.25, 0), ("cubic_mirror", -2.25, 1),
+                              ("cubic_extend", 3.5, 1), ("cubic_repeat", -.75, 1)):
+        graph = f"""node paint p color {u} {u} 0
+node paint c image t {mode} p
+node paint hsv rgb_to_hsv 0 c
+node paint out hsv_to_rgb 0 hsv
+bind paint emission_color out
+"""
+        pixels = render(head + graph + PLANE, seed=case["seed"], depth=1)
+        for i, got in enumerate(pixels):
+            assert abs(got - rgb[i%3]*coverage) < 2e-5, (mode, i, got, rgb, coverage)
+
+    # Beyond the edge, all four horizontal taps extend the red texel.
+    # Clamping the sample center first would leak green into the result.
+    row = struct.pack(">6f", 1, 0, 0, 0, 1, 0).hex()
+    scene = CAMERA + RGB + f""" emission 1 1 1
+tex t 2 1 linear
+row {row}
+node paint p color -1 .5 0
+node paint c image t cubic_extend p
+bind paint emission_color c
+"""
+    for i, got in enumerate(render(scene + PLANE, seed=case["seed"], depth=1)):
+        assert abs(got - (1, 0, 0)[i%3]) < 2e-5, (i, got)
+
+    # Combine Color treats out-of-range hues as sector five. Decode the
+    # resulting sRGB after the conversion to exercise both branches.
+    graph = """node paint hsv color 1.5 1 .5
+node paint encoded hsv_to_rgb 0 hsv
+node paint out srgb_to_linear 0 encoded
+bind paint emission_color out
+"""
+    half = ((.5 + .055)/1.055)**2.4
+    for i, got in enumerate(render(head + graph + PLANE, seed=case["seed"], depth=1)):
+        assert abs(got - (half, 0, half)[i%3]) < 2e-5, (i, got)
+
+
 def invalid_image(rng, index):
     head = CAMERA + RGB + "\ntex t 1 1 linear\nrow 3f0000003f0000003f000000\nnode paint p uv\n"
     sample = "node paint c image t linear p"
@@ -488,6 +532,15 @@ bind paint emission_color e
             assert abs(got - want) < 3e-5, (target, i, got, want)
 
 
+    # The diffuse contribution of a layered dielectric may exceed one,
+    # even though a standalone Diffuse BSDF saturates its Color socket.
+    for op, red in (("diffuse", 1.), ("diffuse_weight", 1.75)):
+        head = CAMERA + SUN + RGB + "\nnode paint c color 1.75 .25 .5\n"
+        surface = f"node paint d closure_{op} c\nbind paint surface d\n"
+        for i, got in enumerate(render(head + surface + PLANE, depth=1, seed=case["seed"])):
+            assert abs(got - (red, .25, .5)[i%3]) < 3e-5, (op, i, got)
+
+
 def invalid_diffuse_sum(rng, index):
     """Mutate the binding, material model, and mapping on a Lambertian sum."""
     bind = "bind paint diffuse_weight c\n"
@@ -634,7 +687,8 @@ def invalid_pattern(rng, index):
     return (scene + "node paint bad " + bad[index % len(bad)] + "\n" + PLANE).encode(), True
 
 
-PROPERTIES = {"shader-blackbody": (generate, blackbody),
+PROPERTIES = {"shader-image-edges": (image_case, image_edges),
+              "shader-blackbody": (generate, blackbody),
               "shader-patterns": (generate, patterns),
               "shader-diffuse-sum": (generate, diffuse_sum),
               "shader-math": (generate, shader_math),

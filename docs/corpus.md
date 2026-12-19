@@ -24,6 +24,7 @@ python3 tools/corpus.py run blender/shader/blackbody --aux
 ```
 
 Fetch dependencies with `--dependencies`. Only acquisition and pin updates need the network.
+The active image in `big_quad_50452.blend` comes from the original [Blender report](https://projects.blender.org/blender/blender/issues/50452). The catalog pins the archived PNG by byte count and SHA-256. Preparation and farm transport verify it independently of the scene and reference image.
 Open the printed run's `index.html` for logs and replay commands. The run is a new folder under `build/corpus/runs/` with one numbered folder per scene. A row's replay command runs it again this way. Use `--mutation both --reduce` to isolate exposure and shift changes.
 
 Add `--ingest` to capture and verify each Blender input before opening the packaged source for export and Cycles.
@@ -117,3 +118,24 @@ Nine of 16 compared images met the exploratory linear RGB threshold (RMSE ≤ 0.
 - Equidistant fisheye and two native LuxCore configurations were unsupported. LuxCore blends test Blender's interpretation. Native scores need matched camera, materials, lighting, transport and linear film.
 
 Cycles uses box filtering and one fewer bounce than br depth. Compare fresh scene-linear RGB. Auxiliary passes and upstream display PNGs are diagnostic only.
+
+## Replaying Bevel UVs on Linux
+
+Blender 5.3.0 averages UVs in a set keyed by loop pointers. Address-dependent iteration can change the last bits between two independent evaluations. The optional [replay allocator](../tools/blender/replay_alloc.c) aligns allocations in the BMesh loop pool size range. It changes memory layout only. Snapshot comparison still requires identical raw digests. Other scenes or builds can still report differences.
+
+For Ubuntu 24.04 x86-64 with glibc, extract the verified Blender 5.3.0 Linux release in a private directory. From the checkout, set `runtime` to that directory's absolute path and run the following commands.
+
+```sh
+cc -shared -fPIC -o "$runtime/slabs.so" tools/blender/replay_alloc.c
+cat >"$runtime/blender" <<'SH'
+#!/bin/sh
+here=$(dirname "$0")
+export LD_PRELOAD="$here/slabs.so:/lib/x86_64-linux-gnu/libc.so.6"
+exec "$here/blender-5.3.0-linux-x64/blender" "$@"
+SH
+chmod 700 "$runtime/blender"
+export BR_INGEST_BLENDER="$runtime/blender"
+python3 tools/corpus.py preflight blender/shader/texture_coordinate_camera --ingest
+```
+
+Set the variable in the process running the corpus on each participating worker. The controller does not forward environment variables. The override applies only to ingestion. The worker continues to use its regular Blender for export and Cycles. The report records the ingestion build and rejects an override that does not match the pinned Blender revision. Keep the allocator local to the launcher. It uses glibc-specific symbols and can increase virtual memory use.

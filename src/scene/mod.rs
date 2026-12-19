@@ -22,10 +22,29 @@ pub struct Mapping {
     pub image: Image,
     pub closest: bool,
     pub extend: bool,
+    pub cubic: bool,
+    pub clip: bool,
+    pub mirror: bool,
     pub uv: [f32; 6],
     pub overlay: Option<[Frame; 3]>,
 }
 impl Mapping {
+    pub(crate) fn shader(image: Image, mode: &str) -> Result<Self> {
+        let Some((filter, edge)) = mode.split_once('_') else {
+            return Self::identity(image, mode);
+        };
+        if !matches!(edge, "extend" | "repeat" | "clip" | "mirror") {
+            return Err("invalid texture extension".into());
+        }
+        let cubic = filter == "cubic";
+        let mut m = Self::identity(image, if cubic { "linear" } else { filter })?;
+        m.cubic = cubic;
+        m.extend = edge == "extend";
+        m.clip = edge == "clip";
+        m.mirror = edge == "mirror";
+        Ok(m)
+    }
+
     pub(crate) fn identity(image: Image, filter: &str) -> Result<Self> {
         if !matches!(
             filter,
@@ -39,6 +58,9 @@ impl Mapping {
             overlay: None,
             closest: filter.starts_with("closest"),
             extend: filter.ends_with("_extend"),
+            cubic: false,
+            clip: false,
+            mirror: false,
         })
     }
 }
@@ -402,6 +424,8 @@ pub struct Scene {
     pub environment_mapping: Option<[[f64; 4]; 3]>,
     /// `poles`: latitude filtering stops at the first and last rows instead of wrapping.
     pub environment_poles: bool,
+    /// Nearest repeated image after homogeneous division of the mapped ray.
+    pub environment_projective: bool,
     /// World visibility by the event producing the escaping ray.
     pub world_no_camera: bool,
     pub world_no_diffuse: bool,
@@ -1317,6 +1341,8 @@ impl Parser {
                     None
                 };
                 s.environment_poles = s.environment.is_some() && f.flag("poles");
+                s.environment_projective =
+                    s.environment.is_some() && !s.environment_poles && f.flag("projective");
                 if self.gpu && s.world.smallest() < 0. {
                     return Err("negative background".into());
                 }

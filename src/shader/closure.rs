@@ -5,7 +5,7 @@ use super::{Frame, LIMIT, Vec3};
 #[derive(Clone, Copy)]
 pub(super) enum Closure {
     Empty,
-    Diffuse([u8; 3], Normal),
+    Diffuse([u8; 3], Normal, bool),
     Translucent([u8; 3], Normal),
     Toon([u8; 3], u8, u8, Normal),
     Refraction([u8; 3], u8, u8, Normal),
@@ -91,7 +91,7 @@ impl Closure {
         let mut extra = [0.; 4];
         let mut axis = 0.;
         let normal = match self {
-            Diffuse(_, n)
+            Diffuse(_, n, _)
             | Translucent(_, n)
             | Toon(_, _, _, n)
             | Refraction(_, _, _, n)
@@ -104,7 +104,7 @@ impl Closure {
         };
         let (op, rgb, x, y, z) = match self {
             Empty => (0, [0; 3], 0, 0, 0),
-            Diffuse(c, _) => (1, c, 0, 0, 0),
+            Diffuse(c, _, weight) => (1, c, u8::from(weight), 0, 0),
             Translucent(c, _) => (12, c, 0, 0, 0),
             Toon(c, a, b, _) => (13, c, a, b, 0),
             Refraction(c, a, b, _) => (14, c, a, b, 0),
@@ -316,10 +316,15 @@ pub(super) fn interpret(
                     transparent[j] += w[j] * read(c[j]).max(0.);
                 }
             }
-            Diffuse(c, None) => {
+            Diffuse(c, None, weight) => {
                 if scatter {
                     for j in 0..3 {
-                        diffuse[j] += w[j] * unit(c[j]);
+                        diffuse[j] += w[j]
+                            * if weight {
+                                read(c[j]).max(0.)
+                            } else {
+                                unit(c[j])
+                            };
                     }
                 }
             }
@@ -346,7 +351,7 @@ pub(super) fn interpret(
                     total += magnitude;
                 }
             }
-            Diffuse(_, Some(_))
+            Diffuse(_, Some(_), _)
             | Translucent(..)
             | Toon(..)
             | Refraction(..)
@@ -393,7 +398,7 @@ pub(super) fn interpret(
             }
             if matches!(
                 node,
-                Empty | Add(..) | Mix(..) | Emission(..) | Transparent(..) | Diffuse(_, None)
+                Empty | Add(..) | Mix(..) | Emission(..) | Transparent(..) | Diffuse(_, None, _)
             ) {
                 continue;
             }
@@ -411,10 +416,12 @@ pub(super) fn interpret(
                         _ => selected.translucent = true,
                     }
                 }
-                Diffuse(c, Some(n)) => {
+                Diffuse(c, Some(n), weight) => {
                     normal = Some(n);
                     selected = Scattering {
-                        color: c.map(unit).into(),
+                        color: c
+                            .map(|id| if weight { read(id).max(0.) } else { unit(id) })
+                            .into(),
                         ..Default::default()
                     };
                 }

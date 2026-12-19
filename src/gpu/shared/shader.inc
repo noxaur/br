@@ -19,6 +19,44 @@ BR_FN float safe_pow(float a, float b) {
 }
 BR_FN float lower(float a, float b) { return a < b ? a : b; }
 BR_FN float higher(float a, float b) { return a > b ? a : b; }
+// Reduce periodic coordinates before conversion to bounded texel indices.
+BR_FN float imageAxis(float u, int n, int flags) {
+    if (flags & (32|1)) return lower(higher(u*n,-3.f),float(n+3));
+    float period = (flags & 64) ? 2.f : 1.f;
+    return (u - floor(u/period)*period)*n;
+}
+BR_FN int imageTap(int i, int n, int flags) {
+    if (flags & 32) return i<0 || i>=n ? -1 : i;
+    if (flags & 1) return i<0 ? 0 : i>=n ? n-1 : i;
+    int period = (flags & 64) ? 2*n : n;
+    i = (i%period + period)%period;
+    return i<n ? i : period-1-i;
+}
+BR_FN float imageWeight(int k, float t, int flags) {
+    if (!(flags & 16)) return k==0 ? 1-t : t;
+    float q = k<1 ? t : 1-t;
+    if (k==0 || k==1) return (4-6*q*q+3*q*q*q)/6;
+    q = 1-q;
+    return q*q*q/6;
+}
+BR_FN BR_VEC filteredImage(BR_FRAME pixels, int w, int h, float u, float v, int flags, bool nearest) {
+    float x=imageAxis(u,w,flags)-(nearest ? 0.f : .5f);
+    float y=imageAxis(v,h,flags)-(nearest ? 0.f : .5f);
+    int ix=int(floor(x)), iy=int(floor(y));
+    int start=(flags&16) ? -1 : 0, end=(flags&16) ? 3 : nearest ? 1 : 2;
+    BR_VEC c={0,0,0};
+    for (int j=start; j<end; ++j) {
+        int b=imageTap(iy+j,h,flags);
+        if (b<0) continue;
+        float wy=nearest ? 1.f : imageWeight(j,y-iy,flags);
+        for (int i=start; i<end; ++i) {
+            int a=imageTap(ix+i,w,flags);
+            float wx=nearest ? 1.f : imageWeight(i,x-ix,flags);
+            if (a>=0) c=c+BR_GET(pixels[b*w+a])*(wx*wy);
+        }
+    }
+    return c;
+}
 BR_FN int shaderInt(float x) {
     if (x>=2147483648.f) return 2147483647;
     return int(higher(x,-2147483648.f));
@@ -413,7 +451,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 BR_VEC rgb = {higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 if (kind == 1 && scatter) {
                     BR_VEC bounded = {shaderUnit(rgb.x),shaderUnit(rgb.y),shaderUnit(rgb.z)};
-                    diffuse = diffuse + bounded*w;
+                    diffuse = diffuse + (arg.x!=0 ? rgb : bounded)*w;
                 }
                 if (kind == 2) tint = tint + rgb*w;
                 if (kind == 3) {
@@ -461,6 +499,8 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 result.roughness = shaderUnit(r[int(arg.y)]);
                 result.weight = sum;
                 int kind = int(leaf.x);
+                if (kind==1 && arg.x!=0)
+                    result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 if (kind==12) result.translucent=true;
                 else if (kind==13) {
                     result.toon=true;
