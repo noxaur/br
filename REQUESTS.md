@@ -153,16 +153,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Read named attributes on Curves objects in shader graphs. The exporter warns and drops the link.
 - Export deforming Curves and point clouds for motion blur. Only the object transform moves.
 - Render point clouds above 838,860 points. Their spheres exceed the triangle limit and the exporter omits the object.
-- Record which .br records each object instance produced, so the ingestion report can account per instance.
-- Capture generated Geometry Nodes volumes and Mantaflow caches for snapshot-only lowering alongside file-backed OpenVDB samples.
-- Capture several frames per ingestion package for animation and motion blur.
-- Lower surface graphs from the ingestion snapshot without Blender.
-- Package custom OpenColorIO configurations with the ingestion source.
-- Check ingestion replay between Blender versions and between macOS and Linux.
-- Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
-- Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
-
-- Investigate deterministic Blender Bevel UV evaluation for the eight texture coordinate scenes while retaining raw evaluated values.
 
 ## Deferred until performance work resumes
 

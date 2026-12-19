@@ -99,7 +99,7 @@ SNAPSHOT_UNTRACKED = (
     # The corpus runner and its pinned catalog, for tools/corpus.py run --farm. Corpus inputs never ship
     # in a snapshot: tools/corpus_farm.py sends each one only after proving it against these pins.
     "tools/corpus.py", "tools/corpus_catalog.py", "tools/corpus_images.py", "tools/corpus_host.py",
-    "tools/ingest.py", "tools/ingest_lower.py", "tools/ingest_blend.py",
+    "tools/ingest.py", "tools/ingest_lower.py", "tools/ingest_blend.py", "tools/ingest_sandbox.py",
     "tools/blender/ingest.py", "tools/blender/ingest_snapshot.py",
     "tools/blender/corpus.py", "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt", "corpus/broad.txt",
 )

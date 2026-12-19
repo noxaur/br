@@ -6,6 +6,7 @@
 Nothing here runs embedded scripts, saves the .blend or writes outside the output folder.
 """
 from collections import Counter
+from contextlib import ExitStack
 import glob
 import hashlib
 import json
@@ -231,10 +232,42 @@ def scan_dependencies(paths, diagnostics):
         return os.path.join(paths.root, *target.split("/"))
 
     if paths.remap:
+        # Reload libraries first. Reload can invalidate previously visited
+        # data-blocks and can introduce new absolute references.
+        bpy.data.file_path_foreach(relink, visit_types={"LIBRARY"}, flags=set())
+        for library in sorted(relinked, key=lambda o: o.name):
+            library.reload()
+        relinked.clear()
         bpy.data.file_path_foreach(relink, flags=set())
         for owner in sorted(relinked, key=lambda o: (o.id_type, o.name)):
-            if owner.id_type in ("LIBRARY", "IMAGE"):
+            if owner.id_type == "IMAGE":
                 owner.reload()
+            elif owner.id_type in {"FONT", "SOUND", "CACHEFILE"} and not getattr(owner, "packed_file", None):
+                name, kind = owner.name, owner.id_type
+                if kind == "FONT":
+                    # A missing font has already cached Blender's fallback by
+                    # open_mainfile. Assigning filepath leaves that face alive.
+                    fresh = bpy.data.fonts.load(owner.filepath, check_existing=False)
+                    fresh.use_fake_user = owner.use_fake_user
+                    for key, value in owner.items():
+                        fresh[key] = value
+                    owner.user_remap(fresh)
+                    bpy.data.fonts.remove(owner)
+                    fresh.name = name
+                    for curve in bpy.data.curves:
+                        if isinstance(curve, bpy.types.TextCurve):
+                            curve.update_tag()
+                else:
+                    # BPath edits bypass the sound RNA setter. Cache files
+                    # also need an explicit refresh of the archive path list.
+                    owner.filepath = owner.filepath
+                    owner.update_tag()
+                    if kind == "CACHEFILE":
+                        with bpy.context.temp_override(edit_cachefile=owner):
+                            if "FINISHED" not in bpy.ops.cachefile.reload():
+                                raise ValueError("could not reload cache " + name)
+                diagnostics.add("dependency_reloaded", "info", name, kind)
+        bpy.context.view_layer.update()
     visited = []
     bpy.data.file_path_foreach(lambda owner, raw, meta: visited.append((owner, raw)) and None, flags=set())
     weak = set()
@@ -319,13 +352,43 @@ def scan_dependencies(paths, diagnostics):
         elif record["status"] == "optional_missing":
             diagnostics.add("dependency_optional_missing", "retained", record["raw"],
                             "not packaged: " + ", ".join(record["inactive"]))
+    config = os.environ.get("BR_INGEST_OCIO")
+    color = bpy.data.colorspace
+    if not config and color.ocio_config_source == "PROJECT":
+        config = bpy.path.abspath(color.ocio_config_path)
+    if config:
+        rel = paths.inside(config)
+        if not rel or "/" not in rel or not os.path.isfile(config):
+            raise ValueError("custom OCIO config needs a dedicated subdirectory inside the capture root")
+        if color.is_missing_opencolorio_config or color.is_failed_opencolorio_config:
+            raise ValueError("Blender could not load the custom OCIO configuration")
+        folder = os.path.dirname(config)
+        files = []
+
+        def unreadable(exc):
+            raise exc
+
+        for base, dirs, leaves in os.walk(folder, onerror=unreadable):
+            for leaf in dirs + leaves:
+                path = os.path.join(base, leaf)
+                if os.path.islink(path) or paths.inside(path) is None:
+                    raise ValueError("unsafe path in OCIO directory")
+                if leaf in leaves:
+                    if not os.path.isfile(path):
+                        raise ValueError("special file in OCIO directory")
+                    files.append(path)
+        files.sort()
+        result.append(dict(raw="<ROOT>/" + rel, authored="configuration", raw_sha256=raw_digest(rel),
+                           kind="ocio", relative_to=None, users=[], status="present",
+                           files=[paths.inside(f) for f in files], _abs=files))
     return result
 
 
 class Walker:
     """Record RNA properties generically, so unknown node and setting types are kept in full."""
 
-    def __init__(self, paths, diagnostics):
+    def __init__(self, paths, diagnostics, probes=()):
+        self.probes = probes
         self.paths = paths
         self.diagnostics = diagnostics
         self.unreadable = 0
@@ -463,6 +526,8 @@ class Walker:
             self.truncated += 1
             return {"omitted": "collection limit", "count": count}
         items = list(value)
+        if self.probes:
+            items = [item for item in items if not isinstance(item, bpy.types.Object) or item.original not in self.probes]
         fresh = []
         for i, item in enumerate(items):
             if item is None or isinstance(item, bpy.types.ID):
@@ -516,7 +581,7 @@ def authored_snapshot(paths, diagnostics):
     return dict(version=SNAPSHOT_VERSION, datablocks=blocks)
 
 
-def inspect_safety(scene, diagnostics):
+def inspect_safety(scene, diagnostics, frame, times):
     """Report content that Blender did not run, and data that only Blender can evaluate again."""
     if scene.render.use_freestyle:
         diagnostics.add("freestyle", "retained", scene.name,
@@ -541,8 +606,9 @@ def inspect_safety(scene, diagnostics):
     for item in sorted(scripted):
         diagnostics.add("driver_not_run", "blocked", item, "Python driver expression was not evaluated")
     if animated:
-        diagnostics.add("animation_single_frame", "retained", scene.name,
-                        "%d animated data-blocks. The snapshot holds frame %s only" % (animated, scene.frame_current))
+        diagnostics.add("animation_samples" if times else "animation_single_frame", "retained", scene.name,
+                        "%d animated data-blocks. Captured frame %s and %d additional samples" %
+                        (animated, scene.frame_current if frame is None else frame, len(times)))
     trees = [g for g in bpy.data.node_groups]
     for owners in (bpy.data.materials, bpy.data.worlds, bpy.data.lights):
         trees += [o.node_tree for o in owners if o.node_tree]
@@ -567,9 +633,9 @@ def inspect_safety(scene, diagnostics):
             diagnostics.add("particle_state", "retained", "%s/%s" % (ob.name, system.name),
                             "particle state depends on the cached simulation in the source file")
     color = bpy.data.colorspace
-    if getattr(color, "ocio_config_source", "BLENDER") != "BLENDER":
+    if color.ocio_config_source == "FALLBACK":
         diagnostics.add("custom_color_config", "retained", "color management",
-                        "a custom OpenColorIO configuration is named but not packaged")
+                        "Blender is using its fallback OpenColorIO configuration")
 
 
 def blob(arrays):
@@ -654,7 +720,37 @@ def pointcloud_geometry(cloud, diagnostics, subject):
                 strings=strings), arrays
 
 
-def volume_geometry(ob, diagnostics, subject, voxels):
+def grid_arrays(record, result, names, active, space):
+    shape, transform, samples = result
+    indices = sorted(samples)
+    record.update(field_shape=shape, index_matrix=[[number(x) for x in row] for row in transform],
+                  grid_order=names, space=space)
+    arrays = [(dict(name="index", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
+               np.asarray(indices, dtype="<i4"))]
+    arrays.append((dict(name="active", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
+                   np.asarray([active[k] if active is not None else (1 << len(names)) - 1 for k in indices], dtype="<i4")))
+    for j, name in enumerate(names):
+        arrays.append((dict(name=name, domain="GRID", dtype="<f4", components=3, count=len(indices)),
+                       np.asarray([samples[k][j] for k in indices], dtype="<f4")))
+    return record, arrays
+
+
+def fluid_geometry(ob, domain, diagnostics, subject):
+    import volume_export
+    record = dict(kind="volume", source="mantaflow", materials=material_names(ob.data), strings={})
+    try:
+        size = math.prod(domain.domain_resolution)
+        names = [name for name in ("density", "temperature", "flame", "color", "heat")
+                 if size and len(getattr(domain, name + "_grid", ())) in (size, 4 * size)]
+        result = volume_export.fluid_grids(ob, domain, names)
+        record["counts"] = dict(grids=len(names))
+        return grid_arrays(record, result, names, None, "WORLD")
+    except (RuntimeError, ValueError) as exc:
+        diagnostics.add("volume_voxels_not_expanded", "retained", subject, str(exc))
+        return None
+
+
+def volume_geometry(ob, diagnostics, subject, voxels, probes, dg):
     volume = ob.data
     grids = []
     try:
@@ -673,25 +769,15 @@ def volume_geometry(ob, diagnostics, subject, voxels):
     if voxels:
         import volume_export
         try:
-            sources = volume_export.vdb_grids(ob)
+            sources = (volume_export.evaluated_grids(ob, probes, dg) if ob.modifiers
+                       else volume_export.vdb_grids(ob))
             names = sorted(sources)
             if len(names) > 8:
                 raise ValueError("more than eight volume grids")
             active = {}
             result = volume_export.sparse_samples(sources, names, active)
             if result:
-                shape, transform, samples = result
-                indices = sorted(samples)
-                record.update(field_shape=shape, index_matrix=[[number(x) for x in row] for row in transform],
-                              grid_order=names, space=volume.render.space)
-                arrays = [(dict(name="index", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
-                           np.asarray(indices, dtype="<i4"))]
-                arrays.append((dict(name="active", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
-                               np.asarray([active[k] for k in indices], dtype="<i4")))
-                for j, name in enumerate(names):
-                    arrays.append((dict(name=name, domain="GRID", dtype="<f4", components=3, count=len(indices)),
-                                   np.asarray([samples[k][j] for k in indices], dtype="<f4")))
-                return record, arrays
+                return grid_arrays(record, result, names, active, volume.render.space)
         except (ValueError, RuntimeError) as exc:
             detail += " (%s)" % exc
     diagnostics.add("volume_voxels_not_expanded", "retained", subject, detail)
@@ -757,7 +843,8 @@ def order_mesh_edges(record, arrays):
 class Geometry:
     """Content-addressed store for evaluated geometry."""
 
-    def __init__(self, folder, diagnostics, order_edges, voxels):
+    def __init__(self, folder, diagnostics, order_edges, voxels, probes, dg):
+        self.probes, self.dg = probes, dg
         self.voxels = voxels
         self.order_edges = order_edges
         self.folder = folder
@@ -790,13 +877,25 @@ class Geometry:
         if ob.type in ("MESH", "CURVES", "POINTCLOUD", "VOLUME") and pointer in self.by_pointer:
             return self.by_pointer[pointer]
         if ob.type == "MESH":
+            fluid = None
+            if self.voxels:
+                for modifier in ob.modifiers:
+                    if (modifier.type == "FLUID" and modifier.domain_settings
+                            and modifier.domain_settings.domain_type == "GAS"):
+                        fluid = fluid_geometry(ob, modifier.domain_settings, self.diagnostics, subject)
+                        break
             # Subdivision can expose a wrapper with edge counts but no built-in
             # topology attributes. Materialize its evaluated mesh before indexing.
             materialize = self.order_edges and len(data.edges) and ".edge_verts" not in data.attributes
             if materialize:
                 data = ob.to_mesh()
             try:
-                key = self.store(*mesh_geometry(data, self.diagnostics, subject))
+                record, arrays = mesh_geometry(data, self.diagnostics, subject)
+                if fluid:
+                    # Preserve the domain mesh and append separate voxel arrays.
+                    record["fluid"], fields = fluid
+                    arrays.extend(fields)
+                key = self.store(record, arrays)
             finally:
                 if materialize:
                     ob.to_mesh_clear()
@@ -805,7 +904,7 @@ class Geometry:
         elif ob.type == "POINTCLOUD":
             key = self.store(*pointcloud_geometry(data, self.diagnostics, subject))
         elif ob.type == "VOLUME":
-            key = self.store(*volume_geometry(ob, self.diagnostics, subject, self.voxels))
+            key = self.store(*volume_geometry(ob, self.diagnostics, subject, self.voxels, self.probes, self.dg))
         elif ob.type in ("CURVE", "SURFACE", "FONT", "META"):
             try:
                 mesh = ob.to_mesh()
@@ -847,11 +946,11 @@ def material_names(data):
     return [m.name if m else None for m in getattr(data, "materials", ())]
 
 
-def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, order_edges, voxels):
+def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, order_edges, voxels, probes):
     """Instances, geometry and evaluated data-blocks of one dependency graph."""
     scene = depsgraph.scene_eval
-    walker = Walker(paths, diagnostics)
-    geometry = Geometry(os.path.join(folder, "geometry"), diagnostics, order_edges, voxels)
+    walker = Walker(paths, diagnostics, probes)
+    geometry = Geometry(os.path.join(folder, "geometry"), diagnostics, order_edges, voxels, probes, depsgraph)
     blocks = {}
 
     def block(value):
@@ -869,6 +968,8 @@ def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, o
     for inst in depsgraph.object_instances:
         ob = inst.object
         original = ob.original
+        if original in probes:
+            continue
         record = dict(object=id_ref(original)["id"], type=ob.type, is_instance=bool(inst.is_instance),
                       show_self=bool(inst.show_self), show_particles=bool(inst.show_particles),
                       parent=id_ref(inst.parent)["id"] if inst.is_instance and inst.parent else None,
@@ -1022,9 +1123,9 @@ def write_json(path, value):
         stream.write(canonical(value) + b"\n")
 
 
-def snapshot(scene, paths, diagnostics, folder, frame, dependencies, expected=None):
+def snapshot(scene, paths, diagnostics, folder, frame, dependencies, expected=None, times=()):
     """Write scene/datablocks.json, scene/evaluated.json and geometry blobs under folder."""
-    inspect_safety(scene, diagnostics)
+    inspect_safety(scene, diagnostics, frame, times)
     authored = authored_snapshot(paths, diagnostics)
     # RNA stores paths, so different texture pixels can leave every property unchanged.
     hashes = {}
@@ -1044,11 +1145,27 @@ def snapshot(scene, paths, diagnostics, folder, frame, dependencies, expected=No
             features = json.load(stream)
             order_edges = "mesh_edge_order" in features
             voxels = "volume_samples" in features
-    evaluated = evaluate(scene, lambda dg: evaluated_snapshot(dg, paths, diagnostics, folder, authored_render,
-                                                             order_edges, voxels), diagnostics)
+    def sample():
+        import volume_export
+        with ExitStack() as cleanup:
+            probes = volume_export.grid_probes(scene, cleanup) if voxels else {}
+            return evaluate(scene, lambda dg: evaluated_snapshot(dg, paths, diagnostics, folder, authored_render,
+                                                                 order_edges, voxels, probes), diagnostics)
+
+    evaluated = sample()
+    if times:
+        original = scene.frame_current, scene.frame_subframe
+        evaluated["samples"] = []
+        try:
+            for time in times:
+                scene.frame_set(math.floor(time), subframe=time - math.floor(time))
+                evaluated["samples"].append(sample())
+        finally:
+            scene.frame_set(original[0], subframe=original[1])
     write_json(os.path.join(folder, "scene", "datablocks.json"), authored)
     write_json(os.path.join(folder, "scene", "evaluated.json"), evaluated)
-    return dict(scene=scene.name, frame=evaluated["frame"], subframe=evaluated["subframe"], mode=evaluated["mode"],
+    return dict(**({"sample_times": times} if times else {}), scene=scene.name, frame=evaluated["frame"],
+                subframe=evaluated["subframe"], mode=evaluated["mode"],
                 counts=summarize(evaluated),
                 render=evaluated["render"], state_digest=digest(evaluated), authored_digest=digest(authored),
                 datablocks={name: len(items) for name, items in sorted(authored["datablocks"].items()) if items})
@@ -1128,52 +1245,59 @@ def compare_snapshots(captured_folder, replayed_folder):
         return copy
 
     same = compare_json(authored_old, authored_new, "authored", differences)
-    same = compare_json(strip(old), strip(new), "evaluated", differences) and same
-    if len(old["instances"]) == len(new["instances"]):
-        checked = set()
-        for i, (x, y) in enumerate(zip(old["instances"], new["instances"])):
-            pairs = [(x["geometry"], y["geometry"])] + list(zip(x["hair"], y["hair"]))
-            if len(x["hair"]) != len(y["hair"]):
-                differences.append("evaluated.instances[%d].hair: count differs" % i)
-                same = False
-            for a, b in pairs:
-                if a == b or (a, b) in checked:
-                    continue
-                checked.add((a, b))
-                where = "geometry of %s" % x["object"][1]
-                if a is None or b is None:
-                    differences.append(where + ": present on one side only")
+    old_samples = old.pop("samples", [])
+    new_samples = new.pop("samples", [])
+    if len(old_samples) != len(new_samples):
+        differences.append("frame sample count differs")
+        same = False
+    for index, (old, new) in enumerate(zip([old, *old_samples], [new, *new_samples])):
+        label = "evaluated" if not index else "sample[%d]" % (index - 1)
+        same = compare_json(strip(old), strip(new), label, differences) and same
+        if len(old["instances"]) == len(new["instances"]):
+            checked = set()
+            for i, (x, y) in enumerate(zip(old["instances"], new["instances"])):
+                pairs = [(x["geometry"], y["geometry"])] + list(zip(x["hair"], y["hair"]))
+                if len(x["hair"]) != len(y["hair"]):
+                    differences.append("evaluated.instances[%d].hair: count differs" % i)
                     same = False
-                    continue
-                ra, rb = old["geometry"][a], new["geometry"][b]
-                meta_a = {k: v for k, v in ra.items() if k not in ("blob", "arrays")}
-                meta_b = {k: v for k, v in rb.items() if k not in ("blob", "arrays")}
-                if not compare_json(meta_a, meta_b, where, differences):
-                    same = False
-                    continue
-                arrays_a, arrays_b = load_arrays(captured_folder, ra), load_arrays(replayed_folder, rb)
-                if set(arrays_a) != set(arrays_b):
-                    differences.append(where + ": attribute sets differ: %s" % sorted(set(arrays_a) ^ set(arrays_b)))
-                    same = False
-                    continue
-                for name in sorted(arrays_a):
-                    u, v = arrays_a[name], arrays_b[name]
-                    if u.shape != v.shape or u.dtype != v.dtype:
-                        differences.append("%s: %s has a different size or type" % (where, name))
+                for a, b in pairs:
+                    if a == b or (a, b) in checked:
+                        continue
+                    checked.add((a, b))
+                    where = "%s geometry of %s" % (label, x["object"][1])
+                    if a is None or b is None:
+                        differences.append(where + ": present on one side only")
                         same = False
-                    elif u.dtype.kind == "f":
-                        if not np.allclose(u, v, rtol=1e-5, atol=1e-6, equal_nan=True):
-                            differences.append("%s: %s differs by up to %g" % (where, name, float(np.nanmax(np.abs(u - v)))))
+                        continue
+                    ra, rb = old["geometry"][a], new["geometry"][b]
+                    meta_a = {k: v for k, v in ra.items() if k not in ("blob", "arrays")}
+                    meta_b = {k: v for k, v in rb.items() if k not in ("blob", "arrays")}
+                    if not compare_json(meta_a, meta_b, where, differences):
+                        same = False
+                        continue
+                    arrays_a, arrays_b = load_arrays(captured_folder, ra), load_arrays(replayed_folder, rb)
+                    if set(arrays_a) != set(arrays_b):
+                        differences.append(where + ": attribute sets differ: %s" % sorted(set(arrays_a) ^ set(arrays_b)))
+                        same = False
+                        continue
+                    for name in sorted(arrays_a):
+                        u, v = arrays_a[name], arrays_b[name]
+                        if u.shape != v.shape or u.dtype != v.dtype:
+                            differences.append("%s: %s has a different size or type" % (where, name))
                             same = False
-                        elif len(tolerated) < 8 and not np.array_equal(u, v, equal_nan=True):
-                            changed = u != v
-                            changed &= ~(np.isnan(u) & np.isnan(v))
-                            delta = np.max(np.abs(u[changed] - v[changed]))
-                            tolerated.append("%s: %s differs in %d components, max absolute change %.9g" %
-                                             (where, name, np.count_nonzero(changed), delta))
-                    elif not np.array_equal(u, v):
-                        differences.append("%s: %s differs" % (where, name))
-                        same = False
+                        elif u.dtype.kind == "f":
+                            if not np.allclose(u, v, rtol=1e-5, atol=1e-6, equal_nan=True):
+                                differences.append("%s: %s differs by up to %g" % (where, name, float(np.nanmax(np.abs(u - v)))))
+                                same = False
+                            elif len(tolerated) < 8 and not np.array_equal(u, v, equal_nan=True):
+                                changed = u != v
+                                changed &= ~(np.isnan(u) & np.isnan(v))
+                                delta = np.max(np.abs(u[changed] - v[changed]))
+                                tolerated.append("%s: %s differs in %d components, max absolute change %.9g" %
+                                                 (where, name, np.count_nonzero(changed), delta))
+                        elif not np.array_equal(u, v):
+                            differences.append("%s: %s differs" % (where, name))
+                            same = False
     result["match"] = "tolerance" if same and not differences else "drift"
     if result["match"] == "tolerance":
         if result["captured_authored_digest"] != result["replayed_authored_digest"]:

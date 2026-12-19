@@ -25,7 +25,7 @@ class Unreadable(Exception):
     pass
 
 
-def run_exporter(args):
+def run_exporter(args, trace):
     """Run the public exporter in this session. Returns its failure message, or None."""
     script = Path(__file__).resolve().parent.parent / "export_blender.py"
     argv = [str(script), "--", str(args.br), "--report", str(args.report)]
@@ -34,7 +34,7 @@ def run_exporter(args):
     original = sys.argv
     try:
         sys.argv = argv
-        runpy.run_path(str(script), run_name="__main__")
+        runpy.run_path(str(script), run_name="__main__", init_globals={"ingestion_trace": trace})
     except SystemExit as exc:
         if exc.code not in (None, 0):
             return str(exc.code)
@@ -50,6 +50,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--frame", type=int)
+    parser.add_argument("--sample", type=float, action="append", default=[])
     parser.add_argument("--remap", type=Path)
     parser.add_argument("--expect", type=Path)
     parser.add_argument("--br", type=Path)
@@ -90,7 +91,7 @@ def main():
         dependencies = snap.scan_dependencies(paths, diagnostics)
         result["dependencies"] = dependencies
         result["snapshot"] = snap.snapshot(scene, paths, diagnostics, str(args.out), args.frame, dependencies,
-                                           args.expect)
+                                           args.expect, args.sample)
         result["status"] = "ok"
         if args.mode in ("replay", "export"):
             incomplete = [d["raw"] for d in dependencies if d["status"] in ("missing", "outside_root")]
@@ -101,7 +102,8 @@ def main():
                 result.update(status="drift", detail="; ".join(replay["differences"][:6]))
             elif args.mode == "export":
                 save()
-                failure = run_exporter(args)
+                result["instances"] = []
+                failure = run_exporter(args, result["instances"])
                 if failure is not None:
                     result.update(status="export_failed", detail=failure)
                     for path in (args.br, args.report):
