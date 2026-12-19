@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,105 @@ def checks(args, folder, render):
         phase = (1+g)/(1-g)**2 * (1+alpha)/(1+alpha*(1+2*g*g)/3)
         pixels = image(f"phase-{g}", scene, 256, 2)
         near(sum(p[0] for p in pixels)/len(pixels), .3*math.exp(-.5)*phase, .006)
+    # Half-angle sine squared is 1/4 for this Sun. A unit slab
+    # has combined optical depth k*(2-z), z measured from the camera side.
+    field = ("volume_node s color .2 .2 .2\nvolume_node z color 0 0 0\n"
+             "volume_node p position\nvolume_node x x p\nvolume_node zero value 0\n"
+             "volume_node pos max x zero\nvolume_node one value 1\nvolume_node capped min pos one\nvolume_node right ceil capped\nvolume_node d value .1\n"
+             "volume_node size mul right d\nvolume_node n value 1.33\n"
+             "volume_node ior add n size\nvolume_node back add d size\n")
+    header = "medium -8 -8 0 8 8 1 1 1 1 0 0 0 0 0 field 65 2 2 s z z "
+    for kind, lobes in (("mie", ("mie_hg size", "mie_draine size")), ("ff", ("fournier_forand ior back",))):
+        body = "".join(field + header + lobe + " 0 0\n" for lobe in lobes)
+        scene = "camera 0 0 2 0 0 0 0 1 0 2\northographic 2\n" + body
+        light = f"sun {math.sqrt(.75)} 0 -.5 0 {4*math.pi} 0 0 nocamera\n"
+        pixels = image(kind+"-angular", scene+light, 2048, 2)
+        for side in (0, 3):
+            if kind == "ff":
+                ior, back = (1.43, .2) if side else (1.33, .1)
+                k = 4/(3*(ior-1)**2)
+                v = -math.log(1+2*back*(k/2-1))/math.log(k/2)
+                delta = k/4
+                h = 1-delta
+                a = delta**v
+                angular = (v*h-(1-a)+4*(delta*(1-a)-v*h))/(h*h*a) - (k**(-v)-1)/(16*(k-1))
+            else:
+                d = .1 if side else 0
+                g = 1.1456*d*math.sin(9.29044*d)
+                w = .252977-312.983*d**4.3
+                hg = lambda t: (1-t*t)/(1+t*t-t)**1.5
+                angular = (1-w)*hg(13.8*d*d)+w*hg(g)*63.5/(1+250*(1+2*g*g)/3)
+            near(sum(p[0] for p in pixels[side::4])/4, angular*(math.exp(-.2)-math.exp(-.4)), .003)
+        # In the optically thin limit the phase integrates to one for
+        # constant incident radiance, independent of the phase parameters.
+        thin = scene.replace("color .2 .2 .2", "color .0001 .0001 .0001")
+        values = image(kind+"-energy", thin+"world 10000 10000 10000 nocamera\n", 2048, 2)
+        near(sum(p[0] for p in values)/len(values), 1, .006)
+    # A panel much smaller than a pixel seen only through scattering.
+    # The constant, graph and legacy squared-image forms have identical
+    # radiance. Check each order and require nonzero indirect energy.
+    from portal_emission import plane as panel
+    base = ("camera 0 0 3 0 0 2 0 1 0 17\nworld 0 0 0\n"
+            "medium -1 -1 -1 1 1 1 .6 .6 .6 0 0 0 0 0\n")
+    texel = struct.pack(">3f", 1, .5, .25).hex()
+    lights = {
+        "constant": "mat e 0 0 0 emission 160000 40000 10000\n",
+        "graph": ("mat e 0 0 0 emission 1 1 1\nnode e a color 160000 40000 10000\n"
+                  "bind e emission_color a\n"),
+        "legacy": f"mat e 0 0 0 image_emission 0 160000 0\ntex img 1 1 linear\nrow {texel}\n",
+    }
+    previous = 0
+    for limit in (0, 1, 4):
+        for name, lamp in lights.items():
+            scene = base + f"volume_bounces {limit}\n" + lamp + panel("e", 4, -.005, .005,
+                                                                      .5 if name == "legacy" else None, .005)
+            pixels = image(f"panel-{name}-{limit}", scene, 512, 6)
+            if name == "constant":
+                control = pixels
+                mean = sum(p[0] for p in pixels)/len(pixels)
+                assert mean > previous, (limit, mean, previous)
+                previous = mean
+            else:
+                for p, q in zip(pixels, control):
+                    for a, b in zip(p, q):
+                        near(a, b)
+    # An overhead reflector is behind the lens. Only a glossy return
+    # sees the world, and a second return requires another phase event.
+    for roughness in (0, .24):
+        mirror = ("camera 0 0 2 0 0 0 0 1 0 2\northographic 1\n"
+                  "world 1 1 1 nocamera novolume\nvolume_bounces 4\n"
+                  "medium -4 -4 -1 4 4 1 .5 .5 .5 0 0 0 0 0\n"
+                  f"mat mirror 1 1 1 principled 1 {roughness}\n"
+                  + panel("mirror", 3, -12, 12, h=12))
+        means = []
+        for limit in (0, 1, 2):
+            scene = mirror + f"surface_bounces 4 {limit} 4\n"
+            values = image(f"glossy-{roughness}-{limit}", scene, 2048, 8)
+            means.append(sum(p[0] for p in values)/len(values))
+        print(f"phase glossy {roughness} means {means}")
+        assert means[0] == 0 and 0 < means[1] < means[2], means
+    # The same wall is invisible on the phase leg and opaque on the
+    # glossy return unless both ray types are excluded.
+    wall = ("object 7 novolume\nmat black 0 0 0\n"
+            + panel("black", 2.5, -100, 100, h=100))
+    def return_mean(name, suffix):
+        pixels = image("phase-return-" + name, scene + suffix, 512, 8)
+        return sum(p[0] for p in pixels) / len(pixels)
+    clear = return_mean("clear", "")
+    blocked = return_mean("blocked", wall)
+    hidden = return_mean("hidden", wall.replace("novolume", "novolume noglossy"))
+    capped = return_mean("capped", "hit_clamp 0 .01\n")
+    near(hidden, clear)
+    assert blocked < .01 * clear and 0 < capped < .1 * clear, (clear, blocked, hidden, capped)
+    # The phase receiver must evaluate its graph. A fallback of white
+    # instead of black was responsible for the smoke floor's bright bias.
+    fog = ("camera 0 0 2 0 0 0 0 1 0 2\nworld 0 0 0\nvolume_bounces 2\n"
+           "medium -1 -1 -1 1 1 1 .4 .4 .4 0 0 0 0 0\n"
+           "point 0 0 2 10 10 10 novolume\n")
+    floor = panel("f", -1.1, -12, 12, h=12)
+    black = "mat f 1 1 1\nnode f k color 0 0 0\nbind f base_color k\n"
+    assert max(p[0] for p in image("white-floor", fog+"mat f 1 1 1\n"+floor, 128)) > .01
+    assert not any(map(any, image("graph-floor", fog+black+floor, 128)))
     # Equal absolute indices cancel at an internal interface. Seen from
     # inside at 53 degrees it would otherwise create total internal reflection.
     scene = "camera 0 0 0 4 0 -3 0 1 0 .01\n"
@@ -246,6 +346,28 @@ def create(folder, seed):
     tree.links.new(xyz.outputs[0], absorb.inputs["Density"])
     tree.links.new(absorb.outputs[0], output.inputs["Volume"])
     reference("gradient")
+    # Feed the same generated gradient to two angular distributions.
+    # Use an oblique delta Sun to avoid the forward singularity.
+    scatter = tree.nodes.new("ShaderNodeVolumeScatter")
+    scatter.inputs["Density"].default_value = .25
+    tree.links.new(scatter.outputs[0], output.inputs["Volume"])
+    scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0
+    previous = scene.cycles.volume_bounces
+    scene.cycles.volume_bounces = 0
+    bpy.ops.object.light_add(type="SUN", rotation=(0, .9, 0))
+    sun = bpy.context.object
+    sun.data.energy, sun.data.angle = 6., 0.
+    factor = tree.nodes.new("ShaderNodeMath")
+    factor.operation = "MULTIPLY"
+    factor.inputs[1].default_value = .25
+    tree.links.new(xyz.outputs[0], factor.inputs[0])
+    for phase, key in (("MIE", "Diameter"), ("FOURNIER_FORAND", "Backscatter")):
+        scatter.phase = phase
+        tree.links.new(factor.outputs[0], scatter.inputs[key])
+        reference(phase.lower())
+    bpy.data.objects.remove(sun, do_unlink=True)
+    scene.cycles.volume_bounces = previous
+    scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value = 1
     vector = tree.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
     for _ in range(90):
         add = tree.nodes.new("ShaderNodeVectorMath")
@@ -275,6 +397,16 @@ def create(folder, seed):
     ob.rotation_euler.x = 1.12
     ob.data.materials.append(mat)
     reference("torus")
+    strength = tree.nodes.new("ShaderNodeValue")
+    strength.outputs[0].default_value = .25
+    tree.links.new(strength.outputs[0], node.inputs["Emission Strength"])
+    tree.links.new(tree.nodes.new("ShaderNodeTexCoord").outputs["Generated"], node.inputs["Emission Color"])
+    node.inputs["Temperature"].default_value = 1450
+    node.inputs["Blackbody Intensity"].default_value = .4
+    reference("linked-emission")
+    for key in ("Emission Strength", "Emission Color"):
+        tree.links.remove(node.inputs[key].links[0])
+    node.inputs["Blackbody Intensity"].default_value = 0
     bpy.data.objects.remove(ob, do_unlink=True)
     node.inputs["Emission Strength"].default_value = 0
     grid = openvdb.FloatGrid()
@@ -305,7 +437,8 @@ def create(folder, seed):
         temp = openvdb.FloatGrid()
         tint.name, temp.name = "color", "temperature"
         tint.transform = temp.transform = grid.transform
-        tint.fill((-6,-5,-4), (-1,5,4), (.2, .4, .9))
+        tint.fill((-6,-5,-4), (-1,5,4), (.2*frame, .4, .9/frame))
+        grid.fill((2,-3,-3), (6,3,2), .55/frame)
         temp.fill((-6,-5,-4), (-1,5,4), .75*frame)
         path = folder / f"sequence{frame:04d}.vdb"
         unused = openvdb.FloatGrid()
@@ -318,6 +451,39 @@ def create(folder, seed):
         scene.frame_set(frame)
         data.render.space = space
         reference(f"sequence{frame}")
+    # A differently transformed temperature grid contributes to the
+    # occupied bounds. An isolated sub-threshold density must not.
+    data.is_sequence = False
+    node.inputs["Emission Strength"].default_value = 0
+    temp.transform = openvdb.createLinearTransform(voxelSize=.08)
+    grid.fill((9,-3,-3), (11,3,2), .0001)
+    path = folder / "boundary.vdb"
+    openvdb.write(str(path), grids=[grid, tint, temp])
+    data.filepath = str(path)
+    data.render.clipping = .001
+    surface = tree.nodes.new("ShaderNodeEmission")
+    surface.inputs["Color"].default_value = (.1,.3,.5,1)
+    output = tree.get_output_node("CYCLES")
+    tree.links.new(surface.outputs[0], output.inputs["Surface"])
+    reference("boundary")
+    # Ray marching clips 8³ leaves to the padded active bounds. Empty
+    # leaves between two components must remain visible through the gap.
+    scene.cycles.volume_biased = True
+    ob.scale = (-1, 1, 1)
+    ob.rotation_euler.z = 0
+    islands = openvdb.FloatGrid()
+    islands.name = "density"
+    islands.transform = openvdb.createLinearTransform(voxelSize=.05)
+    for x in (-15, 10):
+        islands.fill((x,-6,-4), (x+4,5,3), 1.)
+    islands.fill((-2,-5,-3), (2,5,3), .0001)
+    node.inputs["Color Attribute"].default_value = ""
+    node.inputs["Blackbody Intensity"].default_value = 0
+    path = folder / "islands.vdb"
+    openvdb.write(str(path), grids=[islands])
+    data.filepath = str(path)
+    reference("islands")
+    tree.links.remove(output.inputs["Surface"].links[0])
     node.inputs["Density Attribute"].default_value = "missing_fog"
     bpy.ops.wm.save_as_mainfile(filepath=str(folder / "missing.blend"))
     bpy.data.objects.remove(ob, do_unlink=True)
@@ -362,7 +528,13 @@ def live(args, folder, render):
     code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
                                  folder / "oversized.blend", folder / "oversized.br")
     assert not code and any("register capacity" in w for w in warnings), warnings or log[-1200:]
-    for name, token in (("sequence1", " field "), ("sequence2", " field "), ("gradient", " sparse_density "), ("torus", " shell "), ("smoke", " sparse_density "), ("linked-spot", " link 1")):
+    for name, token in (
+        ("mie", " mie_hg "), ("fournier_forand", " fournier_forand "),
+        ("boundary", "tri volume_surface"), ("islands", "tri volume_surface"),
+        ("linked-emission", " field "),
+        ("sequence1", " field "), ("sequence2", " field "), ("gradient", " sparse_density "),
+        ("torus", " shell "), ("smoke", " sparse_density "), ("linked-spot", " link 1"),
+    ):
         scene = folder / (name + ".br")
         code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
                                      scene.with_suffix(".blend"), scene)
@@ -386,7 +558,11 @@ def live(args, folder, render):
                     for a, b in zip(p, q):
                         near(a, b, .001)
         ref = json.loads(scene.with_suffix(".json").read_text())
-        if name == "gradient":
+        if name in ("mie", "fournier_forand"):
+            assert max(p[0] for p in ref) > .01
+        elif name == "islands":
+            assert ref[8*N+8][0] > .95 and min(p[0] for p in ref) < .2
+        elif name == "gradient":
             assert ref[0][0] > .85 and ref[N-1][0] < .2
         elif name.startswith("sequence"):
             assert max(p[0] for p in ref) - min(p[0] for p in ref) > .2
@@ -403,10 +579,58 @@ def live(args, folder, render):
         rmse = math.sqrt(sum((a-b)**2 for p, q in zip(pixels, ref) for a, b in zip(p, q))/(N*N*3))
         print(f"{name} Cycles linear RGB RMSE {rmse:.6f}")
         near(rmse, 0, .025)
+
+def smoke_controls(folder):
+    """Pinned public openvdb_smoke, with one scene property changed at a time."""
+    import bpy
+    scene = bpy.context.scene
+    r = scene.render
+    r.resolution_x = r.resolution_y = N
+    r.resolution_percentage = 100
+    r.image_settings.file_format, r.image_settings.color_depth = "OPEN_EXR", "32"
+    scene.cycles.seed, scene.cycles.samples, scene.cycles.max_bounces = 237, 128, 9
+    scene.cycles.use_denoising = scene.cycles.use_adaptive_sampling = False
+    scene.cycles.pixel_filter_type = "BOX"
+    assert bpy.data.materials["Material"].cycles.volume_interpolation == "LINEAR"
+    assert bpy.data.objects["Lamp"].data.shadow_soft_size == 1
+    bpy.ops.file.make_paths_absolute()
+    for name in ("full", "no-floor", "no-lamp", "direct"):
+        bpy.data.objects["Plane"].hide_render = name == "no-floor"
+        bpy.data.objects["Lamp"].hide_render = name == "no-lamp"
+        scene.cycles.volume_bounces = 0 if name == "direct" else 4
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / (name + ".blend")), relative_remap=False)
+        r.filepath = str(folder / (name + ".exr"))
+        bpy.ops.render.render(write_still=True)
+        rgba = bpy.data.images.load(r.filepath, check_existing=False).pixels[:]
+        (folder / (name + ".json")).write_text(json.dumps([x for i,x in enumerate(rgba) if i%4 != 3]))
+
+
+def public_smoke(args, folder, render):
+    from portal_mirror import export
+    result = subprocess.run([args.blender, "-b", args.smoke, "--python-exit-code", "1",
+                             "-P", __file__, "--", "public-smoke", folder], capture_output=True, text=True)
+    (folder / "smoke-controls.log").write_text(result.stdout + result.stderr)
+    if result.returncode:
+        raise AssertionError(result.stdout[-1000:] + result.stderr[-1000:])
+    for name in ("full", "no-floor", "no-lamp", "direct"):
+        scene = folder / (name + ".br")
+        code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py", scene.with_suffix(".blend"), scene)
+        assert not code and not warnings, warnings or log[-1000:]
+        pixels = render.file(scene, N, N, 64, 9, args.seed)
+        ref = json.loads(scene.with_suffix(".json").read_text())
+        errors = [x-y for x,y in zip((x for p in pixels for x in p), ref)]
+        rmse = math.sqrt(sum(x*x for x in errors)/len(errors))
+        limit = .02 + .2*math.sqrt(sum(x*x for x in ref)/len(ref))
+        print(f"openvdb_smoke {name} bias {sum(errors)/len(errors):.6f} RMSE {rmse:.6f} limit {limit:.6f}")
+        assert rmse <= limit
+        scene.unlink()
+
+
 def main():
     from cycles_parity import Render
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("exe")
+    p.add_argument("--smoke", type=Path, help="also compare the pinned openvdb_smoke.blend and its controls")
     p.add_argument("--seed", type=int, default=7519)
     p.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
     p.add_argument("--artifacts", type=Path, default=Path(os.getenv("ARTIFACTS") or "build/blackbox-failures"))
@@ -417,11 +641,13 @@ def main():
             checks(args, folder, render)
             if args.blender != "none":
                 live(args, folder, render)
+                if args.smoke:
+                    public_smoke(args, folder, render)
         except Exception as error:
             args.artifacts.mkdir(parents=True, exist_ok=True)
             dst = tempfile.mkdtemp(prefix=f"medium-fields-{args.seed}-", dir=args.artifacts)
             replay = shlex.join([sys.executable, __file__, args.exe, "--seed", str(args.seed),
-                                 "--blender", args.blender])
+                                 "--blender", args.blender] + (["--smoke", str(args.smoke)] if args.smoke else []))
             (folder / "replay.txt").write_text(f"{replay}\n{error}\n")
             shutil.copytree(folder, dst, dirs_exist_ok=True)
             raise SystemExit(f"medium-fields: {error}\nSaved {dst}\nReplay: {replay}") from error
@@ -429,6 +655,9 @@ def main():
 
 if __name__ == "__main__":
     if "bpy" in sys.modules:
-        create(Path(sys.argv[-2]), int(sys.argv[-1]))
+        if sys.argv[-2] == "public-smoke":
+            smoke_controls(Path(sys.argv[-1]))
+        else:
+            create(Path(sys.argv[-2]), int(sys.argv[-1]))
     else:
         main()

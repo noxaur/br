@@ -36,6 +36,10 @@ pub fn fresnel(c: f64, eta: f64) -> f64 {
 // Belcour and Barla's Fourier-domain Airy summation. For Principled
 // metallic F0, recover the complex index from F0 and F82 as in Cycles.
 pub fn metal_film(c: f64, film: Vec3, base: Vec3, physical: Option<[Vec3; 2]>) -> Vec3 {
+    #[expect(
+        clippy::excessive_precision,
+        reason = "preserve the converted Cycles table verbatim"
+    )]
     static CMF: [f32; 3072] = include!("film_cmf.rs");
     let nf = film.1.clamp(1e-5, 1e5);
     let s2 = 1. - c * c;

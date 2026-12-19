@@ -7,6 +7,10 @@ pub use glass::{GlassEnergy, pack_glass_table};
 
 /// Cycles microfiber LTC coefficients and directional albedo, in three 32² planes.
 pub fn sheen_ltc(mu: f64, roughness: f64) -> [f64; 3] {
+    #[expect(
+        clippy::approx_constant,
+        reason = "Cycles table samples are not mathematical constants"
+    )]
     static TABLE: [f32; 3072] = include!("sheen_ltc.rs");
     let x = mu.clamp(0., 1.) * 31.;
     let y = roughness.clamp(0.001, 1.) * 31.;

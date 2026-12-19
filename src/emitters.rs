@@ -256,8 +256,14 @@ impl Emitters {
     /// Use a separate distribution when some lights are hidden from volume rays.
     /// Otherwise both sampling strategies can use the surface table.
     pub fn volume(scene: &Scene, bits: i32) -> Option<Self> {
-        (!scene.media.is_empty() && scene.no_volume.iter().any(|&hidden| hidden))
-            .then(|| Self::build(scene, bits, SCAN_TOTAL, LOOKUPS, true))
+        (!scene.media.is_empty()
+            && (scene.no_volume.iter().any(|&hidden| hidden)
+                || scene
+                    .special
+                    .iter()
+                    .flatten()
+                    .any(|s| matches!(s.kind, crate::Special::ImageEmission { .. }))))
+        .then(|| Self::build(scene, bits, SCAN_TOTAL, LOOKUPS, true))
     }
     fn build(scene: &Scene, bits: i32, scan: f64, lookups: f64, volume: bool) -> Self {
         // (triangle, area, weight); a `blue` weight is completed below.
@@ -268,6 +274,17 @@ impl Emitters {
         let (mut constant, mut bounded) = (0., 0.);
         for (i, t) in scene.triangles.iter().enumerate() {
             if scene.reference_hidden(t.object) || volume && scene.no_volume[t.material] {
+                continue;
+            }
+            if volume
+                && scene.special[t.material]
+                    .is_some_and(|s| matches!(s.kind, crate::Special::ImageEmission { .. }))
+            {
+                let area = 0.5 * t.e1.cross(t.e2).length();
+                if area > 0. && area.is_finite() {
+                    constant += area;
+                    candidates.push((i, area, area));
+                }
                 continue;
             }
             let Some(Emission { color, blue }) = &scene.emission[t.material] else {

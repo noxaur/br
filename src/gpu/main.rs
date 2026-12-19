@@ -653,6 +653,9 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         });
     let volume_emission = scene.media.iter().any(|m| m.emission != Vec3::ZERO);
     if !scene.media.is_empty() || shadow_glass {
+        // media[-2].x points to the volume emitter distribution. A legacy
+        // image light may be the only emitter and has no surface table.
+        data.push([0.; 4]);
         // data[5] = {offset, count}, then per medium {min, g} {max, alpha}
         // {sigma_s, mean sigma_s} {sigma_t, mean sigma_t} (medium.rs, contract v1). The frame
         // before the first medium holds the outside count: that many media are global, the rest
@@ -804,14 +807,13 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         | (u16::from(domains) << 15)) as f32;
     let surface = pack_emitters(&mut data, &emitters)?;
     data[2][3] = surface;
-    if !emitters.is_empty() && !scene.media.is_empty() {
-        // The surface header's y points to the volume distribution. Reuse the
-        // same table unless some emissive materials specify novolume.
+    if !scene.media.is_empty() {
         let volume = match volume_emitters {
             Some(table) => pack_emitters(&mut data, &table)?,
             None => surface,
         };
-        data[surface.to_bits() as usize][1] = volume;
+        let header = data[5][0].to_bits() as usize - 2;
+        data[header][0] = volume;
     }
     // data[5].w points at the hit limits {direct, indirect, point mode, 0}. Keep the original
     // layout when both are off. Point mode (scene.rs PointClamp): 0 per contribution, 1 uniform,

@@ -250,14 +250,14 @@ def grid_records(package, record, block, matrix, visibility):
         complete_source_domain(inputs["Volume"], shape, samples, len(channels))
         data = " ".join("%d %s" % (index, f(*(x for c in sample for x in c)))
                         for index, sample in sorted(samples.items()))
-        for g, alpha, scatter, absorb, source in lobes:
-            records.extend(graph.program((scatter, absorb, source)))
+        for g, alpha, scatter, absorb, source, params in lobes:
+            records.extend(graph.program((scatter, absorb, source, *params[1:])))
             zero = graph.nodes[("color", "0 0 0")]
             flags = [(float(v != zero),)*3 for v in (scatter, absorb, source)]
             append_medium(records, [0]*3, [n-1 for n in shape], (*flags[:2], g, alpha, flags[2], None), False)
             records[-1] += " transform " + f(*affine) + (" hidden %d" % hidden if hidden else "")
             records[-1] += " field %d %d %d %s %s %s %d %d %s" % (
-                *shape, scatter, absorb, source, len(channels), len(samples), data)
+                *shape, scatter, absorb, " ".join((source, *params)), len(channels), len(samples), data)
     return records
 
 

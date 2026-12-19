@@ -5,9 +5,6 @@
 - Stop tools/check.py from putting the BLENDER folder (for example /usr/bin) ahead of PATH, which shadows user tools such as make.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Resolve the persistent bright bias on openvdb_smoke against pinned Cycles with matched light and grid interpolation controls.
-- Cover spatial Mie diameter and Fournier–Forand phase inputs with analytic angular and energy checks.
-- Reconstruct generated OpenVDB surface boundaries with clipping, active topology and per-grid transforms.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
@@ -88,12 +85,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Media and geometry
 
-- Export Principled Volume blackbody and linked emission.
-- Verify finite point and Sun scattering across bounce limits.
-- Sample legacy `image_emission` in homogeneous media.
-- Test multiple scattering from subpixel graph lights.
-- Quantify high-frequency Noise loss on the 65³ density grid.
-- Support repeated phase and glossy surface connections.
 - Add a curve primitive so 800,000-segment hair (hair/hair_reflection) fits in memory. Tessellation needs 6.4 million triangles.
 - Export Hair and Principled Hair closures on Curves objects. `hair_geometry` passes no shader graph, so they keep the fallback material.
 - Follow the strand axis for hair closures on tessellated tubes. Thick curves use triangle edges today and the exporter warns.
@@ -104,10 +95,8 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
 - Export Clip End and stop camera rays there.
-- Add the light-centered volume proposal to grouped light selection.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
 - Match curved, tapered ribbons and round strands with Hair BSDF.
-- Support animated VDB density, temperature and color together.
 
 ## Camera and input
 

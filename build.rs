@@ -277,8 +277,16 @@ fn shader_ops() {
 fn main() {
     shader_ops();
     println!("cargo:rerun-if-changed=src/materials/sheen_ltc.rs");
+    #[expect(
+        clippy::approx_constant,
+        reason = "Cycles table samples are not mathematical constants"
+    )]
     let table: [f32; 3072] = include!("src/materials/sheen_ltc.rs");
     println!("cargo:rerun-if-changed=src/materials/film_cmf.rs");
+    #[expect(
+        clippy::excessive_precision,
+        reason = "preserve the converted Cycles table verbatim"
+    )]
     let film: [f32; 3072] = include!("src/materials/film_cmf.rs");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, data) in [("sheenTable", table), ("filmTable", film)] {

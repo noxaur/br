@@ -6404,9 +6404,27 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             try:
                 if not cycles_volume(ob.active_material):
                     raise ValueError("no linked volume material")
-                if not volume_only(ob.active_material):
-                    warn("object %s: surface on a grid boundary is unsupported" % ob.name)
-                field_records(ob, mw, ob.active_material, images, object_random(inst), lights, dg=dg)
+                mat = ob.active_material
+                boundary = field_records(ob, mw, mat, images, object_random(inst), lights, dg=dg)
+                if boundary and not volume_only(mat):
+                    graph = ShaderGraph(images, ob, mw, mat)
+                    graph.random = object_random(inst)
+                    name = hair_material(ob, mat, mats, images, graph, "volume_surface")
+                    graphs[name] = graph
+                    CLAMP_FACTS["surfaces"][name] = "volume surface " + ob.name
+                    pad = {"LINEAR": 1, "CUBIC": 2}.get(mat.cycles.volume_interpolation, 0)
+                    march = getattr(dg.scene_eval.cycles, "volume_biased", False)
+                    start = len(tris)
+                    transform = next(iter(boundary.values())).transform
+                    origin = Vector(transform.indexToWorld((0,0,0)))
+                    basis = Matrix([Vector(transform.indexToWorld(tuple(axis)))-origin for axis in Matrix.Identity(3)])
+                    for face in volume_export.boundary_faces(boundary, pad, march):
+                        if basis.determinant() < 0:
+                            face.reverse()
+                        for i in (1,2):
+                            tris.append("tri %s " % name + f(*(x for j in (0,i,i+1) for x in face[j])))
+                    objects = linked_instance(tris, start, assets, mw, motion, objects,
+                                              link_options(ob, groups, shadows, inst))
             except ValueError as e:
                 warn("object %s: volume is not exported (%s)" % (ob.name, e))
             continue
@@ -7263,6 +7281,7 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
         raise ValueError("partial glass visibility")
     socket = mat.node_tree.get_output_node("CYCLES").inputs["Volume"]
     pending, variants = [], [0]
+    boundary = {}
     for ray in variants:
         graph = FieldGraph(images, ob, mw, mat)
         graph.random = random
@@ -7276,8 +7295,10 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             raise ValueError("multiple phase or ray-dependent glass fields")
         data = "0 0"
         if grids:
+            if not fluid and graph.attributes:
+                boundary = volume_export.aligned_grids(grids, list(graph.attributes), ob.data.render.clipping)
             result = (volume_export.fluid_grids(ob, fluid, graph.attributes) if fluid else
-                      volume_export.sparse_samples(grids, graph.attributes))
+                      volume_export.sparse_samples(boundary, graph.attributes))
             if not result:
                 return
             shape, transform, samples = result
@@ -7315,11 +7336,11 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             spatial = ("position",) in graph.nodes
             # Emission is integrated directly. Resolve high-frequency noise
             # before interpolation to retain color through thin layers.
-            emitting = any(source != graph.nodes[("color", "0 0 0")] for _, _, _, _, source in lobes)
+            emitting = any(source != graph.nodes[("color", "0 0 0")] for _, _, _, _, source, _ in lobes)
             noise = any(op in {"noise", "fractal", "fractal4"} for op, *_ in graph.nodes)
             shape = [97 if emitting and noise else 49]*3 if spatial else [2]*3
-        for g, alpha, scatter, absorb, emit in lobes:
-            pending.extend(graph.program((scatter, absorb, emit)))
+        for g, alpha, scatter, absorb, emit, params in lobes:
+            pending.extend(graph.program((scatter, absorb, emit, *params[1:])))
             # Header marks which transport paths to request. The loader computes
             # actual coefficients and selection weights from the field outputs.
             zero = graph.nodes[("color", "0 0 0")]
@@ -7328,11 +7349,12 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             if not pending[-1].startswith("medium "):
                 raise ValueError("empty field program")
             pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
-            pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, data)
+            pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, " ".join((*params, data)))
     check = lambda r: r.startswith("medium ") and ("interior" in r.split(None, 16)[:16]) == interior
     if sum(map(check, records)) + sum(map(check, pending)) > (INTERIOR_MEDIA_MAX if interior else MEDIA_MAX):
         raise ValueError("too many media for volume graph")
     records.extend(pending)
+    return boundary
 
 
 def medium_records(ob, me, mw, names, co, records, images, random, boundaries, placements):
