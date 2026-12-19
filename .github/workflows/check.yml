@@ -8,7 +8,7 @@
 name: check
 on:
   push:
-    branches: [main]
+    branches: [main, feat/cycles-parity-contracts]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -27,7 +27,24 @@ concurrency:
   group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # A PR cache is private to its merge ref. Seed the shared base without rerunning the suite.
+  seed-scenes:
+    if: github.event_name == 'push' && github.ref_name == 'feat/cycles-parity-contracts'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: scenes
+        with: &scene-cache
+          path: |
+            build/corpus/cache
+            build/corpus/pointers
+          key: scenes-v1-${{ runner.os }}-${{ hashFiles('corpus/sources.json', 'corpus/broad.txt') }}
+      - if: steps.scenes.outputs.cache-hit != 'true'
+        run: python3 tools/corpus_catalog.py prepare
   test:
+    if: github.event_name != 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest
     # Cold CPU checks can take 18 minutes before public scene downloads and indexing begin.
     timeout-minutes: 60
@@ -36,6 +53,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/check.yml
       - run: python -m pip install numpy
       # rustup installs the toolchain, rustfmt and clippy pinned in rust-toolchain.toml.
       - run: rustup toolchain install
@@ -46,6 +65,9 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # The catalog verifies restored inputs against their pins on every run.
+      - uses: actions/cache@v4
+        with: *scene-cache
       # --verbose lists the skipped Blender checks so the log shows what CI did not cover.
       # Runners have no GPU; say so instead of probing for one.
       - run: make test CHECK_FLAGS=--verbose

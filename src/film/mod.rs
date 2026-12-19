@@ -562,7 +562,7 @@ impl Options {
 
     // OpenEXR v2, uncompressed scanlines, FLOAT channels in lexicographic order.
     fn exr(&self, channels: &[(&str, &Image, usize)], aspect: f32) -> std::io::Result<()> {
-        let mut out = BufWriter::new(std::fs::File::create(&self.output)?);
+        let mut out = BufWriter::new(self.open_output()?);
         let mut h = Vec::<u8>::new();
         h.extend(20000630u32.to_le_bytes());
         h.extend(2u32.to_le_bytes());

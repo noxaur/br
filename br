@@ -20,7 +20,8 @@
   br obj model.obj scene.br
   br preview frame.pfm frame.png [exposure]
 
-Rendering defaults to CPU. Bench compares all installed backends.
+Rendering defaults to CPU. Bench compares all installed backends. Film options go in any order
+after the leading switches; the output must not be the scene file. See docs/blackbox.md.
 --grouped-lights renders with the grouped light path of the CUDA or Metal
 renderer; it needs an explicit GPU backend (br cuda, br metal, or br run
 --backend cuda|metal) and a render, not a check.
