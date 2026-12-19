@@ -2,6 +2,7 @@
 """br - render and benchmark linear RGB frames.
 
   br test [--backend cpu|metal|cuda] [--plan] [--verbose] [--strict]
+  br diagnose INPUT [-o DIR] [--backend cpu|metal|cuda] [--region X,Y,W,H] [--budget N]
   br tui [scene.br] [-o frame.pfm] [--backend cpu|metal|cuda] [--size WxH] [--spp N]
   br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
   br run [--device auto|local|omarchy|mac|NAME] [--backend auto|cpu|cuda|metal]
@@ -405,6 +406,8 @@ def main(args):
         print(__doc__)
         return
     command = args[0]
+    if command == "diagnose":
+        os.execv(sys.executable, [sys.executable, str(ROOT / "tools/diagnose.py"), *args[1:]])
     if command == "test":
         os.execv(sys.executable, [sys.executable, str(ROOT / "tools/test_fleet.py"), *args[1:]])
     if command == "queue":
