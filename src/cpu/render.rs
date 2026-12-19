@@ -844,11 +844,32 @@ impl World<'_> {
             sampled: true,
             ..path
         };
-        let e = self.scene.emission[tri.material]
-            .as_ref()
-            .map_or(V::ZERO, |e| {
-                self.emitted(e, tri, h, direction.unit(), 0., path)
+        let e = if let Some(Special::ImageEmission {
+            scale,
+            bias,
+            floor,
+            gains,
+        }) = self.scene.special[tri.material].map(|s| s.kind)
+        {
+            let rgb = tri.mapping.map_or(V::ZERO, |i| {
+                texture::sample(&self.scene.pixels, &self.scene.mappings[i], h)
             });
+            let mut strength = (floor as f64).max(bias as f64 + scale as f64 * path.diffuse as f64);
+            for [threshold, low, high] in gains {
+                strength *= if path.portals as f32 > threshold {
+                    high
+                } else {
+                    low
+                } as f64;
+            }
+            rgb * rgb * strength
+        } else {
+            self.scene.emission[tri.material]
+                .as_ref()
+                .map_or(V::ZERO, |e| {
+                    self.emitted(e, tri, h, direction.unit(), 0., path)
+                })
+        };
         (index, tri.a + tri.e1 * u + tri.e2 * v, table.density[k], e)
     }
     /// One light sample of the emissive triangles, without the path
@@ -1011,7 +1032,7 @@ impl World<'_> {
                 if receiver.is_some() {
                     mu.max(0.) * FRAC_1_PI
                 } else {
-                    m.phase(mu)
+                    m.phase_at(x).eval(mu)
                 }
             };
             let mesh = if receiver.is_some() {
@@ -1205,7 +1226,11 @@ impl World<'_> {
         let indirect = extra > 0
             && s.surface_bounces
                 .is_none_or(|limits| parent.diffuse < limits[0]);
+        let glossy = extra > 0
+            && s.surface_bounces
+                .is_none_or(|limits| parent.glossy < limits[1]);
         if emission
+            || glossy
             || indirect
             || world
             || (extra > 0
@@ -1215,25 +1240,27 @@ impl World<'_> {
         {
             let mut weight = V::splat(1.);
             let (mut x, mut d, mut inside, mut m) = (x, d, inside, m);
+            let mut reflections = 0;
             for order in 0..=extra {
-                if order == extra && !emission && !world {
+                if (bounce + order + reflections + 1 >= depth || order == extra)
+                    && !emission
+                    && !world
+                {
                     break;
                 }
                 let dim = (order as u64) << 16 | bounce as u64;
-                // Sample Henyey-Greenstein about d, leaving only Draine's angular
-                // correction in phase / pdf. Invert for |g| and reflect for g < 0.
                 let (u, v) = st.light(si, 0x1800_0000 + dim);
-                let g = m.g.abs();
-                let ratio = (1. - g) / (1. - g + 2. * g * u);
-                let z = (1. - 2. * (1. - u) * (1. + g * u) * ratio * ratio).clamp(-1., 1.);
-                let dir = direction_about(d, if m.g < 0. { -z } else { z }, v);
-                let correction = (1. + m.alpha * z * z) / (1. + m.alpha * (1. + 2. * g * g) / 3.);
+                let (z, correction) = m.phase_at(x).sample(u);
+                let dir = direction_about(d, z, v);
                 let mut incoming = V::ZERO;
                 let mut next = None;
+                let mut selected_dir = dir;
+                let mut reflected_segment = false;
                 let mut count = 0.;
                 let mut interval = 0;
                 let path = PathState {
-                    depth: parent.depth + order,
+                    depth: parent.depth + order + reflections,
+                    glossy: parent.glossy + reflections as u32,
                     transparent: crossings,
                     ..parent
                 };
@@ -1261,7 +1288,7 @@ impl World<'_> {
                                         t,
                                     );
                         }
-                        if order < extra {
+                        if order < extra && bounce + order + reflections + 1 < depth {
                             // Shadow glass splits a ray into intervals. Keep one
                             // uniformly among those with scattering, multiplying
                             // by their count to estimate the sum over all of them.
@@ -1321,21 +1348,130 @@ impl World<'_> {
                             },
                         );
                 }
-                // The continuous phase proposal can also land on a diffuse
-                // receiver. Connect it to lights once, excluding hit emission
-                // already integrated by the mesh-light proposal.
-                if indirect
+                // Direct mesh sampling already covers emission on the
+                // phase hit. A glossy return can reach a different emitter
+                // or contribute another scattering interval.
+                if (indirect || glossy)
                     && order < extra
+                    && bounce + order + reflections + 1 < depth
                     && let Some(hit) = self.bvh.trace(&s.triangles, x, dir, 1e300, false, |_| true)
                 {
                     let tri = &s.triangles[hit.index];
                     if s.special[tri.material].is_none() {
-                        let albedo = tri.mapping.map_or(s.materials[tri.material], |i| {
+                        let mut albedo = tri.mapping.map_or(s.materials[tri.material], |i| {
                             texture::sample(&s.pixels, &s.mappings[i], hit)
                         });
+                        if let Some(shader) = &s.shaders[tri.material]
+                            && !shader.has_surface()
+                        {
+                            let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), hit);
+                            let context = self.shader_context(
+                                hit,
+                                dir,
+                                0.,
+                                PathState {
+                                    depth: path.depth + 1,
+                                    length: hit.t,
+                                    volume: true,
+                                    ..path
+                                },
+                            );
+                            let outputs = shader.evaluate(
+                                x + dir * hit.t,
+                                context,
+                                uv.map(|v| v as f32),
+                                |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
+                            );
+                            albedo = outputs.base.unwrap_or(albedo);
+                        }
                         let fraction =
                             s.principled[tri.material].map_or(1., |p| 1. - p.metallic as f64);
-                        if fraction > 0. && albedo.largest() > 0. {
+                        if fraction < 1.
+                            && glossy
+                            && bounce + order + reflections + 2 <= depth
+                            && s.surface_bounces
+                                .is_none_or(|limits| path.glossy < limits[1])
+                        {
+                            let surface = s.principled[tri.material].unwrap();
+                            let n = tri.geometric(dir);
+                            let n = if n.dot(dir) > 0. { -n } else { n };
+                            let rough = surface.roughness as f64;
+                            let (e, avg, ed) =
+                                br::ggx_energy::lookup(rough, n.dot(-dir).clamp(0., 1.));
+                            let bsdf = Bsdf::new(albedo, 1., rough)
+                                .multiscatter(if surface.multiscatter { e } else { 1. }, avg, ed)
+                                .with_sun_disk(true);
+                            let (a, b) = st.light(si, 0x7100_0000 + dim);
+                            if let Some((wi, w, _, _)) = bsdf.sample_lobe(n, -dir, a, b, hemisphere)
+                                && wi.dot(n) > 0.
+                            {
+                                let p = x + dir * hit.t + n * 1e-7;
+                                let ray = medium::Ray { inside, kind: 4 };
+                                let media = self.media(inside);
+                                let throughput = medium::transmittance_active(
+                                    media,
+                                    medium::Ray { inside, kind: 16 },
+                                    x,
+                                    dir,
+                                    hit.t,
+                                ) * w
+                                    * (1. - fraction);
+                                let target =
+                                    self.bvh.trace(&s.triangles, p, wi, 1e300, false, |_| true);
+                                let end = target.map_or(1e300, |h| h.t);
+                                let arrival = PathState {
+                                    depth: path.depth + 2,
+                                    glossy: path.glossy + 1,
+                                    volume: false,
+                                    from_diffuse: false,
+                                    length: end,
+                                    ..path
+                                };
+                                let le = if let Some(h) = target {
+                                    let face = &s.triangles[h.index];
+                                    s.emission[face.material].as_ref().map_or(V::ZERO, |e| {
+                                        self.emitted(e, face, h, wi, 0., arrival)
+                                    })
+                                } else if !s.world_no_glossy {
+                                    domains::world(s, wi, arrival)
+                                } else {
+                                    V::ZERO
+                                };
+                                incoming = incoming
+                                    + throughput
+                                        * (medium::emission_active(media, ray, p, wi, end)
+                                            + medium::transmittance_active(media, ray, p, wi, end)
+                                                * le);
+                                // The pre- and post-reflection chords compete for the
+                                // same next-event slot, with one vote per chord.
+                                let (u, v) = st.light(si, 0x7200_0000 + dim);
+                                if bounce + order + reflections + 2 < depth
+                                    && let Some(sc) =
+                                        medium::sample_active(media, ray, p, wi, end, u, v)
+                                {
+                                    count += 1.;
+                                    if st.light(si, 0x7300_0000 + dim).0 * count < 1. {
+                                        selected_dir = wi;
+                                        reflected_segment = true;
+                                        let point = p + wi * sc.t;
+                                        let material = &media[sc.medium];
+                                        next = Some((
+                                            crossings,
+                                            point,
+                                            inside,
+                                            material,
+                                            throughput
+                                                * medium::transmittance_active(
+                                                    media, ray, p, wi, sc.t,
+                                                )
+                                                * material.scattering_at(point)
+                                                * sc.pdf.recip(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if indirect && fraction > 0. && albedo.largest() > 0. {
                             let geometric = tri.geometric(dir);
                             let ng = if geometric.dot(dir) < 0. {
                                 geometric
@@ -1372,7 +1508,8 @@ impl World<'_> {
                 if weight == V::ZERO {
                     break;
                 }
-                (x, d, inside, m) = (p, dir, interior, material);
+                reflections += usize::from(reflected_segment);
+                (x, d, inside, m) = (p, selected_dir, interior, material);
                 crossings = used;
                 sum = sum + weight * direct(x, d, inside, m, order + 1, crossings, None, &|_| 1.);
             }
@@ -1452,7 +1589,8 @@ impl World<'_> {
                         if (a..=b).contains(&t) {
                             let m = &media[i];
                             scattering = scattering
-                                + m.scattering_at(x) * (m.phase(d.dot(dir)) / (proposal + pdf(t)));
+                                + m.scattering_at(x)
+                                    * (m.phase_at(x).eval(d.dot(dir)) / (proposal + pdf(t)));
                         }
                     },
                 );

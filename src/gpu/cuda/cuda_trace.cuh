@@ -391,13 +391,6 @@ __device__ __forceinline__ P3 exactQuotient(P3 a, P3 b, P3 d, float pdf) {
   return mk(exactProduct(a.x, b.x, inv, d.x, scale), exactProduct(a.y, b.y, inv, d.y, scale),
             exactProduct(a.z, b.z, inv, d.z, scale));
 }
-// Draine(g, alpha) phase of medium m, normalised over the sphere; Henyey-Greenstein for alpha = 0.
-// mu = dot(direction of travel, direction to the light).
-__device__ __forceinline__ float phaseDraine(const V* m, float mu) {
-  float g = m[0].w, alpha = m[1].w, den = 1.0f + g * g - 2.0f * g * mu;
-  float hg = (1.0f - g * g) / (12.5663706144f * den * sqrtf(den));
-  return hg * (1.0f + alpha * mu * mu) / (1.0f + alpha * (1.0f + 2.0f * g * g) / 3.0f);
-}
 // Selection weight W_i of medium m on [0, tend] (medium.rs sample) and its clipped interval.
 __device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float tend, float& a, float& b, unsigned inside, int kind) {
   float s = m[2].w;
@@ -568,7 +561,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     return lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, w, limit, inside,0,nullptr,-1,false,path);
   };
   int excluded = receiver < 0 ? 8 : (4 | excludedLights(data,receiver));
-  auto angular = [&](float mu) { return receiver < 0 ? phaseDraine(m,mu) : fmaxf(mu,0.f)*0.31830988618f; };
+  auto angular = [&](float mu) { return receiver < 0 ? phaseEval(m,x,mu) : fmaxf(mu,0.f)*0.31830988618f; };
   P3 sum = mk(0, 0, 0);
   unsigned shift = order * 0x9e3779b9u;
   unsigned dim = 129u + (unsigned)b + shift;
@@ -591,6 +584,10 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     f = (mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)) * q;
     return true;
   };
+  auto balance = [&](const V* light) {
+    if (!(distancePdf > 0) || !volumeLocalLight(light)) return 1.f;
+    return distancePdf / (distancePdf + equiangular(light, segO, segD, segA, segB, segT, 0, false).pdf);
+  };
   // Area and ellipse lights advance the pair by 128 whether or not they contribute.
   auto step = [](const V* light) { return finiteLight(light) ? 128u : 0u; };
   if constexpr (!Grouped) {
@@ -604,9 +601,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       P3 tr = transmittance(media, nmOut, x, wl, dist);
       if (passOn) tr = tr * pass(x, wl, dist * (1.0f - 1e-4f));
       // Balance the distance draw against the light-centered proposal of inScatter.
-      float share = 1;
-      if (distancePdf > 0 && volumeLocalLight(light))
-        share = distancePdf / (distancePdf + equiangular(light, segO, segD, segA, segB, segT, 0, false).pdf);
+      float share = balance(light);
       sum = sum + (hugeTerm(f) ? exactProduct((mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)), tr, q, mk(1, 1, 1)) : attenuate(f, tr)) * share;
     }
   } else {
@@ -634,7 +629,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
           if (!occluded(scene, x, wl, dist * (1.0f - 1e-4f))) {
             P3 tr = transmittance(media, nmOut, x, wl, dist);
             if (passOn) tr = tr * pass(x, wl, dist * (1.0f - 1e-4f));
-            sum = sum + exactProduct((mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)), tr, q, mk(1, 1, 1));
+            sum = sum + exactProduct((mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)), tr, q, mk(1, 1, 1)) * balance(light);
           }
           continue;
         }
@@ -673,7 +668,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       // Attenuate before dividing by the pick probability.
       P3 tk = transmittance(media, nmOut, x, wk, distk);
       if (passOn) tk = tk * pass(x, wk, distk * (1.0f - 1e-4f));
-      sum = sum + attenuate(fk, tk) * (tot / qk);
+      sum = sum + attenuate(fk, tk) * (balance(lit + 5*(4*g+k)) * tot / qk);
     }
   }
   for (int k = 0, nsun = job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {
@@ -692,7 +687,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
   // Only the point sample estimates surface emission. Phase rays collect
   // volume emission, so the mesh light gets its full solid-angle weight.
   int surface = __float_as_int(data[2].w);
-  int table = receiver >= 0 ? surface : surface ? __float_as_int(data[surface].y) : 0;
+  int table = receiver >= 0 ? surface : __float_as_int(media[-2].x);
   if (table) {
     float u, v, density;
     float2 lb;
@@ -708,7 +703,15 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       float2 uv;
       int k = trace(scene, x, l, r * 1.001f, false, t, uv, true);
       if (facing > 0.0f && (k < 0 || k == li || t >= r)) {
-        P3 e = emittedAt(data, corners, job.ntri, li, lb, l, lightPath(path,crossings,r,false));
+        int special = __float_as_int(lt[3].w);
+        P3 e;
+        if (special < 0 && corners[3*(-special-1)].w == 2) {
+          const V* gate = corners + 3*(-special-1);
+          P3 c = sampleImage(data + __float_as_int(data[4].w), corners + 3*(__float_as_int(lt[0].w)-1), lb);
+          float strength = fmaxf(gate[0].z, gate[0].y + gate[0].x * float(path.diffuse));
+          for (int n=1; n<=2; ++n) strength *= float(path.portals)>gate[n].x ? gate[n].z : gate[n].y;
+          e = c*c*strength;
+        } else e = emittedAt(data, corners, job.ntri, li, lb, l, lightPath(path,crossings,r,false));
         P3 tr = transmittance(media, nmOut, x, l, r);
         if (passOn)
           tr = tr * lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, l, r, inside, 0, nullptr, li,false,path,emitterGroup(data,li));
@@ -750,7 +753,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   const V* current = m;
   P3 centered = mk(0, 0, 0);
   float segA = 0, segB = 0, distancePdf = 0;
-  if constexpr (!Grouped) {
+  {
     // One light-centered distance per point or spot light over the interval spanned by the
     // scattering media (render.rs in_scatter). Sum the media at the drawn point, each balanced
     // against its own distance density.
@@ -799,7 +802,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         float len = c - a, k = mi[3].w;
         float pa = w / total * (k * len < 1e-6f ? 1 / len : k * expf(-k * (e.t - a)) / -expm1f(-k * len));
         if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,o,d,a,c,-1,e.t).y;
-        local = local + scatteringAt(mi, xb) * (phaseDraine(mi, dot(d, wl)) / (e.pdf + pa));
+        local = local + scatteringAt(mi, xb) * (phaseEval(mi,xb, dot(d, wl)) / (e.pdf + pa));
       }
       P3 value = hugeTerm(f) ? exactProduct(power, tr, q, mk(1, 1, 1)) : attenuate(f, tr);
       centered = centered + value * local * transmittance(media, nm, o, d, e.t, initial,kind);
@@ -817,15 +820,14 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     unsigned dim = 0x10000u * (unsigned)order + (unsigned)b;
     float su, sv;
     sobol2(key, mask, (unsigned)s, 0x18000000u + dim, su, sv);
-    float g = fabsf(current[0].w), alpha = current[1].w;
-    float ratio = (1 - g) / (1 - g + 2 * g * su);
-    float z = fminf(1.f, fmaxf(-1.f, 1 - 2 * (1 - su) * (1 + g * su) * ratio * ratio));
-    P3 dir = directionAbout(axis, current[0].w < 0 ? -z : z, sv);
-    float correction = (1 + alpha * z * z) / (1 + alpha * (1 + 2 * g * g) / 3);
+    P3 phase=phaseAt(current,x);
+    float g=phase.x,alpha=phase.y,z=phaseCosine(phase,su);
+    P3 dir=directionAbout(axis,z,sv);
+    float correction=phase.z<0 ? 1.f : (1+alpha*z*z)/(1+alpha*(1+2*g*g)/3);
     VolumeNext next = {key, mask, (unsigned)s, 0x30000000u + dim, 0};
     P3 incoming = lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, dir, INFINITY, inside, offset,
                             order < extra ? &next : nullptr, -1, world,path);
-    if (order < extra && path.diffuse < job.max_diffuse) {
+    if (order < extra && (path.diffuse < job.max_diffuse || path.glossy < job.max_glossy)) {
       float distance;
       float2 uv;
       int h=trace(scene,x,dir,INFINITY,false,distance,uv);
@@ -833,16 +835,72 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         const V* face=data+6+4*h;
         int po=__float_as_int(data[0].w);
         float diffuse=po ? 1.f-fmaxf(data[po+h].x,0.f) : 1.f;
-        if (__float_as_int(face[3].w)>=0 && diffuse>0) {
+        if (__float_as_int(face[3].w)>=0) {
           int mapping=__float_as_int(face[0].w);
           P3 base=mapping ? sampleImage(data+__float_as_int(data[4].w),corners+3*(mapping-1),uv) : mk(face[3]);
+          if (int(data[5].z)&1024) {
+            V entry=data[po+job.ntri+h];
+            int code=__float_as_int(entry.x);
+            if (code && data[code+3].w==0) {
+              ShaderPath arrival=path;
+              ++arrival.depth;
+              arrival.distance=distance;
+              base=shaderSurface(data+code,data+__float_as_int(data[4].w),corners,
+                  __float_as_int(entry.y),uv,x+dir*distance,
+                  shaderContext(face,corners,__float_as_int(entry.y),uv,dir,0,arrival),
+                  base,data[po+h].x,data[po+h].y,mk(0,0,0)).base;
+            }
+          }
           P3 ng=hitNormal(face,dir);
           if (dot(ng,dir)>0) ng=ng*-1.f;
           P3 p=x+dir*distance+ng*1e-4f;
           P3 tr=transmittance(media,inside ? nmAll : nmOut,x,dir,distance,inside,16);
-          P3 reflected=scatterLights<Scene,Grouped>(scene,job,lit,media,current,p,ng,unsigned(order)+0x10000u,
-                                                     key,mask,s,b,pix,nmAll,nmOut,inside,sglass,crossings,path,h);
-          incoming=incoming+tr*base*reflected*diffuse;
+          if(diffuse>0 && path.diffuse<job.max_diffuse) {
+              P3 reflected=scatterLights<Scene,Grouped>(scene,job,lit,media,current,p,ng,unsigned(order)+0x10000u,
+                  key,mask,s,b,pix,nmAll,nmOut,inside,sglass,crossings,path,h);
+              incoming=incoming+tr*base*reflected*diffuse;
+          }
+          if(diffuse<1 && path.glossy<job.max_glossy && path.depth+2<=job.depth) {
+              float a,beta;
+              sobol2(key,mask,unsigned(s),0x71000000u+dim,a,beta);
+              VolumeReflection sample=phaseReflection(data+po-289,base,ng,dir*(-1.f),data[po+h].y,data[po+h].w!=0,a,beta);
+              if(dot(ng,sample.wi)>0) {
+                  P3 wi=sample.wi, throughput=tr*sample.weight*(1.f-diffuse);
+                  float end=3.4e38f;
+                  int target=trace(scene,p,wi,INFINITY,false,end,uv);
+                  if(target<0) end=3.4e38f;
+                  ShaderPath arrival=path;
+                  arrival.depth+=2;
+                  ++arrival.glossy;
+                  arrival.volume=false;
+                  arrival.fromDiffuse=false;
+                  arrival.distance=end;
+                  P3 le=mk(0,0,0);
+                  if(target<0) {
+                      if(!(int(data[5].z)&64)) le=worldRadiance(data,wi)*skyFactor(data,wi,arrival);
+                  } else if(__float_as_int(data[1].w)!=0) le=emittedAt(data,corners,job.ntri,target,uv,wi,arrival);
+                  int count=inside ? nmAll : nmOut;
+                  P3 light=transmittance(media,count,p,wi,end,inside,4)*le;
+                  if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
+                  incoming=incoming+throughput*light;
+                  float dist,pdf2;
+                  int pick2=arrival.depth<job.depth ? scatterDistance(media,count,p,wi,end,key,mask,unsigned(s),0x72000000u+dim,dist,pdf2,inside,4) : -1;
+                  if(pick2>=0) {
+                      sobol2(key,mask,unsigned(s),0x73000000u+dim,a,beta);
+                      if(a*float(++next.count)<1) {
+                          next.pick=pick2;
+                          next.x=p+wi*dist;
+                          next.inside=inside;
+                          next.crossings=crossings;
+                          next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
+                          dir=wi;
+                          ++path.depth;
+                          ++path.glossy;
+                          extra=min(extra,order+job.depth-path.depth-1);
+                      }
+                  }
+              }
+          }
         }
       }
     }

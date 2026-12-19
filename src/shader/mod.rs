@@ -317,6 +317,10 @@ impl Builder {
             .copied()
             .ok_or_else(|| format!("expected earlier closure {id}"))
     }
+    pub(crate) fn scalar_register(&self, id: &str) -> Result<u8> {
+        self.get(id)?.scalar()
+    }
+
     fn get(&self, id: &str) -> Result<Value> {
         self.nodes
             .get(id)
@@ -996,7 +1000,7 @@ impl Program {
     }
 
     /// Execute the typed value prefix independently of closure selection.
-    fn evaluate_values(
+    pub(crate) fn evaluate_values(
         &self,
         position: Vec3,
         ctx: Context<'_>,
@@ -1056,7 +1060,7 @@ impl Program {
         r
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
         r: &[f32],
         ctx: Context<'_>,

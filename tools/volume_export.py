@@ -8,7 +8,7 @@ def mie(d):
     Adapted from Blender Foundation (2011–2024), Apache-2.0.
     """
     d = max(d, 0.)
-    if d <= .1:
+    if d <= 0.10000000149011612:  # Cycles compares two single-precision values.
         hg, g = 13.8*d*d, 1.1456*d*math.sin(9.29044*d)
         alpha, weight = 250., .252977 - 312.983*d**4.3
     elif d < 1.5:
@@ -143,8 +143,8 @@ class VolumeValues:
         def positive(a):
             return op("max", a, val(0.))
 
-        def phase(g, alpha, scatter):
-            key = (min(.999, max(-.999, g)), alpha)
+        def phase(g, alpha, scatter, parameters=()):
+            key = (min(.999, max(-.999, g)), alpha, parameters)
             if not (math.isfinite(g) and 0 <= alpha <= 1e6):
                 raise ValueError("invalid volume phase")
             phases[key] = add(phases.get(key, zero), scatter)
@@ -246,8 +246,15 @@ class VolumeValues:
                 if n.phase == "RAYLEIGH":
                     phase(0., 1., scatter)
                 elif n.phase == "MIE":
-                    for g, alpha, share in mie(fixed("Diameter")):
-                        phase(g, alpha, mul(scatter, val(share)))
+                    if inputs["Diameter"].is_linked:
+                        diameter = read("Diameter")
+                        for component in ("mie_hg", "mie_draine"):
+                            phase(0., 0., scatter, (component, diameter))
+                    else:
+                        for g, alpha, share in mie(fixed("Diameter")):
+                            phase(g, alpha, mul(scatter, val(share)))
+                elif n.phase == "FOURNIER_FORAND":
+                    phase(0., 0., scatter, ("fournier_forand", read("IOR"), read("Backscatter")))
                 elif n.phase in {"HENYEY_GREENSTEIN", "DRAINE"}:
                     g = fixed("Anisotropy")
                     if n.phase == "DRAINE" and inputs["Alpha"].is_linked:
@@ -270,8 +277,8 @@ class VolumeValues:
             raise ValueError("unavailable surface attribute in volume")
         # Separate lobes share a boundary. Only one carries absorption and emission.
         result = []
-        for (g, alpha), scatter in (phases or {(0., 0.): zero}).items():
-            result.append((g, alpha, scatter, absorption, source))
+        for (g, alpha, params), scatter in (phases or {(0., 0., ()): zero}).items():
+            result.append((g, alpha, scatter, absorption, source, params))
             absorption = source = zero
         return result
 
@@ -313,6 +320,103 @@ def vdb_grids(ob):
         return {grid.name: grid for grid in openvdb.readAll(path)[0]}
     except Exception as e:
         raise ValueError("cannot read OpenVDB frame (%s)" % e) from e
+
+
+def aligned_grids(grids, names, clipping):
+    """Sample independent affine grids in the last referenced grid's index space."""
+    import itertools
+    result = {}
+    target = grids[names[-1]].transform
+    for name in names:
+        grid = grids[name]
+        if not grid.transform.isLinear or not target.isLinear:
+            raise ValueError("nonlinear VDB transform on " + name)
+        if grid.valueTypeName not in {"float", "vec3s"} or grid.background not in (0., (0.,0.,0.)):
+            raise ValueError("expected zero-background float or vec3s grid " + name)
+        if grid.activeVoxelCount() > 4194304:
+            raise ValueError("VDB exceeds 4194304 active voxels")
+        if clipping:
+            grid = grid.deepCopy()
+            for tile in grid.iterOnValues():
+                rgb = tile.value if isinstance(tile.value, tuple) else (tile.value,)
+                if name == "density" and min(rgb) < 0:
+                    raise ValueError("negative density in grid " + name)
+                if max(map(abs, rgb)) <= clipping:
+                    tile.active = False
+                    tile.value = grid.background
+        result[name] = grid
+        if all(grid.transform.indexToWorld(p) == target.indexToWorld(p)
+                for p in ((0,0,0), (1,0,0), (0,1,0), (0,0,1))):
+            continue
+        output = type(grid)()
+        output.name, output.transform = name, target
+        result[name] = output
+        if not grid.activeVoxelCount():
+            continue
+        source, dest = grid.getConstAccessor(), output.getAccessor()
+        corners = itertools.product(*[(a-1, b+1) for a,b in zip(*grid.evalActiveVoxelBoundingBox())])
+        bounds = [target.worldToIndex(grid.transform.indexToWorld(p)) for p in corners]
+        axes = [range(math.floor(min(axis)), math.ceil(max(axis))+1) for axis in zip(*bounds)]
+        if max(map(len, axes)) > 1024 or math.prod(map(len, axes)) > 4194304:
+            raise ValueError("resampled VDB exceeds supported grid domain")
+        for p in itertools.product(*axes):
+            q = grid.transform.worldToIndex(target.indexToWorld(p))
+            lo = tuple(map(math.floor, q))
+            value, active = [0.,0.,0.], False
+            for delta in itertools.product((0,1), repeat=3):
+                coord = tuple(a+b for a,b in zip(lo, delta))
+                w = math.prod(1-abs(a-b) for a,b in zip(coord,q))
+                if w <= 1e-7 or not source.isValueOn(coord):
+                    continue
+                active = True
+                v = source.getValue(coord)
+                for i in range(3):
+                    value[i] += w*(v[i] if isinstance(v, tuple) else v)
+            if active:
+                dest.setValueOn(p, tuple(value) if grid.valueTypeName=="vec3s" else value[0])
+    return result
+
+
+def boundary_faces(grids, pad, march):
+    """Cycles volume.cpp uses padded active bounds, or exposed clipped 8³ leaves."""
+    from itertools import product
+    from mathutils import Vector
+    leaves = set()
+    lo, hi = [math.inf]*3, [-math.inf]*3
+    for grid in grids.values():
+        if not grid.activeVoxelCount():
+            continue
+        a,b = grid.evalActiveVoxelBoundingBox()
+        lo = [min(x,y-pad) for x,y in zip(lo,a)]
+        hi = [max(x,y+pad+int(march)) for x,y in zip(hi,b)]
+        if march:
+            for tile in grid.citerOnValues():
+                leaves.update(product(*(range((x-pad)//8,(y+pad)//8+1) for x,y in zip(tile.min,tile.max))))
+    if not march:
+        leaves.add((0,0,0))
+    transform = next(iter(grids.values())).transform
+    for leaf in sorted(leaves):
+        lower = [max(a,8*i) for a,i in zip(lo,leaf)] if march else lo
+        upper = [min(b,8*i+8) for b,i in zip(hi,leaf)] if march else hi
+        for axis in range(3):
+            for side in (-1,1):
+                neighbor = list(leaf)
+                neighbor[axis] += side
+                if tuple(neighbor) in leaves:
+                    continue
+                p = list(lower)
+                if side>0:
+                    p[axis] = upper[axis]
+                face = []
+                for u,v in ((0,0),(1,0),(1,1),(0,1)):
+                    q = list(p)
+                    for k,on in ((1,u),(2,v)):
+                        if on:
+                            q[(axis+k)%3] = upper[(axis+k)%3]
+                    face.append(Vector(transform.indexToWorld(q)))
+                if side<0:
+                    face.reverse()
+                yield face
 
 
 def sparse_samples(grids, names, active=None):

@@ -88,13 +88,13 @@ BR_FN BR_VEC fieldValue(BR_FRAME grid, int i, int lane) {
         int a=0,b=count;
         while(a<b) {
             int mid=(a+b)/2;
-            if(BR_BITS(grid[3*mid].w)<i) a=mid+1;
+            if(BR_BITS(grid[4*mid].w)<i) a=mid+1;
             else b=mid;
         }
-        if(a==count || BR_BITS(grid[3*a].w)!=i) return BR_VEC{0.f,0.f,0.f};
+        if(a==count || BR_BITS(grid[4*a].w)!=i) return BR_VEC{0.f,0.f,0.f};
         i=a;
     }
-    return BR_GET(grid[3*i+lane]);
+    return BR_GET(grid[4*i+lane]);
 }
 BR_FN BR_VEC gridValue(BR_FRAME grid, BR_VEC p, int lane) {
     int nx=int(grid[0].x), ny=int(grid[0].y), nz=int(grid[0].z);
@@ -129,6 +129,54 @@ BR_FN BR_VEC coefficient(BR_FRAME m, BR_VEC x, int lane, BR_VEC scale) {
     BR_VEC p=(boxLocal(m,x,1)-BR_GET(m[0]))*inverseDomain(m);
     BR_VEC value=gridValue(m+BR_BITS(m[5].w),p,m[5].y ? lane : -1);
     return m[5].y ? value : value*scale;
+}
+// Lane three holds scattering-weighted phase parameters and signed
+// normalization. A negative weight selects Fournier-Forand.
+BR_FN BR_VEC phaseAt(BR_FRAME m, BR_VEC x) {
+    if(m[5].y) {
+        BR_VEC p=coefficient(m,x,3,BR_VEC{0.f,0.f,0.f});
+        if(p.z!=0) return p*(1.f/fabs(p.z));
+    }
+    return BR_VEC{m[0].w,m[1].w,1.f};
+}
+// Cycles volume_util.h (Blender Foundation, Apache-2.0).
+BR_FN float fournier(BR_VEC phase,float mu,bool cone) {
+    if(fabs(mu)>=1.f) return cone && mu<0 ? 1.f : 0.f;
+    float k=4.f/(3.f*(phase.x-1.f)*(phase.x-1.f));
+    float r=k*.5f-1.f;
+    float v=fabs(r)<1e-4f ? -2.f*phase.y : -BR_LOG(1.f+2.f*phase.y*r)/BR_LOG(k*.5f);
+    float c=fabs(k-1.f)<1e-4f ? -v : (BR_EXP(-v*BR_LOG(k))-1.f)/(k-1.f);
+    float s=.5f*(1.f-mu), d=k*s, t=1.f-d;
+    float pdf,cdf;
+    if(fabs(t)<.01f) {
+        pdf=v*((v-1.f)-(v+1.f)/s)*.5f+v*(v+1.f)*t*(2.f*(v-1.f)-(2.f*v+1.f)/s)/6.f;
+        cdf=1.f+v*(1.f-s)*(1.f-.5f*(v+1.f)*t);
+    } else {
+        float p=BR_EXP(v*BR_LOG(d));
+        pdf=(v*t-(1.f-p)+(d*(1.f-p)-v*t)/s)/(t*t*p);
+        cdf=(1.f-p*d-(1.f-p)*s)/(t*p);
+    }
+    return cone ? cdf+c*mu*(1.f-mu*mu)/8.f : fmaxf(0.f,(pdf+.25f*c*(3.f*mu*mu-1.f))/12.5663706144f);
+}
+BR_FN float phaseEval(BR_FRAME m,BR_VEC x,float mu) {
+    BR_VEC phase=phaseAt(m,x);
+    if(phase.z<0) return fournier(phase,mu,false);
+    float g=phase.x, alpha=phase.y, den=1.f+g*g-2.f*g*mu;
+    float hg=(1.f-g*g)/(12.5663706144f*den*sqrt(den));
+    return hg*(1.f+alpha*mu*mu)/(1.f+alpha*(1.f+2.f*g*g)/3.f);
+}
+BR_FN float phaseCosine(BR_VEC phase,float u) {
+    if(phase.z<0) {
+        float lo=-1.f,hi=1.f;
+        for(int i=0;i<25;i++) {
+            float mid=.5f*(lo+hi);
+            if(fournier(phase,mid,true)>u) lo=mid; else hi=mid;
+        }
+        return .5f*(lo+hi);
+    }
+    float g=fabs(phase.x),ratio=(1.f-g)/(1.f-g+2.f*g*u);
+    float z=fminf(1.f,fmaxf(-1.f,1.f-2.f*(1.f-u)*(1.f+g*u)*ratio*ratio));
+    return phase.x<0 ? -z : z;
 }
 BR_FN BR_VEC scatteringAt(BR_FRAME m, BR_VEC x) {
     return coefficient(m,x,0,BR_GET(m[2]))*fieldInterval(m,x,BR_VEC{1.f,.373f,.511f},0).y;

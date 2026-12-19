@@ -19,8 +19,8 @@ Routing. When no worker answers, --farm-wait SECONDS (default 60) asks again bef
 Workers come from BR_WORKERS, else this checkout's build/test-workers, else ~/.config/br/workers,
 exactly as tools/test_workers.py reads them. A worker takes corpus jobs when it is reachable, offers every
 requested cpu or cuda backend and reports Blender 5.3; the others are listed with the reason. Each worker
-runs one job at a time through its own compute queue. Metal never runs on a worker: this Mac renders the
-scene.br a worker returned against the Cycles reference the same worker made.
+runs one job at a time through its own compute queue. With --farm-metal, a Mac worker runs Blender and
+Metal together. Otherwise Metal runs locally against the returned scene and reference.
 
 Failure. A scene is in exactly one place at a time: waiting, on one worker, done, or handed to this machine.
 A worker that drops is retired and its scenes wait for another one. A failed job is retried one scene at a
