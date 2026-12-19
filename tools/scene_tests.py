@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run the pinned scene matrix for br test. Positional IDs replay a subset."""
+"""Run the pinned scene matrix for br test. Positional IDs replay a subset.
+
+One folder holds a matrix: report.json, index.html, batches.log and one folder per scene and backend group,
+such as blender+bsdf+diffuse.cpu-cuda, with that scene's logs, images and metadata. Under br test it is that
+run's folder in build/test-runs. On its own it is a new build/corpus/runs/matrix-* folder. A batch that is
+interrupted or not accepted stays in the build/corpus/runs/run-* folder tools/corpus.py made for it.
+"""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -69,7 +75,8 @@ def index(key):
         return dict(error=str(exc))
 
 
-def batch(keys, devices, flags, ingest, log, verbose):
+def batch(out, keys, devices, flags, ingest, log, verbose):
+    """Run one batch of scenes through tools/corpus.py and file its scenes under the matrix folder out."""
     cmd = [sys.executable, "tools/corpus.py", "run", *keys, "--compact", "--timeout", "900", *flags]
     if ingest:
         cmd.append("--ingest")
@@ -79,28 +86,59 @@ def batch(keys, devices, flags, ingest, log, verbose):
     cmd.append("--verbose")
     print("$", shlex.join(cmd), file=log, flush=True)
     offset = log.tell()
-    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=None if verbose else log,
-                          text=True, errors="replace") as proc:
-        first = proc.stdout.readline().strip()
-        print(first, file=log, flush=True)
-        if verbose:
-            print(first, flush=True)
-        for line in proc.stdout:
-            print(line, file=log, end="", flush=True)
+    first = ""
+    try:
+        with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=None if verbose else log,
+                              text=True, errors="replace") as proc:
+            first = proc.stdout.readline().strip()
+            print(first, file=log, flush=True)
             if verbose:
-                print(line, end="", flush=True)
-    folder = Path(first)
-    if (proc.returncode not in (0, 1) or folder.parent != RUNS or not folder.name.startswith("run-")
-            or folder.resolve() != folder):
-        with open(log.name, "rb") as stream:
-            stream.seek(max(offset, log.tell() - 8192))
-            cause = check.excerpt(stream.read().decode(errors="replace"))
-        raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(cause)}")
+                print(first, flush=True)
+            for line in proc.stdout:
+                print(line, file=log, end="", flush=True)
+                if verbose:
+                    print(line, end="", flush=True)
+        folder = Path(first)
+        if folder.parent != RUNS or not folder.name.startswith("run-") or folder.resolve() != folder:
+            raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(tail(log, offset))}")
+        try:
+            if proc.returncode not in (0, 1):
+                raise ValueError(f"corpus runner failed ({proc.returncode}): {' '.join(tail(log, offset))}")
+            return adopt(out, folder, keys, devices, log, proc.returncode)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+            # A batch that is not accepted keeps its folder as the runner left it.
+            raise ValueError(f"{exc}; its files are in {folder}") from exc
+    except KeyboardInterrupt:
+        # Moves already made are undone before this, so the batch folder is whole.
+        if first:
+            print("Interrupted batch files kept:", first, file=log, flush=True)
+            print("Interrupted batch files kept:", first, file=sys.stderr, flush=True)
+        raise
+
+
+def tail(log, offset):
+    """The batch's diagnostic from its part of the log. Its stderr can land before the stdout copied after it."""
+    with open(log.name, "rb") as stream:
+        stream.seek(max(offset, os.fstat(stream.fileno()).st_size - (1 << 20)))
+        return check.excerpt(stream.read().decode(errors="replace"))
+
+
+def adopt(out, folder, keys, devices, log, status):
+    """Check one finished batch, move its scene folders into the matrix folder out and return its rows.
+
+    The runner numbers scene folders within a batch, so every batch has a 0000-none. In out each scene's
+    folder is named for the scene and the backends that share its Cycles reference, which no other batch or
+    backend group of the matrix produces. Nothing moves unless the whole batch is accepted."""
     part = json.loads((folder / "report.json").read_text())
     rows = part["results"]
     expected = {(key, b) for key in keys for b in devices}
     if len(rows) != len(expected) or {(r["id"], r["backend"]) for r in rows} != expected:
         raise ValueError("missing, extra or duplicate scene results")
+    # tools/corpus.py exits 1 only when a row did not pass. With every row passing, 1 is a crash after them.
+    if status and all(row.get("status") == "pass" for row in rows):
+        raise ValueError("corpus runner failed (1) after recording every scene")
+    sources = {key: folder / f"{i:04}-none" for i, key in enumerate(keys)}
+    names = {key: key.replace("/", "+") + "." + "-".join(devices) for key in keys}
     for row in rows:
         status = row["status"]
         if status not in ("pass", "fail", "omission", "unsupported", "skipped", "error", "timeout"):
@@ -115,8 +153,50 @@ def batch(keys, devices, flags, ingest, log, verbose):
                 raise ValueError(f"inconsistent comparison for {row['id']}")
         if "ingestion" in row and not isinstance(row["ingestion"], dict):
             raise ValueError(f"invalid ingestion evidence for {row['id']}")
-        row["folder"] = f"../{folder.name}/{row['folder']}"
-    return folder.name, rows
+        if row.get("folder") != sources[row["id"]].name:
+            raise ValueError(f"unexpected scene folder for {row['id']}")
+        if status in ("pass", "fail", "omission") and not sources[row["id"]].is_dir():
+            raise ValueError(f"no scene folder for the comparison of {row['id']}")
+    # A "+" in an ID could make two names equal, a link could lead out of the batch and a folder already in
+    # out belongs to someone else.
+    if (not all(re.fullmatch(r"[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*", key) and ".." not in key for key in keys)
+            or any(source.is_symlink() or (source.exists() and not source.is_dir()) for source in sources.values())
+            or any(os.path.lexists(out / name) for name in names.values())):
+        raise ValueError("unsafe or repeated scene folder")
+    moved, claimed = [], []
+    try:
+        for key, source in sources.items():
+            if source.is_dir() and any(source.iterdir()):
+                # Claim the name first: mkdir fails on anything already there, and the rename then replaces
+                # only the empty folder made here. A rename never copies.
+                os.mkdir(out / names[key])
+                claimed.append(out / names[key])
+                os.rename(source, out / names[key])
+                moved.append(key)
+    except BaseException:  # including Ctrl-C between two renames
+        for key in reversed(moved):
+            os.rename(out / names[key], sources[key])
+        for path in claimed:
+            try:
+                path.rmdir()
+            except OSError:
+                pass  # moved back already, or someone else's files went in
+        raise
+    for row in rows:
+        row["folder"] = names[row["id"]]
+    for source in sources.values():
+        if source.is_dir():
+            source.rmdir()  # a scene that stopped before Blender has rows and no files
+    # The batch's own report and dashboard now describe folders that moved. Anything else stays, and is named.
+    for name in ("report.json", "index.html"):
+        if (folder / name).is_file() and not (folder / name).is_symlink():
+            (folder / name).unlink()
+    try:
+        folder.rmdir()
+    except OSError:
+        print("Batch files kept:", folder, file=log, flush=True)
+        return rows, str(folder)
+    return rows, None
 
 
 def run(args):
@@ -145,17 +225,33 @@ def run(args):
         return 0
     if RUNS.resolve() != RUNS:
         raise ValueError("unsafe scene report directory")
-    RUNS.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix="matrix-", dir=RUNS))
+    if os.environ.get("BR_TEST_REPORT_DIR"):
+        # br test's own run folder: directly in build/test-runs, reached through no link, and already there.
+        out = Path(os.environ["BR_TEST_REPORT_DIR"])
+        if (not out.is_absolute() or out.resolve() != out or out.parent != ROOT / "build/test-runs"
+                or not out.is_dir()):
+            raise ValueError("unsafe test report directory")
+        # An earlier run's scene report, or its scenes.json pointer to one elsewhere.
+        if any(os.path.lexists(out / name) for name in ("report.json", "scenes.json")):
+            raise ValueError(f"{out} already has a scene report")
+        # Nothing this writes may already be there, not even a link that would lead elsewhere.
+        if any(os.path.lexists(out / name) for name in ("report.tmp", "index.html", "batches.log")):
+            raise ValueError(f"{out} already has scene output")
+        # Scene folders move by rename, which cannot cross filesystems. Say so before any batch runs.
+        RUNS.mkdir(parents=True, exist_ok=True)
+        if os.stat(RUNS).st_dev != os.stat(out).st_dev:
+            raise ValueError(f"{out} and {RUNS} are on different filesystems")
+    else:
+        RUNS.mkdir(parents=True, exist_ok=True)
+        out = Path(tempfile.mkdtemp(prefix="matrix-", dir=RUNS))
+    try:
+        with (out / "report.json").open("x"):  # one scene report per folder, and never another's
+            pass
+    except FileExistsError:
+        raise ValueError(f"{out} already has a scene report") from None
     if args.verbose:
         print("Scene dashboard:", out / "index.html", flush=True)
-    if os.environ.get("BR_TEST_REPORT_DIR"):
-        parent = Path(os.environ["BR_TEST_REPORT_DIR"])
-        if parent.resolve() != parent or parent.parent != ROOT / "build/test-runs":
-            raise ValueError("unsafe test report directory")
-        with (parent / "scenes.json").open("x") as stream:
-            json.dump(dict(report=str(out / "report.json"), dashboard=str(out / "index.html")), stream)
-    report = dict(schema=1, planned=len(ids)*len(backends), results=[], runs=[], sources={},
+    report = dict(schema=1, planned=len(ids)*len(backends), results=[], sources={},
                   reference="fresh Cycles / linear RGB", criterion="RMSE <= 0.02 + 0.20 * reference RMS",
                   settings=dict(spp=32, seed=237, depth=9, size=64, reference_spp=32, reference_seed=237,
                                 backend=backends), problems=[])
@@ -163,13 +259,19 @@ def run(args):
     report["required"] = sorted(required.intersection(ids))
     report["strict"] = strict
     blends = [k for k in ids if catalog.catalog()[k]["kind"] == "blend"]
+    corpus_images.publish(out, report)
 
     def describe():
         return (f"Scenes: {len(report['sources'])}/{len(blends)} indexed, "
                 f"{len(report['results'])}/{report['planned']} results, {len(report['problems'])} problems")
 
-    with (out / "batches.log").open("a") as log, check.progress(describe):
-        return matrix(args, ids, groups, core, out, report, blends, log)
+    try:
+        with (out / "batches.log").open("x") as log, check.progress(describe):
+            return matrix(args, ids, groups, core, out, report, blends, log)
+    except KeyboardInterrupt:
+        # The report holds every batch filed so far. A batch that was running said where its files are.
+        print("Interrupted. Scene report so far:", out / "report.json", file=sys.stderr, flush=True)
+        return 130
 
 
 def matrix(args, ids, groups, core, out, report, blends, log):
@@ -207,12 +309,13 @@ def matrix(args, ids, groups, core, out, report, blends, log):
             keys = selection[offset:offset+BATCH]
             for devices, flags in groups:
                 try:
-                    name, rows = batch(keys, devices, flags, ingest, log, args.verbose)
+                    rows, kept = batch(out, keys, devices, flags, ingest, log, args.verbose)
                 except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                     problems.append(f"{keys[0]} batch on {devices}: {exc}")
                     print("FAIL", problems[-1], file=log, flush=True)
                     continue
-                report["runs"].append(name)
+                if kept:
+                    report.setdefault("kept", []).append(kept)
                 for row in rows:
                     key, status = row["id"], row["status"]
                     source = report["sources"].get(key)
