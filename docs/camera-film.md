@@ -69,7 +69,11 @@ Local Blender 5.3 (02f0899d78e3), 64 px, 32 spp, depth 9, seed 237, Box filter. 
 | `shadow_catcher_world` | 0.07284 | 0.0727 | 0.0727 | 0.03521 |
 | `transparent_glass` | 0.04811 | 0.00307 | 0.00317 | 0.02308 |
 
-All ten previously failing inputs from the audit pass. Five other passing inputs stayed within their limits. The extra `shadow_catcher_world` input fails on both revisions with an unsupported Sky Texture warning. The separate `shader/holdout` input lost all three Holdout fallback warnings. CPU alpha RMSE fell from 0.45402 to 0.00840. RGB improved from 0.08740 to 0.06395 but still exceeds 0.03396. Its linked Noise world still falls back with a warning. No CUDA device was used.
+All ten previously failing inputs from the audit pass. Five other passing inputs stayed within their limits. The extra `shadow_catcher_world` input fails on both revisions with an unsupported Sky Texture warning.
+
+The separate `shader/holdout` input lost all three Holdout fallback warnings. Before integrating programmable world shaders, RGB RMSE improved from 0.08740 to 0.06395. Re-exporting the same input after integration produced no warnings and passed the 0.03396 limit on both backends. RGB RMSE was 0.00347 on CPU and 0.00353 on Metal. Alpha RMSE fell from 0.45402 to 0.00840 on CPU and 0.00868 on Metal. The extra Sky Texture input still measured 0.07270 on CPU after integration. No CUDA device was used.
+
+The RGB limits do not measure coverage. On the same 32-sample CPU renders, alpha RMSE was 0.01754 for the semi-transparent surface, 0.02506 for simple transparent film, 0.05882 for the transparent mix and 0.03912 for transparent glass. Lamp-only cases ranged from 0.05492 to 0.11755. Those residuals remain visible when replacing the plate. The two renderers sample transparent paths and small light sources differently.
 
 ## Optional film dependencies
 
@@ -79,6 +83,3 @@ All ten previously failing inputs from the audit pass. Five other passing inputs
 - `--oidn` requires Open Image Denoise 2 and its CPU plugin. Set `BR_OIDN_LIBRARY` if needed. `--denoise` uses a separate bilateral filter.
 
 On macOS the bridge also searches Blender 5.3's app bundle. Verify with `python3 tests/production_film.py build/br --external`.
-
-
-The RGB limits do not measure coverage. On the same 32-sample CPU renders, alpha RMSE was 0.01754 for the semi-transparent surface, 0.02506 for simple transparent film, 0.05882 for the transparent mix and 0.03912 for transparent glass. Lamp-only cases ranged from 0.05492 to 0.11755. Those residuals remain visible when replacing the plate. The two renderers sample transparent paths and small light sources differently.

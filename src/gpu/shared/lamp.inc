@@ -5,6 +5,16 @@ BR_FN float areaFalloff(BR_FRAME light, float d2) {
     float smoothing = light[1].w;
     return smoothing > 0 ? d2/(d2+smoothing) : 1.f;
 }
+// Ratio of the projected spread disk area to the emitter area.
+// Zero indicates a collimated source with no competing continuous PDF.
+BR_FN float spreadRatio(BR_FRAME light,float height,float area) {
+    if (!(light[4].w>0 && height>0)) return 1.f;
+    float tangent=fabs(light[2].w);
+    if (tangent<1e-7f) return 0;
+    float radius=height*tangent;
+    float ratio=3.14159265359f*radius*radius/area;
+    return ratio<1 ? ratio : 1.f;
+}
 struct LampTarget { BR_VEC w; float projection, ratio; };
 BR_FN float diskRadius(BR_FRAME light) { return fabs(light[4].w); }
 BR_FN bool sphereLight(BR_FRAME light) { return light[4].w<0; }
@@ -71,6 +81,23 @@ BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool sol
     } else if(kind!=3) {
         BR_VEC w;
         float ratio;
+        if (light[4].w>0) {
+            BR_VEC n=BR_GET(light[4]), a=BR_GET(light[2]), b=BR_GET(light[3]), normal=cross(a,b);
+            float h=dot(sample.w,n), nn=dot(normal,normal);
+            float area=sqrt(nn)*(kind==2 ? .785398163397f : 1.f);
+            float fraction=spreadRatio(light,h,area);
+            if (fraction<1) {
+                BR_VEC axis=BR_NORM(a);
+                float phi=6.28318530718f*v, r=fraction>0 ? h*fabs(light[2].w)*sqrt(u) : 0;
+                BR_VEC offset=n*h+(axis*cos(phi)+cross(n,axis)*sin(phi))*r;
+                BR_VEC q=offset-sample.w;
+                float x=dot(cross(q,b),normal)/nn,y=dot(cross(a,q),normal)/nn;
+                bool inside=kind==2 ? x*x+y*y<=.25f : fabs(x)<=.5f && fabs(y)<=.5f;
+                sample.projection=inside ? (fraction>0 ? fraction : h*h/area) : 0.f;
+                sample.w=offset;
+                return sample;
+            }
+        }
         if(solid && kind==1 && rectSolidAngle(light,o,u,v,w,ratio)) {
             sample.w=w;
             sample.ratio=ratio;
@@ -118,6 +145,8 @@ struct GlassLight { BR_VEC l, power; float dist, invPdf; };
 BR_FN float glassAreaInvPdf(BR_FRAME light, BR_VEC p, float area, float cosine, float dist) {
     BR_VEC offset;
     float ratio;
+    float fraction=spreadRatio(light,dist*cosine,area);
+    if (fraction<1) return fraction*area*cosine/(dist*dist);
     if (light[0].w == 1 && rectSolidAngle(light,p,.5f,.5f,offset,ratio)) return area*ratio;
     return area*cosine/(dist*dist);
 }
@@ -172,7 +201,8 @@ BR_FN GlassLight glassLight(BR_FRAME light, bool sun, BR_VEC p, float u, float v
         BR_VEC normal = cross(BR_GET(light[2]),BR_GET(light[3]));
         float size = sqrt(dot(normal,normal))*(light[0].w==2 ? .785398163397f : 1.f);
         if (scale>0 && target.ratio>0) scale=target.ratio*r2;
-        s.invPdf = size*scale/r2;
+        scale*=target.projection;
+        s.invPdf = light[4].w>0 && fabs(light[2].w)<1e-7f ? 0.f : size*scale/r2;
         scale *= areaFalloff(light,r2);
     } else {
         float radius2 = diskRadius(light)*diskRadius(light);

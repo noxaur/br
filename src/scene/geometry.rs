@@ -9,7 +9,7 @@ impl Transform {
     fn axes(self) -> [V; 3] {
         [0, 1, 2].map(|i| V(self.0[0][i], self.0[1][i], self.0[2][i]))
     }
-    fn point(self, p: V) -> V {
+    pub(super) fn point(self, p: V) -> V {
         let [x, y, z] = self.0.map(|[x, y, z, t]| V(x, y, z).dot(p) + t);
         V(x, y, z)
     }

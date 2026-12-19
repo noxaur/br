@@ -1,5 +1,7 @@
 use crate::{Result, Vec3 as V};
+mod field;
 mod geometry;
+pub mod sampling;
 mod shutter;
 pub(crate) use geometry::interpolate_frame;
 use rayon::prelude::*;
@@ -246,6 +248,9 @@ pub enum Shape {
 pub struct Light {
     /// Quadratic Light Falloff smoothing in squared scene units, area lights only.
     pub falloff: f64,
+    /// Tangent of the half spread and Cycles' normalization. Zero normalization means unrestricted, zero tangent is collimated.
+    pub spread: [f64; 2],
+    pub camera_area: bool,
     /// Radiant intensity of a finite point as seen directly by camera rays.
     pub camera_power: V,
     pub blocker: u32,
@@ -349,6 +354,7 @@ pub struct Medium {
     pub interior: bool,
     /// 0 for global, otherwise a one-based bit in the path's active medium set.
     pub boundary: u8,
+    pub hidden: u8,
     pub density: Option<crate::medium::Density>,
 }
 /// Global media and closed glass interiors have independent limits.
@@ -436,6 +442,10 @@ pub struct Scene {
     pub world_no_transmission: bool,
     pub world_no_volume: bool,
     pub materials: Vec<V>,
+    /// Emission programs indexed by domain and analytic light ordinal.
+    pub world_program: Option<usize>,
+    pub lamp_programs: HashMap<usize, usize>,
+    pub sun_programs: HashMap<usize, usize>,
     pub shaders: Vec<Option<crate::shader::Program>>,
     /// Parallel to `materials`; `None` keeps the legacy diffuse BSDF.
     pub principled: Vec<Option<Principled>>,
@@ -1056,6 +1066,9 @@ struct Parser {
     asset: Option<(String, usize)>,
     scene: Scene,
     materials: HashMap<String, usize>,
+    field: Option<crate::shader::Builder>,
+    medium_copies: usize,
+    copy_faces: usize,
     shaders: HashMap<usize, crate::shader::Builder>,
     images: HashMap<String, Image>,
     width: usize,
@@ -1416,6 +1429,37 @@ impl Parser {
             }
             "tex" => self.header(&mut f)?,
             "row" => self.row(&mut f)?,
+            "volume_node" => {
+                let (id, op) = (f.word(), f.word());
+                let args: Vec<_> = f.rest.split_ascii_whitespace().take(20).collect();
+                return self
+                    .field
+                    .get_or_insert_with(crate::shader::Builder::volume)
+                    .node(id, op, &args, |name| {
+                        self.images
+                            .get(name)
+                            .copied()
+                            .filter(|_| self.remaining == 0)
+                    })
+                    .map_err(|e| error(&e));
+            }
+            "shade" => {
+                let domain = f.word();
+                let name = f.word();
+                let &m = self
+                    .materials
+                    .get(name)
+                    .ok_or_else(|| error("unknown shader material"))?;
+                let old = match domain {
+                    "world" => s.world_program.replace(m),
+                    "lamp" if !s.lights.is_empty() => s.lamp_programs.insert(s.lights.len() - 1, m),
+                    "sun" if !s.suns.is_empty() => s.sun_programs.insert(s.suns.len() - 1, m),
+                    _ => return Err(error("missing shader target")),
+                };
+                if old.is_some() {
+                    return Err(error("duplicate shader target"));
+                }
+            }
             "node" | "bind" => {
                 let name = f.word();
                 let invalid = |reason: &str| error(&format!("shader {name}: {reason}"));
@@ -1799,10 +1843,33 @@ impl Parser {
                 } else {
                     0.
                 };
+                let spread = if shape != Shape::Point && f.flag("spread") {
+                    let half = 0.5 * f.number();
+                    if f.bad || (half != 0. && !(1e-6..std::f64::consts::FRAC_PI_2).contains(&half))
+                    {
+                        return Err(error("invalid area spread"));
+                    }
+                    let tangent = half.tan();
+                    [
+                        tangent,
+                        if half == 0. {
+                            1.
+                        } else if half > 0.05 {
+                            (tangent - half).recip()
+                        } else {
+                            3. / half.powi(3)
+                        },
+                    ]
+                } else {
+                    [0.; 2]
+                };
+                let camera_area = shape != Shape::Point && f.flag("camera");
                 let diffuse = !f.flag("nodiffuse");
                 let glossy = !f.flag("noglossy");
                 let transmission = !f.flag("notransmission");
                 s.lights.push(Light {
+                    camera_area,
+                    spread,
                     falloff,
                     camera_power,
                     position,
@@ -1961,7 +2028,7 @@ impl Parser {
                         return Err(error("too many interior media"));
                     }
                 } else {
-                    if s.outside_media == MAX_MEDIA {
+                    if s.outside_media - self.medium_copies == MAX_MEDIA {
                         return Err(error("too many media"));
                     }
                     s.outside_media += 1;
@@ -2011,6 +2078,7 @@ impl Parser {
                         sum += value;
                     }
                     Some(crate::medium::Density {
+                        coefficients: vec![],
                         indices,
                         values,
                         shape,
@@ -2041,6 +2109,7 @@ impl Parser {
                         shell.push([v, b - v, c - v]);
                     }
                     Some(crate::medium::Density {
+                        coefficients: vec![],
                         shell,
                         indices: vec![],
                         values: vec![],
@@ -2050,18 +2119,15 @@ impl Parser {
                 } else {
                     None
                 };
-                let world_to_box = if f.flag("transform") {
+                let transform = if f.flag("transform") {
                     if interior || density.as_ref().is_some_and(|g| g.indices.is_empty()) {
                         return Err(error("transform requires global box or sparse density"));
                     }
-                    Some(
-                        geometry::read_transform(&mut f)
-                            .map_err(|e| error(&e))?
-                            .inverse(),
-                    )
+                    Some(geometry::read_transform(&mut f).map_err(|e| error(&e))?)
                 } else {
                     None
                 };
+                let world_to_box = transform.map(|t| t.inverse());
                 let mut planes = Vec::new();
                 if f.flag("hull") {
                     let count = f.number();
@@ -2081,7 +2147,17 @@ impl Parser {
                         planes.push([a / len, b / len, c / len, h / len]);
                     }
                 }
-                s.media.push(Medium {
+                let hidden = if f.flag("hidden") {
+                    let mask = f.number();
+                    if !integer(mask, 0., 63.) || interior {
+                        return Err(error("invalid medium visibility"));
+                    }
+                    mask as u8
+                } else {
+                    0
+                };
+                let mut m = Medium {
+                    hidden,
                     planes,
                     boundary: u8::from(interior),
                     world_to_box,
@@ -2094,7 +2170,39 @@ impl Parser {
                     g,
                     alpha,
                     interior,
-                });
+                };
+                if f.flag("field") {
+                    let graph = self
+                        .field
+                        .take()
+                        .ok_or_else(|| error("missing volume_node"))?;
+                    field::compile(&mut f, &mut m, graph, transform, &s.pixels)
+                        .map_err(|e| error(&e))?;
+                } else if f.flag("placements") {
+                    let count = f.number();
+                    let faces = m.density.as_ref().map_or(0, |g| g.shell.len());
+                    if faces == 0 || !integer(count, 1., 1024.) || transform.is_some() || interior {
+                        return Err(error("invalid shell placements"));
+                    }
+                    let copies = count as usize - 1;
+                    self.medium_copies += copies;
+                    self.copy_faces += copies * faces;
+                    if self.medium_copies > 1024 || self.copy_faces > 1_048_576 {
+                        return Err(error("too many shell placements"));
+                    }
+                    s.outside_media += copies;
+                    for i in 0..=copies {
+                        m.world_to_box = Some(
+                            geometry::read_transform(&mut f)
+                                .map_err(|e| error(&e))?
+                                .inverse(),
+                        );
+                        if i < copies {
+                            s.media.push(m.clone());
+                        }
+                    }
+                }
+                s.media.push(m);
             }
             "spot" => {
                 let position = f.vec();
@@ -2128,6 +2236,8 @@ impl Parser {
                     v: axes[1],
                     back: axes[2],
                     shape: Shape::Spot,
+                    spread: [0.; 2],
+                    camera_area: false,
                     falloff: 0.,
                     cone,
                     smooth,
@@ -2268,9 +2378,22 @@ impl Scene {
         if let Some((name, _)) = p.asset {
             return Err(format!("unterminated asset {name}"));
         }
+        if p.field.is_some() {
+            return Err("unbound volume_node".into());
+        }
         let mut s = p.scene;
         if s.cycles_box && s.pixel_jitter.is_some() {
             return Err("sampler cycles_5_3_box conflicts with pixel_jitter".into());
+        }
+        for &m in s
+            .world_program
+            .iter()
+            .chain(s.lamp_programs.values())
+            .chain(s.sun_programs.values())
+        {
+            if !p.shaders.contains_key(&m) {
+                return Err("missing radiance program".into());
+            }
         }
         s.shaders.resize_with(s.materials.len(), || None);
         if !p.shaders.is_empty() {
@@ -2301,6 +2424,16 @@ impl Scene {
                     }
                 }
                 s.shaders[m] = Some(shader);
+            }
+            for &m in s
+                .world_program
+                .iter()
+                .chain(s.lamp_programs.values())
+                .chain(s.sun_programs.values())
+            {
+                if !s.shaders[m].as_ref().is_some_and(|p| p.radiance_only()) {
+                    return Err("expected emission-only shader for world or lamp".into());
+                }
             }
             for t in &s.triangles {
                 let Some(shader) = &s.shaders[t.material] else {
@@ -2560,6 +2693,7 @@ mod tests {
                     alpha: 0.610000014,
                     interior: false,
                     boundary: 0,
+                    hidden: 0,
                     density: None,
                 }
             );

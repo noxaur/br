@@ -20,7 +20,7 @@ pub struct PathState {
     pub window: V,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Context<'a> {
     pub normal: V,
     pub geometric: V,
@@ -35,11 +35,30 @@ pub struct Context<'a> {
     pub dbdx: [f32; 2],
     pub dbdy: [f32; 2],
     pub backfacing: bool,
+    pub background: bool,
     pub path: PathState,
     attributes: &'a [[Frame; 3]],
 }
 
 impl<'a> Context<'a> {
+    pub(crate) fn volume(attributes: &'a [[Frame; 3]]) -> Self {
+        Self {
+            attributes,
+            ..Self::default()
+        }
+    }
+
+    /// Point without a mesh, attributes or a differential footprint.
+    pub fn point(normal: V, incoming: V, path: PathState) -> Self {
+        Self {
+            normal,
+            geometric: normal,
+            incoming,
+            path,
+            ..Self::default()
+        }
+    }
+
     pub fn new(
         tri: &'a Triangle,
         bary: [f32; 2],
@@ -104,6 +123,7 @@ impl<'a> Context<'a> {
             dbdx,
             dbdy,
             backfacing,
+            background: false,
             path,
             attributes: &tri.graph_attrs,
         }
@@ -128,12 +148,17 @@ impl<'a> Context<'a> {
                 return ((projected(self.dpdx) + projected(self.dpdy)) * 0.5) as f32;
             }
             Field::Length => return path.length as f32,
-            Field::Depth => return path.depth as f32,
+            // Cycles sets PATH_RAY_EMISSION for background evaluation.
+            // Visibility still describes the ray that escaped.
+            Field::Depth => return (path.depth + usize::from(self.background)) as f32,
             Field::DiffuseDepth => return path.diffuse as f32,
             Field::GlossyDepth => return path.glossy as f32,
             Field::TransmissionDepth => return path.transmission as f32,
             Field::TransparentDepth => return path.transparent as f32,
-            Field::Camera => return (path.depth == 0 && !path.shadow) as u8 as f32,
+            Field::Camera => {
+                return (path.depth == 0 && !path.shadow && !path.sampled && !path.volume) as u8
+                    as f32;
+            }
             Field::Shadow => return path.shadow as u8 as f32,
             Field::Backfacing => return self.backfacing as u8 as f32,
             Field::Singular => return (path.singular && !path.sampled) as u8 as f32,

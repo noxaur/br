@@ -39,8 +39,8 @@ def check_export(case, path, log):
     media = [line.split() for line in path.read_text().splitlines() if line.startswith("medium ")]
     warnings = [line for line in log.splitlines() if "export_blender: warning:" in line]
     if case == "linked":
-        if media or not any("Emission Coefficients is linked" in line for line in warnings):
-            raise AssertionError(f"{case}: expected warning and omission, got {media} {warnings}")
+        if warnings or len(media) != 1 or "field" not in media[0] or "emission" not in media[0]:
+            raise AssertionError(f"{case}: expected spatial emission, got {media} {warnings}")
         return
     limits = [line.split() for line in path.read_text().splitlines() if line.startswith("volume_bounces ")]
     expected = {"single": "0", "double": "1", "indirect": "6", "scatter": "6"}
@@ -137,7 +137,7 @@ def compare(case, renderer, scene, reference):
     noisy = case in ("glass", "scatter")
     print(f"{renderer} {case}: Cycles RMSE {rmse:.5g}, max channel mean error {bias:.5g}")
     # The original 512 spp six-bounce Cycles image has higher pixel noise.
-    limits = {"single": (.004, .001), "double": (.005, .001), "indirect": (.009, .0015)}
+    limits = {"linked": (.025, .005), "single": (.004, .001), "double": (.005, .001), "indirect": (.009, .0015)}
     max_rmse, max_bias = limits.get(case, (.03, .008) if noisy else (.001, .0003))
     if case in LIGHT_CASES:
         max_rmse, max_bias = .0015, .00035
@@ -147,21 +147,20 @@ def compare(case, renderer, scene, reference):
 
 def check(root, renderers):
     root.mkdir(parents=True, exist_ok=True)
-    if not all((root / f"{case}.blend").exists() and (case == "linked" or (root / f"{case}.pfm").exists())
+    if not all((root / f"{case}.blend").exists() and (root / f"{case}.pfm").exists()
                for case in CASES + LIGHT_CASES):
         run("blender", "-b", "--factory-startup", "--python-exit-code", 1, "-P", HERE / "generate.py", "--", root)
     for case in CASES + LIGHT_CASES:
         scene = root / f"{case}.br"
         log = run("blender", "-b", scene.with_suffix(".blend"), "--python-exit-code", 1, "-P", EXPORTER, "--", scene)
         check_export(case, scene, log)
-        if case != "linked":
-            reference = read(scene.with_suffix(".pfm"))
-            if case != "hidden_single" and case.rpartition("_")[2] in ("single", "double"):
-                check_reference(case, reference)
-            if (max(reference) == 0) != (case in ("dark", "hidden_single")):
-                raise AssertionError(f"{case}: unexpected Cycles brightness")
-            for renderer in renderers:
-                compare(case, renderer, scene, reference)
+        reference = read(scene.with_suffix(".pfm"))
+        if case != "hidden_single" and case.rpartition("_")[2] in ("single", "double"):
+            check_reference(case, reference)
+        if (max(reference) == 0) != (case in ("dark", "hidden_single")):
+            raise AssertionError(f"{case}: unexpected Cycles brightness")
+        for renderer in renderers:
+            compare(case, renderer, scene, reference)
 
 
 if __name__ == "__main__":

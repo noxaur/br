@@ -139,11 +139,71 @@ impl Value {
 
 #[derive(Default)]
 pub(crate) struct Builder {
+    volume: bool,
     nodes: HashMap<String, Value>,
     program: Program,
     closures: HashMap<String, u8>,
     expressions: Vec<Closure>,
     root: Option<u8>,
+}
+
+/// Compile value nodes using the scene language, without a surface binding.
+#[derive(Default)]
+pub struct ValueBuilder(Builder);
+
+#[derive(Clone, Copy, Debug)]
+pub enum ShaderValue {
+    Scalar(f32),
+    Triple([f32; 3]),
+}
+
+pub struct ValueProgram<const N: usize> {
+    program: Program,
+    outputs: [Value; N],
+}
+
+impl ValueBuilder {
+    pub fn node(
+        &mut self,
+        id: &str,
+        op: &str,
+        args: &[&str],
+        image: impl Fn(&str) -> Option<Image>,
+    ) -> Result<()> {
+        if op.starts_with("closure_") {
+            return Err("closures are not value nodes".into());
+        }
+        self.0.node(id, op, args, image)
+    }
+
+    pub fn finish<const N: usize>(self, names: [&str; N]) -> Result<ValueProgram<N>> {
+        let mut outputs = [Value::Scalar(0); N];
+        for (slot, name) in outputs.iter_mut().zip(names) {
+            *slot = self.0.get(name)?;
+        }
+        Ok(ValueProgram {
+            program: self.0.program,
+            outputs,
+        })
+    }
+}
+
+impl<const N: usize> ValueProgram<N> {
+    /// Return unclamped socket values in the order requested at compilation.
+    pub fn evaluate(
+        &self,
+        position: Vec3,
+        context: Context<'_>,
+        uv: [f32; 2],
+        sample: impl Fn(&Mapping, f32, f32) -> Vec3,
+    ) -> [ShaderValue; N] {
+        let r = self.program.evaluate_values(position, context, uv, sample);
+        let load = |i: u8| r[i as usize];
+        self.outputs.map(|v| match v {
+            Value::Scalar(i) => ShaderValue::Scalar(load(i)),
+            Value::Triple(ids) => ShaderValue::Triple(ids.map(load)),
+        })
+    }
 }
 
 // References are typed before lowering. No device opcodes, float-encoded
@@ -241,6 +301,13 @@ pub struct Program {
 }
 
 impl Builder {
+    pub(crate) fn volume() -> Self {
+        Self {
+            volume: true,
+            ..Self::default()
+        }
+    }
+
     fn closure(&self, id: &str) -> Result<u8> {
         self.closures
             .get(id)
@@ -283,8 +350,20 @@ impl Builder {
         image: impl Fn(&str) -> Option<Image>,
     ) -> Result<()> {
         use Value::*;
-        if self.nodes.len() + self.closures.len() >= LIMIT {
-            return Err(format!("exceeds {LIMIT} nodes"));
+        // Host-only volume programs can use more scalar nodes within the
+        // same register file. Leave room for a final three-lane operation.
+        if self.volume {
+            if self.nodes.len() >= 3 * LIMIT
+                || FIRST + self.program.registers > 253
+                || matches!(op, "uv" | "attribute_alpha" | "bump" | "tangent_normal")
+                || op.starts_with("closure_")
+            {
+                return Err("invalid or oversized volume program".into());
+            }
+        } else if self.nodes.len() >= 4096
+            || (op.starts_with("closure_") && self.closures.len() >= LIMIT)
+        {
+            return Err("exceeds 4096 values or 64 closures".into());
         }
         if id.is_empty() || self.nodes.contains_key(id) || self.closures.contains_key(id) {
             return Err(format!("missing or duplicate node {id}"));
@@ -477,6 +556,10 @@ impl Builder {
                 .insert(id.into(), self.expressions.len() as u8);
             self.expressions.push(expression);
             return Ok(());
+        }
+        // Instructions may produce three consecutive byte-addressed lanes.
+        if FIRST + self.program.registers > 253 {
+            return Err("shader register file exhausted (256 lanes)".into());
         }
         if let Some(value) = procedural::Texture::parse(self, op, args) {
             self.nodes.insert(id.into(), value?);
@@ -760,6 +843,24 @@ pub struct ClosureSample {
 }
 
 impl Program {
+    /// A lattice site only supplies position and the declared grid triples.
+    pub(crate) fn volume_inputs(&self, channels: usize) -> bool {
+        self.code.iter().all(|op| match op {
+            Instruction::Context(Field::Attribute, lane) => usize::from(*lane) / 3 < channels,
+            Instruction::Context(..) | Instruction::Bump { .. } => false,
+            _ => true,
+        })
+    }
+
+    pub(crate) fn radiance_only(&self) -> bool {
+        self.has_surface()
+            && self.surface.iter().all(|c| {
+                matches!(
+                    c,
+                    Closure::Empty | Closure::Emission(..) | Closure::Add(..) | Closure::Mix(..)
+                )
+            })
+    }
     pub fn has_surface(&self) -> bool {
         !self.surface.is_empty()
     }
@@ -874,7 +975,19 @@ impl Program {
             pass,
         }: ClosureSample,
     ) -> Outputs {
-        let mut r = [0.; FIRST + 3 * LIMIT];
+        let r = self.evaluate_values(position, ctx, uv, sample);
+        self.resolve(&r, ctx, pick, scatter, pass)
+    }
+
+    /// Execute the typed value prefix independently of closure selection.
+    fn evaluate_values(
+        &self,
+        position: Vec3,
+        ctx: Context<'_>,
+        uv: [f32; 2],
+        sample: impl Fn(&Mapping, f32, f32) -> Vec3,
+    ) -> [f32; 256] {
+        let mut r = [0.; 256];
         r[1..4].copy_from_slice(&position.array().map(|v| v as f32));
         r[4..6].copy_from_slice(&uv);
         // A Bump samples the exact same typed height graph at two neighboring
@@ -924,15 +1037,26 @@ impl Program {
             start = i + 1;
         }
         self.values(&self.code[start..], dst, &mut r, ctx, &sample);
+        r
+    }
+
+    fn resolve(
+        &self,
+        r: &[f32],
+        ctx: Context<'_>,
+        pick: f32,
+        scatter: bool,
+        pass: bool,
+    ) -> Outputs {
         if self.has_surface() {
-            return closure::interpret(&self.surface, &r, ctx, pick, scatter, pass);
+            return closure::interpret(&self.surface, r, ctx, pick, scatter, pass);
         }
         let read = |id: u8| r[id as usize].clamp(0., 1.);
         Outputs {
             average_normal: ctx.normal,
             holdout: Vec3::ZERO,
             scattering: None,
-            normal: read_normal(self.normal, &r),
+            normal: read_normal(self.normal, r),
             transparent: self.transparent.map_or(Vec3::ZERO, |rgb| {
                 rgb.map(|id| r[id as usize].max(0.)).into()
             }),

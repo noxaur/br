@@ -4,11 +4,50 @@ Start with the [exporter](../tools/export_blender.py), [CPU interpreter](../src/
 Use the [inventory](shader-coverage.md) to distinguish an exported operation from a tested image.
 
 The exporter shares socket conversion, group traversal and operations across domains.
-Surface graphs run at hits. Uniform lamp, world and volume inputs fold at export.
+The same value instructions run at surface hits, world misses and analytic light samples. Uniform lamp, world and volume inputs can fold at export.
 [Displacement](geometry.md#displacement) supports point attributes and procedural vertex fields.
 Pixel Wireframe uses the mean projected width of the two ray differentials.
 Supported Generated volume fields use a 33³ lattice on axis-aligned boxes.
-Fine detail can alias. A uniform Mix Shader factor weights the coefficients of compatible volume phases. Lamp graphs can use Object Info from the evaluated instance. A perspective Window checker world uses a repeated tile projected from the ray direction. Unsupported spatial lamps and arbitrary world graphs still warn.
+Fine detail can alias. A uniform Mix Shader factor weights the coefficients of compatible volume phases. Lamp graphs can use Object Info from the evaluated instance. A perspective Window checker world uses a repeated tile projected from the ray direction. A world or lamp can also run a spatial color and strength program. Unavailable attributes or closures produce exporter diagnostics.
+
+## Emission programs
+
+```text
+world 1 1 1
+mat sky 0 0 0
+node sky camera camera_ray
+node sky indirect color 0.05 0.2 0.3
+node sky visible color 1 0.5 0.25
+node sky rgb mix camera indirect visible
+node sky root closure_radiance rgb
+bind sky surface root
+shade world sky
+```
+
+Use `shade lamp NAME` after a local lamp, or `shade sun NAME` after a sun.
+The receiving record supplies the power, visibility and geometric normalization.
+The program multiplies that power. A domain accepts one binding and requires
+an emission-only root. Empty, Add and Mix branches are allowed. World space
+position is the ray direction at infinity. The incoming vector points back
+along the ray. World branches see the actual path, including transmission. Ray Depth includes the Cycles emission step even when Is Camera Ray is true.
+Analytic emitters see the Cycles emission evaluation flags and an extra depth
+step, on direct samples and ray intersections alike. Area UVs use the sampled
+point on the lamp. A narrow spread can use a projected disk proposal. Its
+density enters both sides of MIS, with rejected samples contributing zero.
+
+`ValueBuilder` accepts the same ordered node declarations without a closure.
+Call `finish` with the output names, then `ValueProgram::evaluate` with a point,
+context, UV and texture sampler. Outputs are typed scalars or triples without
+material clamping. Volume transport remains separate.
+
+The byte-addressed program reserves seven of 256 lanes for zero, position and
+UV. Each instruction starts with room for up to three lanes. Aliases use no
+storage. A whole program has up to 64 closure expressions, independently of
+the value count. Partial property bindings retain their 64-instruction limit.
+The exporter diagnoses exhausted storage, recursion, 128 nested links and
+4096 expanded outputs. The CLI rejects oversized programs.
+
+See [focused Cycles results](shader-domains.md) for tests and limitations.
 
 ## Scene records
 

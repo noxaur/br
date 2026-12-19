@@ -27,7 +27,7 @@ def generate(case):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
-    scene.cycles.samples = 512 if case in ("glass", "scatter", "indirect") else 32
+    scene.cycles.samples = 512 if case in ("glass", "scatter", "indirect", "linked") else 32
     kind, _, order = case.rpartition("_")
     if kind or case in ("single", "double"):
         scene.cycles.samples = 4096
@@ -99,8 +99,6 @@ def generate(case):
         tree.links.new(noise.outputs["Color"], volume.inputs["Emission Coefficients"])
     tree.links.new(volume.outputs[0], output.inputs["Volume"])
     bpy.ops.wm.save_as_mainfile(filepath=str(out / f"{case}.blend"))
-    if case == "linked":
-        return
     scene.render.image_settings.file_format = "OPEN_EXR"
     scene.render.image_settings.color_depth = "32"
     scene.render.filepath = str(out / f"{case}.exr")

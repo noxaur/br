@@ -9,6 +9,8 @@ use std::f32::consts::TAU;
 
 pub(super) fn signature(op: &str) -> Option<(u8, &'static str, bool)> {
     Some(match op {
+        "box_weights" => (43, "vs", true),
+        "project_uv" => (44, "v", true),
         "gradient" => (32, "v", false),
         "checker" => (33, "vs", false),
         "magic" => (34, "vss", true),
@@ -26,6 +28,7 @@ pub(super) fn signature(op: &str) -> Option<(u8, &'static str, bool)> {
 
 pub(super) fn valid_mode(kind: u8, mode: u16) -> bool {
     match kind {
+        44 => mode <= 1,
         32 => mode <= 6,
         34 => mode <= 10,
         35 => (1..=4).contains(&mode),
@@ -166,6 +169,51 @@ fn brick(a: [f32; 18], mode: u16) -> [f32; 3] {
 pub(super) fn evaluate(kind: u8, mode: u16, a: [f32; 18]) -> [f32; 3] {
     let [x, y, z, ..] = a;
     match kind {
+        // Cycles svm/image.h: three dominant faces, three edge zones
+        // and the triangle in which all projections contribute.
+        43 => {
+            let [x, y, z] = [x.abs(), y.abs(), z.abs()];
+            let b = a[3].clamp(0., 1.);
+            let h = (1. + b) * 0.5;
+            let l = 1. - h;
+            let pair = |a: f32, c: f32| ((a / (a + c) - l) / b).clamp(0., 1.);
+            if x > h * (x + y) && x > h * (x + z) {
+                [1., 0., 0.]
+            } else if y > h * (x + y) && y > h * (y + z) {
+                [0., 1., 0.]
+            } else if z > h * (x + z) && z > h * (y + z) {
+                [0., 0., 1.]
+            } else if b == 0. || x + y + z == 0. {
+                [1., 0., 0.]
+            } else if z < l * (x + y) {
+                let t = pair(x, y);
+                [t, 1. - t, 0.]
+            } else if x < l * (y + z) {
+                let t = pair(y, z);
+                [0., t, 1. - t]
+            } else if y < l * (x + z) {
+                let t = pair(x, z);
+                [t, 0., 1. - t]
+            } else {
+                [x, y, z].map(|v| ((2. - h) * v / (x + y + z) - l) / b)
+            }
+        }
+        44 => {
+            let radial = x * x + y * y;
+            let u = if radial > 0. {
+                0.5 - x.atan2(y) / TAU
+            } else {
+                0.
+            };
+            let v = if mode == 1 {
+                if radial > 0. { (z + 1.) * 0.5 } else { 0. }
+            } else if radial + z * z > 0. {
+                0.5 + z.atan2(radial.sqrt()) * 2. / TAU
+            } else {
+                0.
+            };
+            [u, v, 0.]
+        }
         32 => {
             let t = x.clamp(0., 1.);
             let r = (0.999999 - (x * x + y * y + z * z).sqrt()).max(0.);

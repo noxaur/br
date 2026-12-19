@@ -4,9 +4,13 @@
 
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Compile spatial volume inputs for the public gradient and denoise_volume scenes and compare their scattering and emission against Cycles.
+- Resolve the persistent bright bias on openvdb_smoke against pinned Cycles with matched light and grid interpolation controls.
+- Cover spatial Mie diameter and Fournier–Forand phase inputs with analytic angular and energy checks.
+- Reconstruct generated OpenVDB surface boundaries with clipping, active topology and per-grid transforms.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
-- Compile spatially varying world and lamp inputs beyond uniform folding and the direct environment map.
+- Match Cycles mip filtering for projected image textures on finite area emitters.
+- Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
+- Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
 - Validate propagated rest coordinates through shape keys combined with topology changes.
 
 ## Corpus
@@ -156,7 +160,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Export deforming Curves and point clouds for motion blur. Only the object transform moves.
 - Render point clouds above 838,860 points. Their spheres exceed the triangle limit and the exporter omits the object.
 - Record which .br records each object instance produced, so the ingestion report can account per instance.
-- Expand volume voxels into the ingestion snapshot.
+- Capture generated Geometry Nodes volumes and Mantaflow caches for snapshot-only lowering alongside file-backed OpenVDB samples.
 - Capture several frames per ingestion package for animation and motion blur.
 - Lower surface graphs from the ingestion snapshot without Blender.
 - Package custom OpenColorIO configurations with the ingestion source.

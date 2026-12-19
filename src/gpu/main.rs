@@ -498,11 +498,22 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 back = unit(cross(u, v))?;
                 power = scale(power, std::f32::consts::FRAC_1_PI);
                 power[3] = l.falloff as f32;
+                // A negative tangent marks camera visibility. When the
+                // normalization is zero, its magnitude is ignored.
+                u[3] = if l.camera_area {
+                    -l.spread[0].max(1e-8)
+                } else {
+                    l.spread[0]
+                } as f32;
+                // Area lamps have no disk radius.
+                back[3] = l.spread[1] as f32;
             }
         }
         // The spot uses power.w for its cone so store disk radius here.
         // A negative radius marks a uniformly emitting sphere.
-        back[3] = if l.sphere { -l.radius } else { l.radius } as f32;
+        if matches!(l.shape, Shape::Point | Shape::Spot) {
+            back[3] = if l.sphere { -l.radius } else { l.radius } as f32;
+        }
         // Visibility after glass: 1 noglossy + 2 notransmission.
         v[3] = (!l.glossy as u8
             + 2 * !l.transmission as u8
@@ -548,7 +559,17 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         data[4][3] = bits(count(data.len())?);
         data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
     }
+    let domains = scene.world_program.is_some()
+        || !scene.lamp_programs.is_empty()
+        || !scene.sun_programs.is_empty();
     if has_surfaces {
+        if domains {
+            data.resize(
+                data.len() + 1 + scene.lights.len() + scene.suns.len(),
+                [0.; 4],
+            );
+        }
+        let directory_end = data.len();
         // Every principled material reads the GGX energy LUT at data[0].w − 289.
         data.extend(br::ggx_energy::ENERGY);
         data[0][3] = bits(count(data.len())?);
@@ -572,6 +593,18 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                         *scene.boundaries.get(&i).unwrap_or(&1),
                         |out, m| mapping(out, m, false),
                     );
+                }
+            }
+            if domains {
+                let last = directory_end - 1;
+                if let Some(m) = scene.world_program {
+                    data[last][0] = bits(offsets[m]);
+                }
+                for (&k, &m) in &scene.lamp_programs {
+                    data[last - 1 - k][0] = bits(offsets[m]);
+                }
+                for (&k, &m) in &scene.sun_programs {
+                    data[last - 1 - scene.lights.len() - k][0] = bits(offsets[m]);
                 }
             }
             for (i, (m, uv, hidden_reference)) in shader_materials.into_iter().enumerate() {
@@ -624,13 +657,13 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         // before the first medium holds the outside count: that many media are global, the rest
         // exist only inside `medium` glass.
         // media[-1].z is the relative offset of an optional RGB emission table,
-        // one frame per medium after all the original five-frame records.
+        // one frame per medium after all the six-frame records.
         // media[-1].w counts additional scattering events for lights and emission.
         data.push([
             bits(count(scene.outside_media)?),
             if shadow_glass { 1. } else { 0. },
             if volume_emission {
-                bits(count(5 * scene.media.len())?)
+                bits(count(6 * scene.media.len())?)
             } else {
                 0.
             },
@@ -649,13 +682,20 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             let (mut lo, mut hi, mut s, mut e) =
                 (frame(m.min), frame(m.max), frame(m.scatter), frame(t));
             (lo[3], hi[3], s[3], e[3]) = (m.g as f32, m.alpha as f32, mean(m.scatter), mean(t));
-            // For a grid, use a uniform distance proposal (k=0) with
+            // For a grid, use the field proposal with
             // selection weight proportional to spatial mean scattering.
             if let Some(grid) = &m.density {
                 s[3] *= grid.mean as f32;
                 e[3] = 0.;
             }
-            data.extend([lo, hi, s, e, [f32::from(m.boundary), 0., 0., 0.]]);
+            data.extend([
+                lo,
+                hi,
+                s,
+                e,
+                [f32::from(m.boundary), 0., 0., 0.],
+                [m.hidden as f32, 0., 0., 0.],
+            ]);
         }
         if volume_emission {
             data.extend(scene.media.iter().map(|m| frame(m.emission)));
@@ -666,7 +706,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             let index = m.boundary as usize - 1;
             let faces = &shells[index];
             if !faces.is_empty() {
-                let at = start + 5 * i;
+                let at = start + 6 * i;
                 data[at + 4][1] = scene.interior_ior[index];
                 data[at + 4][2] = bits(count(data.len() - at)?);
                 data.push([0., 0., 0., -((faces.len() / 3) as f32)]);
@@ -681,11 +721,11 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 continue;
             }
             if let Some(rows) = m.world_to_box {
-                let at = start + 5 * i;
+                let at = start + 6 * i;
                 data[at + 4][3] = -((data.len() - at) as f32);
                 data.extend(rows.map(|row| row.map(|x| x as f32)));
             } else if !m.planes.is_empty() {
-                let at = start + 5 * i;
+                let at = start + 6 * i;
                 data[at + 4][3] = -((data.len() - at) as f32);
                 data[at + 4][1] = m.planes.len() as f32;
                 data.extend(m.planes.iter().map(|row| row.map(|x| x as f32)));
@@ -695,24 +735,23 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         // followed by dense values, sorted sparse samples or shell triangles.
         for (i, m) in scene.media.iter().enumerate() {
             if let Some(grid) = &m.density {
-                let at = start + 5 * i;
-                if data.len() - at > 1 << 24 {
-                    return Err("volume data offset exceeds device range".into());
-                }
-                let mut descriptor = frame((m.max - m.min).map(f64::recip));
-                descriptor[3] = (data.len() - at) as f32;
-                data[at + 4] = descriptor;
+                let at = start + 6 * i;
+                // Keep boundary, IOR and camera containment independent of the grid.
+                data[at + 4][3] = 1.;
+                data[at + 5][3] = bits(count(data.len() - at)?);
                 let [x, y, z] = grid.shape.map(|d| d as f32);
-                data.push([x, y, z, grid.indices.len() as f32 - grid.shell.len() as f32]);
+                data[at + 5][1] = if grid.coefficients.is_empty() { 0. } else { 1. };
+                data.push([x, y, z, grid.indices.len() as f32]);
                 let rows = m.world_to_box.unwrap_or([
                     [1., 0., 0., 0.],
                     [0., 1., 0., 0.],
                     [0., 0., 1., 0.],
                 ]);
                 data.extend(rows.map(|row| row.map(|x| x as f32)));
-                if !grid.shell.is_empty() {
-                    for &face in &grid.shell {
-                        data.extend(face.map(frame));
+                if !grid.coefficients.is_empty() {
+                    for (j, samples) in grid.coefficients.iter().enumerate() {
+                        let index = grid.indices.get(j).copied().unwrap_or(j as u32);
+                        data.extend(samples.map(|[r, g, b]| [r, g, b, bits(index as i32)]));
                     }
                 } else if !grid.indices.is_empty() {
                     data.extend(
@@ -727,6 +766,14 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                         packed[..v.len()].copy_from_slice(v);
                         packed
                     }));
+                }
+                if !grid.shell.is_empty() {
+                    data[at + 5][2] = bits(count(data.len() - at)?);
+                    data.push([0., 0., 0., -(grid.shell.len() as f32)]);
+                    data.extend([[0.; 4]; 3]);
+                    for &face in &grid.shell {
+                        data.extend(face.map(frame));
+                    }
                 }
             }
         }
@@ -752,7 +799,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         | (u16::from(local_mis) << 11)
         | (u16::from(!scene.exclusions.is_empty()) << 12)
         | (u16::from(scene.environment_poles) << 13)
-        | (u16::from(scene.environment_projective) << 14)) as f32;
+        | (u16::from(scene.environment_projective) << 14)
+        | (u16::from(domains) << 15)) as f32;
     let surface = pack_emitters(&mut data, &emitters)?;
     data[2][3] = surface;
     if !emitters.is_empty() && !scene.media.is_empty() {

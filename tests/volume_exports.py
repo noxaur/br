@@ -10,7 +10,7 @@ or Add Shader) export a medium record instead. Checked cases:
   mixed_slots    one object, faces split between a diffuse slot and a volume-only slot: only the diffuse
                  faces export, with the diffuse color
   surface        diffuse surface, no volume: all faces, no warning
-  surface_volume diffuse surface plus volume: all faces with the surface color (volume ignored)
+  surface_volume diffuse surface plus volume: all faces with the surface color and the volume
   eevee_surface  EEVEE output has a Surface, the active Cycles output is volume-only: omitted
   cycles_surface Cycles output has a Surface, an EEVEE output is volume-only: all faces
   inactive_out   two All outputs, the active one is volume-only: omitted
@@ -22,9 +22,8 @@ Medium cases (no triangles; the record or the warning reason is checked):
   absorb_only    absorption with a reroute and a negative-density scatter on the other Add input: g 0, alpha 0
   g_clamp        anisotropy 1 is clamped to 0.999 as in Cycles
   nonconvex      complete triangle shell with matching world bounds
-  linked_density, open_box, flipped, mixed_phase, hidden, principled_add: warn, no medium
-Also: lights hidden from volume scatter end in novolume (Light.volume_factor is ignored), the volume of a
-material with a Surface and a world volume each warn.
+  open_box, flipped: warn, no medium. Linked density and mixed phases become fields.
+Also: lights hidden from volume scatter end in novolume (Light.volume_factor is ignored), surface and world volumes both export.
 Set BLENDER to choose the Blender executable.
 """
 import argparse
@@ -123,7 +122,7 @@ def medium_cases():
         "g_clamp": ([("scatter", (1, 1, 1), 0.5, "HENYEY_GREENSTEIN", 1.0, 0)], "cube", (30, 20, 0), (1, 1, 1), 0,
                     [29.5, 19.5, -0.5, 30.5, 20.5, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0.999, 0]),
         "linked_density": ([("scatter", (1, 1, 1), None, "HENYEY_GREENSTEIN", 0, 0)], "cube", (0, 30, 0), (1, 1, 1), 0,
-                           "Density is linked"),
+                           "field 1"),
         "rotated_box": ([SCATTER], "cube", (10, 30, 0), (1, 1, 1), 0.5,
                         [-.5] * 3 + [.5] * 3 + hg + [math.cos(.5), -math.sin(.5), 0, 10,
                                                      math.sin(.5), math.cos(.5), 0, 30, 0, 0, 1, 0]),
@@ -132,10 +131,10 @@ def medium_cases():
         "nonconvex": ([SCATTER], "dent", (20, 40, 0), (1, 1, 1), 0, [19.5, 39.5, -.5, 20.5, 40.5, .5] + hg),
         "open_box": ([SCATTER], "open", (30, 30, 0), (1, 1, 1), 0, "box faces are missing"),
         "flipped": ([SCATTER], "flipped", (40, 30, 0), (1, 1, 1), 0, "flipped normals"),
-        "mixed_phase": ([SCATTER, DRAINE], "cube", (50, 30, 0), (1, 1, 1), 0, "different phase functions"),
-        "hidden": ([SCATTER], "cube", (60, 30, 0), (1, 1, 1), 0, "visible_shadow"),
+        "mixed_phase": ([SCATTER, DRAINE], "cube", (50, 30, 0), (1, 1, 1), 0, "field 2"),
+        "hidden": ([SCATTER], "cube", (60, 30, 0), (1, 1, 1), 0, [59.5, 29.5, -.5, 60.5, 30.5, .5] + hg),
         "principled_add": ([SCATTER, ("principled",) + (None,) * 5], "cube", (70, 30, 0), (1, 1, 1), 0,
-                           "different phase functions"),
+                           "field 2"),
     }
 
 
@@ -181,7 +180,10 @@ def material(name, surface=True, volume=False, outputs=None):
     diffuse.inputs["Color"].default_value = (*RGB, 1)
     vol = tree.nodes.new("ShaderNodeVolumePrincipled")
     vol.inputs["Density"].default_value = 2.0
-    vol.inputs["Blackbody Intensity"].default_value = 1.0  # unsupported volume warning control
+    vol.inputs["Blackbody Intensity"].default_value = 1.0
+    if name != "surface_volume":
+        # Keep a genuinely unsupported linked input as a diagnostic control.
+        tree.links.new(tree.nodes.new("ShaderNodeLightPath").outputs["Ray Depth"], vol.inputs["Density"])
     made = []
     for target, s, v, active in outputs or [("ALL", surface, volume, True)]:
         out = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -300,10 +302,19 @@ def synthetic(exporter_path):
         failed += not ok
         print("%-15s %-15s volume warnings %s expected %s %s"
               % (name, "", sorted(m for _, m in got_warn), sorted(m for _, m in want_warn), "ok" if ok else "FAIL"))
-    got_media = []
+    got_media, fields, worlds = [], [], []
     for record in records:
         if record.startswith("medium "):
             values = record.split()[1:]
+            if "field" in values:
+                fields.append(values)
+                continue
+            if float(values[0]) <= -1e15:
+                worlds.append(values)
+                continue
+            if "hidden" in values:
+                assert values[-2:] == ["hidden", "32"] and float(values[0]) == 59.5
+                values = values[:-2]
             if "shell" in values:
                 assert values[14:16] == ["shell", "12"] and len(values) == 16 + 9*12
                 assert len(set(zip(*[iter(values[16:])]*3))) == 8
@@ -321,7 +332,12 @@ def synthetic(exporter_path):
     want_media = [m[-1] for m in media.values() if not isinstance(m[-1], str)]
     for name, m in media.items():
         want = m[-1]
-        if isinstance(want, str):
+        if isinstance(want, str) and want.startswith("field"):
+            matches = [v for v in fields if float(v[0]) == m[2][0]-.5 and float(v[1]) == m[2][1]-.5]
+            ok = len(matches) == int(want.split()[1]) and (name, name) not in warned
+            if not ok:
+                print(name, "missing fields", matches)
+        elif isinstance(want, str):
             ok = (name, name) in warned and want in reasons.get(name, "")
             print("%-15s warns: %s %s" % (name, reasons.get(name), "ok" if ok else "FAIL (want %r)" % want))
         else:
@@ -334,17 +350,16 @@ def synthetic(exporter_path):
         failed += 1
         print("medium records %d expected %d FAIL" % (len(got_media), len(want_media)))
     lamps = {line.split()[0] + (" novolume" if line.endswith(" novolume") else "") for line in records
-             if not line.startswith("medium ")}
+             if not line.startswith(("medium ", "volume_node "))}
     expect = [r for r in records if r.endswith(" novolume")]
     ok = len(expect) == 2 and sum(r.startswith("point ") for r in records) == 2 and lamps == {
         "point", "point novolume", "area novolume"}
     failed += not ok
     print("novolume on the two hidden lights only: %s %s" % (sorted(lamps), "ok" if ok else "FAIL"))
-    for text in ("material surface_volume: its Volume is not exported because the material has a Surface",
-                 "world volume is not exported"):
-        ok = ("export_blender: warning: " + text) in err
-        failed += not ok
-        print("warns %r %s" % (text, "ok" if ok else "FAIL"))
+    assert len(worlds) == 1 and float(worlds[0][6]) > 0, worlds
+    assert len(fields) == 6 and any(float(v[0]) == -.5 and "emission" in v for v in fields), fields
+    assert "unsupported volume light path Ray Depth" in err
+    assert "material surface_volume:" not in err and "world volume is not exported" not in err
     if stray_warn:
         failed += 1
         print("volume warnings for unknown objects: %s FAIL" % sorted(stray_warn))

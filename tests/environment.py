@@ -224,7 +224,9 @@ def live(renderer, root, blender):
                    "wrong-input": "world color is linked", "mirror": "world color is linked"}
     cameras = ("strength", "seam", "east", "north", "south", "generated", "identity")
     transforms = ("point", "vector", "texture", "normal")
-    for case in (*cameras, *transforms, *FROZEN, *unsupported):
+    programs = tuple(unsupported)
+    unsupported = {"unsupported-" + case: diagnostic for case, diagnostic in unsupported.items()}
+    for case in (*cameras, *transforms, *FROZEN, *programs, *unsupported):
         scene = root / f"{case}.br"
         log = run(blender, "-b", scene.with_suffix(".blend"), "--python-exit-code", 1, "-P",
                   HERE.parent / "tools/export_blender.py", "--", scene)
@@ -235,7 +237,10 @@ def live(renderer, root, blender):
             continue
         prefix, _, mapping = world.partition(" mapping ")
         transformed = case in transforms or case.startswith("rotated-")
-        if ("export_blender: warning:" in log or prefix.split()[4:-1] != FLAGS.get(case, "").split() + ["environment"]
+        if case in programs:
+            if "export_blender: warning:" in log or "shade world " not in scene.read_text():
+                raise AssertionError(f"{case}: expected executable world graph\n{world}\n{log}")
+        elif ("export_blender: warning:" in log or prefix.split()[4:-1] != FLAGS.get(case, "").split() + ["environment"]
                 or len(mapping.split()) != (12 if transformed else 0)):
             raise AssertionError(f"{case}: unexpected export\n{world}\n{log}")
         ref = read(scene.with_suffix(".pfm"), 16)
