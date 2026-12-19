@@ -6034,6 +6034,40 @@ def motion_transform(a, b, t):
     return a.copy() if tuple(map(tuple, a)) == tuple(map(tuple, b)) else a.lerp(b, t)
 
 
+# The ingestion bridge supplies a list through runpy. Standalone exports
+# retain their original report and byte stream.
+_instance_trace = globals().get("ingestion_trace")
+
+
+def traced_instances(dg, tris, lights):
+    if _instance_trace is None:
+        yield from dg.object_instances
+        return
+    frame = []
+    _instance_trace.append(frame)
+    for inst in dg.object_instances:
+        ob = inst.object.original
+        if ob in _grid_probes:
+            continue
+        parent = inst.parent.original if inst.is_instance and inst.parent else None
+        row = dict(object=[ob.id_type, ob.name, ob.library.name if ob.library else None],
+                   parent=[parent.id_type, parent.name, parent.library.name if parent.library else None] if parent else None,
+                   type=inst.object.type, persistent_id=list(inst.persistent_id), ranges=[])
+        a, b = len(tris), len(lights)
+        yield inst
+        frame.append(row)
+        for start, lines, section in ((a, tris, "geometry"), (b, lights, "lights")):
+            if len(lines) > start:
+                row["ranges"].append(dict(section=section, start=start, count=len(lines)-start,
+                                          records=dict(Counter(line.split(" ", 1)[0] for line in lines[start:]))))
+    # Shader and world programs are prepended later. Retain the body length
+    # so the writer can locate the original instance span in the final stream.
+    for row in frame:
+        for span in row["ranges"]:
+            if span["section"] == "geometry":
+                span["start"] -= len(tris)
+
+
 def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
@@ -6061,7 +6095,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
     shadows = receiver_groups(dg, True)
     curve_like = {"CURVE", "SURF", "META", "FONT"}
     curve_names = {i.object.name for i in dg.object_instances if i.object.type in curve_like}
-    for inst in dg.object_instances:
+    for inst in traced_instances(dg, tris, lights):
         ob = inst.object
         if ob.original in _grid_probes:
             continue
@@ -7470,6 +7504,11 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     write_textures(fh, [(name, pixels) for name, pixels, _ in environment])
     fh.write("\n".join(lines) + "\n")
     write_textures(fh, images)
+    if _instance_trace is not None:
+        for row in _instance_trace[-1]:
+            for span in row["ranges"]:
+                span["from_end"] = len(lights) - span.pop("start")
+                del span["section"]
     for line in tris + lights:
         fh.write(line + "\n")
     count = sum(1 for line in tris if line.startswith("tri "))

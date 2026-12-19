@@ -6,6 +6,8 @@ This structural preview writes evaluated meshes, the camera, basic lamps and sup
 Unsupported graph dependencies retain the legacy preview and a diagnostic.
 """
 import array
+import io
+from collections import Counter
 import math
 from pathlib import Path
 import re
@@ -13,7 +15,7 @@ import sys
 from types import SimpleNamespace
 
 from volume_export import complete_source_domain
-from export_blender import BOX_VISIBILITY, FieldGraph, ShaderGraph, append_medium
+from export_blender import BOX_VISIBILITY, FieldGraph, ShaderGraph, append_medium, write_stratum
 
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
 CODES = {"<f4": "f", "<i4": "i", "?": "b"}
@@ -234,6 +236,9 @@ def grid_records(package, record, block, matrix, visibility):
             continue
         lo = [min(p[k] for p in used.values())-1 for k in range(3)]
         shape = [max(p[k] for p in used.values())-lo[k]+2 for k in range(3)]
+        if record.get("source") == "mantaflow":
+            # Gas domain bounds come from the cache, including empty margins.
+            lo, shape = [0, 0, 0], record["field_shape"]
         transform = rows(record["index_matrix"])
         for row, value_at_origin in zip(transform, point(transform, lo)):
             row[3] = value_at_origin
@@ -394,7 +399,22 @@ def world_record(evaluated):
     return "world " + f(*colour), ("unsupported", "The world graph is not lowered. The viewport colour is used")
 
 
-def lower(package, evaluated, stream):
+def traced_instances(instances, body, trace):
+    for inst in instances:
+        start = len(body)
+        yield inst
+        row = {key: inst[key] for key in ("object", "parent", "type", "persistent_id")}
+        row["ranges"] = []
+        if len(body) != start:
+            row["ranges"].append(dict(start=start, count=len(body)-start,
+                                      records=dict(Counter(line.split(" ", 1)[0] for line in body[start:]))))
+        trace.append(row)
+    for row in trace:
+        for span in row["ranges"]:
+            span["from_end"] = len(body) - span.pop("start")
+
+
+def lower(package, evaluated, stream, trace):
     """Write a .br scene from the snapshot. Returns lowering entries. Raises Unsupported when no image is possible."""
     entries = []
 
@@ -441,7 +461,7 @@ def lower(package, evaluated, stream):
     triangles = 0
     body = []
     cache = {}
-    for inst in evaluated["instances"]:
+    for inst in traced_instances(evaluated["instances"], body, trace):
         if not inst["show_self"]:
             continue
         kind = inst["type"]
@@ -456,6 +476,8 @@ def lower(package, evaluated, stream):
         if kind == "MESH" and inst["is_instance"] and inst["object"][1] in converted:
             continue  # companion of a curve-family object that is lowered below
         record = geometry.get(inst["geometry"]) if inst["geometry"] else None
+        if record and "fluid" in record:
+            record = dict(record["fluid"], arrays=record["arrays"], blob=record["blob"])
         if record and record["kind"] == "volume":
             feature = "volume." + inst["object"][1]
             try:
@@ -503,4 +525,24 @@ def lower(package, evaluated, stream):
           "Faces are fan-triangulated in world space. Normals, UVs, attributes, displacement and motion are not written",
           records=triangles)
     stream.write("\n".join(lines + body) + "\n")
+    return entries
+
+
+def lower_shutter(package, evaluated, stream, traces):
+    """Use the additional sample times as equal-weight strata, in capture order."""
+    samples = evaluated["samples"]
+    base = io.StringIO()
+    traces.append([])
+    entries = lower(package, evaluated, base, traces[0])
+    stream.write("shutter %d\n" % len(samples))
+    stream.write(base.getvalue())
+    indices = {}
+    for i, record in enumerate(base.getvalue().splitlines()):
+        indices.setdefault(record, []).append(i)
+    for i, sample in enumerate(samples):
+        output = io.StringIO()
+        traces.append([])
+        entries.extend(dict(entry, stratum=i) for entry in lower(package, sample, output, traces[-1]))
+        stream.write("stratum %d\n" % i)
+        write_stratum(stream, indices, output.getvalue().splitlines())
     return entries
