@@ -145,6 +145,8 @@ The right column is the fixture target, including the approximate B6 bound above
 
 ## Corpus mismatches
 
+See the [CPU follow-up](corpus-screen.md) for the archived row selection, dark-image analysis and 2048 spp replays. The tables below preserve the original screen.
+
 Baseline: the renderer and exporter of 50d679b. Every worker snapshot (`9bfa85c8`, `5921acf0`, `23d48abb`, and `3367b986` and `6bda54c7` for the last 69 replicate inputs) has the `src` and exporter trees of 50d679b and differs only in the test and check files of this audit. Later commits on the feature base and pending shader graph changes are not in these numbers.
 All 844 inputs ran on CPU and CUDA at 64 px, 32 spp, depth 9, seed 237, on 2026-12-18.
 
