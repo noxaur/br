@@ -84,6 +84,8 @@ def blender_scene(dest):
     values = [v for i, v in enumerate(img.pixels[:]) if i % 4 != 3]
     (dest / "fog.rgb").write_bytes(struct.pack(f"<{len(values)}f", *values))
     product.operation = "ADD"
+    bpy.ops.wm.save_as_mainfile(filepath=str(dest / "add.blend"))
+    link(nodes.new("ShaderNodeLightPath").outputs["Ray Depth"], scatter.inputs["Density"])
     bpy.ops.wm.save_as_mainfile(filepath=str(dest / "unsupported.blend"))
 
 
@@ -141,13 +143,17 @@ medium -1.2 -.9 -.85 1.2 .9 .85 .171 .266 .38 0 0 0 .2 0 noise_density 3.91 2.55
 def live(blender, br, folder):
     cmd = [blender, "-b", "-Y", "--factory-startup", "--python-exit-code", "1"]
     subprocess.run([*cmd, "-P", __file__, "--", folder], check=True, stdout=subprocess.DEVNULL)
-    for name in ("unsupported", "fog"):
+    for name in ("unsupported", "add", "fog"):
         scene = folder / (name + ".br")
         p = subprocess.run([*cmd, folder / (name + ".blend"), "-P", ROOT / "tools/export_blender.py",
                             "--", scene], check=True, capture_output=True, text=True)
         media = [line for line in scene.read_text().splitlines() if line.startswith("medium ")]
         if name == "unsupported":
-            assert not media and "Density is linked" in p.stderr, p.stderr
+            assert not media and "unsupported volume light path Ray Depth" in p.stderr, p.stderr
+            continue
+        if name == "add":
+            assert len(media) == 1 and " field " in media[0] and "warning:" not in p.stderr, p.stderr
+            assert max(render(br, scene, SIZE, 64)) > .02
             continue
         assert len(media) == 1 and " noise_density " in media[0], (media, p.stderr)
         pixels = render(br, scene, SIZE, 1024)

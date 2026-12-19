@@ -12,7 +12,8 @@ import re
 import sys
 from types import SimpleNamespace
 
-from export_blender import ShaderGraph
+from volume_export import complete_source_domain
+from export_blender import BOX_VISIBILITY, FieldGraph, ShaderGraph, append_medium
 
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
 CODES = {"<f4": "f", "<i4": "i", "?": "b"}
@@ -153,7 +154,7 @@ class SnapshotGraph(ShaderGraph):
         raise ValueError("snapshot lacks generated coordinates")
 
 
-def surface_program(block, label):
+def material_inputs(block):
     tree = (block.get("node_tree") or {}).get("embedded")
     if not tree:
         raise ValueError("no node tree")
@@ -174,7 +175,10 @@ def surface_program(block, label):
         target = sockets[link["to_socket"]["ref"]]
         target.links.append(SimpleNamespace(from_socket=source, from_node=source.node,
                                             is_muted=link["is_muted"], is_valid=link["is_valid"]))
-    inputs = outputs[0].inputs
+    return outputs[0].inputs
+
+def surface_program(block, label):
+    inputs = material_inputs(block)
     if any(s.is_linked and s.name != "Surface" for s in inputs):
         raise ValueError("snapshot needs volume or displacement")
     # Volume links were rejected above. Preserve the material's transparent
@@ -184,6 +188,72 @@ def surface_program(block, label):
     root = graph.bind(inputs["Surface"], "surface")
     suffix = " emission 1 1 1" if root.emission else ""
     return [f"mat {label} 0 0 0{suffix}", *graph.records(label)]
+
+
+class GridGraph(FieldGraph, SnapshotGraph):
+    def output(self, socket, path):
+        if socket.node.type in {"VOLUME_INFO", "ATTRIBUTE"}:
+            return ShaderGraph.output(self, socket, path)
+        return super().output(socket, path)
+
+
+def grid_records(package, record, block, matrix, visibility):
+    """Compile evaluated sockets and reconstruct the captured active grid union."""
+    if "grid_order" not in record:
+        raise ValueError("no active grid samples in snapshot")
+    inputs = material_inputs(block)
+    if inputs["Surface"].is_linked or not inputs["Volume"].is_linked:
+        raise ValueError("expected a volume-only material")
+    arrays = read_arrays(package, record)
+    indices = arrays["index", "VOXEL"]
+    nx, ny, _ = record["field_shape"]
+    scale = 1.
+    if record["space"] == "OBJECT":
+        length = math.hypot(*(sum(row[:3]) for row in matrix[:3]))
+        if not length:
+            raise ValueError("singular volume transform")
+        scale = math.sqrt(3)/length
+    records, variants = [], [0]
+    mask = sum(1 << i for i, key in enumerate(BOX_VISIBILITY) if not visibility.get(key, True))
+    for ray in variants:
+        graph = GridGraph({}, SimpleNamespace(type="VOLUME"), None)
+        lobes = graph.volume(inputs["Volume"], scale, record["grid_order"], ray)
+        if not ray:
+            variants.extend(sorted(graph.ray_flags))
+        hidden = mask | (63 ^ ray if ray else sum(graph.ray_flags))
+        if hidden == 63:
+            continue
+        channels = [arrays[name, "GRID"] for name in graph.attributes]
+        if not channels or any(len(channel) != 3*len(indices) for channel in channels):
+            raise ValueError("invalid snapshot grid layout")
+        selected = sum(1 << record["grid_order"].index(name) for name in graph.attributes)
+        active = arrays["active", "VOXEL"]
+        # A disjoint unused grid must not enlarge the source domain.
+        used = {i: (j%nx, j//nx%ny, j//(nx*ny)) for i, j in enumerate(indices) if active[i] & selected}
+        if not used:
+            continue
+        lo = [min(p[k] for p in used.values())-1 for k in range(3)]
+        shape = [max(p[k] for p in used.values())-lo[k]+2 for k in range(3)]
+        transform = rows(record["index_matrix"])
+        for row, value_at_origin in zip(transform, point(transform, lo)):
+            row[3] = value_at_origin
+        affine = [sum(row[k]*transform[k][j] for k in range(4)) for row in matrix[:3] for j in range(4)]
+        samples = {}
+        for i, p in used.items():
+            x, y, z = (c-d for c, d in zip(p, lo))
+            samples[x+shape[0]*(y+shape[1]*z)] = [c[3*i:3*i+3] for c in channels]
+        complete_source_domain(inputs["Volume"], shape, samples, len(channels))
+        data = " ".join("%d %s" % (index, f(*(x for c in sample for x in c)))
+                        for index, sample in sorted(samples.items()))
+        for g, alpha, scatter, absorb, source in lobes:
+            records.extend(graph.program((scatter, absorb, source)))
+            zero = graph.nodes[("color", "0 0 0")]
+            flags = [(float(v != zero),)*3 for v in (scatter, absorb, source)]
+            append_medium(records, [0]*3, [n-1 for n in shape], (*flags[:2], g, alpha, flags[2], None), False)
+            records[-1] += " transform " + f(*affine) + (" hidden %d" % hidden if hidden else "")
+            records[-1] += " field %d %d %d %s %s %s %d %d %s" % (
+                *shape, scatter, absorb, source, len(channels), len(samples), data)
+    return records
 
 
 def material_record(block):
@@ -386,6 +456,18 @@ def lower(package, evaluated, stream):
         if kind == "MESH" and inst["is_instance"] and inst["object"][1] in converted:
             continue  # companion of a curve-family object that is lowered below
         record = geometry.get(inst["geometry"]) if inst["geometry"] else None
+        if record and record["kind"] == "volume":
+            feature = "volume." + inst["object"][1]
+            try:
+                slot = inst["material_slots"][0]
+                block = blocks["MATERIAL|%s|%s" % (slot.get("library") or "", slot["material"])]
+                media = grid_records(package, record, block, matrix, inst["visibility"])
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, ImportError) as exc:
+                entry(feature, "unsupported", "Volume unavailable (%s)" % exc)
+            else:
+                body.extend(media)
+                entry(feature, "approximated", "Active volume samples with trilinear reconstruction")
+            continue
         if not inst["visibility"].get("visible_camera", True):
             entry("object." + inst["object"][1], "unsupported",
                   "Hidden from camera rays. This preview omits it, so its shadows and reflections are missing")
@@ -414,8 +496,9 @@ def lower(package, evaluated, stream):
             for k in range(start + 1, end - 1):
                 body.append("tri %s %s" % (label, f(*a, *world[corners[k]], *world[corners[k + 1]])))
                 triangles += 1
-    if not triangles:
-        raise Unsupported("the snapshot has no camera-visible mesh surfaces")
+    if not triangles and not any(line.startswith("medium ") for line in body):
+        detail = next((x["detail"] for x in entries if x["feature"].startswith("volume.")), "")
+        raise Unsupported("the snapshot has no camera-visible mesh surfaces" + (". " + detail if detail else ""))
     entry("geometry.surfaces", "approximated",
           "Faces are fan-triangulated in world space. Normals, UVs, attributes, displacement and motion are not written",
           records=triangles)

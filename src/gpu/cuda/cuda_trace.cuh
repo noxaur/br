@@ -170,7 +170,13 @@ __device__ __forceinline__ P3 cameraNorm(P3 a) {
 #include "camera.inc"
 #undef BR_NORM
 #define BR_NORM norm
+__device__ __forceinline__ bool clipMedium(const V*,P3,P3,float,float&,float&);
+__device__ __forceinline__ float emissionLength(float,float);
+#define BR_EXP expf
+#define BR_LOG logf
 #include "density.inc"
+#undef BR_LOG
+#undef BR_EXP
 #undef BR_BITS
 #undef overlayChannel
 #undef overlayAmount
@@ -317,14 +323,8 @@ __device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, f
 }
 // Beer-Lambert transmittance along o + t d, t in [0, tend] (tend may be infinite): every medium adds
 // its extinction times its clipped length. Out of line, so scenes without media keep the default code.
-static __device__ __noinline__ P3 transmittance(const V* media, int nm, P3 o, P3 d, float tend, unsigned inside=0) {
-  P3 tau = mk(0, 0, 0);
-  for (int i = 0; i < nm; ++i) {
-    const V* m = media + 5 * i;
-    float a, b;
-    if (mediumActive(m, inside) && clipMedium(m, o, d, tend, a, b)) tau = tau + mk(m[3]) * ((b - a) * averageDensity(m, o, d, a, b));
-  }
-  return mk(expf(-tau.x), expf(-tau.y), expf(-tau.z));
+static __device__ __noinline__ P3 transmittance(const V* media, int nm, P3 o, P3 d, float tend, unsigned inside=0, int kind=32) {
+    return fieldTransmittance(media,nm,o,d,tend,inside,kind);
 }
 // Integral of exp(-k*t) over a chord, including the transparent limit.
 __device__ __forceinline__ float emissionLength(float k, float len) {
@@ -332,38 +332,8 @@ __device__ __forceinline__ float emissionLength(float k, float len) {
 }
 // Sweep box endpoints front to back. Sum all overlapping sources and extinction
 // on each interval independently, as in medium.rs. Used on path rays and rays sampling incident volume emission.
-static __device__ __noinline__ P3 volumeEmission(const V* media, int nm, int offset, P3 o, P3 d, float tend, unsigned inside) {
-  P3 sum = mk(0, 0, 0), tr = mk(1, 1, 1);
-  float t = 0;
-  for (int step = 0; step < 2 * nm; ++step) {
-    float next = tend;
-    P3 k = mk(0, 0, 0), source = mk(0, 0, 0);
-    bool found = false;
-    for (int i = 0; i < nm; ++i) {
-      float a, b;
-      if (!mediumActive(media + 5 * i, inside) || !clipMedium(media + 5 * i, o, d, tend, a, b) || b <= t) continue;
-      found = true;
-      if (a > t) next = fminf(next, a);
-      else {
-        next = fminf(next, b);
-        if (media[5 * i + 4].w <= 0) { k = k + mk(media[5 * i + 3]); source = source + mk(media[offset + i]); }
-      }
-    }
-    if (!found) break;
-    for (int i = 0; i < nm; ++i) {
-      float a, b;
-      if (media[5 * i + 4].w > 0 && clipMedium(media + 5 * i, o, d, next, a, b) && b > t) {
-        float avg = averageDensity(media + 5 * i, o, d, t, next);
-        k = k + mk(media[5 * i + 3]) * avg;
-        source = source + mk(media[offset + i]) * avg;
-      }
-    }
-    float len = next - t;
-    sum = sum + tr * source * mk(emissionLength(k.x, len), emissionLength(k.y, len), emissionLength(k.z, len));
-    tr = tr * mk(expf(-k.x * len), expf(-k.y * len), expf(-k.z * len));
-    t = next;
-  }
-  return sum;
+static __device__ __noinline__ P3 volumeEmission(const V* media, int nm, int offset, P3 o, P3 d, float tend, unsigned inside, int kind) {
+    return fieldEmission(media,nm,offset,o,d,tend,inside,kind);
 }
 // f attenuated by tr, a channel with tr exactly 0 giving 0: a light sealed off by an opaque medium adds
 // nothing even when its term is infinite (inf * 0 would be NaN).
@@ -427,9 +397,9 @@ __device__ __forceinline__ float phaseDraine(const V* m, float mu) {
   return hg * (1.0f + alpha * mu * mu) / (1.0f + alpha * (1.0f + 2.0f * g * g) / 3.0f);
 }
 // Selection weight W_i of medium m on [0, tend] (medium.rs sample) and its clipped interval.
-__device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float tend, float& a, float& b, unsigned inside) {
+__device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float tend, float& a, float& b, unsigned inside, int kind) {
   float s = m[2].w;
-  if (!(s > 0.0f) || !mediumActive(m, inside) || !clipMedium(m, o, d, tend, a, b)) return 0.0f;
+  if (!(s > 0.0f) || !mediumActive(m, inside,kind) || !clipMedium(m, o, d, tend, a, b)) return 0.0f;
   float l = b - a, k = m[3].w;
   return k * l < 1e-6f ? s * l : s / k * -expm1f(-k * l);
 }
@@ -437,9 +407,9 @@ __device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float ten
 // One truncated distance draw, shared by the first scatter and later orders.
 __device__ __forceinline__ int scatterDistance(const V* media, int nm, P3 o, P3 d, float tend,
                                                 unsigned key, unsigned mask, unsigned s, unsigned dim,
-                                                float& t, float& pdf, unsigned inside) {
+                                                float& t, float& pdf, unsigned inside, int kind) {
   float total = 0, a, c;
-  for (int i = 0; i < nm; ++i) total += scatterWeight(media + 5 * i, o, d, tend, a, c, inside);
+  for (int i = 0; i < nm; ++i) total += scatterWeight(media + 6 * i, o, d, tend, a, c, inside,kind);
   if (!(total > 0.0f && isfinite(total))) return -1;
   float u, v;
   sobol2(key, mask, s, dim, u, v);
@@ -447,16 +417,19 @@ __device__ __forceinline__ int scatterDistance(const V* media, int nm, P3 o, P3 
   int pick = 0;
   float run = 0, wp = 0, ap = 0, bp = 0;
   for (int i = 0; i < nm; ++i) {
-    float w = scatterWeight(media + 5 * i, o, d, tend, a, c, inside);
+    float w = scatterWeight(media + 6 * i, o, d, tend, a, c, inside,kind);
     if (w > 0.0f) {
       pick = i; wp = w; ap = a; bp = c;
       run += w;
       if (u * total < run) break;
     }
   }
-  const V* m = media + 5 * pick;
+  const V* m = media + 6 * pick;
   float l = bp - ap, k = m[3].w, q;
-  if (k * l < 1e-6f) {
+  if (fieldProposal(m)) {
+    P3 proposal=fieldDistance(m,o,d,ap,bp,v,0);
+    t=proposal.x; q=proposal.y;
+  } else if (k * l < 1e-6f) {
     t = ap + v * l;
     q = 1.0f / l;
   } else {
@@ -523,11 +496,11 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
     if (offset || next || world) {
       int nm = inside ? nmAll : nmOut;
       float end = h < 0 ? limit : t;
-      if (offset) incoming = incoming + tint * volumeEmission(media, nm, offset, o, d, end, inside);
+      if (offset) incoming = incoming + tint * volumeEmission(media, nm, offset, o, d, end, inside,16);
       if (next) {
         unsigned dim = next->dim + 0x1000u * (unsigned)k;
         float dist, pdf;
-        int pick = scatterDistance(media, nm, o, d, end, next->key, next->mask, next->s, dim, dist, pdf, inside);
+        int pick = scatterDistance(media, nm, o, d, end, next->key, next->mask, next->s, dim, dist, pdf, inside,16);
         if (pick >= 0) {
           float u = 0, v;
           if (++next->count > 1) sobol2(next->key, next->mask, next->s, dim + 0x08000000u, u, v);
@@ -536,15 +509,15 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
             next->pick = pick;
             next->inside = inside;
             next->crossings = crossings;
-            next->weight = exactQuotient(scatteringAt(media + 5 * pick, next->x), tint, transmittance(media, nm, o, d, dist, inside), pdf);
+            next->weight = exactQuotient(scatteringAt(media + 6 * pick, next->x), tint, transmittance(media, nm, o, d, dist, inside,16), pdf);
           }
         }
       }
-      tint = tint * transmittance(media, nm, o, d, end, inside);
+      tint = tint * transmittance(media, nm, o, d, end, inside,16);
       // tri = data + 6. Only a phase ray that escapes sees the world.
       if (h < 0) return world ? incoming + tint * worldRadiance(tri - 6, d)*skyFactor(tri - 6,d,path) : incoming;
     } else if (inside && nmAll > nmOut)
-      tint = tint * transmittance(media + 5 * nmOut, nmAll - nmOut, o, d, h < 0 ? limit : t, inside);
+      tint = tint * transmittance(media + 6 * nmOut, nmAll - nmOut, o, d, h < 0 ? limit : t, inside);
     // Offsetting the origin at glass can put the sampled emitter inside
     // the remaining segment. Reaching that triangle completes the ray.
     if (h < 0 || h == target) return tint;
@@ -762,9 +735,10 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   const V* corners = lit + 5 * job.nlight;
   float t, pdf;
   unsigned initial = inside;
-  int pick = scatterDistance(media, nm, o, d, tend, key, mask, (unsigned)s, 0x10000000u + (unsigned)b, t, pdf, inside);
+  int kind=mediumRay(path);
+    int pick = scatterDistance(media, nm, o, d, tend, key, mask, (unsigned)s, 0x10000000u + (unsigned)b, t, pdf, inside,kind);
   if (pick < 0) return mk(0, 0, 0);
-  const V* m = media + 5 * pick;
+  const V* m = media + 6 * pick;
   P3 x = o + d * t, sum = mk(0, 0, 0);
   int offset = __float_as_int(media[-1].z);
   bool world = !(int(data[5].z) & 4) && (data[4].x > 0 || data[4].y > 0 || data[4].z > 0);
@@ -781,7 +755,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     float total = 0, a, c;
     segA = 3.4e38f;
     for (int i = 0; i < nm; ++i) {
-      float w = scatterWeight(media + 5 * i, o, d, tend, a, c, inside);
+      float w = scatterWeight(media + 6 * i, o, d, tend, a, c, inside,kind);
       if (w > 0) { total += w; segA = fminf(segA, a); segB = fmaxf(segB, c); }
     }
     distancePdf = segB > segA ? pdf : 0.f;
@@ -817,15 +791,16 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
                             dist * (1.0f - 1e-4f), inside, 0, nullptr, -1, false, shadowPath);
       P3 local = mk(0, 0, 0);
       for (int i = 0; i < nm; ++i) {
-        const V* mi = media + 5 * i;
-        float w = scatterWeight(mi, o, d, tend, a, c, inside);
+        const V* mi = media + 6 * i;
+        float w = scatterWeight(mi, o, d, tend, a, c, inside,kind);
         if (!(w > 0) || e.t < a || e.t > c) continue;
         float len = c - a, k = mi[3].w;
         float pa = w / total * (k * len < 1e-6f ? 1 / len : k * expf(-k * (e.t - a)) / -expm1f(-k * len));
+        if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,o,d,a,c,-1,e.t).y;
         local = local + scatteringAt(mi, xb) * (phaseDraine(mi, dot(d, wl)) / (e.pdf + pa));
       }
       P3 value = hugeTerm(f) ? exactProduct(power, tr, q, mk(1, 1, 1)) : attenuate(f, tr);
-      centered = centered + value * local * transmittance(media, nm, o, d, e.t, initial);
+      centered = centered + value * local * transmittance(media, nm, o, d, e.t, initial,kind);
     }
   }
   for (int order = 0; order <= extra; ++order) {
@@ -862,7 +837,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
           P3 ng=hitNormal(face,dir);
           if (dot(ng,dir)>0) ng=ng*-1.f;
           P3 p=x+dir*distance+ng*1e-4f;
-          P3 tr=transmittance(media,inside ? nmAll : nmOut,x,dir,distance,inside);
+          P3 tr=transmittance(media,inside ? nmAll : nmOut,x,dir,distance,inside,16);
           P3 reflected=scatterLights<Scene,Grouped>(scene,job,lit,media,current,p,ng,unsigned(order)+0x10000u,
                                                      key,mask,s,b,pix,nmAll,nmOut,inside,sglass,crossings,path,h);
           incoming=incoming+tr*base*reflected*diffuse;
@@ -877,10 +852,10 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     axis = dir;
     inside = next.inside;
     crossings = next.crossings;
-    current = media + 5 * next.pick;
+    current = media + 6 * next.pick;
   }
   if (sum.x == 0.0f && sum.y == 0.0f && sum.z == 0.0f) return centered;
-  return centered + exactQuotient(scatteringAt(m, o + d * t), sum, transmittance(media, nm, o, d, t, initial), pdf);
+  return centered + exactQuotient(scatteringAt(m, o + d * t), sum, transmittance(media, nm, o, d, t, initial,kind), pdf);
 }
 
 static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
@@ -903,7 +878,7 @@ static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
 // Apply throughput before each active clamp. With the clamp off, the caller weights the sum.
 template<bool ClampHits, class Scene>
 static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int ntri, const V* lit, int nlight, const V* media, int nm, unsigned inside, P3 o, P3 d,
-                                                 float tend, int event, float pdf, P3 T, float cap, int excluded, ShaderPath path) {
+                                                 float tend, int event, float pdf, P3 T, float cap, int excluded, ShaderPath path, int rayKind) {
   P3 sum = mk(0, 0, 0);
   for (int j = 0; j < nlight; ++j) {
     const V* light = lit + 5 * j;
@@ -925,7 +900,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
         P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (1.0f / (3.14159265359f * r * r));
         if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
         if (pdf > 0) le = le * misPower(pdf * solid, 1.f);
-        if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside));
+        if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
         sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
         continue;
       }
@@ -941,7 +916,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
       P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (1.0f / (3.14159265359f * r * r));
       if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
       if (pdf > 0) le = le * misPower(pdf * (3.14159265359f*r*r*facing/(t*t)), 1.f);
-      if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside));
+      if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
       sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
       continue;
     }
@@ -957,7 +932,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
     float area = sqrtf(nn2) * (kind == 2.0f ? .785398163397f : 1.0f);
     P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (areaFalloff(light,t*t) / area);
     if (pdf > 0) le = le * misPower(pdf * (event == 8 ? spreadRatio(light,t*cd,area)*area*cd/(t*t) : glassAreaInvPdf(light, o, area, cd, t)), 1.f);
-    if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside));
+    if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
     sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
   }
   return sum;
@@ -1121,6 +1096,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   float sx = 2.0f * (x + jx) / job.width - 1.0f, sy = 2.0f * (y + jy) / job.height - 1.0f;
   V camera=data[job.camera_offset], axis=data[job.camera_offset+2];
   P3 guide = {};
+  int filmPass=int(data[job.camera_offset+4].z);
+  float glassLimit=data[job.camera_offset+4].y;
+  float survival=1;
+  bool catcherHit=false;
+  int glassDepth=0;
   float coverage=1, lensU=0, lensV=0;
   if (camera.y>0 && cyclesBoxMode) {
     P3 lens = cyclesDraw(sequence,1);
@@ -1167,21 +1147,45 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float t;
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
-    int rayKind = b==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
-    if (rayHidden(data,h,rayKind)) h=linkedHit(scene,data,job.ntri,o,d,INFINITY,-rayKind,t,uv);
-    if (camera.w==2 || camera.w==3) {
-      if (h>=0) L=camera.w==2 ? mk(t+primary.clip,t+primary.clip,t+primary.clip) : hitNormal(tri+4*h,d);
-      break;
+    int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
+    bool cameraPath=b==glassDepth;
+    if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
+    int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
+    if (rayHidden(data,h,visibilityKind)) h=linkedHit(scene,data,job.ntri,o,d,INFINITY,-visibilityKind,t,uv);
+    int role=filmRole(data,h);
+    bool holdout=cameraPath && (role&32);
+    if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
+        path.distance=passedDistance+t;
+        path.transparent=crossings;
+        int action=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
+                               data[job.camera_offset+4].w,crossings);
+        if(action<0) break;
+        if(action>0) {
+            o=o+d*(t+1e-4f);
+            passedDistance=path.distance;
+            ++crossings;
+            --b;
+            continue;
+        }
+        if(holdout) break;
+    }
+    if(camera.w==2) {
+        if(h>=0 && !holdout) {
+            P3 delta=o+d*t-mk(data[0]);
+            float z=camera.x>=2 ? sqrt(dot(delta,delta)) : dot(delta,mk(axis));
+            L=mk(0,0,0)+mk(1,1,1)*z;
+        }
+        break;
     }
     if (camera.w>=4 && h<0) break;
-    if (camera.w==1 && b>0) break;
+
     if (b == 0 && camera.w == 0) {
       for (int k = 0; k < job.nlight; ++k) {
         const V* lamp = lit + 5*k;
         float distance = cameraLampDistance(lamp, o, d);
         if (!(distance > 0 && (h < 0 || distance < t))) continue;
         P3 le = cameraLampPower(lamp,distance)*lampFactor(data,lamp,k,o,d,distance,path);
-        if (nm) le = attenuate(le, transmittance(media, nm, o, d, distance, inside));
+        if (nm) le = attenuate(le, transmittance(media, nm, o, d, distance, inside,rayKind));
         L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap) : T * le);
       }
     }
@@ -1190,7 +1194,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float pathDistance = h < 0 ? 0 : passedDistance + t;
     passedDistance = 0;
     if (lightRay) {
-      P3 hits = glassLightHits<ClampHits>(scene, data, job.ntri, lit, job.nlight, media, nm, inside, o, d, h < 0 ? INFINITY : t, lightRay, lightPdf, T, cap, previousExcluded,path);
+      P3 hits = glassLightHits<ClampHits>(scene, data, job.ntri, lit, job.nlight, media, nm, inside, o, d, h < 0 ? INFINITY : t, lightRay, lightPdf, T, cap, previousExcluded,path,rayKind);
       // Finite Sun disks an escaping segment points into, as Cycles shows them to glossy and
       // transmission rays: radiance E / (pi sin^2(angle / 2)).
       for (int k = 0, nsun = h < 0 && lightRay != 8 && job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {
@@ -1199,7 +1203,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if ((int(sun[1].w) & (lightRay|previousExcluded)) || !(ha > 0.0f) || dot(d, mk(sun[0])) < cosf(ha)) continue;
         P3 le = mk(sun[1]) * sunTint(data + job.sun_offset, k, d)*skyFactor(data,d,path,1+job.nlight+k) * (1.0f / (3.14159265359f * sinf(ha) * sinf(ha)));
         if (lightPdf > 0) le = le * misPower(lightPdf * (6.28318530718f*(1-cosf(ha))), 1.f);
-        if (nm) le = attenuate(le, transmittance(media, nm, o, d, INFINITY, inside));
+        if (nm) le = attenuate(le, transmittance(media, nm, o, d, INFINITY, inside,rayKind));
         hits = hits + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
       }
       L = L + (cap > 0.f ? hits : T * hits);
@@ -1210,17 +1214,45 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       // The segment to the hit, or to infinity on escape: in-scattering while surface NEE
       // would still run, with the throughput before the segment, then its extinction.
       float tend = h < 0 ? INFINITY : t;
-      if (canScatter) L = L + T * inScatter<Scene, Grouped>(scene, job, lit, media, nm, o, d, tend, key, mask, s, b, pix,
+      if (canScatter && (filmPass!=FILM_REFERENCE || catcherHit)) L = L + T * inScatter<Scene, Grouped>(scene, job, lit, media, nm, o, d, tend, key, mask, s, b, pix,
                                                                       nmAll, nmOut, inside, sglass, crossings,path);
       int offset = __float_as_int(media[-1].z);
-      if (offset) L = L + T * volumeEmission(media, nm, offset, o, d, tend, inside);
-      T = T * transmittance(media, nm, o, d, tend, inside);
+      if (offset) L = L + T * volumeEmission(media, nm, offset, o, d, tend, inside,rayKind);
+      T = T * transmittance(media, nm, o, d, tend, inside,rayKind);
       if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;  // opaque: nothing further can add light
     }
-    if (h < 0) {
-      if (camera.w==1) {coverage=1-(T.x+T.y+T.z)/3; break;}
-      if (axis.w && b==0) break;
-      P3 sky = worldRadiance(data, d)*skyFactor(data,d,path) * worldMask;
+    // Integrate the last uncompensated transparent roulette trial.
+    float matteProbability=1;
+    if(filmPass==FILM_MATTE_ALPHA && crossings>data[job.camera_offset+5].x && survival>0) {
+        matteProbability=fminf(1.f,sqrtf(fmaxf(T.x,fmaxf(T.y,T.z))/survival));
+        survival*=matteProbability;
+        if(h>=0 && __float_as_int(data[1].w)) {
+            auto emission=data[__float_as_int(data[1].w)+h];
+            if(emission.x>0 || emission.y>0 || emission.z>0) matteProbability=1;
+        }
+    }
+    if(cameraPath && !catcherHit && role==16) {
+        catcherHit=true;
+        if(filmPass==FILM_MATTE) break;
+        if(filmPass==FILM_MATTE_ALPHA) {coverage-=matteProbability*filmMeanRGB(T); break;}
+        if(filmPass==FILM_BACKGROUND) {L=mk(0,0,0)+T*worldRadiance(data,d)*skyFactor(data,d,path)*worldMask; break;}
+        if(filmPass==FILM_REFERENCE) {
+            L=mk(0,0,0);
+            nm=nmOut=0;
+        }
+    }
+    if(h<0) {
+        if(cameraPath && filmPass==FILM_BACKGROUND) {
+            catcherHit=true;
+            L=mk(0,0,0)+T*worldRadiance(data,d)*skyFactor(data,d,path)*worldMask;
+            break;
+        }
+        if(camera.w==1) {
+            if(cameraPath && (axis.w || filmPass==FILM_ALPHA)) coverage-=filmMeanRGB(T);
+            break;
+        }
+        if(axis.w && cameraPath) break;
+      P3 sky = worldRadiance(data,d)*skyFactor(data,d,path) * worldMask;
       // Camera rays see each camera-visible finite Sun disk: radiance E / (pi sin^2(angle / 2)).
       for (int k = 0, nsun = b == 0 && job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {
         const V* sun = data + job.sun_offset + 1 + 3 * k;
@@ -1256,7 +1288,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       L=L+capHit(T*le,cap);
     }
     // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
-    if (sk >= 0 && __float_as_int(data[1].w)) {
+    bool hasTint=(worldFlags&1024) && data[__float_as_int(data[0].w)+job.ntri+h].w!=0;
+    P3 beforeEmission=L;
+    if(holdout && !hasTint) { coverage-=filmMeanRGB(T); break; }
+    if (!holdout && sk >= 0 && __float_as_int(data[1].w)) {
       P3 le = emittedAt(data, corners, job.ntri, h, uv, d, shaderPath, rayDP + t*rayDD);
       if (b > 0 && !noMis && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
@@ -1277,7 +1312,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (cyclesDraw(sequence,16*(1+b+crossings)).x >= probability) break;
       T = T * (1.f / probability);
     }
-    ShaderSurface lobe = {};
+    if(filmPass==FILM_DIRECT && b>0 && !hasTint) break;
+    ShaderSurface lobe={};
     bool composed = false;
     if (worldFlags & 1024) {
       V entry = data[__float_as_int(data[0].w) + job.ntri + h];
@@ -1290,7 +1326,22 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                              uv, o+d*t, shaderContext(tri+4*h, corners, __float_as_int(entry.y), uv, d, rayDP+t*rayDD, shaderPath),
                              mk(0,0,0), -1, 0, mk(0,0,0), pick, canScatter,
                              crossings+1 < int(fabsf(entry.w)), !path.fromDiffuse || !(worldFlags & 512));
-        if (lobe.weight == 0) break;
+        if(filmPass==FILM_NORMAL) {
+            guide=dot(lobe.holdout,mk(1,1,1))==3 ? mk(0,0,0) : lobe.averageNormal;
+            break;
+        }
+        if(holdout) {
+            coverage-=dot(T,mk(1,1,1)-lobe.transparent)/3.f;
+            if(crossings+1>=int(fabsf(entry.w)) || dot(lobe.transparent,mk(1,1,1))<=0) break;
+            lobe.weight=1;
+            lobe.base=lobe.transparent;
+            lobe.attenuation=mk(1,1,1);
+            lobe.crossing=true;
+        } else if(cameraPath) {
+            coverage-=dot(T,lobe.holdout)/3.f;
+            if(dot(lobe.holdout,mk(1,1,1))==3) { L=beforeEmission; break; }
+        }
+        if(lobe.weight==0) break;
         if (lobe.invAbbe>0) {
           if (spectralChannel<0) {
             float band, unusedBand;
@@ -1314,10 +1365,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
       }
     }
+    if(filmPass==FILM_DIRECT && b>0 && composed) break;
     float alphaFloor = minPdf < job.filter_glossy ? .5f*sqrtf(1-minPdf/job.filter_glossy) : 0.f;
     GlassFilter gf = {};
     P3 glassNormal = {};
-    if (camera.w>=4 && (sk < 0 || lobe.ior > 0)) {
+    if (camera.w>=4 && (sk < 0 || lobe.ior > 0) &&
+        !(filmPass==FILM_NORMAL && sk<0 && corners[3*(-sk-1)].w==3)) {
       P3 gn=tri[4*h+1].w==2.f ? ribbonNormal(mk(tri[4*h+1])-mk(tri[4*h]),d,uv.y) : triNormal(tri+4*h);
       guide=camera.w==4 ? (composed ? lobe.base : mk(tri[4*h+3])) :
           (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : gn*(dot(gn,d)<0 ? 1.f : -1.f));
@@ -1337,7 +1390,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         L = L + capHit(T * (rgb * rgb) * strength, cap);
         break;
       }
-      if (b >= job.depth || (sp.w == 3.0f && !canScatter)) break;
+      if (filmPass!=FILM_NORMAL && (b >= job.depth || (sp.w == 3.0f && !canScatter))) break;
       rayDP += t * rayDD;
       if (sp.w == 3.0f) {
         // Glass: sp = {ior, Principled transmission or -1, medium, 3}.
@@ -1369,6 +1422,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
         if (composed && dot(lobe.normal, lobe.normal) > 0) n = lobe.normal;
         if (!composed) n = glassBumps(corners + 3 * (-sk - 1), o + d * t, n, ng, rayDP);
+        if(filmPass==FILM_NORMAL) { guide=n; break; }
         if (!(dot(d, n) < 0.0f)) n = ng;
         P3 wi = d;
         bool reflect = false;
@@ -1465,6 +1519,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           rayDD = fmaxf(rayDD, bumpWiden());
           noMis = true;
           worldMask = worldVisibility(worldFlags, gs.diffuse ? 32 : gs.reflect ? 64 : 128);
+          if(cameraPath && !gs.diffuse && !gs.reflect && alpha<=glassLimit) ++glassDepth;
           path = advancePath(path, gs.diffuse, gs.reflect);
           continue;
         }
@@ -1484,6 +1539,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           d = wi;
           noMis = true;
           worldMask = worldVisibility(worldFlags, reflect ? 64 : 128);
+          if(cameraPath && !reflect && alpha<=glassLimit) ++glassDepth;
           path = advancePath(path, false, reflect);
           path.singular=true;
           previousExcluded=excluded;
@@ -1616,9 +1672,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (dot(surface.normal, surface.normal) > 0) { n = surface.normal; mapped = true; }
           alb = surface.base;
           P3 tint = surface.transparent;
+          if(filmPass==FILM_NORMAL) { guide=n; break; }
+            if(holdout) {
+              coverage-=dot(T,mk(1,1,1)-tint)/3.f;
+              if(crossings+1>=int(fabsf(entry.w)) || dot(tint,mk(1,1,1))<=0) break;
+          }
           float passWeight = fmaxf(tint.x, fmaxf(tint.y, tint.z));
           if (passWeight > 0 && crossings + 1 < int(fabsf(entry.w))) {
-            float reflectWeight = canScatter ? fmaxf(0.f, fmaxf(alb.x, fmaxf(alb.y, alb.z))) : 0.f;
+            float reflectWeight=canScatter && !holdout ? fmaxf(0.f, fmaxf(alb.x, fmaxf(alb.y, alb.z))) : 0.f;
             float chance = passWeight / (passWeight + reflectWeight);
             float pick, unused;
             sobol2(key, mask, (unsigned)s, 0x52000000u + (unsigned)(b + crossings), pick, unused);
@@ -1692,7 +1753,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       }
     }
     if (camera.w>=4) { guide=camera.w==4 ? alb : n; break; }
-    if (!canScatter) break;
+    if(!canScatter || (filmPass==FILM_DIRECT && b>0)) break;
     if(lobe.translucent) {
         ng=ng*(-1.f); n=n*(-1.f); ns=ns*(-1.f);
         p=p+ng*2e-4f;
@@ -2069,6 +2130,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     path.transmitted=lobe.translucent || !hairReflect;
     path.singular=lightRay==1;
   }
+  if(!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)) L=mk(0,0,0);
   if (camera.w>=4) L=guide;
   if (camera.w==1) L=mk(coverage,coverage,coverage);
   if (job.fp64_accum) {  // --fp64-accum: acc holds double sums of the float L

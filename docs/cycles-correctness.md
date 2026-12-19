@@ -19,6 +19,10 @@ Evidence levels used below:
 - **Source**: both sides were read and the difference is unambiguous, but nothing was rendered. Exporter findings stay at this level because Omarchy runs no Blender.
 - **Likely**: one side was inferred. Check before acting.
 
+## Film corrections since the audit
+
+B4 and B5 are now controls. Depth uses the first camera sample and axial distance for perspective and orthographic views. Normal uses the facing shading normal. The measurements below describe the original renderer. See [film passes](camera-film.md#shadow-catchers-and-holdouts) for the shadow catcher and holdout rerun.
+
 ## Backlog
 
 Ordered by how many real scenes each item changes and by how far the pixels move. B1 to B7, B9, B12 and B13 are measured.
@@ -31,8 +35,8 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 | B6 | Glossy closures do not raise a shading normal that reflects below the surface | Metal with a 55° tilted normal under a unit world: br 0.002, Cycles about 0.5 | Measured, Cycles value estimated |
 | B8 | Glossy BSDF exports as a Schlick metal | Colour 0.3 at cos 0.2: br 0.53, Cycles 0.30 (+77%) | Source |
 | B10 | The pixel filter is never exported | Default Blackman-Harris 1.5 px puts 11.9% of an edge into the next pixel. br puts 0 | Source |
-| B4 | `--pass depth` stores ray distance and averages samples | Plane 5 units away at 90° field of view: br up to 8.29, Cycles 5 | Measured |
-| B5 | `--pass normal` stores the triangle's winding normal | Back face seen from +z: br −1, Cycles +1. Smooth and bumped normals are lost too | Measured |
+| B4 (fixed) | `--pass depth` stored ray distance and averaged samples | Plane 5 units away at 90° field of view: br up to 8.29, Cycles 5 | Measured |
+| B5 (fixed) | `--pass normal` stored the triangle's winding normal | Back face seen from +z: br −1, Cycles +1. Smooth and bumped normals are lost too | Measured |
 | B13 | Sheen uses a Charlie lobe where Cycles uses the LTC microfiber model | White Sheen BSDF under a unit world, normal view, roughness 0.5: br 0.083, Cycles 0.019. At roughness 1: br 0.141, Cycles 0.342 | Measured |
 | B11 | Area light Spread is ignored with a warning | Spread 90°: br 4.66× too dark on axis and lit beyond 45°, where Cycles is black | Source |
 | B14 | Metallic BSDF conductor Fresnel becomes Schlick from F0 | Iron (n 2.9, k 3.0) at cos 0.2: br 0.678, Cycles 0.527 (+29%) | Source |

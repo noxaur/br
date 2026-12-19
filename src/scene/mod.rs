@@ -1,5 +1,7 @@
 use crate::{Result, Vec3 as V};
+mod field;
 mod geometry;
+pub mod sampling;
 mod shutter;
 pub(crate) use geometry::interpolate_frame;
 use rayon::prelude::*;
@@ -352,6 +354,7 @@ pub struct Medium {
     pub interior: bool,
     /// 0 for global, otherwise a one-based bit in the path's active medium set.
     pub boundary: u8,
+    pub hidden: u8,
     pub density: Option<crate::medium::Density>,
 }
 /// Global media and closed glass interiors have independent limits.
@@ -411,6 +414,9 @@ pub struct Scene {
     pub aperture: Option<[f64; 3]>,
     pub camera_motion: Option<[[V; 3]; 2]>,
     pub transparent_film: bool,
+    pub catcher_pass: bool,
+    pub pass_alpha_threshold: Option<f32>,
+    pub transparent_glass: Option<f32>,
     pub film_exposure: Option<f32>,
     pub pass: crate::Pass,
     /// Perspective lens shift of the image center in fractions of the full frame width and
@@ -468,6 +474,7 @@ pub struct Scene {
     pub volume_bounces: usize,
     /// Independent straight-through crossings, shared with shadow rays. Defaults to eight.
     pub transparent_bounces: Option<usize>,
+    pub transparent_roulette: Option<usize>,
     /// Cycles diffuse, glossy reflection and transmission limits. None leaves only the CLI depth.
     pub surface_bounces: Option<[u32; 3]>,
     /// Cycles Filter Glossy. Omitted in legacy scenes, equivalent to zero.
@@ -1059,6 +1066,9 @@ struct Parser {
     asset: Option<(String, usize)>,
     scene: Scene,
     materials: HashMap<String, usize>,
+    field: Option<crate::shader::Builder>,
+    medium_copies: usize,
+    copy_faces: usize,
     shaders: HashMap<usize, crate::shader::Builder>,
     images: HashMap<String, Image>,
     width: usize,
@@ -1306,6 +1316,21 @@ impl Parser {
                 }
                 s.film_exposure = Some(gain as f32);
             }
+            "shadow_catcher_pass" if !s.catcher_pass => s.catcher_pass = true,
+            "pass_alpha_threshold" if s.pass_alpha_threshold.is_none() => {
+                let value = f.number();
+                if f.bad || !(0.0..=1.0).contains(&value) {
+                    return Err(error("invalid pass alpha threshold"));
+                }
+                s.pass_alpha_threshold = Some(value as f32);
+            }
+            "transparent_glass" if s.transparent_glass.is_none() => {
+                let rough = f.number();
+                if !(0.0..=1.0).contains(&rough) {
+                    return Err(error("invalid transparent glass roughness"));
+                }
+                s.transparent_glass = Some(rough as f32);
+            }
             "film_transparent" if !s.transparent_film => s.transparent_film = true,
             "hit_clamp" if s.hit_clamp.is_none() => {
                 let limits: [f64; 2] = f.numbers();
@@ -1388,6 +1413,9 @@ impl Parser {
                 {
                     hidden |= u32::from(f.flag(name)) << bit;
                 }
+                // High bits are film roles, independent of ray visibility.
+                hidden |= u32::from(f.flag("shadow_catcher")) << 4;
+                hidden |= u32::from(f.flag("holdout")) << 5;
                 if [mask, emitter, hidden] != [0; 3] {
                     if id < 0.
                         || s.visibility
@@ -1401,6 +1429,20 @@ impl Parser {
             }
             "tex" => self.header(&mut f)?,
             "row" => self.row(&mut f)?,
+            "volume_node" => {
+                let (id, op) = (f.word(), f.word());
+                let args: Vec<_> = f.rest.split_ascii_whitespace().take(20).collect();
+                return self
+                    .field
+                    .get_or_insert_with(crate::shader::Builder::volume)
+                    .node(id, op, &args, |name| {
+                        self.images
+                            .get(name)
+                            .copied()
+                            .filter(|_| self.remaining == 0)
+                    })
+                    .map_err(|e| error(&e));
+            }
             "shade" => {
                 let domain = f.word();
                 let name = f.word();
@@ -1907,6 +1949,16 @@ impl Parser {
                 }
                 s.roulette = Some(n);
             }
+            "transparent_roulette" => {
+                let n = f
+                    .word()
+                    .parse::<usize>()
+                    .map_err(|_| error("invalid transparent roulette"))?;
+                if s.transparent_roulette.is_some() || n > 1024 || !f.word().is_empty() {
+                    return Err(error("invalid transparent roulette"));
+                }
+                s.transparent_roulette = Some(n);
+            }
             "transparent_bounces" => {
                 let token = f.word();
                 let n = token
@@ -1976,7 +2028,7 @@ impl Parser {
                         return Err(error("too many interior media"));
                     }
                 } else {
-                    if s.outside_media == MAX_MEDIA {
+                    if s.outside_media - self.medium_copies == MAX_MEDIA {
                         return Err(error("too many media"));
                     }
                     s.outside_media += 1;
@@ -2026,6 +2078,7 @@ impl Parser {
                         sum += value;
                     }
                     Some(crate::medium::Density {
+                        coefficients: vec![],
                         indices,
                         values,
                         shape,
@@ -2056,6 +2109,7 @@ impl Parser {
                         shell.push([v, b - v, c - v]);
                     }
                     Some(crate::medium::Density {
+                        coefficients: vec![],
                         shell,
                         indices: vec![],
                         values: vec![],
@@ -2065,18 +2119,15 @@ impl Parser {
                 } else {
                     None
                 };
-                let world_to_box = if f.flag("transform") {
+                let transform = if f.flag("transform") {
                     if interior || density.as_ref().is_some_and(|g| g.indices.is_empty()) {
                         return Err(error("transform requires global box or sparse density"));
                     }
-                    Some(
-                        geometry::read_transform(&mut f)
-                            .map_err(|e| error(&e))?
-                            .inverse(),
-                    )
+                    Some(geometry::read_transform(&mut f).map_err(|e| error(&e))?)
                 } else {
                     None
                 };
+                let world_to_box = transform.map(|t| t.inverse());
                 let mut planes = Vec::new();
                 if f.flag("hull") {
                     let count = f.number();
@@ -2096,7 +2147,17 @@ impl Parser {
                         planes.push([a / len, b / len, c / len, h / len]);
                     }
                 }
-                s.media.push(Medium {
+                let hidden = if f.flag("hidden") {
+                    let mask = f.number();
+                    if !integer(mask, 0., 63.) || interior {
+                        return Err(error("invalid medium visibility"));
+                    }
+                    mask as u8
+                } else {
+                    0
+                };
+                let mut m = Medium {
+                    hidden,
                     planes,
                     boundary: u8::from(interior),
                     world_to_box,
@@ -2109,7 +2170,39 @@ impl Parser {
                     g,
                     alpha,
                     interior,
-                });
+                };
+                if f.flag("field") {
+                    let graph = self
+                        .field
+                        .take()
+                        .ok_or_else(|| error("missing volume_node"))?;
+                    field::compile(&mut f, &mut m, graph, transform, &s.pixels)
+                        .map_err(|e| error(&e))?;
+                } else if f.flag("placements") {
+                    let count = f.number();
+                    let faces = m.density.as_ref().map_or(0, |g| g.shell.len());
+                    if faces == 0 || !integer(count, 1., 1024.) || transform.is_some() || interior {
+                        return Err(error("invalid shell placements"));
+                    }
+                    let copies = count as usize - 1;
+                    self.medium_copies += copies;
+                    self.copy_faces += copies * faces;
+                    if self.medium_copies > 1024 || self.copy_faces > 1_048_576 {
+                        return Err(error("too many shell placements"));
+                    }
+                    s.outside_media += copies;
+                    for i in 0..=copies {
+                        m.world_to_box = Some(
+                            geometry::read_transform(&mut f)
+                                .map_err(|e| error(&e))?
+                                .inverse(),
+                        );
+                        if i < copies {
+                            s.media.push(m.clone());
+                        }
+                    }
+                }
+                s.media.push(m);
             }
             "spot" => {
                 let position = f.vec();
@@ -2284,6 +2377,9 @@ impl Scene {
     fn finish(p: Parser) -> Result<Self> {
         if let Some((name, _)) = p.asset {
             return Err(format!("unterminated asset {name}"));
+        }
+        if p.field.is_some() {
+            return Err("unbound volume_node".into());
         }
         let mut s = p.scene;
         if s.cycles_box && s.pixel_jitter.is_some() {
@@ -2597,6 +2693,7 @@ mod tests {
                     alpha: 0.610000014,
                     interior: false,
                     boundary: 0,
+                    hidden: 0,
                     density: None,
                 }
             );

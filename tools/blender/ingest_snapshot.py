@@ -654,7 +654,8 @@ def pointcloud_geometry(cloud, diagnostics, subject):
                 strings=strings), arrays
 
 
-def volume_geometry(volume, diagnostics, subject):
+def volume_geometry(ob, diagnostics, subject, voxels):
+    volume = ob.data
     grids = []
     try:
         volume.grids.load()
@@ -666,10 +667,35 @@ def volume_geometry(volume, diagnostics, subject):
         except Exception:
             matrix = None
         grids.append(dict(name=grid.name, data_type=grid.data_type, channels=grid.channels, matrix_object=matrix))
-    diagnostics.add("volume_voxels_not_expanded", "retained", subject,
-                    "%d volume grids are listed. Voxels stay in the source file or need Blender to evaluate" % len(grids))
-    return dict(kind="volume", counts=dict(grids=len(grids)), grids=sorted(grids, key=lambda g: g["name"]),
-                materials=material_names(volume), strings={}), []
+    record = dict(kind="volume", counts=dict(grids=len(grids)), grids=sorted(grids, key=lambda g: g["name"]),
+                  materials=material_names(volume), strings={})
+    detail = "%d volume grids are listed. Voxels stay in the source file or need Blender to evaluate" % len(grids)
+    if voxels:
+        import volume_export
+        try:
+            sources = volume_export.vdb_grids(ob)
+            names = sorted(sources)
+            if len(names) > 8:
+                raise ValueError("more than eight volume grids")
+            active = {}
+            result = volume_export.sparse_samples(sources, names, active)
+            if result:
+                shape, transform, samples = result
+                indices = sorted(samples)
+                record.update(field_shape=shape, index_matrix=[[number(x) for x in row] for row in transform],
+                              grid_order=names, space=volume.render.space)
+                arrays = [(dict(name="index", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
+                           np.asarray(indices, dtype="<i4"))]
+                arrays.append((dict(name="active", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
+                               np.asarray([active[k] for k in indices], dtype="<i4")))
+                for j, name in enumerate(names):
+                    arrays.append((dict(name=name, domain="GRID", dtype="<f4", components=3, count=len(indices)),
+                                   np.asarray([samples[k][j] for k in indices], dtype="<f4")))
+                return record, arrays
+        except (ValueError, RuntimeError) as exc:
+            detail += " (%s)" % exc
+    diagnostics.add("volume_voxels_not_expanded", "retained", subject, detail)
+    return record, []
 
 
 def hair_geometry(ob, depsgraph, diagnostics):
@@ -731,7 +757,8 @@ def order_mesh_edges(record, arrays):
 class Geometry:
     """Content-addressed store for evaluated geometry."""
 
-    def __init__(self, folder, diagnostics, order_edges):
+    def __init__(self, folder, diagnostics, order_edges, voxels):
+        self.voxels = voxels
         self.order_edges = order_edges
         self.folder = folder
         self.diagnostics = diagnostics
@@ -778,7 +805,7 @@ class Geometry:
         elif ob.type == "POINTCLOUD":
             key = self.store(*pointcloud_geometry(data, self.diagnostics, subject))
         elif ob.type == "VOLUME":
-            key = self.store(*volume_geometry(data, self.diagnostics, subject))
+            key = self.store(*volume_geometry(ob, self.diagnostics, subject, self.voxels))
         elif ob.type in ("CURVE", "SURFACE", "FONT", "META"):
             try:
                 mesh = ob.to_mesh()
@@ -820,11 +847,11 @@ def material_names(data):
     return [m.name if m else None for m in getattr(data, "materials", ())]
 
 
-def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, order_edges):
+def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, order_edges, voxels):
     """Instances, geometry and evaluated data-blocks of one dependency graph."""
     scene = depsgraph.scene_eval
     walker = Walker(paths, diagnostics)
-    geometry = Geometry(os.path.join(folder, "geometry"), diagnostics, order_edges)
+    geometry = Geometry(os.path.join(folder, "geometry"), diagnostics, order_edges, voxels)
     blocks = {}
 
     def block(value):
@@ -887,6 +914,8 @@ def evaluated_snapshot(depsgraph, paths, diagnostics, folder, authored_render, o
                     max_bounces=getattr(getattr(scene, "cycles", None), "max_bounces", None),
                     seed=getattr(getattr(scene, "cycles", None), "seed", None)),
         instances=instances, geometry=geometry.records, datablocks=blocks)
+    if voxels:
+        result["volume_samples"] = "active_union"
     if order_edges:
         result["mesh_edge_order"] = "oriented_endpoints"
     # The temporary engine and crop border are ours. Record what the file asked for.
@@ -1009,12 +1038,14 @@ def snapshot(scene, paths, diagnostics, folder, frame, dependencies, expected=No
         scene.frame_set(frame)
     authored_render = {name: getattr(scene.render, name) for name in _RENDER_STATE}
     # Packages captured before canonicalization must replay in Blender's native order.
-    order_edges = True
+    voxels = order_edges = True
     if expected is not None:
         with open(os.path.join(expected, "scene", "evaluated.json"), "rb") as stream:
-            order_edges = "mesh_edge_order" in json.load(stream)
+            features = json.load(stream)
+            order_edges = "mesh_edge_order" in features
+            voxels = "volume_samples" in features
     evaluated = evaluate(scene, lambda dg: evaluated_snapshot(dg, paths, diagnostics, folder, authored_render,
-                                                             order_edges), diagnostics)
+                                                             order_edges, voxels), diagnostics)
     write_json(os.path.join(folder, "scene", "datablocks.json"), authored)
     write_json(os.path.join(folder, "scene", "evaluated.json"), evaluated)
     return dict(scene=scene.name, frame=evaluated["frame"], subframe=evaluated["subframe"], mode=evaluated["mode"],

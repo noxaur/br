@@ -50,6 +50,68 @@ def checks(args, folder, render):
         for p in image(f"sparse{i}", CAM + sparse):
             near(p[0], math.exp(-1.5*a*b))
             near(p[1], 1)
+    # More placements than material definitions, with coincident and
+    # mirrored instances. Every chord contributes in world units.
+    transforms = ["1 0 0 0 0 1 0 0 0 0 %g 0" % (.5 if i%2 else -1) for i in range(33)]
+    copies = ("medium -2 -2 -1 2 2 1 0 0 0 .02 0 0 0 0 shell 12 "
+              + shell((-2,-2,-1), (2,2,1)) + " placements 33 " + " ".join(transforms) + "\n")
+    for p in image("placements", CAM + copies):
+        near(p[0], math.exp(-1))
+    render.reject(CAM + copies.replace("placements 33", "placements 0"), 1, 1, 1, 1, args.seed)
+    # Interpolate grid inputs before applying d*(1-d). All eight original
+    # site values of this nonlinear closure are zero. The integral is 1/6.
+    nonlinear = ("volume_node z color 0 0 0\nvolume_node d attribute 0\n"
+                 "volume_node one value 1\nvolume_node inv sub one d\nvolume_node k mul d inv\n"
+                 "medium -2 -2 0 2 2 1 0 0 0 1 1 1 0 0 field 2 2 2 z k z 1 8 scalar "
+                 + " ".join(f"{j} {j//4}" for j in range(8)) + "\n")
+    for p in image("nonlinear", CAM + nonlinear):
+        near(p[0], math.exp(-1/6))
+    # A shared source and extinction preserve unit white at every distance,
+    # including diagonal chords and mixed integration rates.
+    balanced = ("camera 2 2 2 0 0 0 0 1 0 .1\nworld 1 1 1\n"
+                "volume_node z color 0 0 0\nvolume_node k attribute 0\n"
+                "medium 0 0 0 1 1 1 0 0 0 1 1 1 0 0 emission 1 1 1 field 2 2 2 z k k 1 1 7 1 1 1\n")
+    for p in image("balanced", balanced):
+        near(p[0], 1)
+    portal = ("mat gate 1 1 1 portal 10 0 0\n" + "\n".join(plane("gate", 0)) + "\n"
+              "medium 8 -2 -2 12 2 -1 0 0 0 1 1 1 0 0 hidden 1\n")
+    for p in image("portal-camera", CAM + portal):
+        near(p[0], 1)
+    # A diffuse continuation can hit the finite emitter directly. Enable
+    # red absorption only on that path, then hide it from diffuse rays too.
+    area = ("camera 0 0 2 0 0 0 0 1 0 2\northographic 1\nmat d 1 1 1 principled 0 .5\n"
+            + "\n".join(plane("d", 0)) + "\narea 0 0 3 6 0 0 0 6 0 100 100 100\n"
+            "medium -10 -10 1 10 10 2 0 0 0 4 0 0 0 0 hidden ")
+    for mask in (37, 39):
+        pixels = image(f"diffuse-lamp-{mask}", area + str(mask) + "\n", 128, 3)
+        red, green = (sum(p[i] for p in pixels)/len(pixels) for i in range(2))
+        assert green > .01, (red, green)
+        if mask == 39:
+            near(red, green)
+        else:
+            assert red < .95*green, (red, green)
+    # Two adjacent linear tents share one sparse domain. The source
+    # integrates to one. Only a foreground tent attenuates it.
+    nodes = ("volume_node zero color 0 0 0\nvolume_node a attribute 0\n"
+             "volume_node e attribute 1\n")
+    header = (nodes + "medium 0 0 0 1 1 4 0 0 0 1 1 1 0 0 emission 1 1 1"
+              " transform 0 -4 0 2 4 0 0 -2 0 0 1 -2 field 2 2 5 zero a e 2 ")
+    for front in (True, False):
+        samples = []
+        for j in (*range(4, 8), *range(12, 16)):
+            row = "1 .5 0 0 0 0" if (j >= 12) == front else "0 0 0 1 1 1"
+            samples.append(f"{j} {row}")
+        field = header + "8 " + " ".join(samples) + "\n"
+        for p in image(f"layers-{front}", CAM + field):
+            for x, k in zip(p, (1, .5, 0)):
+                near(x, math.exp(-k) + (math.exp(-k) if front else 1))
+        # Overlap a homogeneous blocker with the entire near tent.
+        block = "medium -3 -3 0 3 3 3 0 0 0 .4 0 0 0 0\n"
+        if front:
+            for p in image("overlap", CAM + field + block):
+                near(p[0], 2*math.exp(-1.8))
+    for bad in ("1 20 1 1 1 1 1 1", "1 0 nan 0 0 1 1 1", "2 1 1 1 1 1 1 1 1 0 0 0 0 0 0"):
+        render.reject(CAM + header + bad + "\n", 1, 1, 1, 1, args.seed)
     for suffix in ("shell 4 0", "sparse_density 2 2 3 1 12 1", "sparse_density 2 2 3 2 7 1 7 1",
                    "sparse_density 2 2 3 1 5 -1", "sparse_density 1 2 3 2 1 1 2 1"):
         text = CAM + "medium -2 -2 -2 2 2 2 1 0 0 0 0 0 0 0 " + suffix + "\n"
@@ -60,6 +122,22 @@ def checks(args, folder, render):
     glass = ["mat a 1 1 1 glass 1 medium", "boundary a 1 closed camera", interior(lo, hi, (.8,0,0))]
     for i, p in enumerate(image("straddle", CAM + "\n".join(glass + box("a", lo, hi)) + "\n")):
         near(p[0], math.exp(-.8) if i%4 < 2 else 1)
+    # A field inside dielectric glass needs the same per-origin mask.
+    glass[2] = ("volume_node a color .8 0 0\nvolume_node z color 0 0 0\n"
+                + interior(lo, hi, (.8,0,0)) + " field 2 2 2 z a z 0 0")
+    for i, p in enumerate(image("field-straddle", CAM + "\n".join(glass + box("a", lo, hi)) + "\n")):
+        near(p[0], math.exp(-.8) if i%4 < 2 else 1)
+    render.reject(CAM + header.replace("attribute 1", "attribute 2") + "1 0 1 1 1 1 1 1\n",
+                  1, 1, 1, 1, args.seed)
+    # The collinear forward sun sees a constant combined chord of one unit.
+    # Its delta direction cannot be reached by the phase continuation.
+    for g, alpha in ((.5, 0), (0, 1), (-.25, 2)):
+        scene = ("camera 0 0 2 0 0 0 0 1 0 2\northographic 2\nvolume_bounces 0\n"
+                 f"sun 0 0 -1 0 {4*math.pi} 0 0 nocamera\n"
+                 f"medium -4 -4 0 4 4 1 .3 0 0 .2 0 0 {g} {alpha}\n")
+        phase = (1+g)/(1-g)**2 * (1+alpha)/(1+alpha*(1+2*g*g)/3)
+        pixels = image(f"phase-{g}", scene, 256, 2)
+        near(sum(p[0] for p in pixels)/len(pixels), .3*math.exp(-.5)*phase, .006)
     # Equal absolute indices cancel at an internal interface. Seen from
     # inside at 53 degrees it would otherwise create total internal reflection.
     scene = "camera 0 0 0 4 0 -3 0 1 0 .01\n"
@@ -93,6 +171,11 @@ def checks(args, folder, render):
     graph = ("mat filter 0 0 0\nnode filter x depth\nnode filter y shadow_ray\n"
              "node filter z glossy_ray\nnode filter rgb combine x y z\nbind filter transparent_weight rgb\n")
     white = f"sun 0 0 1 0 {math.pi} {math.pi} {math.pi}\n"
+    for mask, distance in ((1, 1), (32, 1), (33, 0), (2, 2)):
+        fog = f"medium -4 -4 .5 4 4 1.5 0 0 0 .7 0 0 0 0 hidden {mask}\n"
+        scene = camera + "mat d 1 1 1\n" + white + fog + "\n".join(plane("d", 0)) + "\n"
+        for p in image(f"visibility-{mask}", scene, 4, 1):
+            near(p[0], math.exp(-.7*distance))
     scene = (camera+"mat d 1 1 1\n"+graph+white+"\n".join(plane("d",0)+plane("filter",3))+"\n")
     for p in image("shadow-depth", scene, 4, 1):
         for x, want in zip(p,(1,1,0)):
@@ -163,6 +246,17 @@ def create(folder, seed):
     tree.links.new(xyz.outputs[0], absorb.inputs["Density"])
     tree.links.new(absorb.outputs[0], output.inputs["Volume"])
     reference("gradient")
+    vector = tree.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+    for _ in range(90):
+        add = tree.nodes.new("ShaderNodeVectorMath")
+        add.operation = "ADD"
+        add.inputs[1].default_value = (.1, .2, .3)
+        tree.links.new(vector, add.inputs[0])
+        vector = add.outputs[0]
+    emission = tree.nodes.new("ShaderNodeEmission")
+    tree.links.new(vector, emission.inputs["Color"])
+    tree.links.new(emission.outputs[0], output.inputs["Volume"])
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "oversized.blend"))
     bpy.data.objects.remove(box, do_unlink=True)
 
     mat = bpy.data.materials.new("fog")
@@ -198,6 +292,34 @@ def create(folder, seed):
     ob.rotation_euler.z = .42
     scene.collection.objects.link(ob)
     reference("smoke")
+    node.inputs["Color"].default_value = (.12, .12, .12, 1)
+    node.inputs["Color Attribute"].default_value = "color"
+    node.inputs["Temperature Attribute"].default_value = "temperature"
+    node.inputs["Temperature"].default_value = 1500
+    node.inputs["Blackbody Intensity"].default_value = .4
+    ob.scale = (.85, 1.2, .7)
+    data.is_sequence = True
+    data.frame_duration = 2
+    for frame in (1, 2):
+        tint = openvdb.Vec3SGrid()
+        temp = openvdb.FloatGrid()
+        tint.name, temp.name = "color", "temperature"
+        tint.transform = temp.transform = grid.transform
+        tint.fill((-6,-5,-4), (-1,5,4), (.2, .4, .9))
+        temp.fill((-6,-5,-4), (-1,5,4), .75*frame)
+        path = folder / f"sequence{frame:04d}.vdb"
+        unused = openvdb.FloatGrid()
+        unused.name, unused.transform = "unused", grid.transform
+        unused.fill((15, 4, 0), (19, 5, 3), 1.)
+        openvdb.write(str(path), grids=[unused, temp, grid, tint])
+    node.inputs["Emission Strength"].default_value = .15
+    data.filepath = str(folder / "sequence0001.vdb")
+    for frame, space in enumerate(("OBJECT", "WORLD"), 1):
+        scene.frame_set(frame)
+        data.render.space = space
+        reference(f"sequence{frame}")
+    node.inputs["Density Attribute"].default_value = "missing_fog"
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "missing.blend"))
     bpy.data.objects.remove(ob, do_unlink=True)
     scene.world = None
     scene.cycles.max_bounces = 1
@@ -234,7 +356,13 @@ def live(args, folder, render):
     (folder / "cycles.log").write_text(result.stdout + result.stderr)
     if result.returncode:
         raise AssertionError(result.stdout[-800:] + result.stderr[-800:])
-    for name, token in (("gradient", " sparse_density "), ("torus", " shell "), ("smoke", " sparse_density "), ("linked-spot", " link 1")):
+    code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
+                                 folder / "missing.blend", folder / "missing.br")
+    assert not code and any("missing volume grid 'missing_fog'" in w for w in warnings), log[-1200:]
+    code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
+                                 folder / "oversized.blend", folder / "oversized.br")
+    assert not code and any("register capacity" in w for w in warnings), warnings or log[-1200:]
+    for name, token in (("sequence1", " field "), ("sequence2", " field "), ("gradient", " sparse_density "), ("torus", " shell "), ("smoke", " sparse_density "), ("linked-spot", " link 1")):
         scene = folder / (name + ".br")
         code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
                                      scene.with_suffix(".blend"), scene)
@@ -242,9 +370,30 @@ def live(args, folder, render):
         if code or warnings or token not in scene.read_text():
             raise AssertionError(warnings or log[-1200:])
         pixels = render.file(scene, N, N, 256, 4, args.seed)
+        if name == "sequence2":
+            package = folder / "captured"
+            def ingest(*args):
+                result = subprocess.run([ROOT / "br", "ingest", *args], capture_output=True, text=True, timeout=120)
+                if result.returncode:
+                    raise AssertionError(result.stdout[-1000:] + result.stderr[-1000:])
+            ingest("capture", scene.with_suffix(".blend"), package, "--root", folder, "--blender", args.blender)
+            for mode, flags in (("snapshot", ["--snapshot-only"]), ("replay", ["--blender", args.blender])):
+                path = folder / (mode + ".br")
+                ingest("export", package, path, "--report", path.with_suffix(".json"), *flags)
+                assert " field " in path.read_text()
+                replayed = render.file(path, N, N, 256, 4, args.seed)
+                for p, q in zip(pixels, replayed):
+                    for a, b in zip(p, q):
+                        near(a, b, .001)
         ref = json.loads(scene.with_suffix(".json").read_text())
         if name == "gradient":
             assert ref[0][0] > .85 and ref[N-1][0] < .2
+        elif name.startswith("sequence"):
+            assert max(p[0] for p in ref) - min(p[0] for p in ref) > .2
+            if name == "sequence1":
+                first = pixels
+            else:
+                assert max(abs(p[0]-q[0]) for p, q in zip(first, pixels)) > .1
         elif name == "linked-spot":
             assert " exclude 1" in scene.read_text() and " radius " in scene.read_text()
             assert max(p[0] for i,p in enumerate(ref) if i%N >= N//2) < .01

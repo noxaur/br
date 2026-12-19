@@ -552,7 +552,7 @@ def main():
     print(folder, flush=True)
     report = dict(schema=1, planned=len(ids)*len(backends), results=[], settings=vars(args),
                   source_sha256={str(p.relative_to(ROOT)): digest(p) for p in
-                                 [ROOT / "corpus/sources.json", BRIDGE, exporter, Path(__file__).resolve(),
+                                 [ROOT / "corpus/sources.json", BRIDGE, exporter, ROOT / "tools/volume_export.py", Path(__file__).resolve(),
                                   ROOT / "tools/corpus_images.py", ROOT / "tools/corpus_catalog.py"]},
                   reference="fresh Cycles / linear RGB", criterion="RMSE <= 0.02 + 0.20 * reference RMS",
                   limits=dict(memory_mib=GUARD["memory"] >> 10, memory=GUARD["how"],

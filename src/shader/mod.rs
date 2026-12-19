@@ -139,6 +139,7 @@ impl Value {
 
 #[derive(Default)]
 pub(crate) struct Builder {
+    volume: bool,
     nodes: HashMap<String, Value>,
     program: Program,
     closures: HashMap<String, u8>,
@@ -300,6 +301,13 @@ pub struct Program {
 }
 
 impl Builder {
+    pub(crate) fn volume() -> Self {
+        Self {
+            volume: true,
+            ..Self::default()
+        }
+    }
+
     fn closure(&self, id: &str) -> Result<u8> {
         self.closures
             .get(id)
@@ -342,7 +350,18 @@ impl Builder {
         image: impl Fn(&str) -> Option<Image>,
     ) -> Result<()> {
         use Value::*;
-        if self.nodes.len() >= 4096 || (op.starts_with("closure_") && self.closures.len() >= LIMIT)
+        // Host-only volume programs can use more scalar nodes within the
+        // same register file. Leave room for a final three-lane operation.
+        if self.volume {
+            if self.nodes.len() >= 3 * LIMIT
+                || FIRST + self.program.registers > 253
+                || matches!(op, "uv" | "attribute_alpha" | "bump" | "tangent_normal")
+                || op.starts_with("closure_")
+            {
+                return Err("invalid or oversized volume program".into());
+            }
+        } else if self.nodes.len() >= 4096
+            || (op.starts_with("closure_") && self.closures.len() >= LIMIT)
         {
             return Err("exceeds 4096 values or 64 closures".into());
         }
@@ -411,6 +430,7 @@ impl Builder {
             };
             let expression = match (kind, args) {
                 ("empty", []) => Closure::Empty,
+                ("holdout", []) => Closure::Holdout,
                 ("diffuse" | "diffuse_weight", [c]) => {
                     Closure::Diffuse(color(c)?, normal, kind == "diffuse_weight")
                 }
@@ -753,6 +773,8 @@ pub struct Outputs {
     pub normal: Option<Vec3>,
     pub scattering: Option<closure::Scattering>,
     pub transparent: Vec3,
+    pub holdout: Vec3,
+    pub average_normal: Vec3,
     pub base: Option<Vec3>,
     pub metallic: Option<f32>,
     pub roughness: Option<f32>,
@@ -821,6 +843,15 @@ pub struct ClosureSample {
 }
 
 impl Program {
+    /// A lattice site only supplies position and the declared grid triples.
+    pub(crate) fn volume_inputs(&self, channels: usize) -> bool {
+        self.code.iter().all(|op| match op {
+            Instruction::Context(Field::Attribute, lane) => usize::from(*lane) / 3 < channels,
+            Instruction::Context(..) | Instruction::Bump { .. } => false,
+            _ => true,
+        })
+    }
+
     pub(crate) fn radiance_only(&self) -> bool {
         self.has_surface()
             && self.surface.iter().all(|c| {
@@ -857,6 +888,9 @@ impl Program {
         self.metallic.is_some() || self.roughness.is_some()
     }
 
+    pub fn binds_holdout(&self) -> bool {
+        self.surface.iter().any(|c| matches!(c, Closure::Holdout))
+    }
     pub fn binds_transparent(&self) -> bool {
         self.transparent.is_some()
             || self.surface.iter().any(|c| {
@@ -1019,6 +1053,8 @@ impl Program {
         }
         let read = |id: u8| r[id as usize].clamp(0., 1.);
         Outputs {
+            average_normal: ctx.normal,
+            holdout: Vec3::ZERO,
             scattering: None,
             normal: read_normal(self.normal, r),
             transparent: self.transparent.map_or(Vec3::ZERO, |rgb| {

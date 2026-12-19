@@ -41,6 +41,13 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    pub(crate) fn volume(attributes: &'a [[Frame; 3]]) -> Self {
+        Self {
+            attributes,
+            ..Self::default()
+        }
+    }
+
     /// Point without a mesh, attributes or a differential footprint.
     pub fn point(normal: V, incoming: V, path: PathState) -> Self {
         Self {

@@ -198,7 +198,7 @@ def public_checks(exe, suffix="", queue=""):
                          queue=queue, degraded=([PY, "tests/sky.py", exe, "--blender", "none"],
                                                 "its live Cycles part")))
     for gate in ("medium_fields", "surface_optics", "shutter", "production_film", "mixed_parity",
-                 "camera_film", "geometry_assets", "transport", "shader_layers",
+                 "camera_film", "shadow_catcher", "geometry_assets", "transport", "shader_layers",
                  "shader_context", "shader_bump", "shader_procedural",
                  "shader_closures", "transparent", "portal_mirror", "portal_mix", "portal_emission",
                  "ellipse_light_parity", "rectangle_light_parity", "noise_ramp", "noise_density", "pixel_jitter",
