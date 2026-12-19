@@ -1144,16 +1144,21 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float jx,jy;
         bool cyclesBoxMode=j.jitter_offset<0;
         uint sequence=0;
+        // kernel/camera/camera.h camera_sample: a pixel filter table maps each draw to a raster offset.
+        int filterAt=as_type<int>(data[j.camera_offset+5].z);
         if(cyclesBoxMode) {
             sequence=cyclesIndex(id%j.width,id/j.width,uint(j.seed),uint(j.sample_total),uint(s));
             float3 jitter=s==0 ? float3(.5f) : cyclesDraw(sequence,0);
-            jx=cyclesBox(jitter.x);
-            jy=cyclesBox(jitter.y);
+            jx=filterAt ? filterLookup(data+filterAt,jitter.x) : cyclesBox(jitter.x);
+            jy=filterAt ? filterLookup(data+filterAt,jitter.y) : cyclesBox(jitter.y);
         } else if(j.jitter_offset) {
             float2 offset=data[j.jitter_offset+s-j.sample_start].xy;
             jx=offset.x;
             jy=offset.y;
-        } else strata(key,mask,uint(s),0,jx,jy);
+        } else {
+            strata(key,mask,uint(s),0,jx,jy);
+            if(filterAt) { jx=filterLookup(data+filterAt,jx); jy=filterLookup(data+filterAt,jy); }
+        }
         float x=(id%j.width+jx)*2.f/j.width-1.f;
         float y=(id/j.width+jy)*2.f/j.height-1.f;
         float4 camera=data[j.camera_offset], axis=data[j.camera_offset+2];

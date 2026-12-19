@@ -1063,17 +1063,20 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   float jx, jy;
   bool cyclesBoxMode = job.jitter_offset < 0;
   unsigned sequence = 0;
+  // kernel/camera/camera.h camera_sample: a pixel filter table maps each draw to a raster offset.
+  int filterAt = __float_as_int(data[job.camera_offset + 5].z);
   if (cyclesBoxMode) {
     sequence = cyclesIndex(x, y, job.seed, job.sample_total, s);
     P3 jitter = s==0 ? mk(.5f,.5f,.5f) : cyclesDraw(sequence,0);
-    jx = cyclesBox(jitter.x);
-    jy = cyclesBox(jitter.y);
+    jx = filterAt ? filterLookup(data + filterAt, jitter.x) : cyclesBox(jitter.x);
+    jy = filterAt ? filterLookup(data + filterAt, jitter.y) : cyclesBox(jitter.y);
   } else if (job.jitter_offset) {
     V offset = data[job.jitter_offset + s - job.sample_start];
     jx = offset.x;
     jy = offset.y;
   } else {
     sobol2(key, mask, (unsigned)s, 0u, jx, jy);
+    if (filterAt) { jx = filterLookup(data + filterAt, jx); jy = filterLookup(data + filterAt, jy); }
   }
   const V* tri = data + 6;
   const V* lit = data + 6 + 4 * job.ntri;

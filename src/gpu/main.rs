@@ -924,6 +924,17 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             0.,
         ],
     ]);
+    if !scene.filter_table.is_empty() {
+        // The pixel filter table, four entries per frame; its offset sits in the camera frame 5 z.
+        let at = count(data.len())?;
+        data[job.camera_offset as usize + 5][2] = bits(at);
+        data.extend(
+            scene
+                .filter_table
+                .chunks(4)
+                .map(|c| [c[0], c[1], c[2], c[3]]),
+        );
+    }
     if scene.cycles_box {
         // Negative selects procedural, per-pixel jitter. Positive is a packed table.
         job.jitter_offset = -1;

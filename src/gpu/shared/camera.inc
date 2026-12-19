@@ -5,6 +5,18 @@ struct CameraRay {
     BR_VEC origin, direction;
     float dp, dd, clip, far;
 };
+// kernel/util/lookup_table.h lookup_table_read on the 1024-entry pixel filter table (four per frame).
+BR_FN float filterEntry(BR_FRAME table, int i) {
+    float x=table[i>>2].x, y=table[i>>2].y, z=table[i>>2].z, w=table[i>>2].w;
+    int k=i&3;
+    return k==0 ? x : k==1 ? y : k==2 ? z : w;
+}
+BR_FN float filterLookup(BR_FRAME table, float u) {
+    float f=(u<0.f ? 0.f : u>1.f ? 1.f : u)*1023.f;
+    int i=int(f)<1023 ? int(f) : 1023, n=i+1<1023 ? i+1 : 1023;
+    float t=f-float(i);
+    return t==0.f ? filterEntry(table,i) : (1.f-t)*filterEntry(table,i)+t*filterEntry(table,n);
+}
 BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
                            float width, float height, float u, float v, bool cyclesBoxMode) {
     BR_VEC eye=BR_GET(data[0]), center=BR_GET(data[1]), right=BR_GET(data[2]), up=BR_GET(data[3]);

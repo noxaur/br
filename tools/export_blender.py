@@ -11,6 +11,8 @@ Format (whitespace separated, one record per line, '#' comments):
       fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6)
   orthographic vertical_height | panorama left_deg right_deg bottom_deg top_deg
   clip_start distance  (camera rays begin on the near plane, or that far along a panoramic ray)
+  pixel_filter box|gaussian|blackman_harris width  (Cycles Film pixel filter in pixels, 0.01 to 10: each sample's
+      raster offset is drawn from the filter, as Cycles' importance table does; absent is a box of width 1)
   clip_end distance  (camera rays end on the far plane, that far along an orthographic or panoramic ray,
       and see the world beyond it; a ray through a portal is no longer limited)
   fisheye fov_deg | equiangular | cylindrical left_deg right_deg bottom_height top_height
@@ -4312,6 +4314,12 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     # Cycles stops camera rays at camera depth Clip End (kernel/camera/camera.h cliplength).
     if 0 < cam.clip_end <= 1e30:
         line += "\nclip_end " + f(cam.clip_end)
+    # The film pixel filter (B10). blender/sync.cpp gives Box a width of 1 whatever Filter Width says, and a
+    # unit box is br's own jitter, so Box needs no record.
+    cy = scene.cycles
+    kind = {"GAUSSIAN": "gaussian", "BLACKMAN_HARRIS": "blackman_harris"}.get(cy.pixel_filter_type)
+    if kind:
+        line += "\npixel_filter %s %s" % (kind, f(min(max(cy.filter_width, .01), 10.)))
     if cam.type == "PANO":
         if cam.panorama_type == "FISHEYE_EQUIDISTANT":
             line += "\nfisheye " + f(min(360, math.degrees(cam.fisheye_fov)))

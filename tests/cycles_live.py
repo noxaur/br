@@ -475,15 +475,34 @@ def glossy_fresnel():
     material(sphere(1.4), "BsdfAnisotropic", Color=(.3, .3, .3), Roughness=.2)
 
 
-@case(samples=1024, abs_tol=.02, rel_tol=.04, open="B10", step=1)
+@case(samples=1024, abs_tol=.02, rel_tol=.04, step=1, records=("pixel_filter",))
 def pixel_filter():
     """scene/film.cpp filter_table: the default Blackman-Harris 1.5 px filter spreads an edge into the next
-    pixels; br jitters in a box. The default filter is kept here instead of the Box the other cases use."""
+    pixels, compared per pixel. The default filter is kept here instead of the Box the other cases use (B10)."""
     import bpy
     bpy.context.scene.cycles.pixel_filter_type = "BLACKMAN_HARRIS"
     bpy.context.scene.cycles.filter_width = 1.5
     world(0, 0, 0)
     material(plane(1.1, (.03, .02, 0)), "Emission", Color=(1, 1, 1), Strength=1.)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.04, step=1, records=("pixel_filter gaussian",))
+def pixel_filter_gaussian():
+    """A 2.5 px Gaussian pixel filter on a small emitter, compared per pixel (B10)."""
+    import bpy
+    bpy.context.scene.cycles.pixel_filter_type = "GAUSSIAN"
+    bpy.context.scene.cycles.filter_width = 2.5
+    world(0, 0, 0)
+    material(plane(.35, (-.07, .05, 0)), "Emission", Color=(1, .5, .2), Strength=3.)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.04, step=1, absent=("pixel_filter",))
+def pixel_filter_box_width():
+    """blender/sync.cpp: Box always has width 1, whatever Filter Width the scene stores (B10)."""
+    import bpy
+    bpy.context.scene.cycles.filter_width = 2.5
+    world(0, 0, 0)
+    material(plane(.35, (-.07, .05, 0)), "Emission", Color=(1, .5, .2), Strength=3.)
 
 
 @case(samples=1024, abs_tol=.02, rel_tol=.08)

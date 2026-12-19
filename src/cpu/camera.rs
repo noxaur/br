@@ -91,16 +91,25 @@ impl<'a> Camera<'a> {
             sy,
             has_bumps,
         } = *self;
+        // kernel/camera/camera.h camera_sample: the filter table maps each draw to a raster offset.
+        let filtered = |u: f64| f64::from(br::filter_offset(&s.filter_table, u as f32));
         let (jx, jy) = if s.cycles_box {
             let [u, v, _] = if si == 0 { [0.5; 3] } else { st.cycles(si, 0) };
-            (
-                crate::cycles_sampling::box_offset(u),
-                1. - crate::cycles_sampling::box_offset(v),
-            )
+            if s.filter_table.is_empty() {
+                (
+                    crate::cycles_sampling::box_offset(u),
+                    1. - crate::cycles_sampling::box_offset(v),
+                )
+            } else {
+                (filtered(u), 1. - filtered(v))
+            }
         } else if let Some(guided) = s.pixel_jitter {
             let [u, v] = br::pixel_offset(si, guided);
             // CPU rows count down from the top, raster offsets count up.
             (u as f64, 1. - v as f64)
+        } else if !s.filter_table.is_empty() {
+            let (u, v) = st.get(si, 0);
+            (filtered(u), 1. - filtered(v))
         } else {
             st.get(si, 0)
         };
