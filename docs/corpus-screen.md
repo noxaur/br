@@ -175,3 +175,56 @@ These interventions use the original renderer and exporter. Keep the corpus prot
 - For each of the seven bake files, link a new default Diffuse BSDF to every unconnected active Surface. RMSE falls from 0.10574 to 0.000481 on all five multires files, from 0.10837 to 0.00374 on `bake_cage`, and from 0.09320 to 0.00390 on `bake_from_selected`. This isolates the material fallback across the group.
 - In each of the [14 catcher or denoise inputs](../results/quality/corpus-catchers.tsv), disable `is_shadow_catcher` on all non-light objects. Thirteen fall below 0.001 RMSE. This includes both Cornell boxes, all four denoise files and all three volume densities.
 - In `transparent_glass`, disabling the receiver alone lowers RMSE from 0.04682 to 0.03447, still above 0.02724. Repeat with the Glass BSDF replaced by a default Transparent BSDF at Surface. RMSE is 0.03751 with the receiver on and 0.000185 with it off. The plane control explains only part of this case. A transmission-dependent error remains in the original renderer.
+
+## Other above-limit reductions
+
+### Packed Blender cases
+
+For eight further inputs the [accepted edits and linear measurements](../results/quality/corpus-reductions.json) preserve a same-sign regional difference through a held-out seed pair. The [diagnosis protocol](diagnose.md) fixes the channel, bottom-left region and sign before reduction. Each row below uses 24 px, depth 9 and the original renderer and exporter. The last column is the mean of br minus Cycles in that region at seeds 31915 and 39834. A search with ten proposals can leave further reductions possible.
+
+| Input | spp | Objects | Shader nodes | Channel | Held-out change |
+| --- | ---: | ---: | ---: | --- | ---: |
+| gsplat_radiance_attr | 16 | 2 → 2 | 10 → 5 | R | −0.3472 |
+| principled_hair_directcoloring | 128 | 3 → 3 | 8 → 7 | R | −0.0440 |
+| light_tree_multi_distant | 16 | 4 → 3 | 10 → 5 | R | −0.4062 |
+| light_link_instanced_receiver | 16 | 4 → 3 | 12 → 7 | B | −0.2510 |
+| input_texture_coordinate_camera | 16 | 3 → 3 | 7 → 6 | B | −0.2897 |
+| aov_transparency | 16 | 7 → 3 | 50 → 26 | B | +0.2959 |
+| sobol_uniform_41143 | 128 | 4 → 4 | 10 → 6 | R | +1.1705 |
+| subsurface_random_walk_thin | 16 | 4 → 3 | 10 → 6 | B | +0.1442 |
+
+The 16 spp search was inconclusive on hair and Sobol. The higher-sample runs used the same selection criteria. The splat difference persists without the material attribute node, and the distant lighting case needs just one light. The Sobol case gets brighter after node removal. These witnesses preserve the local discrepancy and do not prove a particular implementation defect.
+
+To reproduce, use a disposable copy of the original tools and the matching original CPU binary. The diagnosis driver and pinned catalog came later. From this checkout, with `old` as above, run the following. The measured jobs held the Mac CPU ticket for each entire diagnosis. The standard driver queues each stage individually.
+
+```sh
+scratch=$(mktemp -d)
+cp -R "$old/tools" "$scratch/tools"
+cp -R corpus "$scratch/corpus"
+cp tools/diagnose.py tools/diagnose_images.py tools/corpus_catalog.py "$scratch/tools/"
+cp tools/blender/diagnose.py "$scratch/tools/blender/"
+python3 "$scratch/tools/diagnose.py" blender/gsplat/gsplat_radiance_attr \
+    --renderer "$old/build/br" --cache "$PWD/build/corpus" --size 24 --spp 16 --budget 10 -o "$scratch/result"
+```
+
+Substitute the ID and sample count from each record and use a fresh result directory. This regenerates the reduced Blender file locally from the pinned input. Four more cases already have [recorded reduced replays](diagnose.md#recorded-examples) on `101ae17` for `texture_space_mesh_modifier`, `converter_backbody`, `input_light_pass_ray_length` and `principled_bsdf_thin_subsurface`. The 2048 spp screen still fails all four on the follow-up build.
+
+### Cases with external caches
+
+Packing failed on the two simulations. The packed OpenVDB cases did not survive validation. For these controls, preserve the pinned sidecars at their original relative paths under the staged root. Starting with an unmodified copy each time, apply the indicated Blender edit before export and Cycles rendering. Use the original renderer and exporter, size 16, depth 9, br 128 spp seed 237, Cycles 2048 spp seed 9631. The two edited columns are separate runs.
+
+| Input | Original RMSE | Smaller scene | RMSE / limit | Control on original | Control RMSE |
+| --- | ---: | --- | ---: | --- | ---: |
+| fluid_motion_blur | 0.17420 | Delete collision `Plane` | 0.17791 / 0.11727 | Disable motion blur | 0.00868 |
+| openvdb_overlap | 0.04984 | Delete mesh `Volume`, keeping `smoke` | 0.05940 / 0.03358 | Hide only the VDB object | 0.00051 |
+| openvdb_smoke | 0.04205 | Delete `Plane` and set scene world to None | 0.05031 / 0.03275 | Hide only the VDB object | 0.00029 |
+| smoke_sim_offset | 0.44579 | Delete `Sphere`, keeping the cached domain | 0.44579 / 0.20101 | Hide both objects with Fluid modifiers | 0.000014 |
+
+Removing the floor alone from `openvdb_smoke` lowered the error to 0.03821 against 0.04017. Removing the world as well preserves an above-limit dark residual. The offset case already has the same export with or without the flow object. The cached domain is essential to this replay. Hiding the subject establishes sensitivity only.
+
+### One-mesh cases
+
+Use the original renderer and exporter at 32 × 32, depth 9, br 2048 spp seed 237 and Cycles 2048 spp seed 9631. Keep the camera, light and world. Delete every mesh except the named one before export and reference rendering.
+
+- `camera_polygonal_bokeh` needs only `Icosphere`. With the three authored aperture blades the error is 0.12487 against 0.07134. Set camera DOF aperture blades to zero and it falls to 0.01800 against 0.05550. See also the independent B9 triangle orientation control.
+- `subsurface_thickness` needs only `Plane.001`, whose Thickness input is unlinked. Cycles RMS is 0.03770 and br is black, so RMSE is 0.03770 against 0.02754. Linking Generated → Separate XYZ → X to Thickness on that plane gives identical results. Keeping only `Plane.003` also fails at 0.03811 against 0.02762. Keeping only `Plane` or `Plane.002` gives black on both sides. This is a manual black-frame comparison. The automated reducer correctly declined a signal-preserving witness. The failure does not require a linked Thickness input.
