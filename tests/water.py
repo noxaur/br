@@ -125,7 +125,11 @@ def check_export(case, text, log, failures):
         failures.append(f"{case}: expected one water material record, got {len(mats)}")
         return
     m = mats[0]
-    if case in SHADOW_TINT:
+    # Generated Bump coordinates make lit_bump a surface program, whose shadow rays take the Transparent
+    # half of the Light Path mix there; its program, not a glass record, carries the shadow tint.
+    program = case == "lit_bump" and m[2:5] == ["0", "0", "0"] and any(
+        l.startswith("bind " + m[1] + " surface") for l in text.splitlines())
+    if case in SHADOW_TINT and not program:
         if "glass" not in m or "shadow" not in m:
             failures.append(f"{case}: shadow-mix water did not export as 'glass ... shadow': {' '.join(m)}")
         else:
@@ -138,16 +142,18 @@ def check_export(case, text, log, failures):
             failures.append(f"{case}: glass selected for shadow rays exported as shadow glass: {' '.join(m)}")
         if "unsupported glass graph" not in log:
             failures.append(f"{case}: no 'unsupported glass graph' warning for glass on shadow rays")
-    # Generated coordinates are still unsupported. Zero strength is an exact no-op.
-    if case in RIPPLES or case in ("lit_bump0", "lit_bump"):
+    # Generated coordinates use a surface program instead of world_bump layers. Zero strength is an exact no-op.
+    if case in RIPPLES or case == "lit_bump0" or case == "lit_bump" and not program:
         layers = [float(m[i + 1]) for i, word in enumerate(m) if word == "world_bump"]
         expected = {"ripples_fine": [.195], "ripples_coarse": [.201], "ripples_both": [.195, .201]}.get(case, [])
         if len(layers) != len(expected) or not close(layers, expected, 0, 1e-6):
             failures.append(f"{case}: exported Bump strengths {layers}, expected {expected}")
         if case != "lit_bump" and "glass Normal link" in log:
             failures.append(f"{case}: exporter warned about a supported or inert Bump")
-    if case == "lit_bump" and "glass Normal link (Bump) is ignored" not in log:
+    if case == "lit_bump" and not program and "glass Normal link (Bump) is ignored" not in log:
         failures.append(f"{case}: no explicit warning that the glass Bump normal is ignored")
+    if case == "lit_bump" and program and "glass Normal link" in log:
+        failures.append(f"{case}: warned that a rendered glass Bump is ignored")
     if case in INTERIOR:
         sigma_s, sigma_a, phase = INTERIOR[case]
         media = [l.split() for l in text.splitlines() if l.startswith("medium ")]

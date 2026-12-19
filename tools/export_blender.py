@@ -3626,6 +3626,9 @@ def glass_params(shader):
         try:
             bumps = glass_bumps(shader.inputs["Normal"])
         except ValueError as e:
+            if "coordinates" in str(e):
+                # Other noise coordinates, such as Generated, need the general Bump of a surface program.
+                raise ValueError("Bump coordinates require a surface program") from None
             notes.append("Normal link (%s) is ignored, so its bump or normal map ripples are not rendered (%s)"
                          % ({"BUMP": "Bump", "NORMAL_MAP": "Normal Map"}.get(kind, kind.title()), e))
     if not all(0 <= c <= 1 for c in color):
