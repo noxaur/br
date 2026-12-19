@@ -605,6 +605,34 @@ class CacheTests(Checkout):
                                      BR_JOB_SOURCE_DIGEST=self.DIGEST,
                                      BR_JOB_CACHE_REPORT=str(self.tmp / "r2")).returncode, 0)
 
+    def test_finished_build_survives_a_dropped_controller(self):
+        """A controller that drops mid-job (the transport sends SIGTERM to the job's group) keeps every
+        build that finished: the next job of the commit is a hit and builds nothing."""
+        shutil.copy(ROOT / "tools/job_cache.py", self.root / "tools/job_cache.py")
+        (self.tmp / "out").mkdir()
+        (self.tmp / "scene.br").write_text("")
+        env = dict(self.env, BEHAVIOR="hang", BR_JOB_SCRATCH="1", BR_JOB_SOURCE_DIGEST=self.DIGEST,
+                   BR_JOB_VERBOSE="1")
+        proc = subprocess.Popen([sys.executable, str(self.root / "tools/job_worker.py"), "run", "cpu", "60",
+                                 str(self.tmp / "scene.br"), str(self.tmp / "out/f.pfm"), "1", "1", "1", "1", "1"],
+                                cwd=self.root, env=env, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        pidfile = self.tmp / "pid"
+        end = time.monotonic() + 20
+        while not (pidfile.exists() and pidfile.read_text().strip()):
+            self.assertLess(time.monotonic(), end, "the render never started")
+            time.sleep(.05)
+        os.killpg(proc.pid, signal.SIGTERM)
+        _, err = proc.communicate(timeout=20)
+        self.assertNotEqual(proc.returncode, 0, err)
+        self.assertIn("cache miss build/br", err)
+        self.assertEqual(self.builds(), ["build/br"])
+        self.fresh()
+        again = self.job(BR_JOB_VERBOSE="1")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("cache hit build/br", again.stderr)
+        self.assertEqual(self.builds(), ["build/br"], "the dropped job's build must be reused")
+
     def test_failed_build_is_not_cached(self):
         self.makefile("echo $@ >> $$BUILD_LOG && echo 'error[E0308]' && false")
         result = self.job()

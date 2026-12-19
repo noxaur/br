@@ -110,7 +110,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Preserve last CUDA stage on cancellation (moving asset, seed 37, index 1).
 - Keep Omarchy controller-only across farm builds, dispatch and retries.
 - Compare split Mac/pc1–pc5 renders with unsplit output after disconnects.
-- Keep a farm job's finished build when the connection drops, so a flapping link does not rebuild both backends.
 - Install Linux Blender 5.3 with NumPy inside WSL on pc1–pc5, so corpus references stop depending on the Windows install.
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
 - Run corpus farm jobs through the Mac reverse bridge, so a Linux controller can route Metal as well.
