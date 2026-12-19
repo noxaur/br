@@ -8,9 +8,11 @@ simulated only at their public boundary: a fake ssh on PATH runs the requested r
 this machine as that host (its own HOME, queue and platform), and fake make, cargo, nvcc and
 nvidia-smi stand in for the toolchain, so a "build" writes a stub renderer. Everything observed
 is what a user sees: exit status, output, which host ran which test on which backend, what the
-test scripts found in the shipped tree, and that the checkout is unchanged. The fake Omarchy
-controller is the same interpreter with platform.system() and platform.node() reporting Linux on
-a host named omarchy, which is all br run's own detection reads.
+test scripts found in the shipped tree, and that the checkout is unchanged. Every simulated machine
+declares its role through FAKE_NODE, the host name br run's own detection reads: the fake Omarchy
+controller is the same interpreter reporting Linux on a host named omarchy, the developer's machine
+is devbox and each worker behind the fake ssh is worker. No simulated machine inherits the real
+host name or kernel release, so the suite simulates the same roles on the real Omarchy controller.
 """
 import json
 import os
@@ -81,7 +83,8 @@ if drop.exists() and n >= int(drop.read_text()):
     sys.stderr.write("Connection reset by peer\n")
     sys.exit(255)
 env = {k: v for k, v in os.environ.items() if k not in ("FAKE_NODE", "BR_WORKERS", "BR_MAC_HOST", "TMPDIR")}
-env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host,
+# A worker is never the controller, even when the controller dispatching to it is.
+env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host, FAKE_NODE=WORKER_NODE,
            FAKE_PLATFORM=(box / "platform").read_text().strip(), BR_JOB_CACHE="0")
 for d in (box / "home", box / "queue"):
     d.mkdir(mode=0o700, exist_ok=True)
@@ -100,16 +103,24 @@ with open(target, "w") as f:
 os.chmod(target, 0o755)
 '''
 
+# The host names each simulated role declares. Only CONTROLLER_NODE is Omarchy to br run's detection.
+CONTROLLER_NODE, DEVELOPER_NODE, WORKER_NODE = "omarchy", "devbox", "worker"
+FAKE_SSH = FAKE_SSH.replace("WORKER_NODE", repr(WORKER_NODE))
+
+# FAKE_NODE is required: a process without a declared role would read the real host, which may be Omarchy.
 SITE = r'''
 import os, sys
 if os.environ.get("FAKE_PLATFORM"):
     sys.platform = os.environ["FAKE_PLATFORM"]
 if os.environ.get("FAKE_NODE"):
     import platform
-    platform.system = lambda: "Linux"
+    if os.environ["FAKE_NODE"] == "CONTROLLER_NODE":
+        platform.system = lambda: "Linux"
     platform.node = lambda: os.environ["FAKE_NODE"]
     platform.release = lambda: "6.0-generic"
-'''
+elif os.environ.get("FAKE_HOSTS"):
+    sys.exit("workflow fixture: this simulated process declares no FAKE_NODE role")
+'''.replace("CONTROLLER_NODE", CONTROLLER_NODE)
 
 # Every public test script in the throwaway repo: record who ran it and what it saw, fail on request.
 FIXTURE = r'''import json, os, sys
@@ -258,9 +269,7 @@ class Workflow(unittest.TestCase):
         return box
 
     def run_tool(self, *args, controller=False, env=None):
-        full = dict(self.env, **(env or {}))
-        if controller:
-            full["FAKE_NODE"] = "omarchy"
+        full = dict(self.env, FAKE_NODE=CONTROLLER_NODE if controller else DEVELOPER_NODE, **(env or {}))
         proc = subprocess.run([PY, str(self.repo / "tools" / "test_workers.py"), *args], cwd=self.repo,
                               env=full, capture_output=True, text=True, timeout=600)
         return proc.returncode, proc.stdout + proc.stderr
@@ -504,9 +513,8 @@ sys.exit(int(os.environ.get('FAIL_SCENES', '0')))
         # The stub Sun does not support the live-mode CLI. Emulate a
         # Blender-free host so only the declared degraded modes are exercised.
         env = dict(self.env, BLENDER="no-test-blender", FAIL_SCENES=str(int(fail_scenes)))
-        if controller:
-            env["FAKE_NODE"] = "omarchy"
-        else:
+        env["FAKE_NODE"] = CONTROLLER_NODE if controller else DEVELOPER_NODE
+        if not controller:
             # Make one local Metal host independently of the actual test platform.
             (self.tmp / "site/sitecustomize.py").write_text(SITE + """
 if not os.environ.get("FAKE_HOST"):
@@ -707,6 +715,28 @@ if not os.environ.get("FAKE_HOST"):
         self.assertFalse(self.runs())
 
     # ------------------------------------------------------------ controller
+
+    def test_declared_role_not_the_real_host_decides_controller_behavior(self):
+        # Negative control: one fixture, one command line, opposite outcomes by declared role alone.
+        self.edit("src/cuda.cu", "// edited\n")
+        status, out = self.run_tool()
+        self.assertEqual(status, 0, out)
+        self.assertIn("SKIP remote tests", out)
+        self.assertNotIn("Omarchy is the controller", out)
+        status, out = self.run_tool(controller=True)
+        self.assertEqual(status, 1, out)
+        self.assertIn("Omarchy is the controller", out)
+        self.assertEqual(self.runs(), [])
+        # The public role report of make test: only the declared controller is the dispatch-only controller.
+        for name, node, expect in (("developer", DEVELOPER_NODE, "local"), ("controller", CONTROLLER_NODE, "controller"),
+                                   ("worker", WORKER_NODE, "local")):
+            probe = subprocess.run([PY, str(ROOT / "tools" / "check.py"), "--role"], cwd=self.tmp,
+                                   env=dict(self.env, FAKE_NODE=node), capture_output=True, text=True, timeout=60)
+            self.assertEqual((probe.returncode, probe.stdout.strip()), (0, expect), (name, probe.stderr))
+        # A simulated process with no declared role fails instead of reading the real host.
+        undeclared = subprocess.run([PY, "-c", "pass"], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(undeclared.returncode, 0)
+        self.assertIn("declares no FAKE_NODE role", undeclared.stderr)
 
     def test_controller_without_workers_fails_with_a_fix(self):
         status, out = self.run_tool(controller=True)
