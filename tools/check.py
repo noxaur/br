@@ -235,6 +235,10 @@ def public_checks(exe, suffix="", queue=""):
     if (ROOT / script).is_file():
         out.append(Check("world-volume" + suffix, [PY, script, exe], ["blender-cli"],
                          f"compare world scattering with Cycles using python3 {script} {exe}", queue=queue))
+    if (ROOT / "tests/cli_args.py").is_file():
+        out.append(Check("cli-args" + suffix, [PY, "tests/cli_args.py", exe], [],
+                         "a command line property failed; run the printed replay command, or python3 "
+                         "tests/cli_args.py %s --seed S" % exe, queue=queue))
     if (ROOT / "tests/water_paths.py").is_file():
         out.append(Check("water-paths" + suffix, [PY, "tests/water_paths.py", exe], [],
                          "a water light path property failed; rerun python3 tests/water_paths.py %s" % exe,

@@ -131,8 +131,8 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Verify EXR normals, depth edges and transparency thresholds.
 - Check Pixel Jitter schedules and support custom offsets.
 - Document numeric boundaries and texture row order with CLI examples.
+- Make `br tui` and `br bench` reject integers the renderer rejects, such as `4_0` and non-ASCII digits.
 - Diagnose duplicate `camera` and `hit_clamp` records.
-- Fuzz argument order and missing or repeated flags with replays.
 - Check adaptive stopping on rare bright paths and low coverage.
 
 ## Workers
