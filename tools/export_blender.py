@@ -253,6 +253,56 @@ def safe(name):
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in name) or "_"
 
 
+def texture_scale(width, height):
+    """Return the power-of-two factor Cycles' Simplify texture limit applies."""
+    import math
+    import bpy
+    scene = bpy.context.scene
+    if not scene.render.use_simplify:
+        return 1.0
+    cycles = getattr(scene, "cycles", None)
+    if cycles is None:
+        return 1.0
+    resolution = min(float(getattr(cycles, "texture_resolution_render", 1.0)), 1.0)
+    limit = getattr(cycles, "texture_limit_render", "OFF")
+    limit = 0 if limit == "OFF" else int(limit)
+    size = max(width, height)
+    if limit > 0 and size > limit:
+        resolution = min(resolution, limit / size)
+    if resolution >= 1.0 or resolution <= 0.0:
+        return 1.0
+    return 2.0 ** math.floor(math.log2(resolution))
+
+
+def texture_limited(image, rgba):
+    """Box-downscale pixels in their storage encoding as Cycles' image loader does."""
+    import numpy as np
+
+    h, w = rgba.shape[:2]
+    scale = texture_scale(w, h)
+    if scale >= 1.0:
+        return rgba
+    if not image.is_float:
+        # Cycles averages the stored bytes and rounds the mean back to a byte.
+        rgba = np.round(np.clip(rgba, 0, 1) * 255) / 255
+    k = int(1 / scale + 0.5)
+    ow, oh = max(int(w * scale), 1), max(int(h * scale), 1)
+    out = np.zeros((oh, ow, 4), dtype=np.float64)
+    count = np.zeros((oh, ow, 1))
+    for dy in range(k):
+        for dx in range(k):
+            ys = np.arange(oh) * k + dy
+            xs = np.arange(ow) * k + dx
+            yv, xv = ys < h, xs < w
+            block = rgba[ys[yv]][:, xs[xv]]
+            out[:yv.sum(), :xv.sum()] += block
+            count[:yv.sum(), :xv.sum()] += 1
+    out /= np.maximum(count, 1)
+    if not image.is_float:
+        out = np.where(out > 1 - 0.5 / 255, 255, np.floor(255 * np.clip(out, 0, 1) + 0.5)) / 255
+    return out.astype(np.float32)
+
+
 def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
@@ -261,6 +311,7 @@ def image_pixels(image, *, environment=False, channel=None):
         raise ValueError("missing or unreadable image")
     rgba = np.empty((h, w, 4), dtype=np.float32)
     image.pixels.foreach_get(rgba.ravel())
+    rgba = texture_limited(image, rgba)
     rgb = np.ascontiguousarray(rgba[:, :, :3])
     # Blender exposes float buffers in scene space, but byte buffers retain
     # their input encoding. Cycles filters byte sRGB before decoding the sample.

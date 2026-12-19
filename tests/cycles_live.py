@@ -356,7 +356,7 @@ def mapped_sky_mixed():
     link(t, mix, out)
 
 
-@case(samples=1024, abs_tol=.02, rel_tol=.08)
+@case(samples=1024, abs_tol=.02, rel_tol=.08, open="#27")
 def ao_coarse_mesh():
     """Per-hit Ambient Occlusion on a coarse low-poly mesh, not a vertex bake (#27)."""
     import bpy
@@ -592,6 +592,37 @@ def bump_negative_strength():
     link(tree, noise, bump, 0, "Height")
     link(tree, bump, bsdf, 0, "Normal")
     link(tree, bsdf, out)
+
+
+@case(samples=64, size=64, abs_tol=.01, rel_tol=.03, step=2)
+def texture_limit():
+    """scene/image_cache.cpp: Simplify's texture limit box-downscales an 8-bit sRGB image by a power of two in
+    its stored bytes, before decoding. One-pixel black and white stripes average to byte 128, not to the
+    mean linear radiance (#44)."""
+    import bpy
+    world(0, 0, 0)
+    scene = bpy.context.scene
+    scene.render.use_simplify = True
+    scene.cycles.texture_limit_render = "128"
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 2.
+    w, h = 512, 256
+    image = bpy.data.images.new("Stripes", w, h, alpha=False)
+    pixels = []
+    for y in range(h):
+        for x in range(w):
+            v = (x + y // 64) % 2 * (.25 + .75 * (x // 128 % 2)) if x < 384 else (x / w) ** 2
+            pixels += (v, v * .5, 1 - v, 1.)
+    image.pixels = pixels
+    image.pack()
+    ob = plane(2)
+    tree, out = graph(ob)
+    tex = node(tree, "TexImage")
+    tex.image = image
+    tex.interpolation = "Closest"
+    emit = node(tree, "Emission", Strength=1.)
+    link(tree, tex, emit, 0, "Color")
+    link(tree, emit, out)
 
 
 def build(root, name, seed):
