@@ -81,7 +81,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Workers
 
-- Preserve last CUDA stage on cancellation (moving asset, seed 37, index 1).
 - Compare split Mac/pc1–pc5 renders with unsplit output after disconnects.
 - Install Linux Blender 5.3 with NumPy inside WSL on pc1–pc5, so corpus references stop depending on the Windows install.
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.

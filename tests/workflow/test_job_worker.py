@@ -30,6 +30,8 @@ echo "$@" > "$LOG"
 case "$BEHAVIOR" in
   fail) echo "scene error on line 3" >&2; exit 3 ;;
   hang) sleep 60 & echo $! > "$PIDFILE"; wait ;;
+  stage) [ -n "$BR_CUDA_DIAGNOSTICS" ] && printf 'cuda stage=upload\ncuda stage=render-kernel\n' >&2
+         sleep 60 & echo $! > "$PIDFILE"; wait ;;
 esac
 printf 'PF\\n1 1\\n-1.0\\n' > "$2"
 """
@@ -396,6 +398,61 @@ class RunTests(Checkout):
         self.assertEqual(proc.returncode, 128 + signal.SIGTERM, err)
         self.assertIn("stopped by SIGTERM", err)
         self.assertTrue(gone(int(pidfile.read_text())))
+
+    def cuda_path(self):
+        fake = self.tmp / "fakebin"
+        fake.mkdir(exist_ok=True)
+        for name, body in (("nvidia-smi", "echo 'GPU 0: Fake'"), ("nvcc", "exit 0")):
+            (fake / name).write_text("#!/bin/sh\n%s\n" % body)
+            (fake / name).chmod(0o755)
+        return "%s%s%s" % (fake, os.pathsep, self.env["PATH"])
+
+    def test_a_stopped_cuda_render_names_its_last_device_stage(self):
+        """A CUDA render runs with BR_CUDA_DIAGNOSTICS, and a deadline, a signal or a queue cancellation that stops
+        it keeps the last cuda stage= it printed in the message (#66)."""
+        (self.tmp / "out").mkdir()
+        (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
+        args = ["scene.br", "out/frame.pfm", "4", "3", "2", "1", "7"]
+        path = self.cuda_path()
+        result = self.worker("run", "cuda", "3", *args, PATH=path, BEHAVIOR="stage")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("timed out after 3 s while render", result.stderr)
+        self.assertIn("(last device stage render-kernel)", result.stderr)
+        self.assertTrue(gone(int((self.tmp / "pid").read_text())), "renderer child survived the timeout")
+        self.assertFalse((self.tmp / "out/frame.pfm").exists())
+        pidfile = self.tmp / "pid"
+        for how in ("signal", "cancel"):
+            with self.subTest(how=how):
+                pidfile.unlink()
+                proc = subprocess.Popen([sys.executable, str(self.root / "tools/job_worker.py"), "run", "cuda", "60",
+                                         *args], cwd=self.tmp, env=dict(self.env, PATH=path, BEHAVIOR="stage"),
+                                        stderr=subprocess.PIPE, text=True)
+                end = time.monotonic() + 20
+                while not (pidfile.exists() and pidfile.read_text().strip()):
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(.05)
+                if how == "signal":
+                    proc.send_signal(signal.SIGTERM)
+                else:
+                    # What ./br queue and ./br queue cancel ID run.
+                    queue = [sys.executable, "-c", "import sys; from tools.compute_queue import queue_command; "
+                             "queue_command(sys.argv[1:])"]
+                    listing = subprocess.run(queue, cwd=self.root, env=self.env, capture_output=True, text=True,
+                                             timeout=20).stdout
+                    ticket = next(l.split()[0] for l in listing.splitlines()[1:]
+                                  if l.split()[1:2] == ["gpu"] and l.split()[-1] == "running")
+                    subprocess.run([*queue, "cancel", ticket], cwd=self.root, env=self.env, capture_output=True,
+                                   text=True, timeout=20, check=True)
+                _, err = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, 128 + signal.SIGTERM if how == "signal" else 130, err)
+                self.assertIn("stopped by SIGTERM" if how == "signal" else "cancelled with br queue cancel", err)
+                self.assertIn("(last device stage render-kernel)", err)
+                self.assertTrue(gone(int(pidfile.read_text())))
+        # A CPU render runs without device diagnostics, so it names no stage.
+        pidfile.unlink()
+        result = self.worker("run", "cpu", "3", *args, BEHAVIOR="stage")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertNotIn("device stage", result.stderr)
 
     def test_check_runs_the_commits_scripts_and_skips_missing_ones(self):
         self.script("inputs.py")

@@ -43,7 +43,8 @@ runs the black-box and camera shift tests on GPU backends and the Sun, Sun visib
 every backend. No check needs NumPy or the standalone Metal compiler. Without Blender on PATH the Sun gate
 runs only its frozen Cycles comparison and the water gate is skipped; Sun visibility always runs with
 --blender none. TIMEOUT counts queue waits, builds and
-renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed.
+renders; on expiry, cancellation, SIGTERM or SIGHUP every process the job started is killed. A GPU render runs
+with BR_CUDA_DIAGNOSTICS or BR_METAL_DIAGNOSTICS, and the message of a stopped one names the last device stage it printed.
 Success prints nothing. A failure prints the step, a build diagnostic or output tail, and a fix.
 Set BR_JOB_VERBOSE=1 to list each step and skipped check on stderr; tools/job_transport.py never passes
 that output on, so ./br run --verbose reports the cache result through BR_JOB_CACHE_REPORT instead.
@@ -82,6 +83,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -244,6 +246,16 @@ class Failure(Exception):
     def __init__(self, text, status=1):
         super().__init__(text)
         self.status = status
+
+
+# The last device stage (cuda stage= or metal stage=) a GPU render printed before a cancellation,
+# deadline or signal stopped it, for the message that names why the job stopped.
+LAST_STAGE = []
+STAGE = re.compile(r"^(?:cuda|metal) stage=([A-Za-z0-9_-]+)$", re.M)
+
+
+def stopped_at(why):
+    return why + (" (last device stage %s)" % LAST_STAGE[-1] if LAST_STAGE else "")
 
 
 def say(text):
@@ -605,11 +617,19 @@ class Job:
         def started():
             self.phase = name
 
-        result, _ = compute_queue.run_job(
-            resource, [str(c) for c in cmd], interactive=True, on_start=started, cwd=ROOT,
-            env=dict(os.environ, **(env or {})), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        out = result.stdout.decode(errors="replace")
+        # Output goes to a private file, not a pipe, so what a stopped renderer printed survives it.
+        with tempfile.TemporaryFile() as log:
+            try:
+                result, _ = compute_queue.run_job(
+                    resource, [str(c) for c in cmd], interactive=True, on_start=started, cwd=ROOT,
+                    env=dict(os.environ, **(env or {})), stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT)
+            except (Stop, SystemExit):
+                log.seek(0)
+                LAST_STAGE[:] = STAGE.findall(log.read().decode(errors="replace"))[-1:]
+                raise
+            log.seek(0)
+            out = log.read().decode(errors="replace")
         if result.returncode:
             code = result.returncode
             why = "signal %d" % -code if code < 0 else "exit status %d" % code
@@ -696,7 +716,10 @@ class Job:
         fix = "the renderer rejected the scene or arguments, or crashed; see its message above"
         if SAMPLE_RANGE in args:
             fix += "; a renderer that predates %s rejects it, so pick a newer --commit" % SAMPLE_RANGE
-        self.step("render", self.resource, [exe, *args], fix)
+        # GPU renderers name each device stage on stderr, so a stopped render says where it was.
+        stages = {"BR_CUDA_DIAGNOSTICS": "1"} if self.backend == "cuda" else \
+            {"BR_METAL_DIAGNOSTICS": "1"} if self.backend == "metal" else {}
+        self.step("render", self.resource, [exe, *args], fix, env=stages)
 
     def fixture(self, name):
         script, extra = fixture_script(name, self.backend)
@@ -890,6 +913,7 @@ def run(args):
     def hangup(signum, frame):
         raise Stop(128 + signum, "stopped by %s while %s" % (signal.Signals(signum).name, job.phase))
 
+
     signal.signal(signal.SIGALRM, expire)
     signal.signal(signal.SIGTERM, hangup)
     signal.signal(signal.SIGHUP, hangup)
@@ -924,11 +948,11 @@ def main(argv=None):
         say(text if text.startswith(("FAIL", "usage")) else "job_worker: " + text)
         return e.status
     except Stop as e:
-        say("job_worker: " + e.why)
+        say("job_worker: " + stopped_at(e.why))
         return e.status
     except SystemExit as e:  # a cancelled queue job raises SystemExit(130)
         if e.code == 130:
-            say("job_worker: cancelled with br queue cancel")
+            say("job_worker: " + stopped_at("cancelled with br queue cancel"))
         return e.code if isinstance(e.code, int) else 1
     except KeyboardInterrupt:
         say("job_worker: interrupted")
