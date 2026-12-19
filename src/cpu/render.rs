@@ -2075,15 +2075,15 @@ impl World<'_> {
                             .is_none_or(|v| v[2] & 1 == 0)
                 })
             } else if self.typed_visibility || split && s.pass == Pass::Reference {
-                // Cycles tests an object against the scatter that produced the ray: diffuse
-                // or glossy, and additionally transmission when it crossed the surface.
+                // Cycles path_state_ray_visibility: a reflected ray tests diffuse or glossy
+                // visibility, a transmitted ray transmission visibility only.
                 let kind = if state.path.from_diffuse { 2 } else { 4 };
                 let transmitted = state.path.transmitted;
                 self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
                     !(split && s.reference_hidden(s.triangles[j].object))
                         && s.visibility
                             .get(&s.triangles[j].object)
-                            .is_none_or(|v| v[2] & kind == 0 || (transmitted && v[2] & 8 == 0))
+                            .is_none_or(|v| if transmitted { v[2] & 8 == 0 } else { v[2] & kind == 0 })
                 })
             } else {
                 self.bvh.post(&s.triangles, o, d, 1e300, false, |_| true)

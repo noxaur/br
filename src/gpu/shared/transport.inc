@@ -50,7 +50,8 @@ BR_FN bool rayHidden(BR_FRAME data,int i,int kind) {
     if (i>=0 && (kind&16) && filmRole(data,i)!=16) return true;
     if(!(i>=0 && (int(data[5].z)&4096))) return false;
     int flags=int(data[BR_BITS(data[3].w)-1-i].w);
-    return (flags&kind&7)!=0 && (!(kind&8) || (flags&8));
+    // Cycles path_state_ray_visibility: a transmitted ray tests transmission visibility only.
+    return (kind&8) ? (flags&8)!=0 : (flags&kind&7)!=0;
 }
 BR_FN bool cameraHidden(BR_FRAME data,int i) {
     return rayHidden(data,i,1);

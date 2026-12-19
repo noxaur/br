@@ -29,10 +29,7 @@
 - Check grazing Charlie sheen and tint against microfiber.
 - Preserve exact 32-bit integer values across shader nodes beyond float32 precision.
 - Match embedded texture remapping, clipping and normal transforms.
-- Check Light Path flags after phase connections and tinted shadows.
 - Propagate second derivatives through nested bump heights.
-- Check mirrored UV tangents with split normals and nonuniform scaling.
-- Extend exact mirrors beyond powered Suns with legacy controls.
 - Preserve finite GPU means across float32 sample overflow.
 - Extend blocker linking to Suns, volume samples and filtered glass connections.
 - Match Beckmann conductor tails and complex-IOR angular reflectance beyond the equivalent GGX fit.
@@ -65,14 +62,13 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Glass and portals
 
 - Match `lit_caustics` at 2° Sun, roughness 0.021, both switches on.
-- Compare filtered glass with hidden transmission and Light Tree on/off.
-- Move a thin lens across nested glass during exposure.
 - Check nested relative IOR and total internal reflection.
 - Extend portal masks beyond binary radial depth mixes.
 - Check bounced squared emission across portal thresholds.
 
 ## Media and geometry
 
+- Match a volume box whose face lies in a lit surface: `tests/cycles_live.py --only fog-on-floor --strict` gives br 0.91 against Cycles 0.56.
 - Export Principled Volume blackbody and linked emission.
 - Verify finite point and Sun scattering across bounce limits.
 - Sample legacy `image_emission` in homogeneous media.

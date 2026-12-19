@@ -625,6 +625,137 @@ def texture_limit():
     link(tree, emit, out)
 
 
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
+def light_path_tinted_shadow():
+    """A leaf that is transparent and tinted for shadow rays only, above a floor inside scattering fog, so
+    Light Path flags are read after phase connections and through tinted shadows (#17)."""
+    import bpy
+    world(.05, .05, .05)
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    leaf = plane(1.6, (0, 0, 1.2))
+    tree, out = graph(leaf)
+    flags = node(tree, "LightPath")
+    mix = node(tree, "MixShader")
+    link(tree, flags, mix, "Is Shadow Ray", "Fac")
+    link(tree, node(tree, "BsdfDiffuse", Color=(.2, .6, .2)), mix, 0, 1)
+    link(tree, node(tree, "BsdfTransparent", Color=(.9, .4, .2)), mix, 0, 2)
+    link(tree, mix, out)
+    bpy.ops.mesh.primitive_cube_add(size=3, location=(0, 0, 1.))
+    fog = bpy.context.object
+    fog.display_type = "BOUNDS"
+    ftree, fout = graph(fog, "Fog")
+    scatter = node(ftree, "VolumeScatter", Density=.08)
+    link(ftree, scatter, fout, 0, "Volume")
+    lamp("POINT", (.3, .2, 2.6), 300., shadow_soft_size=.1)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def mirrored_uv_tangents():
+    """A tangent-space normal map on a plane whose UVs are mirrored, with split normals and nonuniform scale
+    (#19)."""
+    import bpy
+    world(.6, .7, .8)
+    lamp("SUN", energy=3., angle=.1).rotation_euler = (.5, .3, 0)
+    ob = plane(2)
+    ob.scale = (1.5, .6, 1)
+    for loop in ob.data.uv_layers.active.data:
+        loop.uv.x = 1 - loop.uv.x
+    ob.data.normals_split_custom_set([(0, .2, 1), (0, -.1, 1), (.1, 0, 1), (0, 0, 1)])
+    tree, out = graph(ob)
+    bsdf = node(tree, "BsdfPrincipled", Base_Color=(.8, .5, .3), Roughness=.35)
+    coord = node(tree, "TexCoord")
+    wave = node(tree, "TexWave", Scale=3., Distortion=0.)
+    tree.links.new(coord.outputs["UV"], wave.inputs["Vector"])
+    color = node(tree, "CombineXYZ", Z=1.)
+    link(tree, wave, color, "Fac", "X")
+    normal = node(tree, "NormalMap", Strength=1.)
+    tree.links.new(color.outputs[0], normal.inputs["Color"])
+    link(tree, normal, bsdf, 0, "Normal")
+    link(tree, bsdf, out)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def mirror_powered_sun():
+    """An exact mirror sees a powered Sun with a small angle and the lit floor beyond it (#25)."""
+    import bpy
+    world(.02, .02, .03)
+    scene = bpy.context.scene
+    scene.camera.location = (0, -4, 2)
+    scene.camera.rotation_euler = (math.radians(65), 0, 0)
+    material(plane(8), "BsdfDiffuse", Color=(.7, .7, .7))
+    material(plane(3, (0, 1.5, 1.5), (math.radians(90), 0, 0)), "BsdfPrincipled", Base_Color=(.95, .95, .95),
+             Metallic=1., Roughness=0.)
+    sun = lamp("SUN", energy=5., angle=math.radians(.6))
+    sun.rotation_euler = (math.radians(-50), 0, 0)
+
+
+def hidden_glass(tree_on):
+    import bpy
+    world(.3, .3, .3)
+    bpy.context.scene.cycles.use_light_tree = tree_on
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    ball = sphere(.8, (0, 0, .8))
+    material(ball, "BsdfGlass", Color=(.9, .7, .5), Roughness=.05, IOR=1.45)
+    ball.visible_transmission = False
+    lamp("POINT", (1., -.5, 2.5), 200., shadow_soft_size=.2)
+    lamp("AREA", (-1., .5, 2.5), 80., size=.6)
+
+
+@case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
+def hidden_glass_light_tree():
+    """Filtered glass hidden from transmission rays, lit by two lamps with the Light Tree on (#48).
+    kernel/integrator/path_state.h path_state_ray_visibility: a refracted ray tests transmission visibility
+    only, so it passes through the glass that refracted it."""
+    hidden_glass(True)
+
+
+@case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
+def hidden_glass_no_light_tree():
+    """Filtered glass hidden from transmission rays, lit by two lamps with the Light Tree off (#48)."""
+    hidden_glass(False)
+
+
+@case(depth=10, samples=1024, abs_tol=.02, rel_tol=.08)
+def thin_lens_nested_glass():
+    """A thin-lens camera focused on nested glass spheres that move during the exposure (#50)."""
+    import bpy
+    world(.7, .75, .8)
+    scene = bpy.context.scene
+    scene.render.use_motion_blur = True
+    scene.render.motion_blur_shutter = 1.
+    cam = scene.camera.data
+    cam.dof.use_dof = True
+    cam.dof.focus_distance = 5.
+    cam.dof.aperture_fstop = 1.4
+    material(plane(8, (0, 0, -1)), "BsdfDiffuse", Color=(.5, .3, .2))
+    outer = sphere(1.)
+    material(outer, "BsdfGlass", Color=(.9, .9, 1.), Roughness=0., IOR=1.5)
+    inner = sphere(.5)
+    material(inner, "BsdfGlass", Color=(1., .8, .6), Roughness=0., IOR=1.33)
+    for ob in (outer, inner):
+        scene.frame_set(1)
+        ob.location.x = -.2
+        ob.keyframe_insert("location", frame=1)
+        ob.location.x = .2
+        ob.keyframe_insert("location", frame=2)
+    scene.frame_set(1)
+
+
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08, open="fog-on-floor")
+def fog_on_floor():
+    """A scattering box whose bottom face lies in the lit floor. Cycles renders the floor 0.56 on average and
+    br 0.91: the coplanar boundary resolves differently (REQUESTS.md)."""
+    import bpy
+    world(.05, .05, .05)
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    bpy.ops.mesh.primitive_cube_add(size=3, location=(0, 0, 1.5))
+    fog = bpy.context.object
+    ftree, fout = graph(fog, "Fog")
+    scatter = node(ftree, "VolumeScatter", Density=.08)
+    link(ftree, scatter, fout, 0, "Volume")
+    lamp("POINT", (.3, .2, 2.6), 300., shadow_soft_size=.1)
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]
