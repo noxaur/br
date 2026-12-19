@@ -13,7 +13,6 @@
 
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
-- Run `tests/blackbox.py` against br-metal on a Mac to confirm the `metal stage=` lines, which were written without a device.
 
 ## Shading and lights
 
