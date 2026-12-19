@@ -12,7 +12,6 @@
 - Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
 - Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
-- Validate propagated rest coordinates through shape keys combined with topology changes.
 
 ## Corpus
 
@@ -104,11 +103,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Test multiple scattering from subpixel graph lights.
 - Quantify high-frequency Noise loss on the 65³ density grid.
 - Support repeated phase and glossy surface connections.
-- Test changing topology and fast instances under shaped shutters.
-- Dice adaptive subdivision for a panoramic dicing camera. It needs Cycles' ray differentials at the film centre.
-- Dice adaptive subdivision on linked objects, meshes with shape keys or a user `rest_position`, and objects with particle systems.
-- Keep one dicing across shutter samples for deformation motion blur. Each sample is diced separately today.
-- Compare smooth shading on displaced adaptive meshes with Cycles. `tests/dicing.py` checks edges, displaced positions and undisplaced normals only.
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 - Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
 - Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
@@ -118,13 +112,10 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Export Clip End and stop camera rays there.
 - Add the light-centered volume proposal to grouped light selection.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
-- Match adaptive displacement across UV seams and material slots.
 - Support animated VDB density, temperature and color together.
 
 ## Camera and input
 
-- Test rolling shutter and exposure on a moving grid.
-- Add fisheye and panoramic depth of field.
 - Match OCIO looks, displays and Blender gamma.
 - Check guided OIDN through glossy and transparent edges.
 - Verify EXR normals, depth edges and transparency thresholds.
@@ -152,16 +143,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Warn in the exporter when it skips a Grease Pencil or light probe object.
 - Export the Cycles pixel filter. Blackman-Harris edges leave RMSE 0.015 on light_linking/shadow_link_emissive_curves_points, 0.004 with Box.
-- Record which .br records each object instance produced, so the ingestion report can account per instance.
-- Capture generated Geometry Nodes volumes and Mantaflow caches for snapshot-only lowering alongside file-backed OpenVDB samples.
-- Capture several frames per ingestion package for animation and motion blur.
-- Lower surface graphs from the ingestion snapshot without Blender.
-- Package custom OpenColorIO configurations with the ingestion source.
-- Check ingestion replay between Blender versions and between macOS and Linux.
-- Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
-- Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
-
-- Investigate deterministic Blender Bevel UV evaluation for the eight texture coordinate scenes while retaining raw evaluated values.
 
 ## Deferred until performance work resumes
 

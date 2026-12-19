@@ -1,6 +1,6 @@
 # Lossless Blender ingestion
 
-A package preserves the original Blender file and captured dependencies byte for byte. Its serialized index covers every block in the main file and linked libraries. Blender also supplies one evaluated frame. Rendering support is measured separately.
+A package preserves the original Blender file and captured dependencies byte for byte. Its serialized index covers every block in the main file and linked libraries. Blender supplies a primary evaluated frame and optional additional frame samples. Rendering support is measured separately.
 
 ```sh
 ./br ingest capture shot.blend pkg --root .
@@ -45,13 +45,52 @@ The manifest, inspect JSON and both export modes report per-file `serialized` co
 
 `verify` checks canonical JSON, every digest, the geometry layout and the regenerated serialized index. It rejects symlinks, absolute package paths, traversal and unlisted files. It also reads v1 packages. Query builds their index on demand. To authenticate a package, compare its ID against a trusted copy.
 
-Capture evaluates both the original and staged files. `verify --replay` and export evaluate the packaged source and compare the snapshots again. Linked libraries and images with absolute paths are reloaded from the package during replay. Other absolute paths are redirected without reloading. Different Blender builds can report tolerance or drift. Use `--frame N` at capture to override the saved frame.
+Capture evaluates both the original and staged files. `verify --replay` and export evaluate the packaged source and compare every requested sample again. Replay redirects absolute paths and refreshes linked libraries, images, sounds, fonts and Alembic caches. The manifest retains the original source bytes even when the originals no longer exist.
 
-Blender runs offline with factory settings and auto-execution disabled. It can load linked libraries before auditing paths. Use OS isolation for untrusted files. The source contains all original strings, paths and scripts. Keep private packages local.
+### Animation and motion blur
+
+```sh
+./br ingest capture shot.blend pkg --frame 7 --sample 6.875 --sample 7.125
+./br export pkg early.br --snapshot-only --frame 6.875 --report early.json
+./br export pkg blur.br --snapshot-only --shutter --report blur.json
+```
+
+The primary frame defaults to the saved scene time. Repeat `--sample` to capture additional evaluated times, including subframes. Geometry blobs are shared across samples. Inspect JSON lists the extra times in `sample_times`. With `--snapshot-only`, select a single stored time using `--frame` or use all 2, 4, 8 or 16 additional times as equally weighted shutter strata in command order. Choose times within the desired exposure interval when using `--shutter`. The primary scene provides the base records. Live export still uses Blender's shutter settings.
+
+### Color configuration
+
+For a custom OpenColorIO configuration, put the config and all relative LUTs in a dedicated subdirectory under the capture root. Use `--ocio color/config.ocio` or set `BLENDER_OCIO` or `OCIO`. Capture includes every regular file in that directory and rejects symlinks. Replay sets the configuration before Blender starts. Avoid absolute LUT paths or search paths that lead outside the directory. They cannot be relocated by copying the tree.
+
+### Isolated loading
+
+For untrusted files, pass `--sandbox` on **each** capture, replay verification and live export. Use a narrow capture root containing only the intended inputs. The flag starts Blender under macOS sandbox-exec or Linux bubblewrap before opening the main file or any libraries. It requires the corresponding OS tool and fails closed if unavailable. Use the application binary on macOS and an installed Blender or dedicated runtime directory on Linux. The process can read its runtime, system resources, bridge code and inputs, with writes confined to scratch space. The Linux namespace has its own temporary filesystem and mounts installed ROCm, CUDA and Intel compiler runtime libraries under `/opt` read-only. This is an additional boundary around Blender. The host still parses serialized data. Keep using a disposable environment for hostile inputs.
+
+Blender always runs offline with factory settings and auto-execution disabled. Without OS isolation, Blender may read linked libraries before auditing their paths. The source contains all original strings, paths and scripts. Keep private packages local.
+
+### Cross-build replay
+
+Transfer the intact package and run `./br ingest verify pkg --replay --blender /path/to/blender` on the receiving host. A build change prints the captured and replayed versions, revisions and platforms. A tolerance result preserves both digests. A drift result reports the first differing properties and exits 5.
+
+The Linux Blender 5.3.0 `02f0899d78e3` capture of the pinned `attributes/attribute_pointcloud_color.blend` was checked on macOS arm64 using its preserved snapshot and source in a v1 envelope. The same 5.3.0 revision replayed within tolerance with a different authored digest. Blender 5.2.0 LTS `fbe6228777e7` reported drift in the brush properties, including `curve_auto_smooth`. These observations apply to this fixture. See [Bevel UV replay](corpus.md#replaying-bevel-uvs-on-linux) for the separate pointer-order investigation. Raw UV differences remain observable in `python3 tests/ingestion.py --only tolerance --seed 135`.
+
+### Reproduce the portable scene checks
+
+Run `python3 tests/ingestion.py --br build/br --only portable,isolation,tolerance --seed 135` for the generated volume, animation, relocated inputs, library boundary and raw UV regression. The fixture keeps the source in a separate directory and moves it away before replay. It checks the reported object ranges against the exported text and renders the sampled shutter. The surface program comparison against Cycles runs in `python3 tests/shader_groups.py build/br` with seed 7029.
+
+For a baked gas volume, use the pinned Blender corpus with `openvdb/cache_smoke_sim_offset` alongside its scene. The following commands capture the baked configuration and VDB, then export and render the stored gas field.
+
+```sh
+./br ingest capture build/corpus/cache/blender/openvdb/smoke_sim_offset.blend gas
+./br ingest verify gas --replay
+./br export gas gas.br --snapshot-only --report gas.json
+./br cpu gas.br gas.pfm 8 8 2 2 135
+```
 
 ## Export and exit status
 
-The [compatibility report](parity.md#scene-compatibility-report) adds an `ingestion` section with provenance, replay evidence, diagnostics, per-feature lowering status and totals. `--strict` refuses unsupported features and exporter warnings. `--snapshot-only` gives a Blender-free structural preview with meshes, cameras and basic lights. The preview compiles supported material links from the evaluated sockets, including Math, HSV, Geometry, Light Path, Principled, Mix Shader and Add Shader. Links that need live Blender data, including groups, UV textures and attributes, fall back to a flat material with a diagnostic. File-backed OpenVDB previews lower supported volume graphs using the captured frame and the active sites of referenced grids. The preview omits animation, hair, generated volumes and motion blur.
+The [compatibility report](parity.md#scene-compatibility-report) adds an `ingestion` section with provenance, replay evidence, diagnostics, per-feature lowering status and totals. `--strict` refuses unsupported features and exporter warnings. `--snapshot-only` gives a Blender-free structural preview with meshes, cameras and basic lights. The preview compiles supported material links from the evaluated sockets, including Math, HSV, Geometry, Light Path, Principled, Mix Shader and Add Shader. Links that need live Blender data, including groups, UV textures and attributes, fall back to a flat material with a diagnostic. File-backed OpenVDB, generated Geometry Nodes grids and evaluated Mantaflow gas domains use captured voxel values and supported volume graphs. Bake simulations before capture. The preview does not simulate missing caches, interpolate unsampled times or lower hair.
+
+The report's `ingestion.instances` holds one list per expanded scene, starting with the base followed by shutter strata. Each row names the object, parent, type and Blender persistent ID. Its `ranges` locate directly emitted geometry, placements, lights and media. For each range, take `count` lines starting at zero-based index `len(lines) - from_end` after expanding any shutter `copy` and `emit` commands. The `records` map counts line types. Empty ranges identify objects without direct records. Shared shader definitions, camera and world records are scene-wide. A shared asset definition belongs to its first emitter and later placements own their instance lines.
 
 | Exit | Meaning |
 | ---: | --- |

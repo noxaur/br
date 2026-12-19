@@ -13,6 +13,8 @@ design, never from the implementation.
   controls    the traps are live: auto-run prefs make plain Blender write the sentinel; the direct exporter
               warns on the Hair branch and matches live Cycles on plain.blend
   freestyle   capture and replay stroke settings, report omitted strokes, reject strict export
+  portable    relocate an animated, color-managed scene with external IDs and generated fog
+  isolation   load in-root libraries and deny reads of an outside library under OS isolation
   tolerance   diagnose a one-ULP texture coordinate change without calling it exact
   edges       edge renumbering, edge attributes and connectivity
   dependencies    active and inactive images, strips and particle cache paths
@@ -308,6 +310,103 @@ class Suite:
         accepted(self.h.run([self.args.br, scene, pfm, *(FRAME[k] for k in ("width", "height", "spp", "depth",
                                                                               "seed"))]), f"br render of {name}")
         return read_pfm(pfm, FRAME["width"], FRAME["height"])
+
+    def portable(self):
+        source, package = self.work / "portable-input", self.work / "portable"
+        accepted(self.h.blender("--python-exit-code", 1, "-P", REPO / "tests/ingestion_portable.py",
+                                "--", source, self.args.seed), "build portable scene")
+        config = source / "color/config.ocio"
+        accepted(self.h.ingest("capture", source / "motion.blend", package, "--ocio", config,
+                               "--sample", 2.5, "--sample", 3), "capture animation")
+        for path in tree(source).values():
+            copy = package / "source" / path.relative_to(source)
+            if not copy.is_file() or sha256(copy) != sha256(path):
+                raise Failure(f"missing or changed portable input {path.name}")
+        source.rename(self.work / "relocated")
+        accepted(self.h.ingest("verify", package, "--replay"), "replay after removing absolute inputs")
+        live = self.export(package, "portable-live")
+        reloaded = {d["detail"] for d in live["report"]["ingestion"]["diagnostics"]
+                    if d["code"] == "dependency_reloaded"}
+        if not {"FONT", "CACHEFILE", "SOUND"} <= reloaded:
+            raise Failure(f"missing reload diagnostics: {reloaded}")
+        frames = []
+        for time in (1, 2.5, 3):
+            shot = self.export(package, "frame-%s" % time, "--snapshot-only", "--frame", time,
+                               "--blender", self.work / "no-blender")
+            if shot["report"]["frame"] != time or b" field " not in shot["br"]:
+                raise Failure(f"wrong frame or missing generated fog at {time}")
+            frames.append(shot["br"])
+        if len(set(frames)) != 3:
+            raise Failure("animated frame exports did not change")
+        self.export(package, "uncaptured", "--snapshot-only", "--frame", 9, expect=USAGE)
+        shutter = self.export(package, "sampled", "--snapshot-only", "--shutter")
+        if not shutter["br"].startswith(b"shutter 2\n") or len(shutter["report"]["ingestion"]["instances"]) != 3:
+            raise Failure("missing shutter strata or instance reports")
+        image = self.work / "sampled.pfm"
+        accepted(self.h.run([self.args.br, shutter["path"], image, 8, 8, 2, 2, self.args.seed]),
+                 "render snapshot shutter")
+        if not any(max(pixel) > 0 for pixel in read_pfm(image, 8, 8)):
+            raise Failure("shutter image is black")
+        for result in (live, shot):
+            lines = result["br"].decode().splitlines()
+            owners = {}
+            for obj in result["report"]["ingestion"]["instances"][0]:
+                for span in obj["ranges"]:
+                    start = len(lines) - span["from_end"]
+                    counts = {}
+                    for i in range(start, start + span["count"]):
+                        if i in owners or i < 0:
+                            raise Failure(f"duplicate or invalid instance line {i}")
+                        owners[i] = obj["object"][1]
+                        key = lines[i].split()[0]
+                        counts[key] = counts.get(key, 0) + 1
+                    if counts != span["records"]:
+                        raise Failure(f"wrong instance records {counts} for {obj}")
+            if not {"Cube", "Cube.001", "Generated", "Text", "Light"} <= set(owners.values()):
+                raise Failure(f"missing instance coverage: {set(owners.values())}")
+            for i, line in enumerate(lines):
+                if line.startswith(("tri ", "instance ", "medium ", "point ")) and i not in owners:
+                    raise Failure(f"unattributed line {i}: {line[:80]}")
+        self.evidence["portable_frames"] = [sha256(self.work / f"frame-{t}.br") for t in (1, 2.5, 3)]
+
+        # Keep all hashes valid but make only the second extra sample stale.
+        # A replay that checks only the primary frame would accept this.
+        path = package / "scene/evaluated.json"
+        old = sha256(path)
+        evaluated = json.loads(path.read_text())
+        sample = evaluated["samples"][1]
+        sample["camera"]["matrix_world"][0][3] += 1
+        encoded = json.dumps(evaluated, sort_keys=True, separators=(",", ":")).encode()
+        path.write_bytes(encoded + b"\n")
+        state = json.loads((package / "manifest.json").read_text())["snapshot"]["state_digest"]
+        replacements = {old: sha256(path), state: hashlib.sha256(encoded).hexdigest()}
+        forge(package, lambda value: replacements.get(value, value), {sha256(path): path.stat().st_size})
+        accepted(self.h.ingest("verify", package), "intact frame mutation")
+        replay = self.h.ingest("verify", package, "--replay")
+        rejected(replay, "drift in the last subframe", {DRIFT})
+        if "sample[1]" not in replay[2]:
+            raise Failure(f"replay did not locate the altered sample: {replay}")
+
+    def isolation(self):
+        package = self.work / "isolated"
+        result = self.h.ingest("capture", self.root / "scenes/plain.blend", package, "--sandbox", "--root", self.root)
+        if sys.platform != "darwin" and not shutil.which("bwrap"):
+            rejected(result, "unavailable sandbox", {NO_BLENDER})
+            return
+        accepted(result, "sandboxed capture")
+        accepted(self.h.ingest("verify", package, "--sandbox", "--replay"), "sandboxed replay")
+        outside = self.work / "isolated-escape"
+        result = self.h.ingest("capture", self.root / "scenes/libescape.blend", outside, "--sandbox",
+                               "--root", self.root, "--allow-incomplete")
+        rejected(result, "out-of-root library", {INCOMPLETE})
+        path = self.work / "isolated-preview.br"
+        report = path.with_suffix(".json")
+        rejected(self.h.ingest("export", outside, path, "--report", report, "--snapshot-only",
+                               "--allow-incomplete"), "sandboxed incomplete snapshot", {INCOMPLETE})
+        rows = json.loads(report.read_text())["ingestion"]["instances"][0]
+        visible = {row["object"][1] for row in rows if row["ranges"]}
+        if "FarProp" in visible or "LibProp" not in visible:
+            raise Failure(f"sandbox library isolation failed: {visible}")
 
     def edges(self):
         self.require_ingest()
@@ -1090,6 +1189,7 @@ class Suite:
         if self.results[-1][1] != "pass":
             return self.finish()
         for name, fn in (("controls", self.controls), ("refusals", self.refusals), ("dependencies", self.dependencies),
+                         ("portable", self.portable), ("isolation", self.isolation),
                          ("edges", self.edges), ("tolerance", self.tolerance),
                          ("freestyle", self.freestyle), ("paths", self.paths),
                          ("roundtrip", self.roundtrip), ("serialized", self.serialized),

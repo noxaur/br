@@ -3,10 +3,11 @@
 # Copyright (c) 2026 Per William Krogstad-Østensen
 """Capture a Blender scene into a portable package, verify it and lower it to .br.
 
-  ingest.py capture INPUT.blend PACKAGE [--root ROOT] [--frame N] [--allow-incomplete]
-  ingest.py verify PACKAGE [--replay]
+  ingest.py capture INPUT.blend PACKAGE [--root ROOT] [--frame N] [--sample T ...] [--ocio CONFIG]
+                    [--sandbox] [--allow-incomplete]
+  ingest.py verify PACKAGE [--replay] [--sandbox]
   ingest.py export PACKAGE OUTPUT.br [--report REPORT.json] [--sample-clamp] [--strict] [--allow-drift]
-                   [--snapshot-only]
+                   [--sandbox] [--snapshot-only [--frame T | --shutter]]
   ingest.py inspect PACKAGE [--json]
   ingest.py index INPUT.blend [--output INDEX.json]
   ingest.py query PACKAGE_OR_BLEND [--file source/library.blend] [--type Object --field id.name]
@@ -18,6 +19,7 @@ report says where. See docs/ingestion.md.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -45,6 +47,12 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 CLAIMS = dict(source_bytes="exact copy of the input files",
               snapshot="one frame of authored and evaluated scene state",
               rendering="not claimed. Lowering to .br is lossy, see the export report")
+
+
+def claims(snapshot):
+    if snapshot.get("sample_times"):
+        return dict(CLAIMS, snapshot="authored state and multiple evaluated frame samples")
+    return CLAIMS
 
 
 class Failure(Exception):
@@ -165,7 +173,7 @@ def load_package(package, content=True, index=None):
                       ("dependencies", list), ("snapshot", dict), ("diagnostics", list), ("claims", dict)):
         need(type(manifest.get(key)) is kind, "manifest field %s is missing or has the wrong type" % key)
     need(manifest["package_id"] == package_id(manifest), "package_id does not match the manifest content")
-    need(manifest["claims"] == CLAIMS, "manifest claims differ from what this format asserts")
+    need(manifest["claims"] == claims(manifest["snapshot"]), "manifest claims differ from what this format asserts")
     files, folded = {}, set()
     for entry in manifest["files"]:
         need(isinstance(entry, dict) and set(entry) == {"path", "size", "sha256", "role"}, "malformed file entry")
@@ -215,8 +223,12 @@ def load_package(package, content=True, index=None):
             need(path in files and files[path]["role"] in ("dependency", "main"),
                  "dependency %r names an unpackaged file" % dep["raw"])
             referenced.add(path)
+        if dep.get("kind") == "ocio":
+            need(dep["raw"].startswith("<ROOT>/") and "source/" + dep["raw"][7:] in dep["files"],
+                 "unlisted color configuration")
     for path, entry in files.items():
         need(entry["role"] != "dependency" or path in referenced, "file is not a recorded dependency: " + path)
+    need(sum(dep.get("kind") == "ocio" for dep in manifest["dependencies"]) <= 1, "multiple OCIO configurations")
     for item in manifest["diagnostics"]:
         need(isinstance(item, dict) and set(item) == {"code", "severity", "subject", "detail"}
              and item["severity"] in SEVERITIES and all(isinstance(v, str) for v in item.values()),
@@ -242,7 +254,21 @@ def load_package(package, content=True, index=None):
         need(digest(evaluated) == snapshot["state_digest"], "evaluated snapshot does not match state_digest")
         need(digest(authored) == snapshot["authored_digest"], "authored snapshot does not match authored_digest")
         need(evaluated.get("version") == 1 and authored.get("version") == 1, "unsupported snapshot version")
-        check_evaluated(evaluated, files)
+        samples = evaluated.get("samples", [])
+        times = snapshot.get("sample_times", [])
+        need(isinstance(samples, list) and isinstance(times, list) and len(times) == len(samples),
+             "invalid frame set")
+        blobs = set()
+        check_evaluated(evaluated, files, blobs)
+        for time, sample in zip(times, samples):
+            need(type(time) in (int, float) and -1048574 <= time <= 1048574 and isinstance(sample, dict)
+                 and sample.get("version") == 1 and "samples" not in sample
+                 and sample.get("frame") == math.floor(time)
+                 and isinstance(sample.get("subframe"), (float, int))
+                 and abs(sample["subframe"] - (time - math.floor(time))) < 1e-6, "invalid frame sample")
+            check_evaluated(sample, files, blobs)
+        for path, entry in files.items():
+            need(entry["role"] != "geometry" or path in blobs, "geometry file is not referenced: " + path)
         if version == 2 or index is not None:
             rebuilt = serialized(package, files, manifest["dependencies"])
             if version == 2:
@@ -256,12 +282,11 @@ def load_package(package, content=True, index=None):
     return manifest, evaluated, authored
 
 
-def check_evaluated(evaluated, files):
+def check_evaluated(evaluated, files, blobs):
     geometry = evaluated.get("geometry")
     instances = evaluated.get("instances")
     need(isinstance(geometry, dict) and isinstance(instances, list) and isinstance(evaluated.get("datablocks"), dict),
          "evaluated snapshot lacks instances, geometry or datablocks")
-    blobs = set()
     for key, record in geometry.items():
         need(isinstance(record, dict) and digest(record) == key, "geometry record does not match its key")
         arrays, blob = record.get("arrays"), record.get("blob")
@@ -280,8 +305,6 @@ def check_evaluated(evaluated, files):
                  "geometry array layout is inconsistent in %s" % blob)
             offset += entry["nbytes"]
         need(offset == files[path]["size"], "geometry array layout does not cover %s" % blob)
-    for path, entry in files.items():
-        need(entry["role"] != "geometry" or path in blobs, "geometry file is not referenced: " + path)
     for inst in instances:
         need(isinstance(inst, dict) and isinstance(inst.get("object"), list) and isinstance(inst.get("hair"), list),
              "malformed instance record")
@@ -308,7 +331,7 @@ def find_blender(explicit):
     return found
 
 
-def run_bridge(blender, mode, source, out, root, extra, timeout, keep=None):
+def run_bridge(blender, mode, source, out, root, extra, timeout, keep=None, *, sandbox=False, ocio=None):
     """Run the bridge with scripts and network access disabled. Returns its result record."""
     out = Path(out)
     home = out / ".home"
@@ -316,10 +339,26 @@ def run_bridge(blender, mode, source, out, root, extra, timeout, keep=None):
     env = dict(os.environ, HOME=str(home), TMPDIR=str(home), PYTHONNOUSERSITE="1",
                BLENDER_USER_CONFIG=str(home / "config"), BLENDER_USER_SCRIPTS=str(home / "scripts"))
     env.pop("PYTHONPATH", None)
+    env.pop("OCIO", None)
+    env.pop("BLENDER_OCIO", None)
+    env.pop("BR_INGEST_OCIO", None)
+    if sandbox:
+        env = {k: v for k, v in env.items() if k in ("HOME", "TMPDIR", "PYTHONNOUSERSITE", "BLENDER_USER_CONFIG",
+                                                      "BLENDER_USER_SCRIPTS", "LANG", "LC_ALL")}
+        env["PATH"] = "/usr/bin:/bin"
+    if ocio:
+        env["BLENDER_OCIO"] = env["OCIO"] = env["BR_INGEST_OCIO"] = str((Path(root) / ocio).resolve())
     cmd = [blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "--python-exit-code", "1",
            "--python", str(BRIDGE), "--", mode, str(source), str(out), "--root", str(root), *map(str, extra)]
     log = out / "blender.log"
     try:
+        if sandbox:
+            from ingest_sandbox import isolate
+            reads = [root, BRIDGE.parent.parent]
+            for flag in ("--expect", "--remap"):
+                if flag in extra:
+                    reads.append(extra[extra.index(flag) + 1])
+            cmd = isolate(cmd, reads, out)
         with open(log, "wb") as stream:
             code = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                   env=env, timeout=timeout).returncode
@@ -329,6 +368,11 @@ def run_bridge(blender, mode, source, out, root, extra, timeout, keep=None):
         raise Failure(BLENDER, "cannot run Blender: %s" % exc) from None
     finally:
         shutil.rmtree(home, ignore_errors=True)
+    if sandbox:
+        # Never follow an output link left by the child from the host side.
+        for path in out.rglob("*"):
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise Failure(BLENDER, "sandbox returned an unsafe output")
     text = log.read_text(errors="replace")
     if keep:
         try:
@@ -364,7 +408,9 @@ def remap_table(dependencies):
     table = {}
     for dep in dependencies:
         if dep.get("authored") == "absolute" and dep["raw"].startswith("<ROOT>/"):
-            table[dep["raw_sha256"]] = dep["raw"][len("<ROOT>/"):]
+            target = dep["raw"][len("<ROOT>/"):].rstrip("/")
+            need(safe_path(target), "unsafe replay path")
+            table[dep["raw_sha256"]] = target
     return table
 
 
@@ -428,8 +474,22 @@ def capture_into(args, blender, source, root, main_rel, work, package):
     stage = work / "package"
     first_dir = work / "original"
     frame = ["--frame", args.frame] if args.frame is not None else []
+    if len(args.sample) != len(set(args.sample)):
+        raise Failure(USAGE, "duplicate sample time")
+    for time in args.sample:
+        if not math.isfinite(time) or not -1048574 <= time <= 1048574:
+            raise Failure(USAGE, "invalid sample time")
+        frame.extend(["--sample", time])
     before = file_digest(source)
-    first = run_bridge(blender, "snapshot", source, first_dir, root, frame, args.timeout, args.log)
+    ocio = None
+    if args.ocio:
+        config = Path(args.ocio).resolve()
+        ocio = inside(root, config)
+        if (not ocio or not config.is_file() or config.parent == root.resolve() or not safe_path(ocio)
+                or config.parent in work.resolve().parents or config.parent in source.resolve().parents):
+            raise Failure(USAGE, "--ocio needs a configuration in a dedicated directory under --root")
+    first = run_bridge(blender, "snapshot", source, first_dir, root, frame, args.timeout, args.log,
+                       sandbox=args.sandbox, ocio=ocio)
     diagnostics = {(d["code"], d["subject"]): d for d in first["diagnostics"]}
     unresolved = [d for d in first["dependencies"] if d["status"] in UNRESOLVED]
     for dep in unresolved:
@@ -464,8 +524,13 @@ def capture_into(args, blender, source, root, main_rel, work, package):
     table = work / "remap.json"
     table.write_text(json.dumps(remap_table(dependencies)))
     # Evaluate again from the package alone. The stored snapshot comes from this run.
-    second = run_bridge(blender, "replay", stage / "source" / main_rel, stage, stage / "source",
-                        ["--expect", first_dir, "--remap", table, "--allow-drift", *frame], args.timeout, args.log)
+    replay_dir = work / "replay"
+    second = run_bridge(blender, "replay", stage / "source" / main_rel, replay_dir, stage / "source",
+                        ["--expect", first_dir, "--remap", table, "--allow-drift", *frame], args.timeout, args.log,
+                        sandbox=args.sandbox, ocio=ocio)
+    for name in ("scene", "geometry"):
+        if (replay_dir / name).exists():
+            (replay_dir / name).rename(stage / name)
     for item in second["diagnostics"]:
         diagnostics.setdefault((item["code"], item["subject"]), item)
     replay = second["replay"]
@@ -489,8 +554,6 @@ def capture_into(args, blender, source, root, main_rel, work, package):
         warn("dependency closure is not verified: " + closure)
         diagnostics[("closure_unverified", "package")] = dict(code="closure_unverified", severity="incomplete",
                                                               subject="package", detail=closure)
-    for name in ("result.json", "blender.log"):
-        (stage / name).unlink(missing_ok=True)
     for path in sorted(stage.rglob("*")):
         rel = path.relative_to(stage).as_posix()
         if path.is_file() and rel not in files:
@@ -513,7 +576,7 @@ def capture_into(args, blender, source, root, main_rel, work, package):
                     size=files["source/" + main_rel]["size"]),
         files=[dict(path=path, **files[path]) for path in sorted(files)],
         dependencies=dependencies, snapshot=snapshot, serialized=coverage,
-        diagnostics=[diagnostics[key] for key in sorted(diagnostics)], claims=CLAIMS)
+        diagnostics=[diagnostics[key] for key in sorted(diagnostics)], claims=claims(snapshot))
     manifest["package_id"] = package_id(manifest)
     (stage / "manifest.json").write_text(manifest_text(manifest))
     try:
@@ -539,10 +602,14 @@ def replay_package(args, package, manifest, mode, out, extra=()):
     table.write_text(json.dumps(remap_table(manifest["dependencies"])))
     frame = manifest["snapshot"].get("frame_override")
     options = ["--expect", package, "--remap", table, *extra]
+    for time in manifest["snapshot"].get("sample_times", []):
+        options += ["--sample", time]
     if frame is not None:
         options += ["--frame", frame]
     result = run_bridge(find_blender(args.blender), mode, package / manifest["source"]["path"], out,
-                        package / "source", options, args.timeout, args.log)
+                        package / "source", options, args.timeout, args.log,
+                        sandbox=args.sandbox, ocio=next((d["raw"][7:] for d in manifest["dependencies"]
+                                                        if d.get("kind") == "ocio"), None))
     try:
         load_package(package)  # Blender must not have touched the package
     except Failure as exc:
@@ -550,18 +617,21 @@ def replay_package(args, package, manifest, mode, out, extra=()):
     return result
 
 
+def build_label(build):
+    return " ".join(str(build.get(k, "?")) for k in ("version", "build_hash", "build_platform"))
+
+
 def describe_drift(result, manifest):
     theirs, ours = manifest["blender"], result["blender"]
     note = ""
-    if (theirs.get("version"), theirs.get("build_hash")) != (ours.get("version"), ours.get("build_hash")):
-        note = " (captured with Blender %s %s, replayed with %s %s)" % (
-            theirs.get("version"), theirs.get("build_hash"), ours.get("version"), ours.get("build_hash"))
+    if theirs != ours:
+        note = " (captured with Blender %s, replayed with %s)" % (build_label(theirs), build_label(ours))
     return "the packaged source no longer evaluates to the captured snapshot%s: %s" % (
         note, "; ".join(result["replay"]["differences"][:6]) or result["detail"])
 
 
 def verify(args):
-    package = Path(args.package)
+    package = Path(args.package).absolute()
     manifest, _, _ = load_package(package)
     reasons = incomplete_reasons(manifest)
     if args.replay and not reasons:
@@ -572,6 +642,9 @@ def verify(args):
             if result["replay"]["unresolved"]:
                 raise Failure(INCOMPLETE, "replay could not resolve: " + ", ".join(result["replay"]["unresolved"]))
             print("replay %s" % result["replay"]["match"])
+            if manifest["blender"] != result["blender"]:
+                print("captured with Blender %s, replayed with %s" %
+                      (build_label(manifest["blender"]), build_label(result["blender"])))
             for detail in result["replay"].get("tolerance_details", []):
                 warn(detail)
     if reasons:
@@ -590,7 +663,8 @@ def summary(manifest):
         statuses[dep["status"]] = statuses.get(dep["status"], 0) + 1
     return dict(package_id=manifest["package_id"], version=manifest["version"], complete=manifest["complete"],
                 blender=manifest["blender"], source=manifest["source"], scene=snapshot.get("scene"),
-                frame=snapshot.get("frame"), counts=snapshot.get("counts"), render=snapshot.get("render"),
+                frame=snapshot.get("frame"), sample_times=snapshot.get("sample_times", []),
+                counts=snapshot.get("counts"), render=snapshot.get("render"),
                 files=len(manifest["files"]), bytes=sum(e["size"] for e in manifest["files"]),
                 dependencies=dict(sorted(statuses.items())), diagnostics=dict(sorted(severities.items())),
                 claims=manifest["claims"], serialized=manifest.get("serialized"))
@@ -713,11 +787,12 @@ def audit(manifest, evaluated, authored, records, exporter):
             kinds["PARTICLE_HAIR"] = kinds.get("PARTICLE_HAIR", 0) + 1
         if not inst["show_self"]:
             continue
-        kinds[inst["type"]] = kinds.get(inst["type"], 0) + 1
+        kind = "VOLUME" if record and "fluid" in record else inst["type"]
+        kinds[kind] = kinds.get(kind, 0) + 1
         materials.update(s["material"] for s in inst["material_slots"] if s["material"])
         if record:
             materials.update(m for m in record.get("materials", ()) if m)
-            if record["kind"] == "mesh" and inst["type"] == "MESH":
+            if record["kind"] == "mesh" and kind == "MESH":
                 triangles += record["counts"]["triangles"]
             if record["kind"] == "curves":
                 strands += record["counts"]["curves"]
@@ -829,7 +904,7 @@ def audit(manifest, evaluated, authored, records, exporter):
 
 
 def export(args):
-    package = Path(args.package)
+    package = Path(args.package).absolute()
     output = Path(os.path.abspath(args.output))
     report = Path(os.path.abspath(args.report))
     real_package = os.path.realpath(package)
@@ -849,6 +924,17 @@ def export(args):
     reasons = incomplete_reasons(manifest)
     if reasons and not args.allow_incomplete:
         raise Failure(INCOMPLETE, "the package is incomplete, nothing was exported: " + "; ".join(reasons))
+    if args.shutter and (not args.snapshot_only or args.frame is not None
+                         or len(evaluated.get("samples", [])) not in (2, 4, 8, 16)):
+        raise Failure(USAGE, "--shutter requires --snapshot-only, 2, 4, 8 or 16 additional samples and no --frame")
+    if args.frame is not None:
+        if not args.snapshot_only:
+            raise Failure(USAGE, "frame selection requires --snapshot-only")
+        times = manifest["snapshot"].get("sample_times", [])
+        if args.frame in times:
+            evaluated = evaluated["samples"][times.index(args.frame)]
+        elif args.frame != evaluated["frame"] + evaluated["subframe"]:
+            raise Failure(USAGE, "frame was not captured")
     if args.snapshot_only:
         return export_snapshot(args, package, manifest, evaluated, output, report, reasons)
     with tempfile.TemporaryDirectory(prefix="br-ingest-") as out:
@@ -879,7 +965,7 @@ def export(args):
                         replayed_authored_digest=replay["replayed_authored_digest"],
                         captured_blender=manifest["blender"], replayed_blender=result["blender"]),
             diagnostics=manifest["diagnostics"], lowering=entries, lowering_totals=totals,
-            mode="replay", render=render_hint(manifest, output),
+            mode="replay", instances=result["instances"], render=render_hint(manifest, output),
             fidelity=dict(source="exact", rendering="not claimed"))
         failing = [e for e in entries if e["status"] in ("unsupported", "warning")]
         if args.strict and failing:
@@ -939,7 +1025,12 @@ def export_snapshot(args, package, manifest, evaluated, output, report, reasons)
         scene = Path(out) / "scene.br"
         try:
             with open(scene, "w", encoding="utf-8") as stream:
-                entries = ingest_lower.lower(package, evaluated, stream)
+                traces = []
+                if args.shutter:
+                    entries = ingest_lower.lower_shutter(package, evaluated, stream, traces)
+                else:
+                    traces.append([])
+                    entries = ingest_lower.lower(package, evaluated, stream, traces[0])
         except ingest_lower.Unsupported as exc:
             raise Failure(LOWERING, "the snapshot cannot be lowered without Blender: %s" % exc) from None
         for item in manifest["diagnostics"]:
@@ -957,10 +1048,10 @@ def export_snapshot(args, package, manifest, evaluated, output, report, reasons)
             raise Failure(LOWERING, "--strict: %d feature(s) were not lowered. Nothing was exported" % len(failing))
         document = dict(
             version=1, blender=manifest["blender"].get("version"), scene=manifest["snapshot"].get("scene"),
-            frame=manifest["snapshot"].get("frame"),
+            frame=evaluated["frame"] + evaluated["subframe"],
             warnings=["%s: %s" % (e["feature"], e["detail"]) for e in failing], issues=[],
             ingestion=dict(
-                mode="snapshot-only", package_id=manifest["package_id"], format_version=manifest["version"],
+                mode="snapshot-only", instances=traces, package_id=manifest["package_id"], format_version=manifest["version"],
                 serialized=manifest.get("serialized"),
                 source_sha256=manifest["source"]["sha256"], complete=manifest["complete"], incomplete=reasons,
                 replay=None, diagnostics=manifest["diagnostics"], lowering=entries, lowering_totals=totals,
@@ -1057,6 +1148,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", parser_class=Parser)
 
     def blender_options(p):
+        p.add_argument("--sandbox", action="store_true", help="require OS isolation for Blender")
         p.add_argument("--blender", help="Blender executable (default: $BLENDER or blender)")
         p.add_argument("--timeout", type=int, default=3600, help="seconds allowed for each Blender run")
         p.add_argument("--log", help="keep the output of the last Blender run in this file")
@@ -1065,7 +1157,10 @@ def main(argv=None):
     p.add_argument("input")
     p.add_argument("package")
     p.add_argument("--root")
+    p.add_argument("--ocio", default=os.environ.get("BLENDER_OCIO") or os.environ.get("OCIO"),
+                   help="custom configuration (default: $BLENDER_OCIO or $OCIO)")
     p.add_argument("--frame", type=int)
+    p.add_argument("--sample", type=float, action="append", default=[], help="additional frame or subframe, repeatable")
     p.add_argument("--allow-incomplete", action="store_true")
     blender_options(p)
     p = sub.add_parser("verify")
@@ -1081,6 +1176,8 @@ def main(argv=None):
     p.add_argument("--allow-drift", action="store_true")
     p.add_argument("--allow-incomplete", action="store_true")
     p.add_argument("--snapshot-only", action="store_true")
+    p.add_argument("--shutter", action="store_true", help="use additional samples as shutter strata")
+    p.add_argument("--frame", type=float, help="select a captured snapshot time")
     blender_options(p)
     p = sub.add_parser("inspect")
     p.add_argument("package")
