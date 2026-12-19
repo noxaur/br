@@ -838,6 +838,41 @@ def sky_mapped_hosek_texture():
 
 
 
+@case(samples=16, abs_tol=.002, rel_tol=.002, open="#15")
+def exact_integers():
+    """Integer nodes keep 32-bit values beyond float32's 2^24: 16777217 - 16777216 is 1 and 16777219 mod 4 is
+    3, where float arithmetic would give 0 and 0 (#15)."""
+    import bpy
+    world(0, 0, 0)
+    scene = bpy.context.scene
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 2.
+    ob = plane(2)
+    tree, out = graph(ob)
+
+    def integer(value):
+        n = tree.nodes.new("FunctionNodeInputInt")
+        n.integer = value
+        return n
+
+    def math(operation, a, b):
+        n = tree.nodes.new("FunctionNodeIntegerMath")
+        n.operation = operation
+        tree.links.new(a.outputs[0], n.inputs[0])
+        tree.links.new(b.outputs[0], n.inputs[1])
+        return n
+
+    difference = math("SUBTRACT", integer(16777217), integer(16777216))
+    remainder = math("MODULO", integer(16777219), integer(4))
+    color = tree.nodes.new("ShaderNodeCombineColor")
+    tree.links.new(difference.outputs[0], color.inputs[0])
+    tree.links.new(remainder.outputs[0], color.inputs[1])
+    color.inputs[2].default_value = .25
+    emit = node(tree, "Emission", Strength=.25)
+    link(tree, color, emit, 0, "Color")
+    link(tree, emit, out)
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]
