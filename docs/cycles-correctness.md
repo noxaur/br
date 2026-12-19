@@ -370,7 +370,7 @@ that two workers agree on rendered pixels.
 - The first sweep stopped at 344 inputs and was resumed. render-pc5 rendered 244 of its rows and then left the network, so every later row and the whole replicate come from render-pc1. Comparing the saved reports by input SHA-256 and backend reveals 33 shared inputs. All 66 CPU and CUDA pairs have matching scene hashes and classifications. The initial sweep used seed 237 and the replicate used 1237 with reference seed 9631, so agreement at identical settings remains untested.
 - The two-seed screen is exploratory. No label in it is a confidence statement, and rows whose renderer binaries differ between the sweeps are only flagged.
 - No failing corpus row was reduced to a controlled scene. Its cause is known only by subsystem.
-- `texture/sky_single_default` and `image_mipmap/image_mipmap_world_sun` need a high-sample reference before they can be called bias or noise.
+- The [high-sample follow-up](corpus-screen.md#eight-independent-sun-pairs) found a persistent brightness error in `image_mipmap/image_mipmap_world_sun`. Its cause remains open.
 - The Metal mismatches of the earlier report and its row-by-row list were not available for comparison.
 - No exporter finding (B8, B10, B11, B14, B15, B19, B20) was executed. Each needs a Blender host: build the node or light, export, and compare with live Cycles.
 - B6 has no exact expected value, and B16, B19 and B21 have no case at all. Their scenes need shader graphs or Blender.

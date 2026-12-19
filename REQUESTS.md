@@ -72,7 +72,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.
 - Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
 - Reduce each corpus failure labelled `bias-above-limit` in docs/cycles-correctness.md to a controlled scene, starting with `points_volume`, the multires bakes and the shadow catcher rows.
-- Render 2048 spp references for `sky_single_default` and `image_mipmap_world_sun` to settle whether their +87% and +24% brightness is bias.
+- Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
 - Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
 - Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
 - Render a set of corpus inputs on two workers to test worker agreement.

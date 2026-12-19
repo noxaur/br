@@ -74,6 +74,36 @@ The analyzer reads the seed-237 image from the corpus runner, checks its RMSE ag
 
 All eight high-sample sky draws fall below the original diagnostic limit. All eight world draws remain above it. A change in signed brightness can coexist with a mean image error near the sampling noise level because the mean measures signed energy over the whole frame and RMSE gives large outliers more weight.
 
+### Eight independent sun pairs
+
+We also paired the eight 2048 spp br draws in ascending order with eight 2048 spp Cycles draws. Each export had the same SHA-256 as the first export of its scene. The following uncertainties are the sample standard deviations of the eight signed frame-mean differences divided by √8 and by mean reference brightness. They describe seed variation, with no independence assumption across pixels.
+
+| Scene | Historical brightness | Paired brightness | Standard error | Positive pairs | RMSE between mean images |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| sky_single_default | +86.67% | +0.46% | 0.80 pp | 5/8 | 2.4371 |
+| image_mipmap_world_sun | +23.97% | +7.95% | 1.23 pp | 8/8 | 0.3523 |
+
+The sky result is consistent with a missed or oversampled solar disc in the original low-sample screen. It gives no evidence for a persistent +87% excess. A smaller effect remains possible. For the mipmapped world, sampling explains part of the original magnitude. The positive difference persists at over six standard errors. Its cause remains open.
+
+To add the seven independent references to the six-input replay, run the following after the candidate draws. The first reference is already present. Use the verified offline cache, including the pinned `world_sun.tx` sidecar.
+
+```sh
+cache="$PWD/build/corpus/cache/blender"
+for index in 0000 0001; do
+    dir="$run/$index-none"
+    src=texture/sky_single_default.blend
+    if [ "$index" = 0001 ]; then src=image_mipmap/image_mipmap_world_sun.blend; fi
+    for seed in 19631 20631 21631 22631 23631 24631 25631; do
+        blender -b --factory-startup --disable-autoexec --offline-mode -t 4 --python-exit-code 1 \
+            -P tools/blender/corpus.py -- "$cache/$src" "$dir/ref-extra" --root "$cache" \
+            --size 64 --spp 2048 --depth 9 --seed "$seed" --mutation-seed 237 || exit 1
+        cmp "$dir/scene.br" "$dir/ref-extra/scene.br" || exit 1
+        mv "$dir/ref-extra/cycles.pfm" "$dir/cycles-$seed.pfm"
+    done
+done
+python3 tools/corpus_screen.py "$run"
+```
+
 ## Isolating the passing differences
 
 Four single-change experiments used the same box filter, film, 64 px resolution and depth, with 2048 spp on **both** sides (br seed 237, Cycles seed 9631). Reopen the original file for each change before export and reference rendering.
