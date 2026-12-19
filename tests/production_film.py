@@ -22,6 +22,41 @@ tri a -5 -5 0 .031 -5 0 .031 5 0
 tri a -5 -5 0 .031 5 0 -5 5 0
 """
 
+# Left half a rough metal mirroring a warm emitter, right half diffuse, lit by a dim world.
+GLOSSY_EDGE = CAM + """world .3 .35 .4
+mat metal .9 .8 .6 principled 1 .25
+mat matte .5 .5 .5
+mat lamp 0 0 0 emission 6 4 2
+tri metal -4 -4 0 0 -4 0 0 4 0
+tri metal -4 -4 0 0 4 0 -4 4 0
+tri matte 0 -4 0 4 -4 0 4 4 0
+tri matte 0 -4 0 4 4 0 0 4 0
+tri lamp -3 .4 3 3 .4 3 3 1.4 3
+"""
+# A half transparent, half diffuse veil in front of the left half of a lit emissive checker.
+VEIL_EDGE = CAM + """world 0 0 0
+mat on 0 0 0 emission 2 2 2
+mat off 0 0 0 emission .2 .3 .5
+mat veil 0 0 0
+node veil green color .2 .7 .3
+node veil tint color 1 1 1
+node veil half value .5
+node veil d closure_diffuse green
+node veil t closure_transparent tint
+node veil mix closure_mix half d t
+bind veil surface mix
+tri on -4 -4 -1 0 -4 -1 0 0 -1
+tri on -4 -4 -1 0 0 -1 -4 0 -1
+tri off -4 0 -1 0 0 -1 0 4 -1
+tri off -4 0 -1 0 4 -1 -4 4 -1
+tri off 0 -4 -1 4 -4 -1 4 0 -1
+tri off 0 -4 -1 4 0 -1 0 0 -1
+tri on 0 0 -1 4 0 -1 4 4 -1
+tri on 0 0 -1 4 4 -1 0 4 -1
+tri veil -4 -4 .5 0 -4 .5 0 4 .5
+tri veil -4 -4 .5 0 4 .5 -4 4 .5
+"""
+
 
 def generate(folder, seed):
     import bpy
@@ -163,6 +198,18 @@ tri near -4 -4 1.5 4 -4 1.5 0 4 1.5
         raw, clean = rmse(render(noisy, spp=2),ref), rmse(render(noisy,"--oidn",spp=2),ref)
         print(f"guided OIDN linear RMSE {raw:.6f} -> {clean:.6f}")
         assert clean < raw
+        # A glossy and a transparent edge: the albedo and normal guides change across each, so guided OIDN
+        # must lower the error without moving the edge. The band is the two columns either side of it.
+        for label, scene in (("glossy edge", GLOSSY_EDGE), ("transparent edge", VEIL_EDGE)):
+            ref = render(scene, spp=1024)
+            raw, clean = render(scene, spp=4), render(scene, "--oidn", spp=4)
+            before, after = rmse(raw, ref), rmse(clean, ref)
+            band = [i for i in range(N * N) if abs(i % N - N // 2) <= 1]
+            mean = lambda img: sum(sum(img[i]) for i in band) / (3 * len(band))  # noqa: E731
+            shift = abs(mean(clean) - mean(ref)) / max(mean(ref), 1e-6)
+            print(f"guided OIDN {label} linear RMSE {before:.6f} -> {after:.6f}, edge band mean off {shift:.2%}")
+            assert after < before, label
+            assert shift < .1, (label, shift)
 
 
 def main():

@@ -75,7 +75,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Camera and input
 
 - Match OCIO looks, displays and Blender gamma.
-- Check guided OIDN through glossy and transparent edges.
 - Check adaptive stopping on rare bright paths and low coverage.
 
 ## Workers
