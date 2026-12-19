@@ -29,13 +29,9 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         float yaw=lens[1].x+dx*(.5f*(1+x)), pitch=lens[1].z+dy*(.5f*(1+y));
         BR_VEC horizontal=axis*cos(yaw)+a*sin(yaw);
         if(projection==2) {
-            result.direction=horizontal*cos(pitch)+b*sin(pitch);
+            ray=horizontal*cos(pitch)+b*sin(pitch);
             result.dd=.5f*(dx*cos(pitch)/width+dy/height);
-            result.clip=lens[3].w;
-            result.origin=result.origin+result.direction*result.clip;
-            return result;
-        }
-        ray=horizontal+b*pitch;
+        } else ray=horizontal+b*pitch;
         }
         right=a; up=b;
     }
@@ -59,14 +55,21 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
             BR_VEC xy=cyclesDisk(u,v);
             dx=xy.x; dy=xy.y; v=1;
         }
-        BR_VEC disk=(BR_NORM(right)*(dx/ratio)+BR_NORM(up)*dy)*(radius*sqrt(v));
+        BR_VEC apertureU=BR_NORM(right), apertureV=BR_NORM(up);
+        if(projection>=2) {
+            ray=BR_NORM(ray);
+            BR_VEC tangent=axis-ray*dot(axis,ray);
+            if(dot(tangent,tangent)>1e-12f) apertureU=BR_NORM(tangent);
+            apertureV=BR_NORM(cross(ray,apertureU));
+        }
+        BR_VEC disk=(apertureU*(dx/ratio)+apertureV*dy)*(radius*sqrt(v));
         result.origin=result.origin+disk;
         ray=ray-disk*(1.f/focus);
     }
     result.direction=BR_NORM(ray);
     BR_VEC ex=BR_NORM(ray+right*(2.f/width))-result.direction;
     BR_VEC ey=BR_NORM(ray+up*(2.f/height))-result.direction;
-    result.dd=projection==1 ? 0.f : .5f*(sqrt(dot(ex,ex))+sqrt(dot(ey,ey)));
+    if(projection!=2) result.dd=projection==1 ? 0.f : .5f*(sqrt(dot(ex,ex))+sqrt(dot(ey,ey)));
     // Cycles starts camera rays on the near plane, or on a sphere for panoramas.
     if(lens[3].w>0) {
         result.clip=projection>=2 ? lens[3].w : lens[3].w/(dot(result.direction,axis)>1e-6f ? dot(result.direction,axis) : 1e-6f);

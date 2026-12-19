@@ -142,7 +142,9 @@ impl<'a> Camera<'a> {
         } else {
             fw + right * px + up * py
         };
-        if let Some([radius, focus]) = s.lens {
+        if let Some([radius, focus]) = s.lens
+            && dir != V::ZERO
+        {
             let (u, mut v) = if s.cycles_box {
                 let [_, a, b] = st.cycles(si, 1);
                 (a, b)
@@ -166,6 +168,20 @@ impl<'a> Camera<'a> {
             } else {
                 let a = 2. * PI * u;
                 (a.cos(), a.sin())
+            };
+            // Panoramic focus lies on a sphere. Project the camera's forward
+            // axis into each ray's tangent plane, as Cycles does.
+            let (right, up) = if s.panorama.is_some() {
+                dir = dir.unit();
+                let tangent = fw - dir * fw.dot(dir);
+                let u = if tangent.length() > 1e-10 {
+                    tangent.unit()
+                } else {
+                    right
+                };
+                (u, dir.cross(u).unit())
+            } else {
+                (right, up)
             };
             let disk = (right * (dx / ratio) + up * dy) * (radius * v.sqrt());
             eye = eye + disk;
