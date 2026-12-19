@@ -1220,10 +1220,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
         path.distance=passedDistance+t;
         path.transparent=crossings;
+        float pick, unused;
+        sobol2(key, mask, (unsigned)s, 0x5d000000u + (unsigned)crossings, pick, unused);
         int action=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
-                               data[job.camera_offset+4].w,crossings);
-        if(action<0) break;
-        if(action>0) {
+                               data[job.camera_offset+4].w,crossings,pick);
+        if(action<0 || (action==2 && filmPass==FILM_NORMAL)) break;
+        if(action==1) {
             o=o+d*(t+1e-4f);
             passedDistance=path.distance;
             ++crossings;

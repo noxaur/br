@@ -2308,10 +2308,23 @@ impl World<'_> {
                         return V::ZERO;
                     }
                     let threshold = s.pass_alpha_threshold.unwrap_or(0.5);
-                    if threshold > 0.
-                        && data.transparent.dot(V::splat(1. / 3.)) > 1. - f64::from(threshold)
-                    {
+                    let transparency = data.transparent.dot(V::splat(1. / 3.));
+                    if threshold > 0. && transparency > 1. - f64::from(threshold) {
                         if crossings >= max_crossings {
+                            return V::ZERO;
+                        }
+                        // kernel/film/data_passes.h: a surface below the threshold writes nothing, and a
+                        // sample passes it only when its closure pick is the transparent one. Otherwise the
+                        // path scatters there: no normal, and the first sample's depth stays at it.
+                        if st.light(si, 0x5d00_0000 + step as u64).0 >= transparency {
+                            if s.pass == Pass::Depth {
+                                let delta = p - s.eye;
+                                return V::splat(if s.panorama.is_some() {
+                                    delta.length()
+                                } else {
+                                    delta.dot((s.target - s.eye).unit())
+                                });
+                            }
                             return V::ZERO;
                         }
                         o = p + d * 1e-7;

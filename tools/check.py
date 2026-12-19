@@ -272,6 +272,14 @@ def public_checks(exe, suffix="", queue=""):
         out.append(Check("cycles-correctness-live" + suffix, [PY, "tests/cycles_correctness_blender.py", exe],
                          ["blender-cli"], "a live Cycles value moved (docs/cycles-correctness.md); rerun python3 "
                          "tests/cycles_correctness_blender.py %s --keep DIR" % exe, queue=queue))
+    if (ROOT / "tests/cycles_live.py").is_file():
+        out.append(Check("cycles-live" + suffix, [PY, "tests/cycles_live.py", exe], ["blender-cli"],
+                         "a Blender scene rendered by br diverged from live Cycles; rerun python3 "
+                         "tests/cycles_live.py %s --only CASE --keep DIR" % exe, 5400, queue=queue))
+    if (ROOT / "tests/cycles_passes.py").is_file():
+        out.append(Check("cycles-passes" + suffix, [PY, "tests/cycles_passes.py", exe], ["blender-cli"],
+                         "a depth or normal pass diverged from live Cycles; rerun python3 tests/cycles_passes.py "
+                         "%s --keep DIR" % exe, 1800, queue=queue))
     if (ROOT / "tests/water.py").is_file():
         out.append(Check("water" + suffix, [PY, "tests/water.py", exe], ["blender-cli"],
                          "glass, volume or glass-with-volume export or shading diverged from Cycles; rerun "

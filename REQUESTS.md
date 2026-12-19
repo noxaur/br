@@ -76,7 +76,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Match OCIO looks, displays and Blender gamma.
 - Check guided OIDN through glossy and transparent edges.
-- Verify EXR normals, depth edges and transparency thresholds.
 - Check adaptive stopping on rare bright paths and low coverage.
 
 ## Workers

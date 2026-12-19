@@ -1303,10 +1303,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if((camera.w==2 || filmPass==FILM_NORMAL) && i>=0) {
                 path.distance=passedDistance+dist;
                 path.transparent=crossings;
+                float pick, unused;
+                strata(key,mask,uint(s),0x5d000000u+uint(crossings),pick,unused);
                 int action=filmDataHit(data,corners,j.ntri,i,uv,o+d*dist,d,rayDP+dist*rayDD,path,
-                                       data[j.camera_offset+4].w,crossings);
-                if(action<0) break;
-                if(action>0) {
+                                       data[j.camera_offset+4].w,crossings,pick);
+                if(action<0 || (action==2 && filmPass==FILM_NORMAL)) break;
+                if(action==1) {
                     o=o+d*(dist+1e-4f);
                     passedDistance=path.distance;
                     ++crossings;
