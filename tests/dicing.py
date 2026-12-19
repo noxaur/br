@@ -33,6 +33,9 @@ FIXED = [
     dict(shape="plane", kind="CATMULL_CLARK", space="PIXEL", offscreen=3, dicer="ORTHO"),
     dict(shape="grid", kind="SIMPLE", space="PIXEL", offscreen=1, dicer="SCENE"),
 ]
+FIXED.extend(dict(shape="grid", kind="CATMULL_CLARK", space="PIXEL", offscreen=2,
+                  dicer="PANO" if feature.startswith("pano") else "SCENE", feature=feature)
+             for feature in ("pano", "pano_fish", "smooth", "shape", "rest", "library", "particles", "seam", "motion"))
 CORPUS = [("dicing_camera", 32, 237), ("dicing_camera", 128, 5731),
           ("offscreen_dicing", 32, 237), ("offscreen_dicing", 128, 5731)]
 
@@ -54,6 +57,10 @@ def make_case(seed, index):
         height=rng.uniform(.05, .2), noise=rng.uniform(2, 6), wire=rng.uniform(.7, 1.2),
         # Cycles dices undisplaced meshes too, and modifiers before the subdivision shape its base mesh.
         displaced=index % 4 != 3, twist=rng.uniform(.3, .9) if index % 3 == 2 else 0)
+    if "feature" in spec:
+        spec.update(displaced=True, max_level=12, twist=0, rate=5, pixel_size=1, height=.18)
+        if spec["dicer"] == "PANO":
+            spec.update(rate=1.5, dicer_eye=[0, 0, 1.6])
     return spec
 
 
@@ -64,6 +71,7 @@ def create(spec_path):
     from mathutils import Vector
     spec = json.loads(Path(spec_path).read_text())
     folder = Path(spec_path).parent
+    feature = spec.get("feature")
     scene = bpy.context.scene
     scene.world = None
     for ob in list(scene.objects):
@@ -89,6 +97,8 @@ def create(spec_path):
     if spec["dicer"] != "SCENE":
         data = bpy.data.cameras.new("dicer")
         data.type, data.lens, data.ortho_scale = spec["dicer"], spec["dicer_lens"], spec["ortho_scale"]
+        if feature in {"pano", "pano_fish"}:
+            data.panorama_type = "EQUIRECTANGULAR" if feature == "pano" else "FISHEYE_EQUISOLID"
         dicer = bpy.data.objects.new("dicer", data)
         scene.collection.objects.link(dicer)
         aim(dicer, spec["dicer_eye"], spec["dicer_target"])
@@ -106,6 +116,27 @@ def create(spec_path):
     mesh.uv_layers.new(name="UVMap")
     surface = bpy.data.objects.new("surface", mesh)
     scene.collection.objects.link(surface)
+    if feature in {"shape", "motion"}:
+        surface.shape_key_add(name="Basis")
+        key = surface.shape_key_add(name="Bend")
+        for pt in key.data:
+            pt.co.z += .52 * (1 - pt.co.x ** 2)
+            pt.co.x *= .7
+        key.value = .8
+        if feature == "motion":
+            r.use_motion_blur, r.motion_blur_shutter = True, 1.
+            for frame, value in ((1.5, 0.), (2.5, 1.)):
+                key.value = value
+                key.keyframe_insert("value", frame=frame)
+            scene.frame_set(2)
+    if feature == "rest":
+        authored = mesh.attributes.new("rest_position", "FLOAT_VECTOR", "POINT")
+        for pt in authored.data:
+            pt.vector = (4, 5, 6)
+    if feature == "particles":
+        bpy.context.view_layer.objects.active = surface
+        bpy.ops.object.particle_system_add()
+        surface.particle_systems[0].settings.render_type = "NONE"
     if spec["twist"]:
         bend = surface.modifiers.new("Twist", "SIMPLE_DEFORM")
         bend.deform_method, bend.deform_axis, bend.angle = "TWIST", "X", spec["twist"]
@@ -134,8 +165,8 @@ def create(spec_path):
     tree.links.new(noise.outputs["Fac"], height.inputs["Height"])
     if spec["displaced"]:
         tree.links.new(height.outputs[0], out.inputs["Displacement"])
-    else:
-        # Smooth faces keep the limit normals: colour the lines with them.
+    if not spec["displaced"] or feature == "smooth":
+        # Colour the edges with the smooth normal, including after displacement.
         for polygon in mesh.polygons:
             polygon.use_smooth = True
         shade = tree.nodes.new("ShaderNodeVectorMath")
@@ -148,6 +179,25 @@ def create(spec_path):
         tree.links.new(wire.outputs[0], tint.inputs["Scale"])
         tree.links.new(tint.outputs[0], glow.inputs["Color"])
     mesh.materials.append(mat)
+    if feature == "seam":
+        # Adjacent faces disagree about both UV and displacement scale.
+        uv = tree.nodes.new("ShaderNodeUVMap")
+        uv.uv_map = "UVMap"
+        tree.links.new(uv.outputs[0], noise.inputs["Vector"])
+        second = mat.copy()
+        second.node_tree.nodes.get("Displacement").inputs["Scale"].default_value = .045
+        mesh.materials.append(second)
+        for face in mesh.polygons:
+            face.material_index = (face.index + 1) % 2
+            for loop, coord in zip(face.loop_indices, ((0, 0), (1, 0), (1, 1), (0, 1))):
+                mesh.uv_layers.active.data[loop].uv = coord
+    if feature == "library":
+        path = str(folder / "asset.blend")
+        bpy.data.libraries.write(path, {surface})
+        bpy.data.objects.remove(surface, do_unlink=True)
+        with bpy.data.libraries.load(path, link=True) as (_, dest):
+            dest.objects = ["surface"]
+        scene.collection.objects.link(dest.objects[0])
 
     bpy.ops.wm.save_as_mainfile(filepath=str(folder / "case.blend"))
     r.filepath = str(folder / "cycles.exr")
@@ -157,10 +207,13 @@ def create(spec_path):
     # Control: the same scene diced at another rate draws different edges.
     scene.cycles.dicing_rate = spec["rate"] * 1.7
     bpy.ops.wm.save_as_mainfile(filepath=str(folder / "control.blend"))
-    # Unsupported: a panoramic dicing camera must fall back with a warning.
+    # Keep the unsupported-projection warning check for a degenerate polynomial lens.
     scene.cycles.dicing_rate = spec["rate"]
     if scene.cycles.dicing_camera:
         scene.cycles.dicing_camera.data.type = "PANO"
+        scene.cycles.dicing_camera.data.panorama_type = "FISHEYE_LENS_POLYNOMIAL"
+        for k in range(5):
+            setattr(scene.cycles.dicing_camera.data, f"fisheye_polynomial_k{k}", 0.)
         bpy.ops.wm.save_as_mainfile(filepath=str(folder / "panorama.blend"))
 
 
@@ -191,6 +244,21 @@ def run_case(args, folder, render, spec):
         if code or warnings:
             raise AssertionError(f"{stem} export: " + (" ".join(warnings) or log[-600:]))
         triangles = sum(line.startswith("tri ") for line in scene.read_text().splitlines())
+        if spec.get("feature") == "smooth":
+            assert triangles and all(" n " in row for row in scene.read_text().splitlines() if row.startswith("tri "))
+        if spec.get("feature") == "motion":
+            base, *strata = scene.read_text().split("\nstratum ")
+            assert len(strata) == 16
+            rows = base.splitlines()[1:]
+            for sample in strata:
+                count = 0
+                for line in sample.splitlines()[1:]:
+                    if line.startswith("copy "):
+                        _, start, length = line.split()
+                        count += sum(row.startswith("tri ") for row in rows[int(start):int(start)+int(length)])
+                    else:
+                        count += line.startswith("emit tri ")
+                assert count == triangles > 0, (count, triangles)
         scores[stem] = (*error(render.file(scene, N, N, SPP, 2, spec["seed"] % 100000 + 1), reference), triangles)
     (rmse, limit, triangles), (control, _, other) = scores["case"], scores["control"]
     print(f"case {spec['index']} {spec['shape']} {spec['kind']} {spec['space']} dicer={spec['dicer']} "
@@ -257,7 +325,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("exe")
     p.add_argument("--seed", type=int, default=4177)
-    p.add_argument("--cases", type=int, default=len(FIXED), help="generated cases; the first seven are fixed layouts")
+    p.add_argument("--cases", type=int, default=len(FIXED), help="generated cases; starts with fixed layouts")
     p.add_argument("--only", type=int, help="run one generated case by index")
     p.add_argument("--no-corpus", action="store_true", help="skip the cached public corpus scenes")
     p.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))

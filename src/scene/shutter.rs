@@ -8,6 +8,7 @@ pub struct Shutter {
     base: Vec<String>,
     samples: Vec<Vec<Record>>,
     gpu: bool,
+    rolling: Option<(f64, Vec<f64>)>,
 }
 
 enum Record {
@@ -48,6 +49,22 @@ impl Shutter {
         self.samples.len() as u32
     }
 
+    // PFM rows start at the bottom. Cycles exposes the top scanline first,
+    // then shifts the shaped response by the row's readout time.
+    pub(crate) fn scanlines(&self, k: u32, count: u32, height: usize) -> Option<Vec<u32>> {
+        let (duration, times) = self.rolling.as_ref()?;
+        let quantile = times[((2 * k + 1) * self.count() / (2 * count)) as usize];
+        Some(
+            (0..height)
+                .map(|y| {
+                    let row = 1. - y as f64 / height as f64;
+                    let t = duration * quantile + (1. - duration) * row;
+                    ((t * self.count() as f64) as u32).min(self.count() - 1)
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn evaluate(&self, k: u32, count: u32) -> Result<Scene> {
         // For fewer samples than snapshots, choose the midpoint of each bin.
         let index = (2 * k + 1) * self.count() / (2 * count);
@@ -56,13 +73,37 @@ impl Shutter {
 }
 
 pub(super) fn load(header: &str, reader: impl BufRead, gpu: bool) -> Result<Scene> {
-    let count = header[8..]
-        .trim()
+    let mut fields = header[8..].split_whitespace();
+    let count = fields
+        .next()
+        .unwrap_or_default()
         .parse::<usize>()
         .ok()
         .filter(|x| matches!(x, 2 | 4 | 8 | 16))
         .ok_or("invalid shutter count, expected 2, 4, 8 or 16")?;
+    let rolling = match fields.next() {
+        None => None,
+        Some("rolling") => {
+            let mut read = || {
+                fields
+                    .next()
+                    .and_then(|x| x.parse::<f64>().ok())
+                    .filter(|x| (0. ..=1.).contains(x))
+                    .ok_or("invalid rolling shutter time")
+            };
+            let duration = read()?;
+            let times = (0..count)
+                .map(|_| read())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !times.is_sorted() || fields.next().is_some() {
+                return Err("invalid rolling shutter response".into());
+            }
+            Some((duration, times))
+        }
+        _ => return Err("invalid shutter header".into()),
+    };
     let mut shutter = Shutter {
+        rolling,
         gpu,
         base: Vec::new(),
         samples: Vec::new(),

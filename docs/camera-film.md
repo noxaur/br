@@ -10,6 +10,9 @@ Use the saved aspect ratio and [sensor shift](camera-shift.md). Camera and objec
 `clip_start N` starts camera rays on the near plane, as Cycles does. Closer geometry is invisible to them.
 The orthographic corpus scene failed only on the floor edge that Clip Start cuts. Far clipping is not exported.
 
+Use `lens radius focus_distance` with `panorama`, `fisheye`, `equiangular` or `cylindrical` to focus at a constant radial distance from the camera. The aperture lies perpendicular to each viewing direction.
+The Blender exporter supports equidistant fisheye for the render camera.
+
 Transparent RGB is premultiplied. PFM rows start at the bottom. Compare linear HDR before exposure, denoising or display transforms.
 Use fixed samples for parity. Adaptive stopping can miss rare bright paths.
 
