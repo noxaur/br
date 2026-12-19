@@ -1016,6 +1016,11 @@ class ShaderGraph:
             return self.constant(stop.color[3] if socket.identifier == "Alpha" else stop.color)
 
         x = read(node.inputs["Fac"])
+        if ramp.interpolation == "CONSTANT":
+            # Cycles reads a Constant ramp from its RAMP_TABLE_SIZE table, so each step lands on the next
+            # multiple of 1/256 at or above its stop (measured against pinned Cycles, tests/cycles_live.py).
+            x = self.emit("div", self.emit("floor", self.emit("mul", self.saturate(x), self.constant(256))),
+                          self.constant(256))
         value = color(stops[0])
         for a, b in zip(stops, stops[1:]):
             if ramp.interpolation == "CONSTANT":

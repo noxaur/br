@@ -30,13 +30,16 @@ CASES = {}
 
 
 def case(samples=1024, spp=None, depth=6, size=SIZE, abs_tol=.02, rel_tol=.06, warn=None, records=(),
-         absent=()):
+         absent=(), open=None, step=4):
     """Register a scene builder. warn: required warning text; records: required record prefixes; absent:
-    record prefixes that must not be exported."""
+    record prefixes that must not be exported. open: the backlog id of a known difference
+    (docs/cycles-correctness.md); the case is reported OPEN and fails only with --strict, or FIXED when it
+    matches."""
     def register(build):
         CASES[build.__name__.replace("_", "-")] = dict(build=build, samples=samples, spp=spp or samples,
                                                        depth=depth, size=size, abs=abs_tol, rel=rel_tol,
-                                                       warn=warn, records=records, absent=absent)
+                                                       warn=warn, records=records, absent=absent, open=open,
+                                                       step=step)
         return build
     return register
 
@@ -464,6 +467,114 @@ def bump_glossy_terminator():
     bpy.context.object.rotation_euler = (math.radians(80), 0, math.radians(90))
 
 
+@case(samples=512, abs_tol=.01, rel_tol=.05, open="B8")
+def glossy_fresnel():
+    """kernel/svm/closure.h:596: Glossy BSDF has no Fresnel, so a dark Color stays dark at grazing angles. br
+    exports it as a Schlick metal, which brightens toward white at the rim of a sphere under a white world."""
+    world(1, 1, 1)
+    material(sphere(1.4), "BsdfAnisotropic", Color=(.3, .3, .3), Roughness=.2)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.04, open="B10", step=1)
+def pixel_filter():
+    """scene/film.cpp filter_table: the default Blackman-Harris 1.5 px filter spreads an edge into the next
+    pixels; br jitters in a box. The default filter is kept here instead of the Box the other cases use."""
+    import bpy
+    bpy.context.scene.cycles.pixel_filter_type = "BLACKMAN_HARRIS"
+    bpy.context.scene.cycles.filter_width = 1.5
+    world(0, 0, 0)
+    material(plane(1.1, (.03, .02, 0)), "Emission", Color=(1, 1, 1), Strength=1.)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def area_spread():
+    """scene/light.cpp normalize_spread, kernel/light/area.h: an area light with a 30 degree Spread lights a
+    narrow patch of the floor and nothing beyond its cone (B11)."""
+    world(0, 0, 0)
+    material(plane(8), "BsdfDiffuse", Color=(.8, .8, .8))
+    lamp("AREA", (0, 0, 1.5), 60., size=.6, spread=math.radians(30))
+
+
+@case(samples=512, abs_tol=.01, rel_tol=.05, open="B14")
+def conductor_fresnel():
+    """kernel/svm/closure.h:564: the Metallic BSDF Physical Conductor uses the complex Fresnel of n and k. br
+    folds n and k into a Schlick F0, which is 29% too bright for iron at grazing angles."""
+    world(1, 1, 1)
+    bsdf = material(sphere(1.4), "BsdfMetallic", Roughness=.15)
+    bsdf.fresnel_type = "PHYSICAL_CONDUCTOR"
+    bsdf.inputs["IOR"].default_value = (2.9, 2.9, 2.9)
+    bsdf.inputs["Extinction"].default_value = (3.0, 3.0, 3.0)
+
+
+@case(samples=512, abs_tol=.01, rel_tol=.05, open="B19")
+def specular_tint_grazing():
+    """kernel/svm/closure.h Principled: Specular Tint scales F0 only, f90 stays white, so a black tint still
+    reflects at grazing angles; the metallic F82 edge tint comes from Specular Tint too."""
+    world(1, 1, 1)
+    for x, metal in ((-.8, 0.), (.8, 1.)):
+        bsdf = material(sphere(.75, (x, 0, 0)), "BsdfPrincipled", Base_Color=(.1, .1, .1), Metallic=metal,
+                        Roughness=.2, Specular_Tint=(0., .3, 1.))
+
+
+@case(samples=128, abs_tol=.005, rel_tol=.02)
+def map_range_equal():
+    """A scalar Map Range whose From Min equals From Max, on a varying input. Pinned Cycles renders To Min here,
+    as br does, although kernel/svm/map_range.h:32 alone would return 0 (B20)."""
+    world(0, 0, 0)
+    ob = plane(3)
+    tree, out = graph(ob)
+    # A varying input, so Blender's constant folding does not replace the kernel.
+    coord = node(tree, "TexCoord")
+    value = node(tree, "SeparateXYZ")
+    tree.links.new(coord.outputs["Object"], value.inputs[0])
+    remap = node(tree, "MapRange", From_Min=.3, From_Max=.3, To_Min=.7, To_Max=.9)
+    link(tree, value, remap, 0, "Value")
+    emit = node(tree, "Emission", Color=(1, 1, 1))
+    link(tree, remap, emit, 0, "Strength")
+    link(tree, emit, out)
+
+
+@case(samples=1024, size=64, abs_tol=.012, rel_tol=.01, step=1)
+def constant_ramp():
+    """kernel/svm/ramp.h rgb_ramp_lookup: a Constant Color Ramp is read from a 256-entry table, so its steps
+    land on multiples of 1/256. Generated X sweeps four stops across the image (B20)."""
+    world(0, 0, 0)
+    import bpy
+    bpy.context.scene.camera.data.type = "ORTHO"
+    bpy.context.scene.camera.data.ortho_scale = 2.
+    ob = plane(2)
+    tree, out = graph(ob)
+    coord = node(tree, "TexCoord")
+    xyz = node(tree, "SeparateXYZ")
+    tree.links.new(coord.outputs["Generated"], xyz.inputs[0])
+    ramp = node(tree, "ValToRGB")
+    ramp.color_ramp.interpolation = "CONSTANT"
+    ramp.color_ramp.elements[0].color = (.1, .2, .9, 1)
+    ramp.color_ramp.elements[1].position = .3017
+    ramp.color_ramp.elements[1].color = (.9, .6, .1, 1)
+    for position, rgb in ((.6994, (.2, .9, .3)), (.1234, (.5, .1, .6)), (.8888, (.7, .7, .9))):
+        element = ramp.color_ramp.elements.new(position)
+        element.color = (*rgb, 1)
+    link(tree, xyz, ramp, 0, "Fac")
+    emit = node(tree, "Emission", Strength=1.)
+    link(tree, ramp, emit, 0, "Color")
+    link(tree, emit, out)
+
+
+@case(samples=512, abs_tol=.01, rel_tol=.05)
+def bump_negative_strength():
+    """kernel/svm/bump.h: Cycles clamps a negative Bump Strength to 0, which returns the input normal (B20)."""
+    world(.9, .9, .9)
+    ob = sphere(1.3)
+    tree, out = graph(ob)
+    bsdf = node(tree, "BsdfPrincipled", Base_Color=(.8, .5, .3), Roughness=.3, Metallic=1.)
+    noise = node(tree, "TexNoise", Scale=8.)
+    bump = node(tree, "Bump", Strength=-.7, Distance=.2)
+    link(tree, noise, bump, 0, "Height")
+    link(tree, bump, bsdf, 0, "Normal")
+    link(tree, bsdf, out)
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]
@@ -498,7 +609,7 @@ def read_pfm(path, size):
 
 def compare(spec, cycles, br):
     worst = (0., None)
-    a, b = blocks(cycles, spec["size"]), blocks(br, spec["size"])
+    a, b = blocks(cycles, spec["size"], spec["step"]), blocks(br, spec["size"], spec["step"])
     for i, (c, r) in enumerate(zip(a, b)):
         for k in range(3):
             excess = abs(r[k] - c[k]) - (spec["abs"] + spec["rel"] * abs(c[k]))
@@ -517,6 +628,7 @@ def main():
     p.add_argument("--keep", type=Path)
     p.add_argument("--seed", type=int, default=361)
     p.add_argument("--list", action="store_true")
+    p.add_argument("--strict", action="store_true", help="also fail while an open difference remains")
     p.add_argument("--artifacts", type=Path, default=ROOT / "build/blackbox-failures")
     args = p.parse_args()
     names = [n for n in CASES if not args.only or any(o in n for o in args.only)]
@@ -567,8 +679,10 @@ def main():
             ok = False
             detail = str(exc)[-400:] if not isinstance(exc, subprocess.CalledProcessError) else \
                 (exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode(errors="replace"))[-400:]
-        print("%-4s %-28s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
-        if not ok:
+        known = spec["open"]
+        status = ("FIXED" if ok else "OPEN") if known else ("ok" if ok else "FAIL")
+        print("%-5s %-28s %s%s" % (status, name, "[%s] " % known if known else "", detail), flush=True)
+        if not ok and (not known or args.strict):
             failed.append(name)
     replay = shlex.join(["python3", "tests/cycles_live.py", str(args.exe), "--seed", str(args.seed)]
                         + [x for n in failed for x in ("--only", n)])
