@@ -74,7 +74,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Camera and input
 
-- Check adaptive stopping on rare bright paths and low coverage.
+- Stop adaptive sampling with Cycles' half-buffer error (kernel/film/adaptive_sampling.h `film_adaptive_sampling_convergence_check`). A 0.02-unit emitter of 4000 W over a floor, 16x16, `--adaptive .05` at 4096 spp stops every pixel at 256 samples and renders the frame 10% dark (0.370 against 0.412). A partly covered edge pixel stays within 0.5%.
 
 ## Workers
 
