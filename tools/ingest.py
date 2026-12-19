@@ -635,6 +635,8 @@ def scene_records(path):
             head = line.split(None, 1)[0] if line.strip() else ""
             if head == "stratum":
                 strata += 1
+            if strata <= 1 and (match := re.fullmatch(r"# volume_boundary_triangles (\d+)\s*", line)):
+                counts["_volume_faces"] = counts.get("_volume_faces", 0) + int(match[1])
             if not head or head.startswith("#") or strata > 1:
                 continue
             counts[head] = counts.get(head, 0) + 1
@@ -731,7 +733,11 @@ def audit(manifest, evaluated, authored, records, exporter):
     surfaces = records.get("tri", 0) - spheres + records.get("patch", 0)
     meshes = kinds.get("MESH", 0)
     if meshes:
-        if triangles and not surfaces:
+        boundary_faces = records.get("_volume_faces", 0)
+        if triangles and triangles == boundary_faces and not surfaces and records.get("medium"):
+            entry("geometry.volume_boundaries", "lowered", "Closed volume-only faces define medium domains",
+                  snapshot_triangles=triangles, boundary_triangles=boundary_faces, records=records["medium"])
+        elif triangles and not surfaces:
             entry("geometry.surfaces", "unsupported", "The snapshot has surfaces but no tri or patch record was written",
                   snapshot_instances=meshes, snapshot_triangles=triangles, records=0)
         else:

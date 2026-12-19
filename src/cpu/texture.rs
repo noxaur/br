@@ -1,7 +1,7 @@
 //! CPU counterparts of the device shaders. Blender noise and authored frame
 //! coefficients use f32, even though CPU rays and interpolation use f64.
 use crate::bvh::Hit;
-use br::{Frame, Image, Mapping, NormalMap, Scene, Vec3 as V};
+use br::{Frame, Mapping, NormalMap, Scene, Vec3 as V};
 
 use br::noise::{distorted, noise};
 /// Cycles maps +X to the center, +Y to one quarter, +Z to the top.
@@ -45,104 +45,13 @@ pub fn environment(scene: &Scene, d: V) -> V {
     scene.world * filtered(&scene.pixels, im, x, y, false)
 }
 
-fn filtered(pixels: &[[f32; 3]], im: Image, x: f64, y: f64, closest: bool) -> V {
-    let (i, j) = (x.floor() as i32, y.floor() as i32);
-    let pixel = |a: i32, b: i32| {
-        let wrap = |v: i32, n: usize| v.rem_euclid(n as i32) as usize;
-        V::from(pixels[im.offset + wrap(b, im.height) * im.width + wrap(a, im.width)])
-    };
-    let mut rgb = pixel(i, j);
-    if !closest {
-        let (x, y) = (x - i as f64, y - j as f64);
-        rgb = (rgb * (1. - x) + pixel(i + 1, j) * x) * (1. - y)
-            + (pixel(i, j + 1) * (1. - x) + pixel(i + 1, j + 1) * x) * y;
-    }
-    decode(rgb, im)
-}
-
-fn decode(mut rgb: V, im: Image) -> V {
-    if im.srgb {
-        rgb = rgb.map(|x| {
-            if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            }
-        });
-    }
-    rgb
-}
-
+use br::sampling::filtered;
+pub use br::sampling::sample_uv;
 fn interpolate(a: f32, b: f32, c: f32, h: Hit) -> f64 {
     a as f64 + (b - a) as f64 * h.u + (c - a) as f64 * h.v
 }
 pub fn uv_at(uv: [f32; 6], h: Hit) -> [f64; 2] {
     std::array::from_fn(|k| interpolate(uv[k], uv[k + 2], uv[k + 4], h))
-}
-
-pub fn sample_uv(pixels: &[[f32; 3]], m: &Mapping, uv: [f64; 2]) -> V {
-    let im = m.image;
-    if m.cubic || m.clip || m.mirror {
-        // Address each tap independently. Clamping the center changes the
-        // B-spline footprint, particularly on one-pixel textures.
-        let axis = |u: f64, n: usize| {
-            let n = n as i64;
-            let p = (u * n as f64).clamp(-1e18, 1e18) - if m.closest { 0. } else { 0.5 };
-            let i = p.floor() as i64;
-            let t = p - i as f64;
-            let s = 1. - t;
-            let weights = if m.closest {
-                [0., 1., 0., 0.]
-            } else if m.cubic {
-                [
-                    s * s * s / 6.,
-                    (4. - 6. * t * t + 3. * t * t * t) / 6.,
-                    (4. - 6. * s * s + 3. * s * s * s) / 6.,
-                    t * t * t / 6.,
-                ]
-            } else {
-                [0., s, t, 0.]
-            };
-            std::array::from_fn::<_, 4, _>(|k| {
-                let j = i + k as i64 - 1;
-                let index = if m.extend {
-                    j.clamp(0, n - 1)
-                } else if m.mirror {
-                    let r = j.rem_euclid(2 * n);
-                    r.min(2 * n - 1 - r)
-                } else if m.clip && !(0..n).contains(&j) {
-                    return (0, 0.);
-                } else {
-                    j.rem_euclid(n)
-                };
-                (index as usize, weights[k])
-            })
-        };
-        let xs = axis(uv[0], im.width);
-        let mut rgb = V(0., 0., 0.);
-        for (y, wy) in axis(uv[1], im.height) {
-            for (x, wx) in xs {
-                rgb = rgb + V::from(pixels[im.offset + y * im.width + x]) * (wx * wy);
-            }
-        }
-        return decode(rgb, im);
-    }
-    let coord = |k: usize, size: usize| {
-        let x = uv[k];
-        let p = if m.extend {
-            x.clamp(0., 1.)
-        } else {
-            x - x.floor()
-        } * size as f64
-            - if m.closest { 0. } else { 0.5 };
-        if m.extend {
-            p.clamp(0., (size - 1) as f64)
-        } else {
-            p
-        }
-    };
-    let (x, y) = (coord(0, im.width), coord(1, im.height));
-    filtered(pixels, im, x, y, m.closest)
 }
 
 pub fn sample(pixels: &[[f32; 3]], m: &Mapping, h: Hit) -> V {

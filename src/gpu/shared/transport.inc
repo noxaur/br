@@ -82,9 +82,10 @@ BR_FN unsigned crossBoundary(unsigned mask, float slot, bool enter) {
     unsigned bit=1u<<(int(slot)-1);
     return enter ? mask|bit : mask&~bit;
 }
-BR_FN bool mediumActive(BR_FRAME m, unsigned mask) {
-    // Density grids and affine boxes are always global.
-    if(m[4].w!=0 || m[4].x==0) return true;
+BR_FN bool mediumActive(BR_FRAME m, unsigned mask, int kind) {
+    int hidden=int(m[5].x);
+    if ((hidden&kind&~8) && (!(kind&8) || (hidden&8))) return false;
+    if(m[4].x==0) return true;
     return (mask & (1u<<(int(m[4].x)-1)))!=0;
 }
 BR_FN float continuation(BR_VEC w) {

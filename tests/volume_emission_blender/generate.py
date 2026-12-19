@@ -99,8 +99,6 @@ def generate(case):
         tree.links.new(noise.outputs["Color"], volume.inputs["Emission Coefficients"])
     tree.links.new(volume.outputs[0], output.inputs["Volume"])
     bpy.ops.wm.save_as_mainfile(filepath=str(out / f"{case}.blend"))
-    if case == "linked":
-        return
     scene.render.image_settings.file_format = "OPEN_EXR"
     scene.render.image_settings.color_depth = "32"
     scene.render.filepath = str(out / f"{case}.exr")

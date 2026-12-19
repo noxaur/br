@@ -415,6 +415,7 @@ struct World<'a> {
 /// inside a `medium` glass boundary, where the interior media apply.
 #[derive(Clone, Copy)]
 struct Segment {
+    kind: u8,
     o: V,
     d: V,
     tend: f64,
@@ -926,11 +927,28 @@ impl World<'_> {
         depth: usize,
     ) -> V {
         let crossings = parent.transparent;
-        let Segment { o, d, tend, inside } = seg;
+        let Segment {
+            o,
+            d,
+            tend,
+            inside,
+            kind: ray_kind,
+        } = seg;
         let s = self.scene;
         let media = self.media(inside);
         let (u, v) = st.light(si, 0x1000_0000 + bounce as u64);
-        let Some(sc) = medium::sample_active(media, inside, o, d, tend, u, v) else {
+        let Some(sc) = medium::sample_active(
+            media,
+            medium::Ray {
+                inside,
+                kind: ray_kind,
+            },
+            o,
+            d,
+            tend,
+            u,
+            v,
+        ) else {
             return V::ZERO;
         };
         let m = &media[sc.medium];
@@ -1136,12 +1154,22 @@ impl World<'_> {
         // one covers the interval spanned by every scattering medium on the segment.
         let mut interval = (f64::INFINITY, 0f64);
         let mut distance_pdf = 0.;
-        medium::densities(media, inside, o, d, tend, |i, a, b, pdf| {
-            interval = (interval.0.min(a), interval.1.max(b));
-            if i == sc.medium {
-                distance_pdf = pdf(sc.t);
-            }
-        });
+        medium::densities(
+            media,
+            medium::Ray {
+                inside,
+                kind: ray_kind,
+            },
+            o,
+            d,
+            tend,
+            |i, a, b, pdf| {
+                interval = (interval.0.min(a), interval.1.max(b));
+                if i == sc.medium {
+                    distance_pdf = pdf(sc.t);
+                }
+            },
+        );
         let mut sum = direct(x, d, inside, m, 0, crossings, None, &|l| {
             if !local(l) {
                 return 1.;
@@ -1198,8 +1226,15 @@ impl World<'_> {
                     |o, t, inside, tint, used| {
                         let media = self.media(inside);
                         if emission {
-                            incoming =
-                                incoming + tint * medium::emission_active(media, inside, o, dir, t);
+                            incoming = incoming
+                                + tint
+                                    * medium::emission_active(
+                                        media,
+                                        medium::Ray { inside, kind: 16 },
+                                        o,
+                                        dir,
+                                        t,
+                                    );
                         }
                         if order < extra {
                             // Shadow glass splits a ray into intervals. Keep one
@@ -1208,13 +1243,25 @@ impl World<'_> {
                             let slot = dim + (interval << 12);
                             interval += 1;
                             let (u, v) = st.light(si, 0x3000_0000 + slot);
-                            if let Some(sc) = medium::sample_active(media, inside, o, dir, t, u, v)
-                            {
+                            if let Some(sc) = medium::sample_active(
+                                media,
+                                medium::Ray { inside, kind: 16 },
+                                o,
+                                dir,
+                                t,
+                                u,
+                                v,
+                            ) {
                                 count += 1.;
                                 if count == 1. || st.light(si, 0x3800_0000 + slot).0 * count < 1. {
                                     let m = &media[sc.medium];
-                                    let tr =
-                                        medium::transmittance_active(media, inside, o, dir, sc.t);
+                                    let tr = medium::transmittance_active(
+                                        media,
+                                        medium::Ray { inside, kind: 16 },
+                                        o,
+                                        dir,
+                                        sc.t,
+                                    );
                                     next = Some((
                                         used,
                                         o + dir * sc.t,
@@ -1227,7 +1274,13 @@ impl World<'_> {
                                 }
                             }
                         }
-                        medium::transmittance_active(media, inside, o, dir, t)
+                        medium::transmittance_active(
+                            media,
+                            medium::Ray { inside, kind: 16 },
+                            o,
+                            dir,
+                            t,
+                        )
                     },
                 );
                 // The phase ray has scattered at least once. Its escape term
@@ -1259,7 +1312,7 @@ impl World<'_> {
                             let p = x + dir * hit.t + ng * 1e-7;
                             let tr = medium::transmittance_active(
                                 self.media(inside),
-                                inside,
+                                medium::Ray { inside, kind: 16 },
                                 x,
                                 dir,
                                 hit.t,
@@ -1291,8 +1344,16 @@ impl World<'_> {
                 sum = sum + weight * direct(x, d, inside, m, order + 1, crossings, None, &|_| 1.);
             }
         }
-        let mut total = medium::transmittance_active(media, inside, o, d, sc.t)
-            * m.scattering_at(o + d * sc.t)
+        let mut total = medium::transmittance_active(
+            media,
+            medium::Ray {
+                inside,
+                kind: ray_kind,
+            },
+            o,
+            d,
+            sc.t,
+        ) * m.scattering_at(o + d * sc.t)
             * sum
             * sc.pdf.recip();
         // The light-centered proposal, once per light. Sum the media at the drawn
@@ -1345,16 +1406,35 @@ impl World<'_> {
                     continue;
                 };
                 let mut scattering = V::ZERO;
-                medium::densities(media, inside, o, d, tend, |i, a, b, pdf| {
-                    if (a..=b).contains(&t) {
-                        let m = &media[i];
-                        scattering = scattering
-                            + m.scattering_at(x) * (m.phase(d.dot(dir)) / (proposal + pdf(t)));
-                    }
-                });
+                medium::densities(
+                    media,
+                    medium::Ray {
+                        inside,
+                        kind: ray_kind,
+                    },
+                    o,
+                    d,
+                    tend,
+                    |i, a, b, pdf| {
+                        if (a..=b).contains(&t) {
+                            let m = &media[i];
+                            scattering = scattering
+                                + m.scattering_at(x) * (m.phase(d.dot(dir)) / (proposal + pdf(t)));
+                        }
+                    },
+                );
                 let attenuation = medium::transmittance(self.media(0), x, dir, r)
                     * pass
-                    * medium::transmittance_active(media, inside, o, d, t);
+                    * medium::transmittance_active(
+                        media,
+                        medium::Ray {
+                            inside,
+                            kind: ray_kind,
+                        },
+                        o,
+                        d,
+                        t,
+                    );
                 total = total + l.power * attenuation * scattering * (geometry / r2);
             }
         }
@@ -1373,12 +1453,27 @@ impl World<'_> {
         throughput: V,
         limit: f64,
     ) -> V {
-        let Segment { o, d, tend, inside } = seg;
+        let Segment {
+            o,
+            d,
+            tend,
+            inside,
+            kind: ray_kind,
+        } = seg;
         let s = self.scene;
         let mut sum = V::ZERO;
         let attenuate = |le: V, t: f64| {
             let value = if MEDIA {
-                le * medium::transmittance_active(self.media(inside), inside, o, d, t)
+                le * medium::transmittance_active(
+                    self.media(inside),
+                    medium::Ray {
+                        inside,
+                        kind: ray_kind,
+                    },
+                    o,
+                    d,
+                    t,
+                )
             } else {
                 le
             };
@@ -1523,7 +1618,13 @@ impl World<'_> {
         throughput: V,
         limit: f64,
     ) -> V {
-        let Segment { o, d, inside, .. } = seg;
+        let Segment {
+            o,
+            d,
+            inside,
+            kind: ray_kind,
+            ..
+        } = seg;
         let s = self.scene;
         let mut sum = V::ZERO;
         for sun in &s.suns {
@@ -1539,7 +1640,16 @@ impl World<'_> {
                 * ray.weight(TAU * (1. - half.cos()));
             if MEDIA {
                 le = le
-                    * medium::transmittance_active(self.media(inside), inside, o, d, f64::INFINITY);
+                    * medium::transmittance_active(
+                        self.media(inside),
+                        medium::Ray {
+                            inside,
+                            kind: ray_kind,
+                        },
+                        o,
+                        d,
+                        f64::INFINITY,
+                    );
             }
             sum = sum
                 + if limit > 0. {
@@ -1884,6 +1994,12 @@ impl World<'_> {
             let crossings = state.path.transparent;
             let bounce = step - crossings;
             let inside = state.inside;
+            let ray_kind = if state.path.depth == 0 {
+                1
+            } else {
+                (if state.path.from_diffuse { 2 } else { 4 })
+                    | if state.path.transmitted { 8 } else { 0 }
+            };
             if bounce > depth
                 || !s.cycles_box
                     && !state.survive(s, &mut throughput, |n| {
@@ -1948,7 +2064,17 @@ impl World<'_> {
                     }
                     let mut le = throughput * lamp.camera_power * (1. / (PI * r2));
                     if MEDIA {
-                        le = le * medium::transmittance_active(self.media(inside), inside, o, d, t);
+                        le = le
+                            * medium::transmittance_active(
+                                self.media(inside),
+                                medium::Ray {
+                                    inside,
+                                    kind: ray_kind,
+                                },
+                                o,
+                                d,
+                                t,
+                            );
                     }
                     light = light + if limit > 0. { cap_hit(le, limit) } else { le };
                 }
@@ -1991,6 +2117,7 @@ impl World<'_> {
             }
             if let Some(ray) = state.analytic.take() {
                 let seg = Segment {
+                    kind: ray_kind,
                     o,
                     d,
                     tend: hit.map_or(f64::INFINITY, |h| h.t),
@@ -2007,15 +2134,40 @@ impl World<'_> {
                 // along it while surface NEE would still be allowed, then extinction.
                 let tend = hit.map_or(f64::INFINITY, |h| h.t);
                 if can_scatter {
-                    let seg = Segment { o, d, tend, inside };
+                    let seg = Segment {
+                        o,
+                        d,
+                        tend,
+                        inside,
+                        kind: ray_kind,
+                    };
                     light = light
                         + throughput * self.in_scatter(state.path, seg, st, si, bounce, depth);
                 }
                 // Emission remains visible on the last segment, including inside glass.
                 light = light
-                    + throughput * medium::emission_active(self.media(inside), inside, o, d, tend);
+                    + throughput
+                        * medium::emission_active(
+                            self.media(inside),
+                            medium::Ray {
+                                inside,
+                                kind: ray_kind,
+                            },
+                            o,
+                            d,
+                            tend,
+                        );
                 throughput = throughput
-                    * medium::transmittance_active(self.media(inside), inside, o, d, tend);
+                    * medium::transmittance_active(
+                        self.media(inside),
+                        medium::Ray {
+                            inside,
+                            kind: ray_kind,
+                        },
+                        o,
+                        d,
+                        tend,
+                    );
             }
             let Some(h) = hit else {
                 if s.pass == br::Pass::Alpha {

@@ -1,5 +1,7 @@
 use crate::{Result, Vec3 as V};
+mod field;
 mod geometry;
+pub mod sampling;
 mod shutter;
 pub(crate) use geometry::interpolate_frame;
 use rayon::prelude::*;
@@ -349,6 +351,7 @@ pub struct Medium {
     pub interior: bool,
     /// 0 for global, otherwise a one-based bit in the path's active medium set.
     pub boundary: u8,
+    pub hidden: u8,
     pub density: Option<crate::medium::Density>,
 }
 /// Global media and closed glass interiors have independent limits.
@@ -1052,6 +1055,7 @@ struct Parser {
     asset: Option<(String, usize)>,
     scene: Scene,
     materials: HashMap<String, usize>,
+    field: Option<crate::shader::Builder>,
     shaders: HashMap<usize, crate::shader::Builder>,
     images: HashMap<String, Image>,
     width: usize,
@@ -1394,6 +1398,20 @@ impl Parser {
             }
             "tex" => self.header(&mut f)?,
             "row" => self.row(&mut f)?,
+            "volume_node" => {
+                let (id, op) = (f.word(), f.word());
+                let args: Vec<_> = f.rest.split_ascii_whitespace().take(20).collect();
+                return self
+                    .field
+                    .get_or_insert_with(crate::shader::Builder::volume)
+                    .node(id, op, &args, |name| {
+                        self.images
+                            .get(name)
+                            .copied()
+                            .filter(|_| self.remaining == 0)
+                    })
+                    .map_err(|e| error(&e));
+            }
             "node" | "bind" => {
                 let name = f.word();
                 let invalid = |reason: &str| error(&format!("shader {name}: {reason}"));
@@ -1979,6 +1997,7 @@ impl Parser {
                         sum += value;
                     }
                     Some(crate::medium::Density {
+                        coefficients: vec![],
                         indices,
                         values,
                         shape,
@@ -2009,6 +2028,7 @@ impl Parser {
                         shell.push([v, b - v, c - v]);
                     }
                     Some(crate::medium::Density {
+                        coefficients: vec![],
                         shell,
                         indices: vec![],
                         values: vec![],
@@ -2018,18 +2038,15 @@ impl Parser {
                 } else {
                     None
                 };
-                let world_to_box = if f.flag("transform") {
+                let transform = if f.flag("transform") {
                     if interior || density.as_ref().is_some_and(|g| g.indices.is_empty()) {
                         return Err(error("transform requires global box or sparse density"));
                     }
-                    Some(
-                        geometry::read_transform(&mut f)
-                            .map_err(|e| error(&e))?
-                            .inverse(),
-                    )
+                    Some(geometry::read_transform(&mut f).map_err(|e| error(&e))?)
                 } else {
                     None
                 };
+                let world_to_box = transform.map(|t| t.inverse());
                 let mut planes = Vec::new();
                 if f.flag("hull") {
                     let count = f.number();
@@ -2049,7 +2066,17 @@ impl Parser {
                         planes.push([a / len, b / len, c / len, h / len]);
                     }
                 }
-                s.media.push(Medium {
+                let hidden = if f.flag("hidden") {
+                    let mask = f.number();
+                    if !integer(mask, 0., 63.) || interior {
+                        return Err(error("invalid medium visibility"));
+                    }
+                    mask as u8
+                } else {
+                    0
+                };
+                let mut m = Medium {
+                    hidden,
                     planes,
                     boundary: u8::from(interior),
                     world_to_box,
@@ -2062,7 +2089,16 @@ impl Parser {
                     g,
                     alpha,
                     interior,
-                });
+                };
+                if f.flag("field") {
+                    let graph = self
+                        .field
+                        .take()
+                        .ok_or_else(|| error("missing volume_node"))?;
+                    field::compile(&mut f, &mut m, graph, transform, &s.pixels)
+                        .map_err(|e| error(&e))?;
+                }
+                s.media.push(m);
             }
             "spot" => {
                 let position = f.vec();
@@ -2235,6 +2271,9 @@ impl Scene {
     fn finish(p: Parser) -> Result<Self> {
         if let Some((name, _)) = p.asset {
             return Err(format!("unterminated asset {name}"));
+        }
+        if p.field.is_some() {
+            return Err("unbound volume_node".into());
         }
         let mut s = p.scene;
         if s.cycles_box && s.pixel_jitter.is_some() {
@@ -2528,6 +2567,7 @@ mod tests {
                     alpha: 0.610000014,
                     interior: false,
                     boundary: 0,
+                    hidden: 0,
                     density: None,
                 }
             );

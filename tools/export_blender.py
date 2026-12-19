@@ -120,15 +120,11 @@ Strength, or a Map Range of the blue channel of its Metallic/Roughness texture a
 inputs accept value graphs. Mix and Add Shader can compose Diffuse, Translucent, diffuse Toon, Beckmann Refraction, Hair, Chiang Principled Hair, Emission, Transparent, Glossy,
 Sheen, Subsurface Scattering, Glass and layered Principled nodes, including nested groups with linked factors. Add Shader preserves diffuse weights above one.
 Unsupported emission links warn and drop the emission. Units: Blender units, linear RGB.
-Faces whose material is volume-only (Volume linked, Surface unlinked) are omitted. When the object is a closed
-affine box or closed mesh and its Volume is a constant Principled Volume, Volume Scatter, Volume Absorption, Volume Coefficients or an
-Add Shader of those, it exports as a medium record. Supported phases are Henyey-Greenstein and Draine.
-A single Volume Scatter also accepts a clamped linear Map Range of Generated 3D fBM Noise Fac,
-optionally multiplied by a second clamped linear Map Range of Generated distance from a point.
-Volume emission contributes along attenuated path segments and can scatter up to N+1 times within the
-render depth. Analytic lights, sampled mesh lights and the world also illuminate scattering media.
-Other volume-only faces warn and render transparent. A Volume behind a supported closed glass Surface exports
-as an interior medium (below). Other Volumes behind a Surface and world volumes warn and are dropped.
+Closed volume-only meshes export medium boundaries without opaque triangles. A simultaneous Surface keeps
+its triangles. Closed glass uses the interior mask below. World volumes support constant coefficients.
+Volume graphs use volume_node values for scatter, absorption and emission. The field suffix contains the
+lattice shape, three output IDs, attribute count, active count and sorted X-fastest index/RGB rows.
+A hidden mask selects camera, diffuse, glossy, transmission, phase and shadow visibility. See docs/medium-fields.md.
 A Glass BSDF Surface, or a Principled BSDF Surface with positive Transmission Weight, Metallic 0 and white default
 specular, exports as "mat name r g b glass ior [roughness R [multiscatter] | principled [transmission weight]] [shadow tr tg tb] [medium] [world_bump ...] [world_bump ...] [noshadow]": a
 dielectric boundary with constant Color or Base Color in [0, 1] and IOR in [0.1, 10] (inside over outside).
@@ -155,6 +151,11 @@ import io
 from bisect import bisect_left
 import os
 import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import volume_export
+finally:
+    sys.path.pop(0)
 from collections import Counter, namedtuple
 
 # The snapshot reader also compiles the Blender-independent shader subset.
@@ -2854,14 +2855,18 @@ def medium_params(mat, *, box=False):
             if min(color + absorption + tint) < 0:
                 raise ValueError("Principled Volume has a negative color")
             if density and any(color):
-                g = uniform(n, "Anisotropy")[0]
+                g = 0. if getattr(n, "phase", "") == "RAYLEIGH" else uniform(n, "Anisotropy")[0]
                 phases.add((max(-PHASE_G_MAX, min(g, PHASE_G_MAX)), 0.))
             sigma_s = [s + c*density for s, c in zip(sigma_s, color)]
             sigma_a = [a + max(0., 1-c)*max(0., 1-math.sqrt(t))*density
                        for a, c, t in zip(sigma_a, color, absorption)]
             emission = [a + strength*c for a, c in zip(emission, tint)]
+        elif n.type == "EMISSION":
+            color = uniform(n, "Color")
+            strength = weight*max(0., uniform(n, "Strength")[0])
+            emission = [a + strength*c for a, c in zip(emission, color)]
         elif n.bl_idname == "ShaderNodeVolumeCoefficients":
-            if n.phase not in {"HENYEY_GREENSTEIN", "DRAINE"}:
+            if n.phase not in {"HENYEY_GREENSTEIN", "DRAINE", "RAYLEIGH"}:
                 raise ValueError("%s phase %s is not supported" % (n.name, n.phase.lower()))
             absorb = tuple(weight*c for c in uniform(n, "Absorption Coefficients"))
             scatter = tuple(weight*c for c in uniform(n, "Scatter Coefficients"))
@@ -2871,9 +2876,9 @@ def medium_params(mat, *, box=False):
             emission = [a + c for a, c in zip(emission, emit)]
             sigma_a = [a + c for a, c in zip(sigma_a, absorb)]
             if any(scatter):
-                g = uniform(n, "Anisotropy")[0]
+                g = 0. if getattr(n, "phase", "") == "RAYLEIGH" else uniform(n, "Anisotropy")[0]
                 g = math.copysign(min(abs(g), PHASE_G_MAX), g)
-                alpha = uniform(n, "Alpha")[0] if n.phase == "DRAINE" else 0.0
+                alpha = uniform(n, "Alpha")[0] if n.phase == "DRAINE" else float(n.phase == "RAYLEIGH")
                 if not 0 <= alpha <= ALPHA_MAX:
                     raise ValueError("%s Alpha is outside [0, %g]" % (n.name, ALPHA_MAX))
                 phases.add((g, alpha))
@@ -2898,13 +2903,13 @@ def medium_params(mat, *, box=False):
                     raise ValueError("%s Color is outside [0, 1]" % n.name)
                 sigma_a = [a + (1 - c) * density for a, c in zip(sigma_a, color)]
                 continue
-            if n.phase not in {"HENYEY_GREENSTEIN", "DRAINE"}:
+            if n.phase not in {"HENYEY_GREENSTEIN", "DRAINE", "RAYLEIGH"}:
                 raise ValueError("%s phase %s is not supported" % (n.name, n.phase.lower()))
             if any(c < 0 for c in color):
                 raise ValueError("%s Color is negative" % n.name)
-            g = uniform(n, "Anisotropy")[0]
+            g = 0. if getattr(n, "phase", "") == "RAYLEIGH" else uniform(n, "Anisotropy")[0]
             g = math.copysign(min(abs(g), PHASE_G_MAX), g)
-            alpha = uniform(n, "Alpha")[0] if n.phase == "DRAINE" else 0.0
+            alpha = uniform(n, "Alpha")[0] if n.phase == "DRAINE" else float(n.phase == "RAYLEIGH")
             if not 0 <= alpha <= ALPHA_MAX:
                 raise ValueError("%s Alpha is outside [0, %g]" % (n.name, ALPHA_MAX))
             if density > 0 and any(color):
@@ -3812,8 +3817,6 @@ def world_rgb(scene, images=None):
         return (0.0, 0.0, 0.0)
     if w.use_nodes and w.node_tree:
         output = w.node_tree.get_output_node("CYCLES")
-        if output and output.inputs["Volume"].is_linked:
-            warn("world volume is not exported")
         try:
             if not output or output.mute:
                 raise ValueError("missing active World Output")
@@ -5692,6 +5695,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
     curve_names = {i.object.name for i in dg.object_instances if i.object.type in curve_like}
     for inst in dg.object_instances:
         ob = inst.object
+        if ob.original in _grid_probes:
+            continue
         particles = inst.show_particles and ob.type == "MESH" and bool(ob.particle_systems)
         if (not inst.show_self and not particles) or (ob.hide_render and not trust_depsgraph):
             continue
@@ -5835,7 +5840,11 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                 continue
         if ob.type == "VOLUME":
             try:
-                vdb_record(ob, mw, lights)
+                if not cycles_volume(ob.active_material):
+                    raise ValueError("no linked volume material")
+                if not volume_only(ob.active_material):
+                    warn("object %s: surface on a grid boundary is unsupported" % ob.name)
+                field_records(ob, mw, ob.active_material, images, object_random(inst), lights, dg=dg)
             except ValueError as e:
                 warn("object %s: volume is not exported (%s)" % (ob.name, e))
             continue
@@ -5955,8 +5964,6 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                         warn("material %s: explicit normal overrides displacement bump" % mt.name)
                     else:
                         graph.bindings["normal"] = graph.displaced_normal
-                if cycles_volume(mt) and not any(op.endswith("_medium") for op, *_ in graphs[n].nodes):
-                    warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
                 # Each entry is the rest of the mat record: color, then any principled and emission suffixes.
                 mats[n] = f(*color)
                 if principled:
@@ -6029,18 +6036,20 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         invalid_coat = set()
         omitted = Counter()
         glass_mesh(ob, me, mw, names, special_layers)
-        reasons = medium_records(ob, me, mw, names, co, lights)
         boundaries = {n: "glass" for n in names if n in graphs and any(
             op.endswith("_medium") for op, *_ in graphs[n].nodes)}
+        glass = set(boundaries) | {n for n in special_layers if special_layers[n] == "glass"}
+        volume_start = len(lights)
+        reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass)
         if boundaries and glass_mesh(ob, me, mw, names, boundaries):
-            alias = interior_medium(ob, me, mw, names, lights, boundaries, mats, tris)
+            alias = interior_medium(ob, me, mw, names, lights, boundaries, mats, tris, images, object_random(inst))
             if alias:
                 src, dst = alias
                 for table in (graphs, graph_layers, mappings, layers, bumps, normal_layers, mr_layers, coat_layers):
                     if src in table:
                         table[dst] = table[src]
         else:
-            alias = interior_medium(ob, me, mw, names, lights, special_layers, mats, tris)
+            alias = interior_medium(ob, me, mw, names, lights, special_layers, mats, tris, images, object_random(inst))
         mirrored = mw.to_3x3().determinant() < 0
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers) or any(
@@ -6166,13 +6175,31 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             if alias:
                 tris[-1] += " boundary " + dst
         for name, count in omitted.items():
+            if name not in reasons:
+                reasons[name] = "missing boundary material"
             if reasons[name]:
                 warn("object %s: material %s is volume-only (Volume linked, Surface unlinked), omitting %d triangles; "
                      "its volume is not exported (%s), so these faces render transparent"
                      % (ob.name, name, count, reasons[name]))
+            elif any(line.startswith("medium ") for line in lights[volume_start:]):
+                tris.append("# volume_boundary_triangles %d" % count)
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
+    world = dg.scene_eval.world
+    if cycles_volume(world):
+        try:
+            params = medium_params(world)
+            extinction = [a+b for a,b in zip(*params[:2])]
+            if any(e and not k for e,k in zip(params[4],extinction)):
+                raise ValueError("unbounded emission in a transparent channel")
+            # Beyond this distance all nonzero extinction channels have underflowed.
+            extent = max(1e15, 800/min(filter(bool, extinction), default=1.))
+            if extent > COORD_MAX:
+                raise ValueError("world extinction too small for the supported coordinate range")
+            append_medium(lights, [-extent]*3, [extent]*3, params, False)
+        except ValueError as e:
+            warn("world volume is not exported (%s)" % e)
     tris[:0] = [line for name, graph in graphs.items() for line in graph.records(name)]
     return mats, tris, lights, [record[:2] for record in images.values()]
 
@@ -6390,8 +6417,6 @@ def special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, spec
     noshadow = not getattr(ob, "visible_shadow", True)
     name = n + ("_noshadow" if noshadow else "")
     if name not in mats:
-        if cycles_volume(mt) and spec[0] != "glass":
-            warn("material %s: its Volume is not exported because the material has a Surface" % mt.name)
         if spec[0] == "portal":
             mats[name] = f(*spec[1]) + " portal " + f(*spec[2])
             if spec[3] != (1.0, 1.0, 1.0):
@@ -6526,7 +6551,7 @@ def append_medium(records, lo, hi, params, interior):
     if not (any(sigma_s) or any(sigma_a) or any(emission)):
         return
     # Glass objects must not consume the slots available to volume-only boxes, or vice versa.
-    count = sum(r.startswith("medium ") and ("interior" in r.split()) == interior for r in records)
+    count = sum(r.startswith("medium ") and ("interior" in r.split(None, 16)[:16]) == interior for r in records)
     limit = INTERIOR_MEDIA_MAX if interior else MEDIA_MAX
     if count >= limit:
         raise ValueError("br accepts at most %d %s media" % (limit, "interior" if interior else "global"))
@@ -6550,7 +6575,7 @@ def encloses_camera(points, triangles, origin):
     return abs(math.fsum(angle(t) for t in triangles)) > 2 * math.pi
 
 
-def interior_medium(ob, me, mw, names, records, special_layers, mats, tris):
+def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, images, random):
     """Append an interior medium record for the Volume of this object's supported closed glass, or warn why not.
 
     The glass faces bound the medium exactly: br applies an interior medium only on path segments that entered
@@ -6566,7 +6591,6 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris):
         try:
             if len(glass) > 1 or any(names[i] is None or special_layers.get(names[i]) != "glass" for i in slots):
                 raise ValueError("the object also has other materials, so its glass does not bound one medium")
-            params = medium_params(mt)
             hidden = [a for a in BOX_VISIBILITY if not getattr(ob, a, True)]
             hidden += [a for a in ("is_holdout", "is_shadow_catcher") if getattr(ob, a, False)]
             if hidden:
@@ -6578,7 +6602,12 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris):
                     max(map(abs, lo + hi)) > COORD_MAX:
                 raise ValueError("bounds are degenerate")
             before = len(records)
-            append_medium(records, lo, hi, params, interior=True)
+            try:
+                params = medium_params(mt)
+            except ValueError:
+                field_records(ob, mw, mt, images, random, records, (lo, hi, ""), interior=True)
+            else:
+                append_medium(records, lo, hi, params, interior=True)
             if len(records) == before:
                 continue
         except ValueError as e:
@@ -6605,11 +6634,11 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris):
         return (original, name) if name != original else None
 
 
-def medium_hull(me, co, mirrored):
+def medium_hull(triangles, co, mirrored, force_shell=False):
     """Return outward supporting planes for a closed convex volume boundary."""
-    if not 4 <= len(me.loop_triangles) <= 262144:
+    if not 4 <= len(triangles) <= 262144:
         raise ValueError("expected 4 to 262144 boundary triangles")
-    faces = [tuple(t.vertices) for t in me.loop_triangles]
+    faces = [tuple(t.vertices) for t in triangles]
     edges = Counter((face[i-1], face[i]) for face in faces for i in range(3))
     if any(n != 1 or edges.get((b, a)) != 1 for (a, b), n in edges.items()):
         raise ValueError("the mesh is not closed")
@@ -6629,7 +6658,7 @@ def medium_hull(me, co, mirrored):
             raise ValueError("inward-facing boundary")
         return lo, hi, " shell %d " % len(faces) + " ".join(f(*p) for t in triangles for p in t)
 
-    if len(faces) > 256:
+    if force_shell or len(faces) > 256:
         return shell()
     planes = []
     for face in faces:
@@ -6643,126 +6672,157 @@ def medium_hull(me, co, mirrored):
     return lo, hi, " hull %d " % len(planes) + f(*(c for p in planes for c in p))
 
 
-def vdb_record(ob, mw, records):
-    """Export the active float samples of a static OpenVDB fog volume.
-    Keep a one-sample zero border for trilinear interpolation at active edges."""
-    try:
-        import openvdb
-    except ImportError as e:
-        raise ValueError("Blender Python lacks the openvdb module") from e
-    if ob.data.is_sequence or ob.modifiers:
-        raise ValueError("VDB sequences and modified volumes are unsupported")
-    if not ob.active_material or not volume_only(ob.active_material):
-        raise ValueError("expected a volume-only Principled Volume material")
-    node = cycles_volume(ob.active_material).from_node
-    if node.type != "PRINCIPLED_VOLUME":
-        raise ValueError("expected Principled Volume with a density attribute")
-    name = node.inputs["Density Attribute"].default_value
-    if not name:
-        raise ValueError("expected a density attribute")
-    params = medium_params(ob.active_material)
-    if any(params[4]):
-        raise ValueError("constant emission on a sparse VDB domain is unsupported")
-    if any(not getattr(ob, flag, True) for flag in BOX_VISIBILITY):
-        raise ValueError("partial VDB visibility is unsupported")
-    path = bpy.path.abspath(ob.data.filepath, library=ob.data.library)
-    try:
-        grid = openvdb.read(path, name)
-    except Exception as e:
-        raise ValueError("cannot read OpenVDB grid %s (%s)" % (name, e)) from e
-    if not isinstance(grid, openvdb.FloatGrid) or grid.background != 0 or not grid.transform.isLinear:
-        raise ValueError("expected a linear float grid with zero background")
-    if not grid.activeVoxelCount():
-        return
-    lo, hi = grid.evalActiveVoxelBoundingBox()
-    lo = [x-1 for x in lo]
-    hi = [x+1 for x in hi]
-    nx, ny, nz = [b-a+1 for a, b in zip(lo, hi)]
-    if max(nx, ny, nz) > 1024 or grid.activeVoxelCount() > 4194304:
-        raise ValueError("VDB exceeds 1024 samples per axis or 4194304 active voxels")
-    samples = []
-    for tile in grid.citerOnValues():
-        if not 0 <= tile.value <= 1e12:
-            raise ValueError("VDB density outside [0, 1e12]")
-        if tile.value == 0:
+class FieldGraph(volume_export.VolumeValues, ShaderGraph):
+    link = staticmethod(active_link)
+    uniform = EvaluatedGraph
+
+
+def hidden_rays(ob):
+    if ob.is_holdout or ob.is_shadow_catcher:
+        raise ValueError("holdout or shadow catcher medium")
+    return sum(1 << i for i, key in enumerate(BOX_VISIBILITY) if not getattr(ob, key, True))
+
+
+def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None, interior=False, dg=None):
+    """Lower one spatial program, specializing ray-dependent inputs per visibility class."""
+    grids, scale = {}, 1.
+    if ob.type == "VOLUME":
+        grids = (volume_export.evaluated_grids(ob, _grid_probes, dg) if ob.modifiers else volume_export.vdb_grids(ob))
+        if not grids:
+            raise ValueError("no grids in evaluated VDB frame")
+        if ob.data.render.space == "OBJECT":
+            length = (mw.to_3x3() @ Vector((1, 1, 1))).length
+            if not length:
+                raise ValueError("singular volume object transform")
+            scale = math.sqrt(3)/length
+    if fluid:
+        grids = {name: None for name in ("density", "temperature", "flame", "color", "heat", "velocity")}
+    mask = hidden_rays(ob)
+    if interior and mask:
+        raise ValueError("partial glass visibility")
+    socket = mat.node_tree.get_output_node("CYCLES").inputs["Volume"]
+    pending, variants = [], [0]
+    for ray in variants:
+        graph = FieldGraph(images, ob, mw, mat)
+        graph.random = random
+        lobes = graph.volume(socket, scale, grids, ray)
+        if not ray:
+            variants.extend(sorted(graph.ray_flags))
+        hidden = mask | (63 ^ ray if ray else sum(graph.ray_flags))
+        if hidden == 63:
             continue
-        xs, ys, zs = [range(a-l, b-l+1) for a, b, l in zip(tile.min, tile.max, lo)]
-        samples.extend((x+nx*(y+ny*z), tile.value) for z in zs for y in ys for x in xs)
-    if not samples:
-        return
-    world = lambda p: Vector(grid.transform.indexToWorld(p))
-    origin = world(lo)
-    axes = [world([x + int(i == j) for j, x in enumerate(lo)]) - origin for i in range(3)]
-    matrix = Matrix(axes).transposed().to_4x4()
-    matrix.translation = origin
-    transform = mw @ matrix
-    if not transform.determinant():
-        raise ValueError("singular VDB transform")
-    start = len(records)
-    append_medium(records, [0]*3, [nx-1, ny-1, nz-1], params, False)
-    if len(records) > start:
-        records[-1] += (" sparse_density %d %d %d %d " % (nx, ny, nz, len(samples))
-                        + " ".join("%d %.9g" % pair for pair in sorted(samples)) + " transform " + affine(transform))
-
-
-def medium_records(ob, me, mw, names, co, records):
-    """Append a medium record for each supported volume-only material of this object instance and return
-    {material name: reason it is not exported, or None when it is}. names holds None for volume-only slots."""
-    if not names or None not in names:
-        return {}
-    slots = Counter(min(t.material_index, len(names) - 1) for t in me.loop_triangles)
-    volumes = {ob.material_slots[i].material for i in slots if names[i] is None}
-    reasons = {}
-    for mt in volumes:
-        try:
-            root = cycles_volume(mt).from_node
-            if root.type in {"BSDF_DIFFUSE", "BSDF_GLOSSY", "BSDF_TRANSPARENT"}:
-                # Pure surface closures contribute no volume coefficients.
-                reasons[mt.name] = None
-                continue
-            if root.type == "EMISSION":
-                graph = EvaluatedGraph(mesh=me)
-                tint = graph.read(root.inputs["Color"])
-                strength = graph.read(root.inputs["Strength"])
-                values = (tint * strength).reshape(-1, 3)
-                if not (values == values[0]).all():
-                    raise ValueError("spatially varying volume emission")
-                params = ((0,)*3, (0,)*3, 0, 0, tuple(max(0.,float(v)) for v in values[0]), None)
+        if interior and (len(lobes) != 1 or graph.ray_flags):
+            raise ValueError("multiple phase or ray-dependent glass fields")
+        data = "0 0"
+        if grids:
+            result = (volume_export.fluid_grids(ob, fluid, graph.attributes) if fluid else
+                      volume_export.sparse_samples(grids, graph.attributes))
+            if not result:
+                return
+            shape, transform, samples = result
+            if not samples:
+                return
+            lo, hi = [0]*3, [n-1 for n in shape]
+            geometry = " transform " + affine(mw @ transform)
+            # Retain scalar density interchange for a separable fog grid.
+            if len(graph.attributes) == 1 and not fluid and socket.links[0].from_node.type == "PRINCIPLED_VOLUME":
+                node = socket.links[0].from_node
+                if (node.inputs["Density Attribute"].default_value == graph.attributes[0]
+                        and not any(s.is_linked for s in node.inputs) and not node.inputs["Color Attribute"].default_value
+                        and not node.inputs["Blackbody Intensity"].default_value and not node.inputs["Emission Strength"].default_value):
+                    params = medium_params(mat)
+                    params = tuple([v*scale for v in c] if i in (0, 1) else c for i, c in enumerate(params))
+                    entries = [(i, c[0][0]) for i, c in sorted(samples.items()) if c[0][0] != 0.]
+                    if any(v < 0 for _, v in entries):
+                        raise ValueError("negative VDB density")
+                    if entries:
+                        sparse = " sparse_density %d %d %d %d " % (*shape, len(entries))
+                        sparse += " ".join("%d %.9g" % pair for pair in entries)
+                        append_medium(pending, lo, hi, (*params[:-1], sparse), False)
+                        if pending:
+                            pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
+                    break
+            if len(graph.attributes) == 1 and all(c[0] == c[1] == c[2] for (c,) in samples.values()):
+                data = "1 %d scalar " % len(samples) + " ".join(
+                    "%d %.9g" % (i, row[0][0]) for i, row in sorted(samples.items()))
             else:
-                params = medium_params(mt, box=True)
-            if params[-1] and (not me.use_auto_texspace or ob.modifiers or ob.data.shape_keys
-                               or any(mw[i][i] <= 0 or any(mw[i][j] for j in range(3) if j != i)
-                                      for i in range(3))):
-                raise ValueError("density needs automatic Generated coordinates on an unmodified positive-axis box")
-            if len(volumes) > 1 or any(names[i] is not None for i in slots):
-                raise ValueError("the object also has other materials, so it does not bound one medium")
-            hidden = [a for a in BOX_VISIBILITY if not getattr(ob, a, True)]
-            hidden += [a for a in ("is_holdout", "is_shadow_catcher") if getattr(ob, a, False)]
-            if hidden:
-                raise ValueError("object ray visibility %s" % ", ".join(hidden))
+                data = "%d %d " % (len(graph.attributes), len(samples)) + " ".join(
+                    "%d %s" % (i, f(*(v for c in row for v in c))) for i, row in sorted(samples.items()))
+        else:
+            lo, hi, geometry = domain
+            shape = [49]*3 if ("position",) in graph.nodes else [2]*3
+        for g, alpha, scatter, absorb, emit in lobes:
+            pending.extend(graph.program((scatter, absorb, emit)))
+            # Header marks which transport paths to request. The loader computes
+            # actual coefficients and selection weights from the field outputs.
+            zero = graph.nodes[("color", "0 0 0")]
+            flags = [(float(value != zero),)*3 for value in (scatter, absorb, emit)]
+            append_medium(pending, lo, hi, (flags[0], flags[1], g, alpha, flags[2], None), interior)
+            if not pending[-1].startswith("medium "):
+                raise ValueError("empty field program")
+            pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
+            pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, data)
+    check = lambda r: r.startswith("medium ") and ("interior" in r.split(None, 16)[:16]) == interior
+    if sum(map(check, records)) + sum(map(check, pending)) > (INTERIOR_MEDIA_MAX if interior else MEDIA_MAX):
+        raise ValueError("too many media for volume graph")
+    records.extend(pending)
+
+
+def medium_records(ob, me, mw, names, co, records, images, random, boundaries):
+    """Volume-only faces and closed meshes carrying both surface and volume."""
+    if not names:
+        return {}
+    slots = {min(t.material_index, len(names)-1) for t in me.loop_triangles}
+    volumes = {ob.material_slots[i].material for i in slots if i < len(ob.material_slots)
+               and names[i] not in boundaries and cycles_volume(ob.material_slots[i].material)}
+    reasons = {}
+    for mat in sorted(volumes, key=lambda m: m.name_full):
+        try:
+            # A slot may own a complete disconnected component. Require
+            # each material's triangles to close independently.
+            triangles = [t for t in me.loop_triangles if ob.material_slots[min(t.material_index, len(names)-1)].material == mat]
+            root = cycles_volume(mat).from_node
+            reasons[mat.name] = None
+            if root.type in {"BSDF_DIFFUSE", "BSDF_GLOSSY", "BSDF_TRANSPARENT"}:
+                continue
+            fluid = next((m.domain_settings for m in ob.modifiers if m.type == "FLUID" and m.domain_settings
+                          and m.domain_settings.domain_type == "GAS"), None)
+            if fluid:
+                field_records(ob, mw, mat, images, random, records, fluid=fluid)
+                continue
+            hidden = hidden_rays(ob)
             geometry = ""
             try:
-                lo, hi = medium_box([[co[i] for i in t.vertices] for t in me.loop_triangles])
+                lo, hi = medium_box([[co[i] for i in t.vertices] for t in triangles])
             except ValueError as world_error:
-                if params[-1] or not mw.to_3x3().determinant():
-                    raise
                 try:
-                    lo, hi = medium_box([[me.vertices[i].co for i in t.vertices] for t in me.loop_triangles])
+                    lo, hi = medium_box([[me.vertices[i].co for i in t.vertices] for t in triangles])
                 except ValueError:
                     try:
-                        lo, hi, geometry = medium_hull(me, co, mw.to_3x3().determinant() < 0)
+                        lo, hi, geometry = medium_hull(triangles, co, mw.to_3x3().determinant() < 0)
                     except ValueError as hull_error:
                         raise ValueError("%s, %s" % (world_error, hull_error)) from hull_error
                 else:
                     geometry = " transform " + affine(mw)
+            try:
+                params = medium_params(mat, box=True)
+                if params[-1] and (geometry or not me.use_auto_texspace or ob.modifiers or ob.data.shape_keys
+                                   or any(mw[i][i] <= 0 or any(mw[i][j] for j in range(3) if j != i)
+                                          for i in range(3))):
+                    raise ValueError("requires transformed coordinates")
+            except ValueError:
+                if geometry.startswith(" hull"):
+                    lo, hi, geometry = medium_hull(triangles, co, mw.to_3x3().determinant() < 0, force_shell=True)
+                field_records(ob, mw, mat, images, random, records, (lo, hi, geometry))
+                continue
             start = len(records)
-            append_medium(records, lo, hi, params, interior=False)
-            if geometry and len(records) != start:
-                records[-1] += geometry
+            append_medium(records, lo, hi, params, False)
+            if len(records) != start:
+                records[-1] += geometry + (" hidden %d" % hidden if hidden else "")
         except ValueError as e:
-            reasons[mt.name] = str(e)
-            continue
-        reasons[mt.name] = None
+            reasons[mat.name] = str(e)
+            if not volume_only(mat):
+                warn("object %s: material %s: its Volume is not exported (%s)" % (ob.name, mat.name, e))
     return reasons
 
 
@@ -6802,6 +6862,7 @@ def collect_for_render(scene, frozen=None):
 
 
 _rest_sources = set()
+_grid_probes = {}
 
 
 def evaluate_render(scene, extract):
@@ -6809,6 +6870,8 @@ def evaluate_render(scene, extract):
     with ExitStack() as cleanup:
         cleanup.callback(_displacement_fields.clear)
         cleanup.callback(_field_groups.clear)
+        cleanup.callback(_grid_probes.clear)
+        _grid_probes.update(volume_export.grid_probes(scene, cleanup))
         return prepare_render(scene, extract, cleanup)
 
 
@@ -6959,9 +7022,9 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
                                                for l in lights)):
             warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
                  "all contributions remain unclamped, including bright lights seen through glass" % limits)
-    media = [line.split() for line in lights if line.startswith("medium ")]
+    media = [line.split(None, 20) for line in lights if line.startswith("medium ")]
     source = (world_volume and any(world)) or any("emission" in m for m in media) or any(
-        not line.startswith("medium ") and not line.endswith(" novolume") for line in lights)
+        not line.startswith(("medium ", "volume_node ")) and not line.endswith(" novolume") for line in lights)
     if media and not source:
         emitters = {name for name, record in mats.items() if " emission " in record and " novolume" not in record}
         source = emitters and any(line.split(None, 2)[1] in emitters for line in tris
@@ -6980,7 +7043,7 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     for line in tris + lights:
         fh.write(line + "\n")
     count = sum(1 for line in tris if line.startswith("tri "))
-    return count, len(mats), len(lights) - len(media), len(media)
+    return count, len(mats), sum(not r.startswith(("medium ", "volume_node ")) for r in lights), len(media)
 
 
 def shutter_quantiles(scene, count):

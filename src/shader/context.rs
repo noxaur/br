@@ -20,7 +20,7 @@ pub struct PathState {
     pub window: V,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Context<'a> {
     pub normal: V,
     pub geometric: V,
@@ -40,6 +40,12 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    pub(crate) fn volume(attributes: &'a [[Frame; 3]]) -> Self {
+        Self {
+            attributes,
+            ..Self::default()
+        }
+    }
     pub fn new(
         tri: &'a Triangle,
         bary: [f32; 2],
