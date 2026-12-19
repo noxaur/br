@@ -371,6 +371,17 @@ impl Light {
         }
     }
 
+    /// The cone factor seen from the shading point `x`. kernel/light/spot.h applies the
+    /// cone only to points outside a sphere light (`d_sq > r_sq`).
+    pub fn spot_at(&self, x: V, ray: V) -> f64 {
+        let c = self.position - x;
+        if self.sphere && self.radius > 0. && c.dot(c) <= self.radius * self.radius {
+            1.
+        } else {
+            self.spot(ray)
+        }
+    }
+
     /// Cycles spot_attenuation for a ray leaving the light: smoothstep of the
     /// local cone cosine, without an extra cosine factor.
     pub fn spot(&self, ray: V) -> f64 {
@@ -1287,7 +1298,8 @@ impl Parser {
                 if f.flag("aperture") {
                     let shape = f.numbers();
                     let [blades, rotation, ratio] = shape;
-                    if !(blades == 0. || integer(blades, 3., 64.))
+                    // Cycles treats fewer than three blades as a circular aperture.
+                    if !(blades == 0. || integer(blades, 1., 64.))
                         || rotation.abs() > 1e4
                         || !(0.01..=100.).contains(&ratio)
                     {

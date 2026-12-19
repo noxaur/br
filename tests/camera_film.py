@@ -191,10 +191,14 @@ def check(args, folder):
         height = rng.uniform(2.2, 6.)
         p = render(f"orthographic {height}", "--pass", "alpha", spp=128)
         assert abs(sum(p[::3])/SIZE**2 - (2/height)**2) < .005
-    for bad in ("film_exposure -1", "pixel_aspect 0", "pixel_aspect inf", "lens .1 2 aperture 1 1 1", "lens .1 2 aperture 3 0 0", "lens 0 4", "lens nan 1", "panorama -170 160 -95 60", "orthographic -1",
+    for bad in ("film_exposure -1", "pixel_aspect 0", "pixel_aspect inf", "lens .1 2 aperture 1.5 1 1", "lens .1 2 aperture 65 1 1", "lens .1 2 aperture 3 0 0", "lens 0 4", "lens nan 1", "panorama -170 160 -95 60", "orthographic -1",
                 "fisheye 0", "fisheye 361", "cylindrical 0 0 -1 1", "cylindrical -90 90 1 -1",
                 "equiangular\nfisheye 180", "mirror_x\nmirror_x", "camera_motion 0 0 1", "orthographic 2\npanorama -180 180 -90 90", "lens 1 2\nlens 1 2"):
         render(bad, invalid=True)
+    # blender/camera.cpp: fewer than three blades is a circular aperture (B21), whatever the rotation.
+    circle = render("lens .1 2", spp=16)
+    for blades in (1, 2):
+        assert render("lens .1 2 aperture %d .7 1" % blades, spp=16) == circle, blades
     render("", "--pass", "unknown", invalid=True)
     render("", "--multilayer", invalid=True)
     if args.blender == "none":

@@ -603,7 +603,7 @@ bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,floa
     float r2=dot(l,l);
     r=sqrt(r2);
     l/=r;
-    float g=area ? target.projection*max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAttenuation(light,-l) : target.projection;
+    float g=area ? target.projection*max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAt(light,x,-l) : target.projection;
     if(!(r2>0 && finiteBits(r2) && g>0)) return false;
     // Angular factor: 0 the phase of m, 1 a diffuse receiver, 2 none (the caller sums its media).
     q=g*(angular==2 ? 1.f : angular ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l)))/r2;
@@ -1219,7 +1219,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             lightPdf=0;
             lightRay=0;
             // Non-portal scatters 0 and 1 clamp as direct, 2 and more as indirect.
-            float cap=limits ? (bounce-portals>1 ? data[limits].y : data[limits].x) : 0.f;
+            float cap=limits ? (bounce>1 ? data[limits].y : data[limits].x) : 0.f;
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
@@ -1295,7 +1295,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             float t=ball.t, solid=ball.solid;
                             if(!(t>0 && t<stop)) continue;
                             float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/(M_PI_F*radius*radius);
-                            if(light[0].w==3) le*=spotAttenuation(light,-d);
+                            if(light[0].w==3) le*=spotAt(light,o,-d);
                             if(hitPdf>0) le*=misPower(hitPdf*solid,1.f);
 #ifdef BR_MEDIA
                             if(nm) le=attenuate(le,transmittance(media,nm,o,d,t, inside,rayKind));
@@ -1314,7 +1314,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float3 off=d*t-c;
                         if(!(dot(off,off)<=radius*radius)) continue;
                         float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/(M_PI_F*radius*radius);
-                        if(light[0].w==3) le*=spotAttenuation(light,-d);
+                        if(light[0].w==3) le*=spotAt(light,o,-d);
                         if(hitPdf>0) le*=misPower(hitPdf*(M_PI_F*radius*radius*facing/(t*t)),1.f);
 #ifdef BR_MEDIA
                         if(nm) le=attenuate(le,transmittance(media,nm,o,d,t, inside,rayKind));
@@ -1729,13 +1729,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     break;
                 } else {
                     // Portal: the hit point times the mirror signs plus sp.xyz, the direction times the signs,
-                    // throughput times the tint. It takes a depth step but no diffuse depth, no light sample
-                    // and no scattering.
-                    if(bounce==j.depth) break;
-                    rayDP+=dist*rayDD;
+                    // throughput times the tint. As in Cycles it counts as a transparent bounce, not a depth
+                    // step: no diffuse depth, no light sample and no scattering. gate[1].w is the crossing
+                    // budget + 1, negative with a radial mix.
                     device const float4 *gate=corners+3*(-special-1);
+                    if(crossings+1>=int(abs(gate[1].w))) break;
+                    rayDP+=dist*rayDD;
                     float3 x=o+dist*d, mirror=gate[1].xyz, offset=sp.xyz, tint=tris[4*i+3].xyz;
-                    if(gate[1].w!=0) {
+                    if(gate[1].w<0) {
                         // Portal Depth counts prior crossings. Only odd sectors beyond the scaled radius switch.
                         if(portals>0) tint=gate[2].xyz;
                         float3 p=x-gate[3].xyz;
@@ -1755,6 +1756,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!(max3(weight.x,weight.y,weight.z)>0)) break;
                     noMis=true;
                     path.portals=++portals;
+                    ++crossings;
+                    --bounce;
                     continue;
                 }
             }
@@ -1896,7 +1899,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     metallic=clamp(metallic,0.f,1.f);
                     rough=clamp(rough,0.f,1.f);
                     mirror=principledSingular(rough);
-                    float alpha=max(.01f,rough*rough);
+                    float alpha=rough*rough;
                     int ci=as_type<int>(pr.w);
                     device const float4 *coat=ci<0 ? corners+3*(-ci-1) : nullptr;
                     bool multi=coat ? coat[1].w!=0 : pr.w!=0;
@@ -1922,6 +1925,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             ms.graphIor=1;
                         }
                     }
+                    // Reflective Caustics off after a diffuse scatter (kernel/svm/closure.h): drop the metallic lobe,
+                    // which still attenuates the layers below, and the specular lobe, which then does not.
+                    if(path.fromDiffuse && (worldFlags&256) && !(ms.graphIor>0) && !(ms.sheen>0) && !hairLobe.kind) {
+                        ms.conductor=float3(0);
+                        ms.dielectric=0;
+                        ms.diffuse=1;
+                        ms.film.x=0;
+                    }
                     if(coat) {
                         device const float4 *pixels=data+as_type<int>(data[4].w);
                         device const float4 *table=corners+3*(as_type<int>(coat[2].z)-1);
@@ -1936,6 +1947,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         ms.coatA2=max(ms.coatA2,alphaFloor*alphaFloor);
                     }
                     a2=mirror && (composed || ms.film.x>0 || ms.graphIor>0 || ms.coatScale>0 || (j.sun_offset && data[j.sun_offset].y!=0)) ? 0.f : alpha*alpha;
+                    // A fully metallic lobe is all glossy: raise a shading normal that reflects below the surface.
+                    if(metallic>=1 && !hairLobe.kind && !(ms.sheen>0)) {
+                        float3 up=dot(ng,d)>0 ? -ng : ng;
+                        if(distance_squared(n,up)>1e-12f) n=validSpecularNormal(up,-d,n);
+                    }
                 }
             }
             if(camera.w>=4) { guide=camera.w==4 ? albedo : n; break; }
@@ -2068,7 +2084,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
-                    if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
+                    if(spot && cosine>0) cosine*=spotAt(light,o,-l);
                     if(int(light[3].w)&excluded) continue;
                     if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
@@ -2142,7 +2158,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             // scatter takes the direct cap, later ones the indirect cap. Mode 0 leaves sum's arithmetic as is.
             float pointCap=0, pointP[2]={0,0};
             int pointMode=limits ? int(data[limits].z) : 0;
-            if(pointMode==1 || pointMode==2) pointCap=bounce-portals>0 ? data[limits].y : data[limits].x;
+            if(pointMode==1 || pointMode==2) pointCap=bounce>0 ? data[limits].y : data[limits].x;
             bool pair=cyclesBoxMode && pointCap==0 && j.nlight==2 && lights[0].w==0 && lights[5].w==0
                       && !finiteLight(lights) && !finiteLight(lights+5);
             float3 lightDraw=cyclesBoxMode ? cyclesDraw(sequence,17+16*(bounce+crossings)) : float3(0);
@@ -2202,7 +2218,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(!(dot(light[4].xyz,l)>0)) continue;
                 } else if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(area) cosine*=areaFalloff(light,r*r);
-                if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
+                if(spot && cosine>0) cosine*=spotAt(light,o,-l);
                 if(int(light[3].w)&excluded) continue;
                 if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))

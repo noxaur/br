@@ -136,6 +136,10 @@ import os, sys
 if os.environ.get("FAKE_PLATFORM"):
     sys.platform = os.environ["FAKE_PLATFORM"]
 import platform
+# The real kernel and host names of the machine running this test never decide its role: an Omarchy
+# controller (release *-omarchy) would refuse to render. Only FAKE_NODE=omarchy makes a controller.
+platform.release = lambda: "6.0-generic"
+platform.node = lambda: "farm-test"
 if os.environ.get("FAKE_HOST"):
     platform.node = lambda: os.environ["FAKE_HOST"]
 if os.environ.get("FAKE_NODE"):
@@ -249,9 +253,24 @@ class World:
         self.workers.chmod(0o600)
         (tmp / "home").mkdir()
         (tmp / "queue").mkdir(mode=0o700)
-        # No real Blender: each machine here has only the one this test gives it.
-        system = [d for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep)
-                  if d and not (Path(d) / "blender").exists()]
+        # No real Blender: each machine here has only the one this test gives it. A PATH folder that holds a
+        # `blender` (such as /usr/bin) is replaced by links to its other executables, so git and the shell
+        # tools stay reachable.
+        system = []
+        for d in os.environ.get("PATH", "/usr/bin:/bin").split(os.pathsep):
+            if d and (Path(d) / "blender").exists():
+                tools = tmp / ("system-%d" % len(system))
+                tools.mkdir()
+                for entry in os.scandir(d):
+                    if entry.name.lower() != "blender" and not (tools / entry.name).exists():
+                        try:
+                            if entry.is_file() and os.access(entry.path, os.X_OK):
+                                (tools / entry.name).symlink_to(entry.path)
+                        except OSError:
+                            pass
+                d = str(tools)
+            if d:
+                system.append(d)
         path = os.pathsep.join([str(fake), *system])
         self.env = {"PATH": path, "FAKE_PATH": path,
                     "HOME": str(tmp / "home"), "PYTHONPATH": str(tmp / "site"), "PYTHONDONTWRITEBYTECODE": "1",

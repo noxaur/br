@@ -193,7 +193,7 @@ __device__ __forceinline__ float emissionLength(float,float);
 // Inlined into both kernels, the term contracted into different FMAs, so linear
 // and BVH renders differed in the last bit. One out-of-line body keeps them equal.
 static __device__ __noinline__ float bumpShadowingOnce(P3 ns, P3 n, P3 i) { return bumpShadowing(ns, n, i); }
-static __device__ __noinline__ float spotOnce(const V* light, P3 ray) { return spotAttenuation(light, ray); }
+static __device__ __noinline__ float spotOnce(const V* light, P3 p, P3 ray) { return spotAt(light, p, ray); }
 #undef BR_SHADER
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit) {
   if (int(m[1].w) & 8) return noiseRamp(m,hit.x,hit.y);
@@ -583,7 +583,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     float d2 = dot(tl, tl);
     dist = sqrtf(d2);
     wl = tl * (1.0f / dist);
-    float g = area ? target.projection*fmaxf(0.0f, dot(mk(light[4]), wl))*areaFalloff(light,d2) : spot ? target.projection*spotOnce(light, wl * -1.0f) : target.projection;
+    float g = area ? target.projection*fmaxf(0.0f, dot(mk(light[4]), wl))*areaFalloff(light,d2) : spot ? target.projection*spotOnce(light, x, wl * -1.0f) : target.projection;
     if (!(d2 > 0.0f && isfinite(d2) && g > 0.0f)) return false;
     q = g * angular(dot(d, wl)) / d2;
     f = (mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)) * q;
@@ -779,7 +779,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
       if (!(d2 > 0.0f && isfinite(d2))) continue;
       float dist = sqrtf(d2);
       P3 wl = target.w * (1.0f / dist);
-      float g = light[0].w == 3 ? target.projection * spotOnce(light, wl * -1.0f) : target.projection;
+      float g = light[0].w == 3 ? target.projection * spotOnce(light, xb, wl * -1.0f) : target.projection;
       if (!(g > 0.0f)) continue;
       float q = g / d2;
       P3 power=mk(light[1])*lampFactor(data,light,n,xb,wl,dist,shadowPath);
@@ -898,7 +898,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
         float t = ball.t, solid = ball.solid;
         if (!(t > 0.0f && t < stop)) continue;
         P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (1.0f / (3.14159265359f * r * r));
-        if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
+        if (kind == 3.0f) le=le*spotOnce(light,o,d*(-1.f));
         if (pdf > 0) le = le * misPower(pdf * solid, 1.f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
         sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
@@ -914,7 +914,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
       P3 w = d * t - c;
       if (!(dot(w, w) <= r * r)) continue;
       P3 le = mk(light[1]) * lampFactor(data,light,j,o,d,t,path) * (1.0f / (3.14159265359f * r * r));
-      if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
+      if (kind == 3.0f) le=le*spotOnce(light,o,d*(-1.f));
       if (pdf > 0) le = le * misPower(pdf * (3.14159265359f*r*r*facing/(t*t)), 1.f);
       if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
       sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
@@ -1036,7 +1036,7 @@ __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng,
   c = (sphere ? 1.0f : dot(n, wl)) * target.projection;
   if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
   if (area) c *= areaFalloff(light,d2);
-  if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
+  if (spot && c > 0.0f) c *= spotOnce(light, p, wl * -1.0f);
   if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) return false;
   if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) return false;
   return true;
@@ -1143,7 +1143,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (u >= probability) break;
       T = T * (1.f / probability);
     }
-    float cap = limits ? (b - portals > 1 ? data[limits].y : data[limits].x) : 0.f;
+    float cap = limits ? (b > 1 ? data[limits].y : data[limits].x) : 0.f;
     float t;
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
@@ -1390,7 +1390,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         L = L + capHit(T * (rgb * rgb) * strength, cap);
         break;
       }
-      if (filmPass!=FILM_NORMAL && (b >= job.depth || (sp.w == 3.0f && !canScatter))) break;
+      if (filmPass!=FILM_NORMAL && ((sp.w != 1.0f && b >= job.depth) || (sp.w == 3.0f && !canScatter))) break;
       rayDP += t * rayDD;
       if (sp.w == 3.0f) {
         // Glass: sp = {ior, Principled transmission or -1, medium, 3}.
@@ -1547,9 +1547,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           continue;
         }
       } else {
+        // A crossing counts as a transparent bounce and leaves the bounce budget alone
+        // (kernel/integrator/path_state.h). gate[1].w is the budget + 1, negative with a radial mix.
         const V* gate = corners + 3 * (-sk - 1);
+        if (crossings + 1 >= int(fabsf(gate[1].w))) break;
         P3 x = o + d * t, mirror = mk(gate[1]), offset = mk(sp), tint = mk(tri[4 * h + 3]);
-        if (gate[1].w != 0.0f) {
+        if (gate[1].w < 0.0f) {
           // Portal Depth counts prior crossings. Only odd sectors beyond the scaled radius switch.
           if (portals > 0) tint = mk(gate[2]);
           P3 p = x - mk(gate[3]), scaled = p * mk(gate[4]);
@@ -1566,6 +1569,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         T = T * tint;
         if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
         path.portals=++portals;
+        ++crossings;
+        --b;
         o = x * mirror + offset;
         d = d * mirror;
         noMis = true;
@@ -1710,7 +1715,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         metallic = fminf(fmaxf(metallic, 0.0f), 1.0f);
         rough = fminf(fmaxf(rough, 0.0f), 1.0f);
         mirror = principledSingular(rough);
-        float alpha = fmaxf(.01f, rough * rough);
+        float alpha = rough * rough;
         int ci = __float_as_int(pr.w);
         const V* coat = ci < 0 ? corners + 3 * (-ci - 1) : nullptr;
         bool multi = coat ? coat[1].w != 0 : pr.w != 0;
@@ -1736,6 +1741,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                 ms.graphIor=1;
             }
         }
+        // Reflective Caustics off after a diffuse scatter (kernel/svm/closure.h): drop the metallic lobe,
+        // which still attenuates the layers below, and the specular lobe, which then does not.
+        if (path.fromDiffuse && (worldFlags & 256) && !(ms.graphIor > 0) && !(ms.sheen > 0) && !hairLobe.kind) {
+          ms.conductor = mk(0, 0, 0);
+          ms.dielectric = 0;
+          ms.diffuse = 1;
+          ms.film.x = 0;
+        }
         if (coat) {
           const V* pixels = data + __float_as_int(data[4].w);
           const V* table = corners + 3 * (__float_as_int(coat[2].z) - 1);
@@ -1750,6 +1763,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           ms.coatA2 = fmaxf(ms.coatA2, alphaFloor*alphaFloor);
         }
         a2 = mirror && (composed || ms.film.x>0 || ms.graphIor>0 || ms.coatScale > 0 || (job.sun_offset && data[job.sun_offset].y)) ? 0.f : alpha * alpha;
+        // A fully metallic lobe is all glossy: raise a shading normal that reflects below the surface.
+        if (metallic >= 1 && !hairLobe.kind && !(ms.sheen > 0)) {
+          P3 up = dot(ng, d) > 0 ? ng * -1.0f : ng;
+          P3 gap = n - up;
+          if (dot(gap, gap) > 1e-12f) n = validSpecularNormal(up, d * -1.0f, n);
+        }
       }
     }
     if (camera.w>=4) { guide=camera.w==4 ? alb : n; break; }
@@ -1854,7 +1873,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       // else the indirect one. A zero limit leaves that class unclamped; p = 0 adds nothing.
       float pointCap = 0.0f, pmf0 = 0.0f, pmf1 = 0.0f;
       if (pointMode) {
-        pointCap = b - portals == 0 ? data[limits].x : data[limits].y;
+        pointCap = b == 0 ? data[limits].x : data[limits].y;
         if (pointCap > 0.0f && pointMode == 2) treePmf(lit, job.nlight, p, n, pmf0, pmf1);
       }
       bool pair = cyclesBoxMode && pointCap==0 && job.nlight==2 && lit[0].w==0 && lit[5].w==0
@@ -1883,7 +1902,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (!(dot(mk(light[4]), wl) > 0.0f)) continue;
         } else if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
         if (area) c *= areaFalloff(light,d2);
-        if (spot && c > 0.0f) c *= spotOnce(light, wl * -1.0f);
+        if (spot && c > 0.0f) c *= spotOnce(light, p, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
         if (int(light[3].w)&excluded) continue;

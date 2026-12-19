@@ -252,9 +252,14 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                             t.2 as f32,
                             (scene.transparent_bounces.unwrap_or(12) + 1) as f32,
                         ],
-                        Special::Portal { mirror: m, .. } => {
-                            [m.0 as f32, m.1 as f32, m.2 as f32, 0.]
-                        }
+                        // w = crossing budget + 1, negative when the portal has a radial mix.
+                        Special::Portal { mirror: m, mix } => [
+                            m.0 as f32,
+                            m.1 as f32,
+                            m.2 as f32,
+                            (scene.transparent_bounces.unwrap_or(8) + 1) as f32
+                                * if mix.is_some() { -1. } else { 1. },
+                        ],
                         _ => [0.; 4],
                     };
                     if let Special::Portal { mix: Some(m), .. } = sp.kind {
@@ -264,7 +269,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                             |v: Vec3, w: f64| [v.0 as f32, v.1 as f32, v.2 as f32, w as f32];
                         let (sin, cos) = m.angle.sin_cos();
                         corners.extend([
-                            [tint[0], tint[1], tint[2], 1.],
+                            tint,
                             field(m.repeat, m.depth_limit),
                             field(m.center, m.radius),
                             field(m.scale, m.sides),

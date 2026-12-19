@@ -153,7 +153,8 @@ impl<'a> Camera<'a> {
             let (dx, dy) = if blades >= 3. {
                 let sector = (u * blades).floor();
                 let t = u * blades - sector;
-                let a = rotation + 2. * PI * sector / blades;
+                // kernel/sample/mapping.h regular_polygon_sample: corners at rotation +- pi/n.
+                let a = rotation + PI * (2. * sector - 1.) / blades;
                 let b = a + 2. * PI / blades;
                 (
                     (1. - t) * a.cos() + t * b.cos(),

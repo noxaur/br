@@ -62,11 +62,26 @@ def blender():
 
 
 def blender_path(env):
-    """The Sun, Sun visibility and water gates run plain `blender`; put the BLENDER executable's folder first on PATH."""
+    """The Sun, Sun visibility and water gates run plain `blender`; make BLENDER the first `blender` on PATH.
+
+    Prepending the executable's own folder (for example /usr/bin) would put every other tool there ahead of the
+    user's, so a folder under build/ that holds only a `blender` link goes first instead."""
     found = shutil.which(env.get("BLENDER", "blender"), path=env.get("PATH"))
     # A case-insensitive name match also covers /Applications/Blender.app/Contents/MacOS/Blender.
-    if found and Path(found).name.lower() == "blender":
-        env["PATH"] = os.pathsep.join([str(Path(found).parent), env.get("PATH", "")])
+    if not found or Path(found).name.lower() != "blender":
+        return
+    first = shutil.which("blender", path=env.get("PATH"))
+    if first and Path(first).resolve() == Path(found).resolve():
+        return
+    shim = ROOT / "build/check-blender"
+    shim.mkdir(parents=True, exist_ok=True)
+    link = shim / "blender"
+    if not (link.is_symlink() and os.readlink(link) == str(Path(found).resolve())):
+        temporary = shim / (".blender-%d" % os.getpid())
+        temporary.unlink(missing_ok=True)
+        temporary.symlink_to(Path(found).resolve())
+        os.replace(temporary, link)
+    env["PATH"] = os.pathsep.join([str(shim), env.get("PATH", "")])
 
 
 def blender_cli():

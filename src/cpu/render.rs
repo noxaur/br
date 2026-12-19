@@ -1050,7 +1050,7 @@ impl World<'_> {
                 let r = r2.sqrt();
                 let geometry = match l.shape {
                     Shape::Point => projection,
-                    Shape::Spot => projection * l.spot(-w),
+                    Shape::Spot => projection * l.spot_at(x, -w),
                     _ => projection * (l.back.dot(w) / r).max(0.),
                 };
                 if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
@@ -1414,7 +1414,7 @@ impl World<'_> {
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
                 let geometry = if l.shape == Shape::Spot {
-                    projection * l.spot(-w)
+                    projection * l.spot_at(x, -w)
                 } else {
                     projection
                 };
@@ -1569,7 +1569,7 @@ impl World<'_> {
                                     * (PI * r2).recip()
                                     * ray.weight(solid)
                                     * if l.shape == Shape::Spot {
-                                        l.spot(-d)
+                                        l.spot_at(o, -d)
                                     } else {
                                         1.
                                     },
@@ -1597,7 +1597,7 @@ impl World<'_> {
                                 * area.recip()
                                 * ray.weight(area * facing / (t * t))
                                 * if l.shape == Shape::Spot {
-                                    l.spot(-d)
+                                    l.spot_at(o, -d)
                                 } else {
                                     1.
                                 },
@@ -2044,9 +2044,7 @@ impl World<'_> {
             let previous_light = state.analytic;
             let prior_distance = std::mem::take(&mut state.passed_distance);
             let can_scatter = state.can_scatter(s, depth);
-            let limit = s
-                .hit_clamp
-                .map_or(0., |v| v[usize::from(bounce - state.portals > 1)]);
+            let limit = s.hit_clamp.map_or(0., |v| v[usize::from(bounce > 1)]);
             let primary = bounce == glass_depth;
             if !primary
                 && (alpha || (!split && matches!(s.pass, Pass::Reference | Pass::Background)))
@@ -2926,11 +2924,13 @@ impl World<'_> {
                     mut mirror,
                     mix,
                 }) => {
-                    // Translate (and mirror per axis) without scattering. The jump is free, but
-                    // the hit used a depth step, and the next hit is not light sampled.
-                    if bounce == depth {
+                    // Translate (and mirror per axis) without scattering. As in Cycles
+                    // (kernel/integrator/path_state.h), a crossing counts as a transparent bounce
+                    // and leaves the bounce budget alone. The next hit is not light sampled.
+                    if crossings >= max_crossings {
                         break;
                     }
+                    state.path.transparent += 1;
                     dp += h.t * spread;
                     let hit = o + d * h.t;
                     let mut tint = s.materials[tri.material];
@@ -3123,6 +3123,11 @@ impl World<'_> {
                 } else {
                     base
                 };
+                let base = if state.path.from_diffuse && !s.glass_caustics.unwrap_or([true; 2])[0] {
+                    base.without_reflective_caustics()
+                } else {
+                    base
+                };
                 let Some(i) = c.coat else { return base };
                 let coat = &s.coats[i];
                 if coat.weight == 0. && tri.coat_maps[0].is_none() {
@@ -3147,6 +3152,19 @@ impl World<'_> {
             });
             let bsdf = bsdf.map(|b| b.filtered(alpha_floor));
             let view = -d;
+            // kernel/closure/bsdf_util.h maybe_ensure_valid_specular_reflection: a glossy closure
+            // raises a shading normal whose mirror reflection would fall below the surface. A fully
+            // metallic lobe is all glossy; mixed lobes keep one normal for their diffuse part.
+            if bsdf
+                .as_ref()
+                .is_some_and(|b| b.metallic >= 1. && b.hair.is_none())
+                && graph_lobe.is_none_or(|g| g.hair.is_none() && !g.sheen)
+            {
+                let up = if ng.dot(view) < 0. { -ng } else { ng };
+                if (n - up).dot(n - up) > 1e-18 {
+                    n = valid_specular_normal(up, view, n);
+                }
+            }
             // Hair scatters around the strand in every direction. Its values
             // include the cosine, so no hemisphere of n or ng is culled.
             let hair = graph_lobe.and_then(|g| g.hair).map(|lobe| {
@@ -3239,7 +3257,7 @@ impl World<'_> {
             let point_limit = s
                 .point_clamp
                 .and(s.hit_clamp)
-                .map_or(0., |v| v[usize::from(bounce - state.portals > 0)]);
+                .map_or(0., |v| v[usize::from(bounce > 0)]);
             // A two-point leaf chooses one light by reservoir sampling. The
             // upper bit selects the importance bound (identical for point lights).
             let pair = s.cycles_box
@@ -3299,7 +3317,7 @@ impl World<'_> {
                 let mut cosine = if spherical { 1. } else { n.dot(w) / r };
                 match l.shape {
                     Shape::Point => cosine *= projection,
-                    Shape::Spot => cosine *= projection * l.spot(-w),
+                    Shape::Spot => cosine *= projection * l.spot_at(o, -w),
                     _ => cosine *= projection * (l.back.dot(w) / r).max(0.),
                 }
                 if r2 <= 0. || cosine <= 0. || smooth && ng.dot(w) <= 0. {
@@ -3588,6 +3606,30 @@ impl World<'_> {
         }
     }
 }
+/// kernel/closure/bsdf_util.h ensure_valid_specular_reflection: rotate the shading normal `n`
+/// toward the geometric normal `ng` (facing the view `i`) until the mirror reflection of `i`
+/// clears the surface by a cosine of min(0.9 i.ng, 0.01).
+pub fn valid_specular_normal(ng: V, i: V, n: V) -> V {
+    let r = n * (2. * n.dot(i)) - i;
+    let iz = i.dot(ng);
+    let threshold = (0.9 * iz).min(0.01);
+    if ng.dot(r) >= threshold {
+        return n;
+    }
+    let x = n - ng * n.dot(ng);
+    let x = if x.dot(x) > 0. { x.unit() } else { n };
+    let ix = i.dot(x);
+    let a = ix * ix + iz * iz;
+    let b = 2. * (a + iz * threshold);
+    let c = (threshold + iz).powi(2);
+    let root = (b * b - 4. * a * c).max(0.).sqrt();
+    let nz2 = if ix < 0. {
+        0.25 * (b + root) / a
+    } else {
+        0.25 * (b - root) / a
+    };
+    x * (1. - nz2).max(0.).sqrt() + ng * nz2.max(0.).sqrt()
+}
 pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
     let world = World {
         scene: s,
@@ -3850,7 +3892,7 @@ mod tests {
                 let mut lx = V::ZERO;
                 match l.shape {
                     Shape::Point => lx = at(x, l.position, l.power, &|_, _| 1.),
-                    Shape::Spot => lx = at(x, l.position, l.power, &|w, _| l.spot(-w)),
+                    Shape::Spot => lx = at(x, l.position, l.power, &|w, _| l.spot_at(x, -w)),
                     _ => {
                         let k = 48;
                         for a in 0..k {

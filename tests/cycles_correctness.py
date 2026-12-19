@@ -304,19 +304,20 @@ CONTROLS = {
     "portals-depth-3": portals(3),
     "glossy-normal-20deg": tilted_normal(20, 1., .06, "about 1: the reflection clears the surface"),
     "point-inside-sphere": inside_sphere("point 0 0 .5 1 1 1 radius 1 sphere\n"),
+    "ggx-peak-0.05": ggx_peak(.05),
+    "ggx-peak-0.03": ggx_peak(.03),
+    "caustics-off-metal": caustics_off,
+    "bokeh-polygon": bokeh,
+    "portals-depth-1": portals(1),
+    # Pinned Cycles renders 0.7261 at 4096 spp (tests/cycles_correctness_blender.py).
+    "glossy-normal-55deg": tilted_normal(55, .726, .03, "Cycles 0.726: the raised normal keeps part of the lobe"),
+    "spot-inside-sphere": inside_sphere("spot 0 0 .5 1 0 0 0 1 0 0 0 -1 60 0 1 1 1 radius 1 sphere\n"),
 }
 # name: (case, backlog id in docs/cycles-correctness.md)
 OPEN = {
-    "ggx-peak-0.05": (ggx_peak(.05), "B2"),
-    "ggx-peak-0.03": (ggx_peak(.03), "B2"),
-    "caustics-off-metal": (caustics_off, "B1"),
-    "bokeh-polygon": (bokeh, "B9"),
     "sheen-albedo-0.5": (sheen(.5, .0186), "B13"),
     "sheen-albedo-1": (sheen(1., .3419), "B13"),
     "clamp-area-direct": (area_clamped, "B3"),
-    "portals-depth-1": (portals(1), "B7"),
-    "glossy-normal-55deg": (tilted_normal(55, .5, .3, "about half the lobe, 0.2 to 0.8"), "B6"),
-    "spot-inside-sphere": (inside_sphere("spot 0 0 .5 1 0 0 0 1 0 0 0 -1 60 0 1 1 1 radius 1 sphere\n"), "B12"),
 }
 
 

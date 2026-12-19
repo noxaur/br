@@ -140,7 +140,9 @@ def check(args, root):
     # Inside a pair of parallel planes, a point light illuminates both
     # surfaces. With a mirror floor the second hit is the first diffuse
     # surface, so D=0 must still allow the ceiling to receive direct light.
-    for kind, material in (("diffuse", ""), ("mirror", " principled 1 0 multiscatter")):
+    # The mirror has roughness 0.1: a singular mirror (roughness 0, as in Cycles) never reflects a
+    # point light, so the third bounce would add nothing.
+    for kind, material in (("diffuse", ""), ("mirror", " principled 1 .1 multiscatter")):
         cavity = ("camera 0 0 .5 0 0 0 0 1 0 .05\npoint .35 0 .5 1 1 1\n"
                   f"mat floor .8 .8 .8{material}\nmat ceiling .8 .8 .8\n"
                   + "\n".join(plane("floor", 0) + plane("ceiling", 1)) + "\n")

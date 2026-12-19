@@ -86,7 +86,7 @@ impl Transport {
 
     pub fn can_scatter(&self, s: &Scene, depth: usize) -> bool {
         let [d, g, t] = s.surface_bounces.unwrap_or([depth as u32; 3]);
-        self.path.depth + self.portals < depth
+        self.path.depth < depth
             && self.path.diffuse <= d
             && self.path.glossy <= g
             && self.path.transmission <= t

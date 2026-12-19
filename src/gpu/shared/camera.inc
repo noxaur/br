@@ -51,7 +51,7 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         float dx=cos(a), dy=sin(a);
         if(blades>=3) {
             float sector=floor(u*blades), t=u*blades-sector;
-            a=rotation+turn*sector/blades;
+            a=rotation+.5f*turn*(2*sector-1)/blades;  // Cycles corners at rotation +- pi/n
             float b=a+turn/blades;
             dx=(1-t)*cos(a)+t*cos(b);
             dy=(1-t)*sin(a)+t*sin(b);

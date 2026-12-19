@@ -13,11 +13,18 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# The matrix under test runs as a renderer host whatever machine runs this test: on an Omarchy controller
+# (kernel release *-omarchy) tools/corpus.py would otherwise refuse to render in the throwaway checkouts.
+SITE = tempfile.mkdtemp(prefix="br-scene-tests-site-")
+Path(SITE, "sitecustomize.py").write_text(
+    "import platform\nplatform.release = lambda: '6.0-generic'\nplatform.node = lambda: 'scene-test'\n")
 
 
 def start(root, *args, extra=None, **popen):
+    path = os.pathsep.join(filter(None, [SITE, os.environ.get("PYTHONPATH")]))
     env = dict(os.environ, BR_TEST_BACKENDS="cpu,cuda,metal", BR_TEST_LOCAL_BACKENDS="cpu,metal",
-               BR_TEST_REMOTE_BACKENDS="cpu,cuda", BR_WORKERS="", BR_TEST_REPORT_DIR="", BR_TEST_STRICT="0")
+               BR_TEST_REMOTE_BACKENDS="cpu,cuda", BR_WORKERS="", BR_TEST_REPORT_DIR="", BR_TEST_STRICT="0",
+               PYTHONPATH=path)
     env.update(extra or {})
     return subprocess.Popen([sys.executable, "tools/scene_tests.py", *args], cwd=root, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **popen)
@@ -395,4 +402,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        shutil.rmtree(SITE, ignore_errors=True)

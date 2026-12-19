@@ -84,7 +84,7 @@ Format (whitespace separated, one record per line, '#' comments):
        from diffuse, glossy or transmission rays respectively; point, spot, ellipse and
        area end with "novolume" when the light is hidden from volume scattering)
       (analytic lights including Suns may end in link N, group 1..16, see docs/medium-fields.md)
-  glass_caustics R T (allow glass reflection and refraction after diffuse scattering, each 0 or 1, default 1)
+  glass_caustics R T (allow glossy reflection and refraction after diffuse scattering, each 0 or 1, default 1)
   filter_glossy amount (Cycles Filter Glossy in [0, 10], zero or absent disables)
   transparent_bounces N (Cycles transparent crossings including tinted shadows, 0..1024)
   roulette N (begin Russian roulette after N guaranteed surface scatters, 0..1024)
@@ -7431,7 +7431,9 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         lines.append("roulette %d" % max(1, cy.min_light_bounces))
     lines.append("surface_bounces %d %d %d" % (cy.diffuse_bounces, cy.glossy_bounces, cy.transmission_bounces))
     lines.append("filter_glossy " + f(cy.blur_glossy))
-    if not (cy.caustics_reflective and cy.caustics_refractive) and has_glass(mats, tris):
+    # Cycles applies both switches to every glossy and refractive closure after a diffuse scatter, so
+    # they matter for metals and specular layers as much as for glass.
+    if not (cy.caustics_reflective and cy.caustics_refractive):
         lines.append("glass_caustics %d %d" % (cy.caustics_reflective, cy.caustics_refractive))
     limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
     if any(limits):
