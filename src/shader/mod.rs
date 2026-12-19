@@ -351,6 +351,7 @@ impl Builder {
             };
             let expression = match (kind, args) {
                 ("empty", []) => Closure::Empty,
+                ("holdout", []) => Closure::Holdout,
                 ("diffuse" | "diffuse_weight", [c]) => {
                     Closure::Diffuse(color(c)?, normal, kind == "diffuse_weight")
                 }
@@ -689,6 +690,8 @@ pub struct Outputs {
     pub normal: Option<Vec3>,
     pub scattering: Option<closure::Scattering>,
     pub transparent: Vec3,
+    pub holdout: Vec3,
+    pub average_normal: Vec3,
     pub base: Option<Vec3>,
     pub metallic: Option<f32>,
     pub roughness: Option<f32>,
@@ -784,6 +787,9 @@ impl Program {
         self.metallic.is_some() || self.roughness.is_some()
     }
 
+    pub fn binds_holdout(&self) -> bool {
+        self.surface.iter().any(|c| matches!(c, Closure::Holdout))
+    }
     pub fn binds_transparent(&self) -> bool {
         self.transparent.is_some()
             || self.surface.iter().any(|c| {
@@ -923,6 +929,8 @@ impl Program {
         }
         let read = |id: u8| r[id as usize].clamp(0., 1.);
         Outputs {
+            average_normal: ctx.normal,
+            holdout: Vec3::ZERO,
             scattering: None,
             normal: read_normal(self.normal, &r),
             transparent: self.transparent.map_or(Vec3::ZERO, |rgb| {

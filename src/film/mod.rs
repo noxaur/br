@@ -1,4 +1,5 @@
 //! Sample ranges, shutter integration and output transforms shared by all launchers.
+mod catcher;
 use crate::{Options, Result, Scene, Vec3};
 use std::io::{BufWriter, Write};
 
@@ -13,6 +14,14 @@ pub enum Pass {
     Albedo,
     ShadingNormal,
     Samples,
+    Matte,
+    MatteAlpha,
+    Reference,
+    Background,
+    Coverage,
+    ShadowCatcher,
+    Direct,
+    Indirect,
 }
 
 #[derive(Clone, Default)]
@@ -38,13 +47,18 @@ impl Film {
                 "--pass" => {
                     film.pass = match value {
                         "combined" => Pass::Combined,
+                        "shadow-catcher" => Pass::ShadowCatcher,
+                        "matte" => Pass::Matte,
+                        "matte-alpha" => Pass::MatteAlpha,
+                        "direct" => Pass::Direct,
+                        "indirect" => Pass::Indirect,
                         "alpha" => Pass::Alpha,
                         "depth" => Pass::Depth,
                         "normal" => Pass::Normal,
                         "albedo" => Pass::Albedo,
                         "shading-normal" => Pass::ShadingNormal,
                         "samples" => Pass::Samples,
-                        _ => return Err("expected --pass combined|alpha|depth|normal|albedo|shading-normal|samples".into()),
+                        _ => return Err("expected --pass combined|alpha|depth|normal|albedo|shading-normal|samples|shadow-catcher|matte|matte-alpha|direct|indirect".into()),
                     };
                     2
                 }
@@ -134,7 +148,17 @@ impl Options {
         // Each lowering may reorder triangles or consume textures, so keep the source
         // until the last requested pass and shutter interval.
         let combined = self.film.pass == Pass::Combined;
-        let need_alpha = transparent
+        let catchers = scene.visibility.values().any(|v| v[2] & 48 == 16);
+        let resolve = catchers
+            && matches!(
+                self.film.pass,
+                Pass::Combined | Pass::Alpha | Pass::ShadowCatcher
+            );
+        let has_alpha = transparent
+            || catchers
+            || scene.visibility.values().any(|v| v[2] & 32 != 0)
+            || scene.shaders.iter().flatten().any(|s| s.binds_holdout());
+        let need_alpha = has_alpha
             && combined
             && (exr || self.film.srgb || self.film.agx || self.film.denoise || self.film.oidn);
         if self.spp != self.sample_total
@@ -171,6 +195,10 @@ impl Options {
                 let mut opts = self.clone();
                 opts.sample_start = lo;
                 opts.spp = hi - lo;
+                // Depth is a single camera sample, even for moving shutters.
+                if pass == Pass::Depth {
+                    opts.spp = 1;
+                }
                 samples += opts.spp;
                 if let Some((_, _, mask)) = batch {
                     opts.film.converged = mask.into();
@@ -201,7 +229,7 @@ impl Options {
                     }
                 }
                 let frame = render(scene, &opts)?;
-                if count == 1 || opts.spp == self.spp {
+                if pass == Pass::Depth || count == 1 || opts.spp == self.spp {
                     return Ok(frame);
                 }
                 if sum.is_empty() {
@@ -226,6 +254,7 @@ impl Options {
         } else {
             Vec::new()
         };
+        let mut stops = Vec::new();
         let mut rgb = if let Some(error) = self.film.adaptive {
             let batches = (total / count).clamp(1, 64);
             // Use equal-sized batches where possible. The final partial batch
@@ -244,6 +273,7 @@ impl Options {
                     .sum::<u32>();
                 let weight = f64::from(cumulative - samples);
                 samples = cumulative;
+                stops.push(cumulative);
                 for (j, p) in frame.iter().enumerate() {
                     if done[j] {
                         continue;
@@ -268,14 +298,89 @@ impl Options {
         } else if self.film.pass == Pass::Samples {
             Vec::new()
         } else {
-            integrate(self.film.pass, None)?
+            let pass = if resolve || self.film.pass == Pass::Indirect {
+                Pass::Combined
+            } else {
+                self.film.pass
+            };
+            integrate(pass, None)?
         };
         if self.film.pass == Pass::Samples {
             rgb = std::mem::take(&mut counts);
         }
-        let alpha = need_alpha
-            .then(|| integrate(Pass::Alpha, None))
-            .transpose()?;
+        // Replay the same accepted sample batches for every component of a quotient.
+        let mut plane = |pass| -> Result<Image> {
+            if stops.is_empty() {
+                return integrate(pass, None);
+            }
+            let batches = (total / count).clamp(1, 64);
+            let mut result = vec![[0.; 3]; counts.len()];
+            let mut start = 0;
+            for (i, &end) in stops.iter().enumerate() {
+                let done: Vec<_> = counts.iter().map(|p| p[0] <= start as f32).collect();
+                let frame = integrate(pass, Some((i as u32, batches, &done)))?;
+                for (j, px) in result.iter_mut().enumerate() {
+                    if !done[j] {
+                        for c in 0..3 {
+                            px[c] += frame[j][c] * (end - start) as f32 / counts[j][0];
+                        }
+                    }
+                }
+                start = end;
+            }
+            Ok(result)
+        };
+        let mut alpha = None;
+        let mut layers = if resolve {
+            let layers = catcher::Layers::resolve(
+                &mut rgb,
+                &mut alpha,
+                transparent,
+                scene.catcher_pass,
+                &mut plane,
+            )?;
+            if self.film.pass == Pass::Alpha {
+                rgb = alpha.take().unwrap();
+            }
+            if self.film.pass == Pass::ShadowCatcher {
+                rgb = layers.shadow.clone();
+            }
+            Some(layers)
+        } else {
+            if self.film.pass == Pass::ShadowCatcher {
+                rgb.fill([1.; 3]);
+            }
+            if self.film.pass == Pass::Indirect {
+                for (p, d) in rgb.iter_mut().zip(plane(Pass::Direct)?) {
+                    for c in 0..3 {
+                        p[c] -= d[c];
+                    }
+                }
+            }
+            if need_alpha || (exr && self.film.pass == Pass::Matte) {
+                alpha = Some(plane(if combined {
+                    Pass::Coverage
+                } else {
+                    Pass::MatteAlpha
+                })?);
+            }
+            None
+        };
+        if let Some(a) = &mut alpha {
+            for p in a {
+                *p = p.map(|v| v.clamp(0., 1.));
+            }
+        }
+        if matches!(self.film.pass, Pass::Alpha | Pass::MatteAlpha) {
+            for p in &mut rgb {
+                *p = p.map(|v| v.clamp(0., 1.));
+            }
+        }
+        if self.film.pass == Pass::Matte {
+            for p in &mut rgb {
+                *p = p.map(|v| v * film_gain);
+            }
+        }
         let guides = self.film.oidn || self.film.multilayer;
         let albedo = guides.then(|| integrate(Pass::Albedo, None)).transpose()?;
         let shading = guides
@@ -348,13 +453,13 @@ impl Options {
             .then(|| integrate(Pass::Normal, None))
             .transpose()?;
         let mut channels = vec![("B", &rgb, 2), ("G", &rgb, 1), ("R", &rgb, 0)];
-        if combined {
+        if combined || self.film.pass == Pass::Matte {
             channels.insert(
                 0,
                 (
                     "A",
                     alpha.as_ref().unwrap_or(&rgb),
-                    if transparent { 0 } else { 3 },
+                    if alpha.is_some() { 0 } else { 3 },
                 ),
             );
         }
@@ -384,6 +489,20 @@ impl Options {
                 ("ViewLayer.Denoising Normal.Z", n, 2),
                 ("ViewLayer.Sample Count.X", &counts, 0),
             ]);
+            if let Some(l) = &mut layers {
+                for p in &mut l.matte {
+                    *p = p.map(|v| v * film_gain);
+                }
+                channels.extend([
+                    ("ViewLayer.Shadow Catcher.R", &l.shadow, 0),
+                    ("ViewLayer.Shadow Catcher.G", &l.shadow, 1),
+                    ("ViewLayer.Shadow Catcher.B", &l.shadow, 2),
+                    ("ViewLayer.Shadow Catcher Matte.R", &l.matte, 0),
+                    ("ViewLayer.Shadow Catcher Matte.G", &l.matte, 1),
+                    ("ViewLayer.Shadow Catcher Matte.B", &l.matte, 2),
+                    ("ViewLayer.Shadow Catcher Matte.A", &l.alpha, 0),
+                ]);
+            }
             channels.sort_by_key(|c| c.0);
         }
         self.exr(&channels, aspect)

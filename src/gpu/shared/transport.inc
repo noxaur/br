@@ -1,6 +1,16 @@
 // Shared CUDA / Metal path transitions. The closure evaluator, emitter and
 // integrator use the same ShaderPath. A null crossing leaves its event intact.
 BR_SHADER(
+// Serialized Pass discriminants in camera[4].z. camera[0].w still selects
+// radiance, coverage, depth or a denoising guide in the existing kernels.
+enum FilmPass {
+    FILM_ALPHA=1, FILM_NORMAL=3, FILM_MATTE=7, FILM_MATTE_ALPHA=8,
+    FILM_REFERENCE=9, FILM_BACKGROUND=10, FILM_DIRECT=13
+};
+BR_FN float filmMeanRGB(BR_VEC w) {
+    BR_VEC scale={1.f/3,1.f/3,1.f/3};
+    return dot(w,scale);
+}
 // Direct-light masks share the conditional lobe probabilities of world
 // visibility. A Lambert closure has no specular share.
 BR_FN int excludedLights(BR_FRAME data,int triangle) {
@@ -18,7 +28,26 @@ BR_FN int emitterGroup(BR_FRAME data,int i) {
 }
 // Ray kinds: 1 camera, 2 diffuse or 4 glossy, plus 8 after transmission. Cycles shows an
 // object to a transmitted ray when either its scatter type or transmission is visible.
+// -1: full holdout, 0: keep this surface, 1: continue through it.
+BR_FN int filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv,
+                      BR_VEC p, BR_VEC d, float dp, ShaderPath path, float threshold, int crossings) {
+    if(!(int(data[5].z)&1024)) return 0;
+    auto entry=data[BR_BITS(data[0].w)+ntri+h];
+    int code=BR_BITS(entry.x);
+    if(!code) return 0;
+    BR_VEC zero={};
+    ShaderSurface lobe=shaderSurface(data+code,data+BR_BITS(data[4].w),corners,BR_BITS(entry.y),
+        uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero);
+    if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return -1;
+    if(threshold>0 && filmMeanRGB(lobe.transparent)>1-threshold)
+        return crossings+1<int(fabs(entry.w)) ? 1 : -1;
+    return 0;
+}
+BR_FN int filmRole(BR_FRAME data,int i) {
+    return i>=0 && (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-i].w)&48 : 0;
+}
 BR_FN bool rayHidden(BR_FRAME data,int i,int kind) {
+    if (i>=0 && (kind&16) && filmRole(data,i)!=16) return true;
     if(!(i>=0 && (int(data[5].z)&4096))) return false;
     int flags=int(data[BR_BITS(data[3].w)-1-i].w);
     return (flags&kind&7)!=0 && (!(kind&8) || (flags&8));

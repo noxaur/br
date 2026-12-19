@@ -202,7 +202,7 @@ BR_FN float walkCosine(float g, float u) {
 struct ShaderSurface {
     BR_VEC base;
     float metallic, roughness;
-    BR_VEC emission, transparent;
+    BR_VEC emission, transparent, holdout;
     float ior, multi, weight;
     bool crossing;
     BR_VEC normal;
@@ -215,6 +215,7 @@ struct ShaderSurface {
     float boundary;
     bool translucent, toon;
     float size, refraction;
+    BR_VEC averageNormal;
 };
 BR_FN float toonWeight(ShaderSurface lobe, float c) {
     if (!lobe.toon) return 1;
@@ -396,7 +397,8 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
         BR_VEC weights[64] = {};
         BR_VEC white = {1,1,1};
         weights[count - 1] = white;
-        BR_VEC diffuse = {}, tint = {}, le = {};
+        BR_VEC avgN = {};
+        BR_VEC diffuse = {}, tint = {}, le = {}, holdout = {};
         float total = 0;
         for (int i = count - 1; i >= 0; --i) {
             BR_VEC w = weights[i];
@@ -405,7 +407,8 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
             auto leaf = nodes[3*i];
             auto arg = nodes[3*i+1];
             int kind = int(leaf.x);
-            if (kind == 6 || kind == 7) {
+            if (kind == 16) holdout = holdout + w;
+            else if (kind == 6 || kind == 7) {
                 float f = kind == 7 ? shaderUnit(r[int(arg.z)]) : 1;
                 weights[int(arg.x)] = weights[int(arg.x)] + w*(kind == 7 ? 1-f : 1.f);
                 weights[int(arg.y)] = weights[int(arg.y)] + w*f;
@@ -459,11 +462,20 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                     else le=le+rgb*w*higher(r[int(arg.x)],0);
                 }
             }
+            if(kind!=0 && kind!=3 && kind!=6 && kind!=7 && kind!=16) {
+                BR_VEC nw=weights[i];
+                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14)
+                    nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
+                BR_VEC n=shaderNormal(arg.w,r);
+                avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
+            }
         }
         ShaderSurface result = {};
+        result.averageNormal=dot(avgN,avgN)>1e-30f ? BR_NORM(avgN) : ctx.normal;
         result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
                            lower(higher(le.z,-1e12f),1e12f)};
         result.transparent = tint;
+        result.holdout = holdout;
         result.metallic = -1;
         result.attenuation = white;
         float d = higher(diffuse.x,higher(diffuse.y,diffuse.z));
@@ -484,7 +496,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 auto arg = nodes[3*i+1];
                 BR_VEC w = weights[i];
                 float magnitude = higher(w.x,higher(w.y,w.z));
-                if (magnitude==0 || (leaf.x!=4 && leaf.x!=5 && leaf.x<8 && !(leaf.x==1 && arg.w!=0))) continue;
+                if (leaf.x==16 || magnitude==0 || (leaf.x!=4 && leaf.x!=5 && leaf.x<8 && !(leaf.x==1 && arg.w!=0))) continue;
                 selected = i;
                 result.attenuation = w*(1/magnitude);
                 end += magnitude;
@@ -608,7 +620,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
     emission.z = lower(higher(emission.z, 0) * strength, 1e12f);
     auto pass = program[3];
     BR_VEC tint = {higher(r[int(pass.x)], 0), higher(r[int(pass.y)], 0), higher(r[int(pass.z)], 0)};
-    ShaderSurface result = {base, metallic, roughness, emission, tint, 0, 0, 1, false, shaderNormal(program[1].w,r)};
+    ShaderSurface result = {base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};
     return result;
 }
 // Evaluate at the actual triangle sample for both path hits and mesh light samples.

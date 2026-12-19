@@ -8,7 +8,7 @@
          [--timeout SECONDS] [--commit REV] [--verbose] [--grouped-lights]
          [--fp64-accum] [--split N | --split-sequence N]
          (--check | --fixture NAME | scene.br frame.pfm width height spp depth seed)
-  br [cpu|cuda|metal] [--sample-range START TOTAL] [--pass combined|alpha|depth|normal|albedo|shading-normal|samples]
+  br [cpu|cuda|metal] [--sample-range START TOTAL] [--pass combined|alpha|depth|normal|albedo|shading-normal|samples|shadow-catcher|matte|matte-alpha|direct|indirect]
          [--transparent] [--multilayer] [--denoise|--oidn] [--adaptive ERROR] [--exposure STOPS] [--view linear|srgb|agx]
          scene.br frame.pfm|frame.exr width height spp depth seed
   br (cuda|metal) --grouped-lights scene.br frame.pfm width height spp depth seed
