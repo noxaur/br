@@ -429,6 +429,23 @@ def fractional_emission_mix():
         link(tree, mix, out)
 
 
+@case(depth=5, samples=1024, abs_tol=.015, rel_tol=.08)
+def translucent_bounces():
+    """kernel/closure/bsdf_diffuse.h: Translucent scatter is a transmission bounce on a diffuse, transmitted
+    ray. With Diffuse bounces 0 the light still passes the leaf, and a world hidden from transmission is
+    hidden from it (B17, #36)."""
+    import bpy
+    cy = bpy.context.scene.cycles
+    cy.diffuse_bounces, cy.transmission_bounces = 0, 3
+    world(.9, .8, .7)
+    bpy.context.scene.world.cycles_visibility.transmission = False
+    leaf = plane(3, (0, 0, 1))
+    material(leaf, "BsdfTranslucent", Color=(.6, .9, .4))
+    material(plane(8), "BsdfDiffuse", Color=(.8, .8, .8))
+    lamp("SUN", energy=2.)
+    bpy.context.object.rotation_euler = (.35, .2, 0)
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]

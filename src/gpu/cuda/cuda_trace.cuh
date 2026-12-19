@@ -2131,7 +2131,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (cyclesBoxMode && sk>=0) d = cyclesDiffuse(n,cyclesDraw(sequence,19+16*(b+crossings)));
       else d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
       if ((index || mapped) && dot(ng, d) <= 0) break;
-      worldMask = worldVisibility(worldFlags, 32);
+      // Translucent rays are diffuse and transmitted: a world hidden from either is hidden.
+      worldMask = worldVisibility(worldFlags, lobe.translucent ? 32 | 128 : 32);
       bsdfPdf = dot(n, d) * invPi;
       T = T * toonWeight(lobe,dot(n,d));
     }
@@ -2149,6 +2150,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       lightPdf = bsdfPdf;
     }
     path = advancePath(path, diffuse, hairReflect);
+    // Translucent scatter is LABEL_TRANSMIT | LABEL_DIFFUSE: a transmission bounce (B17).
+    if (lobe.translucent && diffuse) { --path.diffuse; ++path.transmission; }
     path.transmitted=lobe.translucent || !hairReflect;
     path.singular=lightRay==1;
   }

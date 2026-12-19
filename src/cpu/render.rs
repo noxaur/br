@@ -55,7 +55,8 @@ impl LightRay {
         if self.local_mis {
             diffuse && glossy
         } else if self.diffuse {
-            diffuse
+            // A translucent ray is diffuse and transmitted: a light hidden from either misses it.
+            diffuse && (self.reflected || transmission)
         } else if self.reflected {
             glossy
         } else {
@@ -3582,14 +3583,17 @@ impl World<'_> {
                     };
                 }
             } else {
-                state.scatter(s, true, true);
+                if translucent {
+                    state.scatter_translucent(s);
+                } else {
+                    state.scatter(s, true, true);
+                }
                 d = if s.cycles_box && glass_diffuse.is_none() {
                     let [u, v, _] = st.cycles(si, 19 + 16 * step as u32);
                     crate::cycles_sampling::diffuse(n, u, v)
                 } else {
                     hemisphere(n, phi * TAU, r2)
                 };
-                state.path.transmitted = translucent;
                 throughput = throughput * toon_weight(toon, n.dot(d));
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
@@ -3598,7 +3602,7 @@ impl World<'_> {
                         excluded,
                         local_mis: true,
                         diffuse: true,
-                        reflected: true,
+                        reflected: !translucent,
                         pdf,
                     });
                 }

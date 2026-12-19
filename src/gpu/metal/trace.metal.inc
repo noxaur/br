@@ -2398,7 +2398,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(cyclesBoxMode && special>=0) d=cyclesDiffuse(n,cyclesDraw(sequence,19+16*(bounce+crossings)));
                 else d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
                 if((index || mapped) && dot(ng,d)<=0) break;
-                worldMask=worldVisibility(worldFlags,32);
+                worldMask=worldVisibility(worldFlags,lobe.translucent ? 32|128 : 32);  // translucent: diffuse and transmitted
                 bsdfPdf=dot(n,d)*M_1_PI_F;
                 weight*=toonWeight(lobe,dot(n,d));
             }
@@ -2415,6 +2415,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 lightPdf=bsdfPdf;
             }
             path=advancePath(path,diffuseLobe,hairReflect);
+            // Translucent scatter is LABEL_TRANSMIT | LABEL_DIFFUSE: a transmission bounce (B17).
+            if(lobe.translucent && diffuseLobe) { --path.diffuse; ++path.transmission; }
             path.transmitted=lobe.translucent || !hairReflect;
             path.singular=lightRay==1;
         }
