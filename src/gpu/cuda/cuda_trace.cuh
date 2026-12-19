@@ -1096,6 +1096,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   float sx = 2.0f * (x + jx) / job.width - 1.0f, sy = 2.0f * (y + jy) / job.height - 1.0f;
   V camera=data[job.camera_offset], axis=data[job.camera_offset+2];
   P3 guide = {};
+  int filmPass=int(data[job.camera_offset+4].z);
+  float glassLimit=data[job.camera_offset+4].y;
+  float survival=1;
+  bool catcherHit=false;
+  int glassDepth=0;
   float coverage=1, lensU=0, lensV=0;
   if (camera.y>0 && cyclesBoxMode) {
     P3 lens = cyclesDraw(sequence,1);
@@ -1143,13 +1148,37 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
     int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
-    if (rayHidden(data,h,rayKind)) h=linkedHit(scene,data,job.ntri,o,d,INFINITY,-rayKind,t,uv);
-    if (camera.w==2 || camera.w==3) {
-      if (h>=0) L=camera.w==2 ? mk(t+primary.clip,t+primary.clip,t+primary.clip) : hitNormal(tri+4*h,d);
-      break;
+    bool cameraPath=b==glassDepth;
+    if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
+    int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
+    if (rayHidden(data,h,visibilityKind)) h=linkedHit(scene,data,job.ntri,o,d,INFINITY,-visibilityKind,t,uv);
+    int role=filmRole(data,h);
+    bool holdout=cameraPath && (role&32);
+    if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
+        path.distance=passedDistance+t;
+        path.transparent=crossings;
+        int action=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
+                               data[job.camera_offset+4].w,crossings);
+        if(action<0) break;
+        if(action>0) {
+            o=o+d*(t+1e-4f);
+            passedDistance=path.distance;
+            ++crossings;
+            --b;
+            continue;
+        }
+        if(holdout) break;
+    }
+    if(camera.w==2) {
+        if(h>=0 && !holdout) {
+            P3 delta=o+d*t-mk(data[0]);
+            float z=camera.x>=2 ? sqrt(dot(delta,delta)) : dot(delta,mk(axis));
+            L=mk(0,0,0)+mk(1,1,1)*z;
+        }
+        break;
     }
     if (camera.w>=4 && h<0) break;
-    if (camera.w==1 && b>0) break;
+
     if (b == 0 && camera.w == 0) {
       for (int k = 0; k < job.nlight; ++k) {
         const V* lamp = lit + 5*k;
@@ -1185,17 +1214,45 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       // The segment to the hit, or to infinity on escape: in-scattering while surface NEE
       // would still run, with the throughput before the segment, then its extinction.
       float tend = h < 0 ? INFINITY : t;
-      if (canScatter) L = L + T * inScatter<Scene, Grouped>(scene, job, lit, media, nm, o, d, tend, key, mask, s, b, pix,
+      if (canScatter && (filmPass!=FILM_REFERENCE || catcherHit)) L = L + T * inScatter<Scene, Grouped>(scene, job, lit, media, nm, o, d, tend, key, mask, s, b, pix,
                                                                       nmAll, nmOut, inside, sglass, crossings,path);
       int offset = __float_as_int(media[-1].z);
       if (offset) L = L + T * volumeEmission(media, nm, offset, o, d, tend, inside,rayKind);
       T = T * transmittance(media, nm, o, d, tend, inside,rayKind);
       if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;  // opaque: nothing further can add light
     }
-    if (h < 0) {
-      if (camera.w==1) {coverage=1-(T.x+T.y+T.z)/3; break;}
-      if (axis.w && b==0) break;
-      P3 sky = worldRadiance(data, d)*skyFactor(data,d,path) * worldMask;
+    // Integrate the last uncompensated transparent roulette trial.
+    float matteProbability=1;
+    if(filmPass==FILM_MATTE_ALPHA && crossings>data[job.camera_offset+5].x && survival>0) {
+        matteProbability=fminf(1.f,sqrtf(fmaxf(T.x,fmaxf(T.y,T.z))/survival));
+        survival*=matteProbability;
+        if(h>=0 && __float_as_int(data[1].w)) {
+            auto emission=data[__float_as_int(data[1].w)+h];
+            if(emission.x>0 || emission.y>0 || emission.z>0) matteProbability=1;
+        }
+    }
+    if(cameraPath && !catcherHit && role==16) {
+        catcherHit=true;
+        if(filmPass==FILM_MATTE) break;
+        if(filmPass==FILM_MATTE_ALPHA) {coverage-=matteProbability*filmMeanRGB(T); break;}
+        if(filmPass==FILM_BACKGROUND) {L=mk(0,0,0)+T*worldRadiance(data,d)*skyFactor(data,d,path)*worldMask; break;}
+        if(filmPass==FILM_REFERENCE) {
+            L=mk(0,0,0);
+            nm=nmOut=0;
+        }
+    }
+    if(h<0) {
+        if(cameraPath && filmPass==FILM_BACKGROUND) {
+            catcherHit=true;
+            L=mk(0,0,0)+T*worldRadiance(data,d)*skyFactor(data,d,path)*worldMask;
+            break;
+        }
+        if(camera.w==1) {
+            if(cameraPath && (axis.w || filmPass==FILM_ALPHA)) coverage-=filmMeanRGB(T);
+            break;
+        }
+        if(axis.w && cameraPath) break;
+      P3 sky = worldRadiance(data,d)*skyFactor(data,d,path) * worldMask;
       // Camera rays see each camera-visible finite Sun disk: radiance E / (pi sin^2(angle / 2)).
       for (int k = 0, nsun = b == 0 && job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {
         const V* sun = data + job.sun_offset + 1 + 3 * k;
@@ -1231,7 +1288,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       L=L+capHit(T*le,cap);
     }
     // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
-    if (sk >= 0 && __float_as_int(data[1].w)) {
+    bool hasTint=(worldFlags&1024) && data[__float_as_int(data[0].w)+job.ntri+h].w!=0;
+    P3 beforeEmission=L;
+    if(holdout && !hasTint) { coverage-=filmMeanRGB(T); break; }
+    if (!holdout && sk >= 0 && __float_as_int(data[1].w)) {
       P3 le = emittedAt(data, corners, job.ntri, h, uv, d, shaderPath, rayDP + t*rayDD);
       if (b > 0 && !noMis && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
@@ -1252,7 +1312,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (cyclesDraw(sequence,16*(1+b+crossings)).x >= probability) break;
       T = T * (1.f / probability);
     }
-    ShaderSurface lobe = {};
+    if(filmPass==FILM_DIRECT && b>0 && !hasTint) break;
+    ShaderSurface lobe={};
     bool composed = false;
     if (worldFlags & 1024) {
       V entry = data[__float_as_int(data[0].w) + job.ntri + h];
@@ -1265,7 +1326,22 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                              uv, o+d*t, shaderContext(tri+4*h, corners, __float_as_int(entry.y), uv, d, rayDP+t*rayDD, shaderPath),
                              mk(0,0,0), -1, 0, mk(0,0,0), pick, canScatter,
                              crossings+1 < int(fabsf(entry.w)), !path.fromDiffuse || !(worldFlags & 512));
-        if (lobe.weight == 0) break;
+        if(filmPass==FILM_NORMAL) {
+            guide=dot(lobe.holdout,mk(1,1,1))==3 ? mk(0,0,0) : lobe.averageNormal;
+            break;
+        }
+        if(holdout) {
+            coverage-=dot(T,mk(1,1,1)-lobe.transparent)/3.f;
+            if(crossings+1>=int(fabsf(entry.w)) || dot(lobe.transparent,mk(1,1,1))<=0) break;
+            lobe.weight=1;
+            lobe.base=lobe.transparent;
+            lobe.attenuation=mk(1,1,1);
+            lobe.crossing=true;
+        } else if(cameraPath) {
+            coverage-=dot(T,lobe.holdout)/3.f;
+            if(dot(lobe.holdout,mk(1,1,1))==3) { L=beforeEmission; break; }
+        }
+        if(lobe.weight==0) break;
         if (lobe.invAbbe>0) {
           if (spectralChannel<0) {
             float band, unusedBand;
@@ -1289,10 +1365,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
       }
     }
+    if(filmPass==FILM_DIRECT && b>0 && composed) break;
     float alphaFloor = minPdf < job.filter_glossy ? .5f*sqrtf(1-minPdf/job.filter_glossy) : 0.f;
     GlassFilter gf = {};
     P3 glassNormal = {};
-    if (camera.w>=4 && (sk < 0 || lobe.ior > 0)) {
+    if (camera.w>=4 && (sk < 0 || lobe.ior > 0) &&
+        !(filmPass==FILM_NORMAL && sk<0 && corners[3*(-sk-1)].w==3)) {
       P3 gn=tri[4*h+1].w==2.f ? ribbonNormal(mk(tri[4*h+1])-mk(tri[4*h]),d,uv.y) : triNormal(tri+4*h);
       guide=camera.w==4 ? (composed ? lobe.base : mk(tri[4*h+3])) :
           (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : gn*(dot(gn,d)<0 ? 1.f : -1.f));
@@ -1312,7 +1390,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         L = L + capHit(T * (rgb * rgb) * strength, cap);
         break;
       }
-      if (b >= job.depth || (sp.w == 3.0f && !canScatter)) break;
+      if (filmPass!=FILM_NORMAL && (b >= job.depth || (sp.w == 3.0f && !canScatter))) break;
       rayDP += t * rayDD;
       if (sp.w == 3.0f) {
         // Glass: sp = {ior, Principled transmission or -1, medium, 3}.
@@ -1344,6 +1422,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
         if (composed && dot(lobe.normal, lobe.normal) > 0) n = lobe.normal;
         if (!composed) n = glassBumps(corners + 3 * (-sk - 1), o + d * t, n, ng, rayDP);
+        if(filmPass==FILM_NORMAL) { guide=n; break; }
         if (!(dot(d, n) < 0.0f)) n = ng;
         P3 wi = d;
         bool reflect = false;
@@ -1440,6 +1519,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           rayDD = fmaxf(rayDD, bumpWiden());
           noMis = true;
           worldMask = worldVisibility(worldFlags, gs.diffuse ? 32 : gs.reflect ? 64 : 128);
+          if(cameraPath && !gs.diffuse && !gs.reflect && alpha<=glassLimit) ++glassDepth;
           path = advancePath(path, gs.diffuse, gs.reflect);
           continue;
         }
@@ -1459,6 +1539,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           d = wi;
           noMis = true;
           worldMask = worldVisibility(worldFlags, reflect ? 64 : 128);
+          if(cameraPath && !reflect && alpha<=glassLimit) ++glassDepth;
           path = advancePath(path, false, reflect);
           path.singular=true;
           previousExcluded=excluded;
@@ -1591,9 +1672,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (dot(surface.normal, surface.normal) > 0) { n = surface.normal; mapped = true; }
           alb = surface.base;
           P3 tint = surface.transparent;
+          if(filmPass==FILM_NORMAL) { guide=n; break; }
+            if(holdout) {
+              coverage-=dot(T,mk(1,1,1)-tint)/3.f;
+              if(crossings+1>=int(fabsf(entry.w)) || dot(tint,mk(1,1,1))<=0) break;
+          }
           float passWeight = fmaxf(tint.x, fmaxf(tint.y, tint.z));
           if (passWeight > 0 && crossings + 1 < int(fabsf(entry.w))) {
-            float reflectWeight = canScatter ? fmaxf(0.f, fmaxf(alb.x, fmaxf(alb.y, alb.z))) : 0.f;
+            float reflectWeight=canScatter && !holdout ? fmaxf(0.f, fmaxf(alb.x, fmaxf(alb.y, alb.z))) : 0.f;
             float chance = passWeight / (passWeight + reflectWeight);
             float pick, unused;
             sobol2(key, mask, (unsigned)s, 0x52000000u + (unsigned)(b + crossings), pick, unused);
@@ -1667,7 +1753,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       }
     }
     if (camera.w>=4) { guide=camera.w==4 ? alb : n; break; }
-    if (!canScatter) break;
+    if(!canScatter || (filmPass==FILM_DIRECT && b>0)) break;
     if(lobe.translucent) {
         ng=ng*(-1.f); n=n*(-1.f); ns=ns*(-1.f);
         p=p+ng*2e-4f;
@@ -2044,6 +2130,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     path.transmitted=lobe.translucent || !hairReflect;
     path.singular=lightRay==1;
   }
+  if(!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)) L=mk(0,0,0);
   if (camera.w>=4) L=guide;
   if (camera.w==1) L=mk(coverage,coverage,coverage);
   if (job.fp64_accum) {  // --fp64-accum: acc holds double sums of the float L

@@ -123,6 +123,10 @@ pub(super) fn load(header: &str, reader: impl BufRead, gpu: bool) -> Result<Scen
             .parse(index)
             .map_err(|e| format!("stratum {index}: {e}"))?;
         if sample.pixel_aspect != scene.pixel_aspect
+            || sample.pass_alpha_threshold != scene.pass_alpha_threshold
+            || sample.catcher_pass != scene.catcher_pass
+            || sample.transparent_roulette != scene.transparent_roulette
+            || sample.transparent_glass != scene.transparent_glass
             || sample.transparent_film != scene.transparent_film
             || sample.film_exposure != scene.film_exposure
         {

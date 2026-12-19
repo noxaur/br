@@ -526,6 +526,8 @@ class ShaderGraph:
 
         if node.type == "REROUTE":
             return read(inputs[0])
+        if node.type == "HOLDOUT":
+            return leaf("holdout")
         if node.type == "BSDF_TRANSPARENT":
             color = read(inputs["Color"])
             if self.material and not self.material.use_transparent_shadow:
@@ -3791,7 +3793,7 @@ def material_params(mat, images, special_warned=False, graph=None):
                     warn("material %s: %s" % (mat.name, note))
                 return (0.0, 0.0, 0.0), None, None, None, None, emission
             elif graph and not special_warned and (surface.links[0].from_socket.type != "SHADER" or
-                    shader.type in {"MIX_SHADER", "ADD_SHADER", "REROUTE", "BSDF_TRANSPARENT", "GROUP",
+                    shader.type in {"MIX_SHADER", "ADD_SHADER", "REROUTE", "BSDF_TRANSPARENT", "HOLDOUT", "GROUP",
                                     "INDEX_SWITCH", "MENU_SWITCH", "SWITCH", "NodeEnableOutput", "NodeSeparateBundle"}):
                 try:
                     composed = graph.bind(surface, "surface")
@@ -4324,6 +4326,12 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         line += "\nfilm_exposure " + f(gain)
     if transparent:
         line += "\nfilm_transparent"
+        if scene.cycles.film_transparent_glass:
+            line += "\ntransparent_glass " + f(scene.cycles.film_transparent_roughness)
+    if bpy.context.view_layer.pass_alpha_threshold != .5:
+        line += "\npass_alpha_threshold " + f(bpy.context.view_layer.pass_alpha_threshold)
+    if bpy.context.view_layer.cycles.use_pass_shadow_catcher:
+        line += "\nshadow_catcher_pass"
     if endpoints and scene.render.use_motion_blur:
         original = scene.frame_current + scene.frame_subframe
         poses = []
@@ -5986,7 +5994,7 @@ def receiver_groups(dg, shadows=False):
     return groups
 
 
-def link_options(ob, groups, shadows):
+def link_options(ob, groups, shadows, inst):
     """The object record suffix for light linking, shadow linking and ray visibility; empty when nothing applies."""
     excluded = sum(1 << (i-1) for i, include, exclude in groups.values()
                    if ob.original in exclude or (include and ob.original not in include))
@@ -6001,6 +6009,11 @@ def link_options(ob, groups, shadows):
     for kind in ("camera", "diffuse", "glossy", "transmission"):
         if not getattr(ob, "visible_" + kind, True):
             options += " no" + kind
+    parent = inst.parent if inst.is_instance and inst.parent else ob
+    if ob.is_shadow_catcher or parent.is_shadow_catcher:
+        options += " shadow_catcher"
+    if parent.is_holdout or parent.original.holdout_get():
+        options += " holdout"
     return options
 
 
@@ -6229,7 +6242,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if ob.type == "CURVES":
             start = len(tris)
             hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs)
-            objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows))
+            objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
             message = "object %s: Grease Pencil strokes are not exported" % ob.name
@@ -6238,7 +6251,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
-                                     link_options(ob, groups, shadows))
+                                     link_options(ob, groups, shadows, inst))
             continue
         if ob.type not in {"MESH", "CURVE", "SURF", "META", "FONT"}:
             continue
@@ -6434,7 +6447,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         tagged = any(layers[n][4] for n in names if n in layers) or any(
             op == "closure_subsurface" and "walk" in args
             for n in names if n in graphs for op, *args in graphs[n].nodes)
-        options = link_options(ob, groups, shadows)
+        options = link_options(ob, groups, shadows, inst)
         tagged = tagged or bool(options)
         if tagged:
             tris.append("object %d" % objects + options)
@@ -7411,6 +7424,8 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     # Total path depth remains a br CLI setting. Export the independent Cycles lobe limits.
     cy = scene.cycles
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
+    if cy.min_transparent_bounces:
+        lines.append("transparent_roulette %d" % cy.min_transparent_bounces)
     # The first reflection or transmission is guaranteed in Cycles.
     if cy.min_light_bounces or sample_clamp:
         lines.append("roulette %d" % max(1, cy.min_light_bounces))

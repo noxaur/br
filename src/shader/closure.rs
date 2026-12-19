@@ -5,6 +5,7 @@ use super::{Frame, LIMIT, Vec3};
 #[derive(Clone, Copy)]
 pub(super) enum Closure {
     Empty,
+    Holdout,
     Diffuse([u8; 3], Normal, bool),
     Translucent([u8; 3], Normal),
     Toon([u8; 3], u8, u8, Normal),
@@ -86,11 +87,8 @@ impl Closure {
         result
     }
 
-    // GPU lowering. The CPU reference interpreter consumes the typed IR directly.
-    pub(super) fn pack(self, glass_offset: f32, boundary: u8) -> [Frame; 3] {
-        let mut extra = [0.; 4];
-        let mut axis = 0.;
-        let normal = match self {
+    fn normal(self) -> Normal {
+        match self {
             Diffuse(_, n, _)
             | Translucent(_, n)
             | Toon(_, _, _, n)
@@ -101,8 +99,16 @@ impl Closure {
             | Subsurface(_, _, _, n, _)
             | Layer(_, _, _, _, _, n, _) => n,
             _ => None,
-        };
+        }
+    }
+
+    // GPU lowering. The CPU reference interpreter consumes the typed IR directly.
+    pub(super) fn pack(self, glass_offset: f32, boundary: u8) -> [Frame; 3] {
+        let mut extra = [0.; 4];
+        let mut axis = 0.;
+        let normal = self.normal();
         let (op, rgb, x, y, z) = match self {
+            Holdout => (16, [0; 3], 0, 0, 0),
             Empty => (0, [0; 3], 0, 0, 0),
             Diffuse(c, _, weight) => (1, c, u8::from(weight), 0, 0),
             Translucent(c, _) => (12, c, 0, 0, 0),
@@ -246,6 +252,8 @@ pub(super) fn interpret(
     let mut weights = [[0f32; 3]; LIMIT];
     weights[nodes.len() - 1] = [1.; 3];
     let mut diffuse = [0.; 3];
+    let mut average_normal = Vec3::ZERO;
+    let mut holdout = [0.; 3];
     let mut transparent = [0.; 3];
     let mut emission = [0.; 3];
     let mut total = 0.;
@@ -258,6 +266,11 @@ pub(super) fn interpret(
         }
         match node {
             Empty => (),
+            Holdout => {
+                for j in 0..3 {
+                    holdout[j] += w[j];
+                }
+            }
             Add(a, b) => {
                 for j in 0..3 {
                     weights[a as usize][j] += w[j];
@@ -365,6 +378,23 @@ pub(super) fn interpret(
                 }
             }
         }
+        // Data passes integrate the closure set before random lobe selection.
+        if !matches!(node, Empty | Holdout | Emission(..) | Add(..) | Mix(..)) {
+            let mut weight = weights[i];
+            if let Diffuse(c, ..)
+            | Translucent(c, ..)
+            | Transparent(c)
+            | Glass(c, ..)
+            | Refraction(c, ..)
+            | Toon(c, ..) = node
+            {
+                for j in 0..3 {
+                    weight[j] *= read(c[j]).max(0.);
+                }
+            }
+            let n = super::read_normal(node.normal(), registers).unwrap_or(ctx.normal);
+            average_normal = average_normal + n * f64::from(weight.iter().sum::<f32>());
+        }
     }
     // Integrate emission and straight-through shadows exactly. Sample one
     // remaining BSDF for both NEE and continuation, conditioning both PDFs
@@ -398,7 +428,13 @@ pub(super) fn interpret(
             }
             if matches!(
                 node,
-                Empty | Add(..) | Mix(..) | Emission(..) | Transparent(..) | Diffuse(_, None, _)
+                Empty
+                    | Holdout
+                    | Add(..)
+                    | Mix(..)
+                    | Emission(..)
+                    | Transparent(..)
+                    | Diffuse(_, None, _)
             ) {
                 continue;
             }
@@ -509,6 +545,12 @@ pub(super) fn interpret(
         }
     }
     super::Outputs {
+        average_normal: if average_normal.dot(average_normal) > 1e-30 {
+            average_normal.unit()
+        } else {
+            ctx.normal
+        },
+        holdout: holdout.into(),
         transparent: transparent.into(),
         emission_color: Some(emission),
         emission_strength: 1.,

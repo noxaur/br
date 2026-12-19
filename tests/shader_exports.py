@@ -315,6 +315,12 @@ def check(args, folder):
     for index, kind in enumerate(FALLBACKS):
         name = f"Fallback{index}"
         warnings = [line for line in err.splitlines() if f"warning: material {name}:" in line]
+        if kind == "Holdout":
+            assert not warnings, warnings
+            mat, = [r for r in records if r[1].endswith("_" + name)]
+            assert any(line.startswith("node " + mat[1] + " ") and line.endswith(" closure_holdout")
+                       for line in scene.read_text().splitlines())
+            continue
         assert len(warnings) == 1, (kind, warnings)
         if kind in {"BsdfTransparent", "BsdfAnisotropic", "BsdfSheen", "SubsurfaceScattering",
                     "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair"}:

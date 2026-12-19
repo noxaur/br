@@ -1107,7 +1107,6 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     device const float4 *tris=data+6, *lights=tris+4*j.ntri;
 #ifdef BR_MEDIA
     device const float4 *media=data+as_type<int>(data[5].x);
-    int nm=as_type<int>(data[5].y);
 #else
     // No media (metal.mm): the medium statements below are left out, so fast math schedules the kernel
     // exactly as before media existed and frames stay byte-identical; a constant nm alone does not.
@@ -1118,9 +1117,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_WATER
     // Interior media follow the global ones (gpu.rs); the frame before them holds the global count.
     // nm is the count the current path segment sees: nmOut outside every `medium` glass, nmAll inside.
-#ifdef BR_MEDIA
-    int nmAll=nm, nmOut=as_type<int>(media[-1].x);
-#else
+#ifndef BR_MEDIA
     const int nmAll=0, nmOut=0;
 #endif
 #endif
@@ -1161,6 +1158,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float y=(id/j.width+jy)*2.f/j.height-1.f;
         float4 camera=data[j.camera_offset], axis=data[j.camera_offset+2];
         float3 initialSum=sum, guide=0;
+        int filmPass=int(data[j.camera_offset+4].z);
+        float glassLimit=data[j.camera_offset+4].y;
+#ifdef BR_MEDIA
+        int nm=as_type<int>(data[5].y);
+#ifdef BR_WATER
+        int nmAll=nm, nmOut=as_type<int>(media[-1].x);
+#endif
+#endif
+        float survival=1;
+        bool catcherHit=false;
+        int glassDepth=0;
         float coverage=1, lensU=0, lensV=0;
         if(camera.y>0 && cyclesBoxMode) {
             float3 lens=cyclesDraw(sequence,1);
@@ -1216,16 +1224,40 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float2 uv;
             int i=HIT(o,d,dist,false);
             int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
-            if(rayHidden(data,i,rayKind)) {
+            bool cameraPath=bounce==glassDepth;
+            if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
+            int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
+            if(rayHidden(data,i,visibilityKind)) {
                 dist=INFINITY;
-                i=LINK_RAY(o,d,dist,-rayKind,uv);
+                i=LINK_RAY(o,d,dist,-visibilityKind,uv);
             }
-            if(camera.w==2 || camera.w==3) {
-                if(i>=0) sum+=camera.w==2 ? float3(dist+primary.clip) : hitNormal(tris+4*i,d);
+            int role=filmRole(data,i);
+            bool holdout=cameraPath && (role&32);
+            if((camera.w==2 || filmPass==FILM_NORMAL) && i>=0) {
+                path.distance=passedDistance+dist;
+                path.transparent=crossings;
+                int action=filmDataHit(data,corners,j.ntri,i,uv,o+d*dist,d,rayDP+dist*rayDD,path,
+                                       data[j.camera_offset+4].w,crossings);
+                if(action<0) break;
+                if(action>0) {
+                    o=o+d*(dist+1e-4f);
+                    passedDistance=path.distance;
+                    ++crossings;
+                    --bounce;
+                    continue;
+                }
+                if(holdout) break;
+            }
+            if(camera.w==2) {
+                if(i>=0 && !holdout) {
+                    float3 delta=o+d*dist-data[0].xyz;
+                    float z=camera.x>=2 ? sqrt(dot(delta,delta)) : dot(delta,axis.xyz);
+                    sum=initialSum+float3(1)*z;
+                }
                 break;
             }
             if(camera.w>=4 && i<0) break;
-            if(camera.w==1 && bounce>0) break;
+
             float pathDistance=passedDistance+dist;
             passedDistance=0;
             if(bounce==0 && camera.w==0) {
@@ -1333,7 +1365,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // no box touches (T exactly 1, no in-scattering) leaves sum and weight untouched, so an
                 // unreached medium renders the frame of no medium.
                 float tend=i<0 ? 3.4e38f : dist;
-                if(canScatter) {
+                if(canScatter && (filmPass!=FILM_REFERENCE || catcherHit)) {
 #ifdef BR_BVH
                     float3 scattered=inScatter(j,tris,lights,nodes,bvhTris,media,nm,o,d,tend,key,mask,s,bounce,id,path WATER_ARGS);
 #else
@@ -1350,9 +1382,42 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
             }
 #endif
+            // Integrate the last uncompensated transparent roulette trial.
+            float matteProbability=1;
+            if(filmPass==FILM_MATTE_ALPHA && crossings>data[j.camera_offset+5].x && survival>0) {
+                matteProbability=min(1.f,sqrt(max3(weight.x,weight.y,weight.z)/survival));
+                survival*=matteProbability;
+                if(i>=0 && as_type<int>(data[1].w)) {
+                    auto emission=data[as_type<int>(data[1].w)+i];
+                    if(emission.x>0 || emission.y>0 || emission.z>0) matteProbability=1;
+                }
+            }
+            if(cameraPath && !catcherHit && role==16) {
+                catcherHit=true;
+                if(filmPass==FILM_MATTE) break;
+                if(filmPass==FILM_MATTE_ALPHA) {coverage-=matteProbability*filmMeanRGB(weight); break;}
+                if(filmPass==FILM_BACKGROUND) {sum=initialSum+weight*worldRadiance(data,d)*skyFactor(data,d,path)*worldMask; break;}
+                if(filmPass==FILM_REFERENCE) {
+                    sum=initialSum;
+#ifdef BR_MEDIA
+                    nm=0;
+#ifdef BR_WATER
+                    nmOut=0;
+#endif
+#endif
+                }
+            }
             if(i<0) {
-                if(camera.w==1) {coverage=1-dot(weight,float3(1.f/3)); break;}
-                if(axis.w && bounce==0) break;
+                if(cameraPath && filmPass==FILM_BACKGROUND) {
+                    catcherHit=true;
+                    sum=initialSum+weight*worldRadiance(data,d)*skyFactor(data,d,path)*worldMask;
+                    break;
+                }
+                if(camera.w==1) {
+                    if(cameraPath && (axis.w || filmPass==FILM_ALPHA)) coverage-=filmMeanRGB(weight);
+                    break;
+                }
+                if(axis.w && cameraPath) break;
                 float3 sky=worldMask*worldRadiance(data,d)*skyFactor(data,d,path);
                 // Camera rays see each camera-visible finite Sun disk: radiance E/(pi sin^2(angle/2)).
                 for(int k=0,nsun=bounce==0 && j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
@@ -1382,7 +1447,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 sum+=capHit(weight*le,cap);
             }
             // Emission, found by camera and BSDF rays; emitters in the light table are also light-sampled.
-            if(as_type<int>(data[1].w)) {
+            bool hasTint=(worldFlags&1024) && data[as_type<int>(data[0].w)+j.ntri+i].w!=0;
+            float3 beforeEmission=sum;
+            if(holdout && !hasTint) { coverage-=filmMeanRGB(weight); break; }
+            if(!holdout && as_type<int>(data[1].w)) {
                 float3 le=emittedAt(data,corners,j.ntri,i,uv,d,shaderPath,rayDP+dist*rayDD);
                 if(bounce>0 && em && !noMis && max3(le.x,le.y,le.z)>0) {
                     // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
@@ -1403,6 +1471,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(cyclesDraw(sequence,16*(1+bounce+crossings)).x>=probability) break;
                 weight/=probability;
             }
+            if(filmPass==FILM_DIRECT && bounce>0 && !hasTint) break;
             ShaderSurface lobe={};
             bool composed=false;
             if(worldFlags&1024) {
@@ -1416,6 +1485,21 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         uv,o+d*dist,shaderContext(tris+4*i,corners,as_type<int>(entry.y),uv,d,rayDP+dist*rayDD,shaderPath),
                         float3(0),-1,0,float3(0),pick,canScatter,crossings+1<int(abs(entry.w)),
                         !path.fromDiffuse || !(worldFlags&512));
+                    if(filmPass==FILM_NORMAL) {
+                        guide=dot(lobe.holdout,float3(1))==3 ? float3(0) : lobe.averageNormal;
+                        break;
+                    }
+                    if(holdout) {
+                        coverage-=dot(weight,float3(1)-lobe.transparent)/3.f;
+                        if(crossings+1>=int(abs(entry.w)) || dot(lobe.transparent,float3(1))<=0) break;
+                        lobe.weight=1;
+                        lobe.base=lobe.transparent;
+                        lobe.attenuation=1;
+                        lobe.crossing=true;
+                    } else if(cameraPath) {
+                        coverage-=dot(weight,lobe.holdout)/3.f;
+                        if(dot(lobe.holdout,float3(1))==3) { sum=beforeEmission; break; }
+                    }
                     if(lobe.weight==0) break;
                     if(lobe.invAbbe>0) {
                         if(spectralChannel<0) {
@@ -1442,10 +1526,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                 }
             }
+            if(filmPass==FILM_DIRECT && bounce>0 && composed) break;
             float alphaFloor=minPdf<j.filter_glossy ? .5f*sqrt(1-minPdf/j.filter_glossy) : 0.f;
             GlassFilter gf={};
             float3 glassNormal=0;
-            if(camera.w>=4 && (special<0 || lobe.ior>0)) {
+            if(camera.w>=4 && (special<0 || lobe.ior>0) &&
+               !(filmPass==FILM_NORMAL && special<0 && corners[3*(-special-1)].w==3)) {
                 float3 gn=tris[4*i+1].w==2.f ? ribbonNormal(tris[4*i+1].xyz-tris[4*i].xyz,d,uv.y) : triNormal(tris+4*i);
                 guide=camera.w==4 ? (composed ? lobe.base : tris[4*i+3].xyz) :
                     (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : (dot(gn,d)<0 ? gn : -gn));
@@ -1455,7 +1541,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float4 sp=composed ? float4(lobe.ior,(lobe.glassFlags&4) ? 1.f : -1.f,lobe.boundary,3) : corners[3*(-special-1)];
                 if(sp.w==3) {
                     // Glass: sp=(ior, Principled transmission or -1, medium, 3).
-                    if(!canScatter) break;
+                    if((!canScatter && filmPass!=FILM_NORMAL) || (filmPass==FILM_DIRECT && bounce>0)) break;
                     rayDP+=dist*rayDD;
                     device const float4 *tri=tris+4*i;
                     float3 g=hitNormal(tri,d);
@@ -1474,6 +1560,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     if(composed && dot(lobe.normal,lobe.normal)>0) n=lobe.normal;
                     if(!composed) n=glassBumps(corners+3*(-special-1),x,n,ng,rayDP);
+                    if(filmPass==FILM_NORMAL) { guide=n; break; }
                     float az,u;
                     strata(key,mask,uint(s),uint(1+bounce),az,u);
                     float3 glassDraw=cyclesBoxMode ? cyclesDraw(sequence,19+16*(bounce+crossings)) : float3(0);
@@ -1598,6 +1685,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         rayDD=max(rayDD,bumpWiden());
                         noMis=true;
                         worldMask=worldVisibility(worldFlags,gs.diffuse ? 32 : gs.reflect ? 64 : 128);
+                        if(cameraPath && !gs.diffuse && !gs.reflect && alpha<=glassLimit) ++glassDepth;
                         path=advancePath(path,gs.diffuse,gs.reflect);
                         continue;
                     }
@@ -1622,6 +1710,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(!(max3(weight.x,weight.y,weight.z)>0)) break;
                         noMis=true;
                         worldMask=worldVisibility(worldFlags,mirror ? 64 : 128);
+                        if(cameraPath && !mirror && alpha<=glassLimit) ++glassDepth;
                         path=advancePath(path,false,mirror);
                         path.singular=true;
                         previousExcluded=excluded;
@@ -1769,9 +1858,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(dot(surface.normal,surface.normal)>0) { n=surface.normal; mapped=true; }
                         albedo=surface.base;
                         float3 tint=surface.transparent;
-                        float passWeight=max3(tint.x,tint.y,tint.z);
+                        if(filmPass==FILM_NORMAL) { guide=n; break; }
+                        if(holdout) {
+                        coverage-=dot(weight,float3(1)-tint)/3.f;
+                        if(crossings+1>=int(abs(entry.w)) || dot(tint,float3(1))<=0) break;
+                    }
+                    float passWeight=max3(tint.x,tint.y,tint.z);
                         if(passWeight>0 && crossings+1<int(abs(entry.w))) {
-                            float reflectWeight=canScatter ? max(0.f,max3(albedo.x,albedo.y,albedo.z)) : 0.f;
+                            float reflectWeight=canScatter && !holdout ? max(0.f,max3(albedo.x,albedo.y,albedo.z)) : 0.f;
                             float chance=passWeight/(passWeight+reflectWeight);
                             float pick,unused;
                             strata(key,mask,uint(s),0x52000000u+uint(bounce+crossings),pick,unused);
@@ -1845,7 +1939,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
             }
             if(camera.w>=4) { guide=camera.w==4 ? albedo : n; break; }
-            if(!canScatter) break;
+            if(!canScatter || (filmPass==FILM_DIRECT && bounce>0)) break;
             if(lobe.translucent) {
                 ng=ng*(-1.f); n=n*(-1.f); ns=ns*(-1.f);
                 o=o+ng*2e-4f;
@@ -2305,6 +2399,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             path.transmitted=lobe.translucent || !hairReflect;
             path.singular=lightRay==1;
         }
+        if(!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)) sum=initialSum;
         if(camera.w>=4) sum=initialSum+guide;
         if(camera.w==1) sum=initialSum+coverage;
     }

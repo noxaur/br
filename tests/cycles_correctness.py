@@ -287,6 +287,8 @@ def sheen(roughness, albedo):
 
 
 CONTROLS = {
+    "depth-perspective": depth_pass(90),
+    "normal-back": normal_pass(False),
     "point-lambert": point_lambert,
     "world-lambert": world_lambert,
     "ggx-peak-0.2": ggx_peak(.2),
@@ -307,8 +309,6 @@ CONTROLS = {
 OPEN = {
     "ggx-peak-0.05": (ggx_peak(.05), "B2"),
     "ggx-peak-0.03": (ggx_peak(.03), "B2"),
-    "depth-perspective": (depth_pass(90), "B4"),
-    "normal-back": (normal_pass(False), "B5"),
     "caustics-off-metal": (caustics_off, "B1"),
     "bokeh-polygon": (bokeh, "B9"),
     "sheen-albedo-0.5": (sheen(.5, .0186), "B13"),

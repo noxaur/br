@@ -27,7 +27,8 @@ lamp.data.energy = 60
 lamp.data.shape = "DISK"
 lamp.data.size = 3
 bpy.ops.wm.save_as_mainfile(filepath=str(root / "noise.blend"))
-lamp.data.spread = 3.1
+# Ordinary spreads are supported. A tiny nonzero spread still requires an export warning.
+lamp.data.spread = 1e-6
 bpy.ops.wm.save_as_mainfile(filepath=str(root / "warning.blend"))
 bpy.data.objects.remove(lamp, do_unlink=True)
 for i in range(3):

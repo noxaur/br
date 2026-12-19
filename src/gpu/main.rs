@@ -203,6 +203,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len() + 4 * scene.media.len());
     let mut shells: [Vec<Frame>; 32] = std::array::from_fn(|_| Vec::new());
     for t in scene.triangles {
+        let role = scene.visibility.get(&t.object).map_or(0, |v| v[2]);
+        let hidden_reference = scene.pass == br::Pass::Reference && role & 48 != 16;
         if let Some(&slot) = scene.boundaries.get(&t.material)
             && scene.closed_media & (1 << (slot - 1)) != 0
         {
@@ -310,7 +312,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                     ..
                 }
             );
-            c[3] = bits(if sp.no_shadow {
+            c[3] = bits(if sp.no_shadow || hidden_reference {
                 -1
             } else if shadow_glass {
                 -2
@@ -370,7 +372,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         // Ordinary noshadow: c.w = -1, or -(bump + 2) <= -3 with a bump, so light visibility
         // queries pass it and -2 stays shadow glass. Kernels decode the bump with bumpIndex.
         if special.is_none()
-            && (scene.no_shadow[t.material]
+            && (hidden_reference
+                || scene.no_shadow[t.material]
                 || scene.shaders[t.material]
                     .as_ref()
                     .is_some_and(|s| s.binds_transparent()))
@@ -424,7 +427,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                     );
                     corners.extend(t.graph_attrs.iter().flatten().copied());
                 }
-                shader_materials.push((t.material, uv_index));
+                shader_materials.push((t.material, uv_index, hidden_reference));
             }
         }
         if emissive {
@@ -604,7 +607,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                     data[last - 1 - scene.lights.len() - k][0] = bits(offsets[m]);
                 }
             }
-            for (i, (m, uv)) in shader_materials.into_iter().enumerate() {
+            for (i, (m, uv, hidden_reference)) in shader_materials.into_iter().enumerate() {
                 let emits = scene.shaders[m]
                     .as_ref()
                     .is_some_and(|s| s.binds_emission());
@@ -614,7 +617,11 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                     .is_some_and(|s| s.binds_transparent())
                 {
                     let limit = (scene.transparent_bounces.unwrap_or(8) + 1) as f32;
-                    if scene.no_shadow[m] { -limit } else { limit }
+                    if hidden_reference || scene.no_shadow[m] {
+                        -limit
+                    } else {
+                        limit
+                    }
                 } else {
                     0.
                 };
@@ -869,7 +876,13 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             projection,
             radius as f32,
             focus as f32,
-            scene.pass as u8 as f32,
+            match scene.pass {
+                br::Pass::Alpha | br::Pass::Coverage | br::Pass::MatteAlpha => 1.,
+                br::Pass::Depth => 2.,
+                br::Pass::Albedo => 4.,
+                br::Pass::Normal | br::Pass::ShadingNormal => 5.,
+                _ => 0.,
+            },
         ],
         scene.panorama.unwrap_or_default().map(|x| x as f32),
         [fw[0], fw[1], fw[2], scene.transparent_film as u8 as f32],
@@ -880,7 +893,18 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             scene.clip_start as f32,
         ],
         // Adaptive sampling stores a buffer offset, never reinterpret a lens float as one.
-        [0.; 4],
+        [
+            0.,
+            scene.transparent_glass.map_or(-1., |r| r * r),
+            scene.pass as u8 as f32,
+            scene.pass_alpha_threshold.unwrap_or(0.5),
+        ],
+        [
+            (scene.transparent_roulette.unwrap_or(0) + 1) as f32,
+            0.,
+            0.,
+            0.,
+        ],
     ]);
     if scene.cycles_box {
         // Negative selects procedural, per-pixel jitter. Positive is a packed table.

@@ -662,6 +662,13 @@ impl World<'_> {
     /// a `medium` glass boundary.
     fn media(&self, inside: u32) -> &[Medium] {
         let s = self.scene;
+        if s.pass == br::Pass::Reference {
+            return if inside != 0 {
+                &s.media[s.outside_media..]
+            } else {
+                &[]
+            };
+        }
         if inside != 0 {
             &s.media
         } else {
@@ -1999,6 +2006,12 @@ impl World<'_> {
         si: u32,
     ) -> V {
         let s = self.scene;
+        use br::Pass;
+        let alpha = matches!(s.pass, Pass::Alpha | Pass::MatteAlpha | Pass::Coverage);
+        let mut coverage = 1.;
+        let mut split = false;
+        let mut survival = 1.;
+        let mut glass_depth = 0;
         let mut light = V::ZERO;
         let mut throughput = V::splat(1.);
         // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
@@ -2034,38 +2047,91 @@ impl World<'_> {
             let limit = s
                 .hit_clamp
                 .map_or(0., |v| v[usize::from(bounce - state.portals > 1)]);
+            let primary = bounce == glass_depth;
+            if !primary
+                && (alpha || (!split && matches!(s.pass, Pass::Reference | Pass::Background)))
+            {
+                break;
+            }
             let hit = if bounce == 0 {
                 self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
-                    s.visibility
-                        .get(&s.triangles[j].object)
-                        .is_none_or(|v| v[2] & 1 == 0)
+                    !(split && s.reference_hidden(s.triangles[j].object))
+                        && s.visibility
+                            .get(&s.triangles[j].object)
+                            .is_none_or(|v| v[2] & 1 == 0)
                 })
-            } else if self.typed_visibility {
+            } else if self.typed_visibility || split && s.pass == Pass::Reference {
                 // Cycles tests an object against the scatter that produced the ray: diffuse
                 // or glossy, and additionally transmission when it crossed the surface.
                 let kind = if state.path.from_diffuse { 2 } else { 4 };
                 let transmitted = state.path.transmitted;
                 self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
-                    s.visibility
-                        .get(&s.triangles[j].object)
-                        .is_none_or(|v| v[2] & kind == 0 || (transmitted && v[2] & 8 == 0))
+                    !(split && s.reference_hidden(s.triangles[j].object))
+                        && s.visibility
+                            .get(&s.triangles[j].object)
+                            .is_none_or(|v| v[2] & kind == 0 || (transmitted && v[2] & 8 == 0))
                 })
             } else {
                 self.bvh.post(&s.triangles, o, d, 1e300, false, |_| true)
             };
-            let guide = matches!(s.pass, br::Pass::Albedo | br::Pass::ShadingNormal);
+            let guide = matches!(
+                s.pass,
+                br::Pass::Albedo | br::Pass::ShadingNormal | br::Pass::Normal
+            );
             if guide && hit.is_none() {
                 return V::ZERO;
             }
-            match s.pass {
-                br::Pass::Depth => return V::splat(hit.map_or(0., |h| h.t + ray.clip)),
-                br::Pass::Normal => {
-                    return hit.map_or(V::ZERO, |h| s.triangles[h.index].geometric(d));
+            let role = hit
+                .and_then(|h| s.visibility.get(&s.triangles[h.index].object))
+                .map_or(0, |v| v[2]);
+            let holdout = primary && role & 32 != 0;
+            if matches!(s.pass, Pass::Depth | Pass::Normal) {
+                let Some(h) = hit else { return V::ZERO };
+                let tri = &s.triangles[h.index];
+                let p = o + d * h.t;
+                if let Some(shader) = &s.shaders[tri.material]
+                    && (shader.binds_holdout() || shader.binds_transparent())
+                {
+                    let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
+                    let path = PathState {
+                        length: prior_distance + h.t,
+                        ..state.path
+                    };
+                    let data = shader.evaluate(
+                        p,
+                        self.shader_context(h, d, dp + h.t * spread, path),
+                        uv.map(|x| x as f32),
+                        |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
+                    );
+                    if data.holdout == V::splat(1.) {
+                        return V::ZERO;
+                    }
+                    let threshold = s.pass_alpha_threshold.unwrap_or(0.5);
+                    if threshold > 0.
+                        && data.transparent.dot(V::splat(1. / 3.)) > 1. - f64::from(threshold)
+                    {
+                        if crossings >= max_crossings {
+                            return V::ZERO;
+                        }
+                        o = p + d * 1e-7;
+                        state.path.transparent += 1;
+                        state.passed_distance = prior_distance + h.t;
+                        continue;
+                    }
                 }
-                br::Pass::Alpha if bounce > 0 => return V::splat(1.),
-                _ => {}
+                if holdout {
+                    return V::ZERO;
+                }
+                if s.pass == Pass::Depth {
+                    let delta = p - s.eye;
+                    return V::splat(if s.panorama.is_some() {
+                        delta.length()
+                    } else {
+                        delta.dot((s.target - s.eye).unit())
+                    });
+                }
             }
-            if bounce == 0 && matches!(s.pass, br::Pass::Combined) {
+            if bounce == 0 && !alpha && !guide {
                 for (li, lamp) in s.lights.iter().enumerate() {
                     if lamp.camera_area {
                         let Some((t, area)) =
@@ -2079,7 +2145,16 @@ impl World<'_> {
                             * (PI * area).recip();
                         if MEDIA {
                             le = le
-                                * medium::transmittance_active(self.media(inside), inside, o, d, t);
+                                * medium::transmittance_active(
+                                    self.media(inside),
+                                    medium::Ray {
+                                        inside,
+                                        kind: ray_kind,
+                                    },
+                                    o,
+                                    d,
+                                    t,
+                                );
                         }
                         light = light + if limit > 0. { cap_hit(le, limit) } else { le };
                         continue;
@@ -2169,11 +2244,31 @@ impl World<'_> {
                 }
                 light = light + if limit > 0. { sum } else { throughput * sum };
             }
-            if MEDIA {
+            if MEDIA && !split && s.pass == Pass::Reference {
+                // The prefix belongs to both paths. Only the continuation drops
+                // ordinary volume objects, and prefix radiance belongs to matte.
+                let media = if inside == 0 {
+                    &s.media[..s.outside_media]
+                } else {
+                    &s.media
+                };
+                let tend = hit.map_or(f64::INFINITY, |h| h.t);
+                throughput = throughput
+                    * medium::transmittance_active(
+                        media,
+                        medium::Ray {
+                            inside,
+                            kind: ray_kind,
+                        },
+                        o,
+                        d,
+                        tend,
+                    );
+            } else if MEDIA {
                 // The segment to the hit, or to infinity on escape: in-scattering
                 // along it while surface NEE would still be allowed, then extinction.
                 let tend = hit.map_or(f64::INFINITY, |h| h.t);
-                if can_scatter {
+                if can_scatter && !alpha {
                     let seg = Segment {
                         o,
                         d,
@@ -2209,11 +2304,50 @@ impl World<'_> {
                         tend,
                     );
             }
-            let Some(h) = hit else {
-                if s.pass == br::Pass::Alpha {
-                    return V::splat(1. - throughput.dot(V::splat(1. / 3.)));
+            // Cycles records transparency before compensating for this hit's
+            // roulette trial. Integrate the trial analytically. Earlier trials
+            // cancel against their throughput compensation on surviving paths.
+            let mut probability = 1.;
+            if s.pass == Pass::MatteAlpha
+                && crossings > s.transparent_roulette.unwrap_or(0) + 1
+                && survival > 0.
+            {
+                probability = (throughput.largest() / survival).sqrt().min(1.);
+                survival *= probability;
+                if hit.is_some_and(|h| s.emission[s.triangles[h.index].material].is_some()) {
+                    probability = 1.;
                 }
-                if bounce == 0 && s.transparent_film {
+            }
+            if primary && !split && role & 48 == 16 {
+                split = true;
+                match s.pass {
+                    Pass::Matte => return light,
+                    Pass::MatteAlpha => {
+                        return V::splat(
+                            coverage - probability * throughput.dot(V::splat(1. / 3.)),
+                        );
+                    }
+                    Pass::Background => {
+                        return throughput * domains::world(s, d, state.path) * state.world;
+                    }
+                    Pass::Reference => light = V::ZERO,
+                    _ => {}
+                }
+            }
+            let Some(h) = hit else {
+                if alpha {
+                    if primary && (s.transparent_film || s.pass == Pass::Alpha) {
+                        coverage -= throughput.dot(V::splat(1. / 3.));
+                    }
+                    break;
+                }
+                if primary && s.pass == Pass::Background {
+                    return throughput * domains::world(s, d, state.path) * state.world;
+                }
+                if !split && matches!(s.pass, Pass::Reference | Pass::Background) {
+                    return V::ZERO;
+                }
+                if primary && s.transparent_film {
                     return light;
                 }
                 let mut sky = domains::world(s, d, state.path) * state.world;
@@ -2240,7 +2374,16 @@ impl World<'_> {
             // Camera rays and BSDF rays find every emitter. Emitters in the light
             // table are also light-sampled, so BSDF hits on them take the power
             // heuristic weight; the rest keep full weight.
-            if let Some(e) = &s.emission[tri.material] {
+            if holdout
+                && !s.shaders[tri.material]
+                    .as_ref()
+                    .is_some_and(|p| p.binds_transparent())
+            {
+                coverage -= throughput.dot(V::splat(1. / 3.));
+                break;
+            }
+            let before_emission = light;
+            if !holdout && let Some(e) = &s.emission[tri.material] {
                 let mut le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
                 let density = self.emitters.density_of(h.index);
                 if let Some(pdf) = state.mesh_pdf
@@ -2250,6 +2393,14 @@ impl World<'_> {
                     le = le * mis(pdf, density * (prior_distance + h.t).powi(2) / facing);
                 }
                 light = light + cap_hit(throughput * le, limit);
+            }
+            if s.pass == Pass::Direct
+                && bounce > 0
+                && !s.shaders[tri.material]
+                    .as_ref()
+                    .is_some_and(|p| p.binds_transparent())
+            {
+                break;
             }
             // Cycles keeps incoming emission and applies roulette to the next scatter.
             if s.cycles_box
@@ -2286,8 +2437,28 @@ impl World<'_> {
                         pass: crossings < max_crossings,
                     },
                 );
+                if s.pass == Pass::Normal {
+                    return result.average_normal;
+                }
                 graph_normal = result.normal;
-                let lobe = result.scattering.unwrap();
+                let mut lobe = result.scattering.unwrap();
+                if holdout {
+                    coverage -=
+                        (throughput * (V::splat(1.) - result.transparent)).dot(V::splat(1. / 3.));
+                    if crossings >= max_crossings || result.transparent.largest() <= 0. {
+                        break;
+                    }
+                    lobe.pass = true;
+                    lobe.weight = 1.;
+                    lobe.attenuation = V::splat(1.);
+                    lobe.color = result.transparent;
+                } else if primary {
+                    coverage -= (throughput * result.holdout).dot(V::splat(1. / 3.));
+                    if result.holdout == V::splat(1.) {
+                        light = before_emission;
+                        break;
+                    }
+                }
                 if lobe.weight == 0. {
                     break;
                 }
@@ -2306,6 +2477,9 @@ impl World<'_> {
                     state.passed_distance = prior_distance + h.t;
                     state.path.transparent += 1;
                     continue;
+                }
+                if s.pass == Pass::Direct && bounce > 0 {
+                    break;
                 }
                 if let Some(mut ior) = lobe.ior {
                     if lobe.inv_abbe > 0. {
@@ -2350,7 +2524,9 @@ impl World<'_> {
                     } else {
                         -geometric
                     };
-                    graph_normal.unwrap_or_else(|| self.smooth(h, ng))
+                    graph_normal.unwrap_or_else(|| {
+                        self.glass_normal(h, ng, o + d * h.t, (dp + h.t * spread) as f32)
+                    })
                 };
             }
             match special {
@@ -2373,8 +2549,10 @@ impl World<'_> {
                             low
                         } as f64;
                     }
-                    if s.pass == br::Pass::Alpha {
-                        return V::splat(1.);
+                    if matches!(s.pass, Pass::Alpha | Pass::MatteAlpha | Pass::Coverage)
+                        || !split && matches!(s.pass, Pass::Reference | Pass::Background)
+                    {
+                        break;
                     }
                     return light + cap_hit(throughput * (rgb * rgb) * strength, limit);
                 }
@@ -2685,6 +2863,13 @@ impl World<'_> {
                         });
                         // Mesh emitters use BSDF sampling alone on this branch.
                         state.mesh_pdf = None;
+                        if primary
+                            && !reflected
+                            && !diffuse
+                            && s.transparent_glass.is_some_and(|r| alpha <= r * r)
+                        {
+                            glass_depth += 1;
+                        }
                         state.scatter(s, diffuse, reflected);
                         continue;
                     }
@@ -2721,6 +2906,12 @@ impl World<'_> {
                         o = p + side * (1e-7 * p.map(f64::abs).largest().max(1.));
                         d = out;
                         state.mesh_pdf = None;
+                        if primary
+                            && !reflected
+                            && s.transparent_glass.is_some_and(|r| alpha <= r * r)
+                        {
+                            glass_depth += 1;
+                        }
                         state.scatter(s, false, reflected);
                         state.path.singular = true;
                         state.analytic = Some(LightRay::delta(reflected, excluded));
@@ -2815,6 +3006,21 @@ impl World<'_> {
                     uv.map(|v| v as f32),
                     |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
                 );
+                if holdout {
+                    coverage -=
+                        (throughput * (V::splat(1.) - outputs.transparent)).dot(V::splat(1. / 3.));
+                    if crossings >= max_crossings || outputs.transparent.largest() <= 0. {
+                        break;
+                    }
+                    throughput = throughput * outputs.transparent;
+                    o = p - ng * (1e-7 * p.map(f64::abs).largest().max(1.));
+                    state.passed_distance = prior_distance + h.t;
+                    state.path.transparent += 1;
+                    continue;
+                }
+                if s.pass == Pass::Normal {
+                    return outputs.normal.unwrap_or(n);
+                }
                 graph_normal = outputs.normal;
                 albedo = outputs.base.unwrap_or(albedo);
                 if crossings < max_crossings && outputs.transparent.largest() > 0. {
@@ -2847,7 +3053,7 @@ impl World<'_> {
                     graph_normal.unwrap_or(n)
                 };
             }
-            if !can_scatter {
+            if !can_scatter || (s.pass == Pass::Direct && bounce > 0) {
                 break;
             }
             let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
@@ -3368,10 +3574,15 @@ impl World<'_> {
             }
             spread = spread.max(1.);
         }
-        if matches!(s.pass, br::Pass::Albedo | br::Pass::ShadingNormal) {
+        if matches!(
+            s.pass,
+            br::Pass::Albedo | br::Pass::ShadingNormal | br::Pass::Normal
+        ) {
             V::ZERO
-        } else if s.pass == br::Pass::Alpha {
-            V::splat(1.)
+        } else if alpha {
+            V::splat(coverage)
+        } else if !split && matches!(s.pass, Pass::Reference | Pass::Background) {
+            V::ZERO
         } else {
             light
         }
@@ -3405,10 +3616,10 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                 )
             }),
         // Any `noshadow` material record, ordinary or special (scene.rs no_shadow).
-        no_shadow: if s.no_shadow.contains(&true) {
+        no_shadow: if s.pass == br::Pass::Reference || s.no_shadow.contains(&true) {
             s.triangles
                 .iter()
-                .map(|t| s.no_shadow[t.material])
+                .map(|t| s.no_shadow[t.material] || s.reference_hidden(t.object))
                 .collect()
         } else {
             Vec::new()

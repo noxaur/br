@@ -414,6 +414,9 @@ pub struct Scene {
     pub aperture: Option<[f64; 3]>,
     pub camera_motion: Option<[[V; 3]; 2]>,
     pub transparent_film: bool,
+    pub catcher_pass: bool,
+    pub pass_alpha_threshold: Option<f32>,
+    pub transparent_glass: Option<f32>,
     pub film_exposure: Option<f32>,
     pub pass: crate::Pass,
     /// Perspective lens shift of the image center in fractions of the full frame width and
@@ -471,6 +474,7 @@ pub struct Scene {
     pub volume_bounces: usize,
     /// Independent straight-through crossings, shared with shadow rays. Defaults to eight.
     pub transparent_bounces: Option<usize>,
+    pub transparent_roulette: Option<usize>,
     /// Cycles diffuse, glossy reflection and transmission limits. None leaves only the CLI depth.
     pub surface_bounces: Option<[u32; 3]>,
     /// Cycles Filter Glossy. Omitted in legacy scenes, equivalent to zero.
@@ -1312,6 +1316,21 @@ impl Parser {
                 }
                 s.film_exposure = Some(gain as f32);
             }
+            "shadow_catcher_pass" if !s.catcher_pass => s.catcher_pass = true,
+            "pass_alpha_threshold" if s.pass_alpha_threshold.is_none() => {
+                let value = f.number();
+                if f.bad || !(0.0..=1.0).contains(&value) {
+                    return Err(error("invalid pass alpha threshold"));
+                }
+                s.pass_alpha_threshold = Some(value as f32);
+            }
+            "transparent_glass" if s.transparent_glass.is_none() => {
+                let rough = f.number();
+                if !(0.0..=1.0).contains(&rough) {
+                    return Err(error("invalid transparent glass roughness"));
+                }
+                s.transparent_glass = Some(rough as f32);
+            }
             "film_transparent" if !s.transparent_film => s.transparent_film = true,
             "hit_clamp" if s.hit_clamp.is_none() => {
                 let limits: [f64; 2] = f.numbers();
@@ -1394,6 +1413,9 @@ impl Parser {
                 {
                     hidden |= u32::from(f.flag(name)) << bit;
                 }
+                // High bits are film roles, independent of ray visibility.
+                hidden |= u32::from(f.flag("shadow_catcher")) << 4;
+                hidden |= u32::from(f.flag("holdout")) << 5;
                 if [mask, emitter, hidden] != [0; 3] {
                     if id < 0.
                         || s.visibility
@@ -1926,6 +1948,16 @@ impl Parser {
                     return Err(error("invalid roulette"));
                 }
                 s.roulette = Some(n);
+            }
+            "transparent_roulette" => {
+                let n = f
+                    .word()
+                    .parse::<usize>()
+                    .map_err(|_| error("invalid transparent roulette"))?;
+                if s.transparent_roulette.is_some() || n > 1024 || !f.word().is_empty() {
+                    return Err(error("invalid transparent roulette"));
+                }
+                s.transparent_roulette = Some(n);
             }
             "transparent_bounces" => {
                 let token = f.word();

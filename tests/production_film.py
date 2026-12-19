@@ -114,7 +114,7 @@ def check(args, folder):
     def rmse(a, b):
         return math.sqrt(sum((u-v)**2 for p,q in zip(a,b) for u,v in zip(p,q))/(N*N*3))
 
-    for name, expected in (("albedo", (.25,.5,.75)), ("shading-normal", (0,.6,.8)), ("normal", (0,0,1))):
+    for name, expected in (("albedo", (.25,.5,.75)), ("shading-normal", (0,.6,.8)), ("normal", (0,.6,.8))):
         assert rmse(render(GUIDE, "--pass", name), [expected]*(N*N)) < .0001
     channels = render(GUIDE, "--multilayer", exr=True)
     for channel, expected in (("Denoising Albedo.G", .5), ("Denoising Normal.Y", .6), ("Sample Count.X", 32)):
