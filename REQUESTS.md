@@ -146,6 +146,8 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
 - Run corpus farm jobs through the Mac reverse bridge, so a Linux controller can route Metal as well.
 - Write `scene.br` with LF line endings on Windows, so exports hash the same on every host.
+- Run `tests/scene_tests.py` and `tests/corpus_farm.py` on the Omarchy controller. Their throwaway checkouts inherit the real `*-omarchy` kernel name, so `tools/corpus.py` refuses to render in them.
+- Let `tests/corpus_farm.py` find `git` and the shell tools when Blender is installed in `/usr/bin`. It drops every `PATH` folder that holds a `blender`.
 
 ## Ingestion
 
