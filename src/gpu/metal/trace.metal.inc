@@ -1299,8 +1299,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             lightPdf=0;
             lightRay=0;
             // Non-portal scatters 0 and 1 clamp as direct, 2 and more as indirect.
-            float sampleCap=limits ? (bounce>portals ? data[limits].y : data[limits].x) : 0.f;
-            float cap=limits ? (bounce-portals>1 ? data[limits].y : data[limits].x) : 0.f;
+            float sampleCap=limits ? (bounce>0 ? data[limits].y : data[limits].x) : 0.f;
+            float cap=limits ? (bounce>1 ? data[limits].y : data[limits].x) : 0.f;
             float dist=INFINITY;
             float2 uv;
             // Clip End limits the camera ray through transparent crossings, not past a portal.

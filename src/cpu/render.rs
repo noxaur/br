@@ -2509,12 +2509,8 @@ impl World<'_> {
             let previous_light = state.analytic;
             let prior_distance = std::mem::take(&mut state.passed_distance);
             let can_scatter = state.can_scatter(s, depth);
-            let limit = s
-                .hit_clamp
-                .map_or(0., |v| v[usize::from(bounce - state.portals > 1)]);
-            let sample_limit = s
-                .hit_clamp
-                .map_or(0., |v| v[usize::from(bounce > state.portals)]);
+            let limit = s.hit_clamp.map_or(0., |v| v[usize::from(bounce > 1)]);
+            let sample_limit = s.hit_clamp.map_or(0., |v| v[usize::from(bounce > 0)]);
             let primary = bounce == glass_depth;
             if !primary
                 && (alpha || (!split && matches!(s.pass, Pass::Reference | Pass::Background)))

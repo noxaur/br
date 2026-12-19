@@ -1213,8 +1213,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (u >= probability) break;
       T = T * (1.f / probability);
     }
-    float sampleCap = limits ? (b>portals ? data[limits].y : data[limits].x) : 0.f;
-    float cap = limits ? (b - portals > 1 ? data[limits].y : data[limits].x) : 0.f;
+    float sampleCap = limits ? (b > 0 ? data[limits].y : data[limits].x) : 0.f;
+    float cap = limits ? (b > 1 ? data[limits].y : data[limits].x) : 0.f;
     float t;
     float2 uv;
     // Clip End limits the camera ray through transparent crossings, not past a portal.
