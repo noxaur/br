@@ -215,6 +215,20 @@ medium -10 -10 2 10 10 3 0 0 0 .69314718 .69314718 .69314718 0 1 hidden {mask}
 """)
         shadow = render(f"masked-slab-{mask}", "--pass", "shadow-catcher", spp=4)
         assert max(abs(v-expected) for v in shadow["R"]) < 1e-5, mask
+    # A sparse tent with half-unit index spacing integrates to half its
+    # peak in world units. Only shadow-visible extinction survives the
+    # catcher quotient. Keep blue clear to check channel independence.
+    samples = " ".join(f"{i} 1.38629436 2.77258872 0" for i in range(4, 8))
+    for mask, expected in [(1, (.5, .25, 1)), (32, (1, 1, 1))]:
+        path.write_text(floor + f"""object -1
+sun 0 0 1 0 1 1 1
+volume_node zero color 0 0 0
+volume_node absorption attribute 0
+medium 0 0 0 1 1 2 0 0 0 1 1 0 0 0 transform 0 -20 0 10 20 0 0 -10 0 0 .5 2 hidden {mask} field 2 2 3 zero absorption zero 1 4 {samples}
+""")
+        shadow = render(f"sparse-catcher-{mask}", "--pass", "shadow-catcher", spp=4)
+        for channel, value in zip("RGB", expected):
+            assert max(abs(v-value) for v in shadow[channel]) < 1e-5, (mask, channel)
     # Transparent roulette is applied before the split. Increasing the
     # guaranteed bounce count removes that last uncompensated trial.
     tinted = floor.replace(".1 .4 .9", ".8 .8 .8")+"""object -1
