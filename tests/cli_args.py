@@ -55,7 +55,7 @@ LIMITS = {"width": (1, 16384), "height": (1, 16384), "spp": (1, 1000000), "depth
           "seed": (0, 2147483647), "threads": (1, 256)}
 OPERANDS = ("width", "height", "spp", "depth", "seed")
 PASSES = ("alpha", "depth", "normal", "albedo", "shading-normal", "samples")
-FAMILIES = ("permute", "repeat", "missing", "conflict", "numeric", "paths", "frontends")
+FAMILIES = ("permute", "repeat", "missing", "conflict", "numeric", "paths", "frontends", "tools")
 ODD_DIRS = ("with space", "two  spaces", "tab\tin name", "quote's \"dir\"", "ünïcødé ✓", "-dash",
             "$HOME;semi&amp", "#hash *star? [x]", "back\\slash")
 RUN_TIMEOUT = "1e-9"  # br run stops at its deadline check, after parsing, before probing any device
@@ -434,8 +434,17 @@ def gen_frontends(ctx, rng, index):
     return case(numbers, runs, "agree" if valid else "reject")
 
 
+def gen_tools(ctx, rng, index):
+    """br bench and br tui reject the integer spellings the renderer rejects, before rendering anything."""
+    tool = ("bench", "tui")[index % 2]
+    name = rng.choice(("spp", "depth", "seed", "size") + (("runs",) if tool == "bench" else ()))
+    bad = rng.choice(["4_0", "\u0664", "\u0664\u0660", "4 ", "1e3", "0x10", "4.0", "-1", "", "x", ESCAPE])
+    value = "%sx%s" % ((bad, "8") if rng.random() < .5 else ("8", bad)) if name == "size" else bad
+    return case(frame_numbers(rng), [run("tool", [tool, "{case}/scene.br", "--" + name, value])], "reject")
+
+
 GENERATORS = {"permute": gen_permute, "repeat": gen_repeat, "missing": gen_missing, "conflict": gen_conflict,
-              "numeric": gen_numeric, "paths": gen_paths, "frontends": gen_frontends}
+              "numeric": gen_numeric, "paths": gen_paths, "frontends": gen_frontends, "tools": gen_tools}
 
 
 # ---------------------------------------------------------------- execution
@@ -453,6 +462,8 @@ def command(ctx, front, argv):
         return [str(ctx.exe), *argv]
     if front == "br":
         return [sys.executable, str(ROOT / "br"), ctx.launcher, *argv]
+    if front == "tool":
+        return [sys.executable, str(ROOT / "br"), *argv]
     return [sys.executable, str(ROOT / "br"), "run", *argv]
 
 
@@ -584,7 +595,7 @@ def main():
     parser.add_argument("--artifacts", type=Path,
                         default=Path(os.environ.get("ARTIFACTS") or ROOT / "build/blackbox-failures"))
     parser.add_argument("--replay", type=Path, metavar="FAILURE_JSON")
-    parser.add_argument("--front", choices=("exe", "br", "run"), action="append",
+    parser.add_argument("--front", choices=("exe", "br", "run", "tool"), action="append",
                         help="run only invocations of this front end (repeatable); --front run renders "
                              "nothing")
     parser.add_argument("-v", "--verbose", action="store_true")

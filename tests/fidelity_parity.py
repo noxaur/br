@@ -334,7 +334,7 @@ def parse_br(path, strict=True):
         try:
             if k == "camera":
                 if b.cam is not None:
-                    bad("second camera record (the CPU renderer reports an unknown record)")
+                    bad("second camera record (the CPU renderer reports a duplicate camera record)")
                     continue
                 v = list(map(float, rest))
                 if len(v) != 10:

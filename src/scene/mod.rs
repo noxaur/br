@@ -2264,6 +2264,11 @@ impl Parser {
                     sphere,
                 });
             }
+            // Guarded single-use records reach here only when repeated.
+            "camera" | "pixel_aspect" | "mirror_x" | "camera_motion" | "film_exposure" | "shadow_catcher_pass"
+            | "pass_alpha_threshold" | "transparent_glass" | "film_transparent" | "hit_clamp" => {
+                return Err(format!("line {ln}: duplicate {kind} record"));
+            }
             _ => return Err(format!("line {ln}: unknown record {kind}")),
         }
         if f.bad {

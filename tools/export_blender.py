@@ -6245,13 +6245,18 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
-            message = "object %s: Grease Pencil strokes are not exported" % ob.name
+            message = "object %s: Grease Pencil skipped, its strokes are not exported" % ob.name
             if message not in EXPORT_WARNINGS:
                 warn(message)
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
                                      link_options(ob, groups, shadows, inst))
+            continue
+        if ob.type == "LIGHT_PROBE":
+            message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name
+            if message not in EXPORT_WARNINGS:
+                warn(message)
             continue
         if ob.type not in {"MESH", "CURVE", "SURF", "META", "FONT"}:
             continue
@@ -7650,7 +7655,8 @@ def main(out, sample_clamp=False):
     scene = bpy.context.scene
     tmp = out + ".tmp"
     try:
-        with open(tmp, "w") as fh:
+        # newline="\n": a scene written on Windows hashes the same as on macOS and Linux.
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             if scene.render.use_motion_blur and scene.render.motion_blur_shutter > 0:
                 counts = write_shutter(fh, scene, sample_clamp)
             else:
@@ -7730,7 +7736,7 @@ def compatibility_report(path, scene_path):
                   display=dict(device=scene.display_settings.display_device, view=view.view_transform,
                                exposure=view.exposure, gamma=view.gamma, look=view.look))
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as stream:
+    with open(tmp, "w", encoding="utf-8", newline="\n") as stream:
         json.dump(report, stream, indent=2, sort_keys=True)
         stream.write("\n")
     os.replace(tmp, path)

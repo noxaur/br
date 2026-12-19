@@ -937,7 +937,7 @@ def export_snapshot(args, package, manifest, evaluated, output, report, reasons)
     with tempfile.TemporaryDirectory(prefix="br-ingest-") as out:
         scene = Path(out) / "scene.br"
         try:
-            with open(scene, "w", encoding="utf-8") as stream:
+            with open(scene, "w", encoding="utf-8", newline="\n") as stream:
                 entries = ingest_lower.lower(package, evaluated, stream)
         except ingest_lower.Unsupported as exc:
             raise Failure(LOWERING, "the snapshot cannot be lowered without Blender: %s" % exc) from None

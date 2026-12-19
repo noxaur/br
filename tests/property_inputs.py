@@ -225,8 +225,32 @@ def check_emitter(case, render):
             reject(render, CAMERA + floor + light(power, edges), want=['light'])
 
 
+SINGLE = (('camera', 'camera 0 0 2 0 0 0 0 1 0 30'), ('hit_clamp', 'hit_clamp 1 2'),
+          ('pixel_aspect', 'pixel_aspect 1'), ('film_exposure', 'film_exposure 1'),
+          ('film_transparent', 'film_transparent'), ('mirror_x', 'mirror_x'),
+          ('pass_alpha_threshold', 'pass_alpha_threshold .5'))
+
+
+def gen_duplicate(rng, index):
+    return [index % len(SINGLE), rng.randrange(3), rng.randrange(3)]
+
+
+def check_duplicate(case, render):
+    """A single-use record given twice is named as a duplicate on its second line, not as unknown."""
+    kind, record = SINGLE[case[0] % len(SINGLE)]
+    before = ['world .2 .2 .2', 'mat m 1 1 1', 'tri m 0 0 0 1 0 0 0 1 0'][:case[1] % 3]
+    between = ['point 0 0 1 1 1 1', 'point 0 0 2 1 1 1'][:case[2] % 3]
+    lines = ([] if kind == 'camera' else [CAMERA.strip()]) + before + [record] + between + [record]
+    line = len(lines)
+    err = render.reject('\n'.join(lines) + '\n', 2, 2, 1, 1, 0)
+    expected = f'line {line}: duplicate {kind} record'
+    if expected not in err:
+        raise AssertionError(f'expected {expected!r}, got {err.strip()[-200:]!r}')
+
+
 PROPERTIES = {
     'cli-ranges': (gen_cli, check_cli),
+    'duplicate-records': (gen_duplicate, check_duplicate),
     'background-color': (gen_background, check_background),
     'record-arity': (gen_arity, check_arity),
     'name-resolution': (gen_names, check_names),

@@ -167,6 +167,9 @@ CHECKS = [
           "rerun with python3 -m unittest discover -v -s tests/regression/tests"),
     Check("silhouette", [PY, "-m", "unittest", "discover", "-q", "-s", "tests/silhouette/tests"], ["numpy"],
           "rerun with python3 -m unittest discover -v -s tests/silhouette/tests"),
+    Check("exporter-regression", [PY, "tests/exporter_regression.py"], ["blender-cli"],
+          "tools/export_blender.py changed render visibility, line endings or skip warnings; rerun "
+          "python3 tests/exporter_regression.py"),
     Check("bump-exports", [PY, "tests/bump_exports.py"], ["blender"],
           "tools/export_blender.py changed Bump export; rerun python3 tests/bump_exports.py"),
     Check("principled-exports", [PY, "tests/principled_exports.py", "--synthetic"], ["blender-cli"],
@@ -264,6 +267,10 @@ def public_checks(exe, suffix="", queue=""):
         out.append(Check("cycles-correctness" + suffix, [PY, "tests/cycles_correctness.py", exe], [],
                          "a closed-form Cycles contract failed (docs/cycles-correctness.md); rerun python3 "
                          "tests/cycles_correctness.py %s" % exe, queue=queue))
+    if (ROOT / "tests/cycles_correctness_blender.py").is_file():
+        out.append(Check("cycles-correctness-live" + suffix, [PY, "tests/cycles_correctness_blender.py", exe],
+                         ["blender-cli"], "a live Cycles value moved (docs/cycles-correctness.md); rerun python3 "
+                         "tests/cycles_correctness_blender.py %s --keep DIR" % exe, queue=queue))
     if (ROOT / "tests/water.py").is_file():
         out.append(Check("water" + suffix, [PY, "tests/water.py", exe], ["blender-cli"],
                          "glass, volume or glass-with-volume export or shading diverged from Cycles; rerun "
