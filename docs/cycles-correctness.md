@@ -343,7 +343,7 @@ CPU and CUDA labels differ on 4 rows: `camera/camera_negative_scale` (no-bias-de
 | `camera_equirectangular` passes 11% too bright | B21, cause not isolated |
 | Shadow catcher, bake, multires, gsplat, point cloud volume, OpenVDB, hair and light linking failures | Outside B1–B21. Shadow catchers and bake were not audited |
 
-No corpus row was traced to its cause by a controlled scene. The links are by subsystem only.
+The links above were by subsystem only in the original audit. See the [controlled replays](corpus-screen.md#three-minimal-controls) for subsequent evidence.
 
 ## Build-path check
 
@@ -369,7 +369,7 @@ that two workers agree on rendered pixels.
 
 - The first sweep stopped at 344 inputs and was resumed. render-pc5 rendered 244 of its rows and then left the network, so every later row and the whole replicate come from render-pc1. Comparing the saved reports by input SHA-256 and backend reveals 33 shared inputs. All 66 CPU and CUDA pairs have matching scene hashes and classifications. The initial sweep used seed 237 and the replicate used 1237 with reference seed 9631, so agreement at identical settings remains untested.
 - The two-seed screen is exploratory. No label in it is a confidence statement, and rows whose renderer binaries differ between the sweeps are only flagged.
-- No failing corpus row was reduced to a controlled scene. Its cause is known only by subsystem.
+- The [follow-up](corpus-screen.md#confirming-the-original-screen) covers the 40 above-limit failures. A smaller witness can still admit multiple causes.
 - The [high-sample follow-up](corpus-screen.md#eight-independent-sun-pairs) found a persistent brightness error in `image_mipmap/image_mipmap_world_sun`. Its cause remains open.
 - The Metal mismatches of the earlier report and its row-by-row list were not available for comparison.
 - No exporter finding (B8, B10, B11, B14, B15, B19, B20) was executed. Each needs a Blender host: build the node or light, export, and compare with live Cycles.
