@@ -48,6 +48,11 @@ def isolate(command, inputs, output):
         for path in ("/usr", "/lib", "/lib64", "/bin", "/etc/fonts", "/etc/ld.so.cache", "/etc/localtime"):
             if Path(path).exists():
                 reads.add(Path(path))
+        # Some distribution builds link GPU runtime libraries even in
+        # background mode. Keep the rest of /opt outside the namespace.
+        for runtime in ("/opt/rocm/lib", "/opt/cuda/lib64", "/opt/intel/oneapi/compiler/latest/lib"):
+            if Path(runtime).is_dir():
+                reads.add(Path(runtime))
         if Path("/usr") not in executable.parents:
             reads.add(executable.parent)
         for path in sorted(reads):
