@@ -70,6 +70,9 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
 #define BR_SHADER(...) BR_STRING(__VA_ARGS__)
 #define BR_STRING(...) #__VA_ARGS__
 #define BR_FN inline
+// Inlining the shader interpreter and field walks at every scattering and
+// shadow call site stalls Metal pipeline compilation on medium_fields.py shell0.
+#define BR_NOINLINE __attribute__((noinline))
 #define BR_VEC float3
 #include "triangle.inc"
 R"MSL(
@@ -175,6 +178,7 @@ BR_SHADER(float emissionLength(float k,float len);)
 #undef BR_FRAME
 #undef BR_VEC
 #undef BR_FN
+#undef BR_NOINLINE
 #undef BR_SHADER
 #undef BR_STRING
 R"MSL(

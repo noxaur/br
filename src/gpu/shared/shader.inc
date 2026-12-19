@@ -321,7 +321,7 @@ BR_FN BR_VEC shaderNormal(float packed, BR_LOCAL const float *r) {
     BR_VEC n = shaderTriple(packed,r);
     return dot(n,n)>1e-30f ? BR_NORM(n) : BR_VEC{};
 }
-BR_FN int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
+BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
                        ShaderContext ctx, BR_LOCAL float *r, int begin, int end, bool shifted) {
     const int first = 7;
     for (int i = begin; i < end; ++i) {
@@ -449,7 +449,7 @@ BR_FN void shaderBumpOffset(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
         begin = i+3;
     }
 }
-BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
+BR_NOINLINE ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
                                  int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
                                  float metallic, float roughness, BR_VEC emission,
                                  float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true, bool domain = false) {
