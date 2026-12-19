@@ -15,7 +15,7 @@ Each case renders a generated scene through the CLI and compares pixels with the
 
 Evidence levels used below:
 
-- **Measured**: a CLI case reproduces it on CPU and CUDA. Metal was not reachable from Omarchy on 2026-12-18.
+- **Measured**: a CLI case reproduces it on CPU and CUDA. The Metal rerun below used a later revision.
 - **Source**: both sides were read and the difference is unambiguous, but nothing was rendered. Exporter findings stay at this level because Omarchy runs no Blender.
 - **Likely**: one side was inferred. Check before acting.
 
@@ -124,6 +124,25 @@ Checked against the same revision. The last column names the control in the new 
 The CPU and CUDA values of the stochastic cases come from independent sample streams and agree within 4%. Two streams are not a calibrated uncertainty, but each gap to Cycles is larger than their difference by an order of magnitude or more.
 The value for `glossy-normal-55deg` is a bound: the raised normal puts the reflection on the horizon and half of a narrow lobe stays above it. Confirm it with a live Cycles render before using it as a tolerance.
 
+### Metal rerun
+
+On 2026-12-19, Omarchy dispatched `./br run --fixture cycles_correctness_open --device mac --backend metal`
+at `12a7353` through the reverse bridge. The strict fixture exited 1 with these ten differences.
+The right column is the fixture target, including the approximate B6 bound above.
+
+| Case | br Metal | Target |
+| --- | ---: | ---: |
+| `ggx-peak-0.05` | 88.4 | 1.41e3 |
+| `ggx-peak-0.03` | 88.4 | 1.09e4 |
+| `caustics-off-metal` | 0.421 | 0 |
+| `bokeh-polygon` | 0.542 | −0.544 |
+| `sheen-albedo-0.5` | 0.0833 | 0.0186 |
+| `sheen-albedo-1` | 0.141 | 0.342 |
+| `clamp-area-direct` | 1 | 0.2 |
+| `portals-depth-1` | 0 | 0.75 |
+| `glossy-normal-55deg` | 0.00418 | 0.5 |
+| `spot-inside-sphere` | 0.0421 | 0.159 |
+
 ## Corpus mismatches
 
 Baseline: the renderer and exporter of 50d679b. Every worker snapshot (`9bfa85c8`, `5921acf0`, `23d48abb`, and `3367b986` and `6bda54c7` for the last 69 replicate inputs) has the `src` and exporter trees of 50d679b and differs only in the test and check files of this audit. Later commits on the feature base and pending shader graph changes are not in these numbers.
@@ -137,7 +156,7 @@ All 844 inputs ran on CPU and CUDA at 64 px, 32 spp, depth 9, seed 237, on 2026-
 | `matrix-kh0kq0c3`, 500 inputs | 1000 | render-pc1 |
 | Replicate, 219 inputs | 438 | render-pc1 |
 
-The renderer binary hash changes with every snapshot and worker (CPU on render-pc1: `f3fdeb9b`, `3b7dff18`, `66f012a6`, `9275c477`, `b24f9e3b`; on render-pc5: `0b1ec835`) although the renderer source is the same. A snapshot that changed only `tools/check.py` still produced a new hash. The cause was not investigated, so equal binaries are not shown. `tools/corpus_bias.py` flags a row whose two binaries differ.
+The renderer binary hash changes with every snapshot and worker (CPU on render-pc1: `f3fdeb9b`, `3b7dff18`, `66f012a6`, `9275c477`, `b24f9e3b`; on render-pc5: `0b1ec835`) although the renderer source is the same. A snapshot that changed only `tools/check.py` still produced a new hash. The [build-path check](#build-path-check) reproduces this effect on a single worker. `tools/corpus_bias.py` flags a row whose two binaries differ.
 The earlier report (`build/corpus/runs/combined-844-replays/report.json`) was not on this host, so its 70 and 71 mismatches cannot be matched row by row.
 
 | | pass | fail | omission | unsupported | error | skipped |
@@ -324,14 +343,33 @@ CPU and CUDA labels differ on 4 rows: `camera/camera_negative_scale` (no-bias-de
 
 No corpus row was traced to its cause by a controlled scene. The links are by subsystem only.
 
+## Build-path check
+
+Two clean `make build/br` runs from one `git archive 12a7353` in separate, equal-length
+directories on the same Mac produced SHA-256 prefixes `09316498` and `d641b032`.
+`strings` showed different absolute Cargo build directories in the embedded source
+location ending in `/out/shader_ops.rs`. The generated Rust code is included from
+`OUT_DIR`. Before the code signature identified by `otool -l`, `cmp -l` found
+differences only in that directory component and the Mach-O UUID.
+Repeating both clean builds with `RUSTFLAGS=--remap-path-prefix=BUILD_ROOT=/br-build`,
+substituting each observed directory prefix before `/release/build/` for `BUILD_ROOT`,
+produced byte-identical executables. Both had SHA-256
+`5353baea8a36c378a3682caa663830040a23f96646f6449b151a9ff877d23dff`.
+The remapping was confined to the experiment.
+
+The absolute path also occurs in a retained Linux CPU worker executable
+(`ece7cacc`) under a job-specific scratch root. A snapshot can change that root
+without changing the renderer. Keep comparing the original hashes. This experiment
+cannot establish that paths explain every byte of the historical PC binaries or
+that two workers agree on rendered pixels.
+
 ## Unresolved
 
-- The first sweep stopped at 344 inputs and was resumed. render-pc5 rendered 244 of its rows and then left the network, so every later row and the whole replicate come from render-pc1. No input was rendered on both workers, so worker agreement is untested for the corpus.
+- The first sweep stopped at 344 inputs and was resumed. render-pc5 rendered 244 of its rows and then left the network, so every later row and the whole replicate come from render-pc1. Comparing the saved reports by input SHA-256 and backend reveals 33 shared inputs. All 66 CPU and CUDA pairs have matching scene hashes and classifications. The initial sweep used seed 237 and the replicate used 1237 with reference seed 9631, so agreement at identical settings remains untested.
 - The two-seed screen is exploratory. No label in it is a confidence statement, and rows whose renderer binaries differ between the sweeps are only flagged.
 - No failing corpus row was reduced to a controlled scene. Its cause is known only by subsystem.
 - `texture/sky_single_default` and `image_mipmap/image_mipmap_world_sun` need a high-sample reference before they can be called bias or noise.
 - The Metal mismatches of the earlier report and its row-by-row list were not available for comparison.
-- Metal was not measured. The Mac bridge socket refused connections on 2026-12-18. Run the fixture there before closing any item for Metal.
 - No exporter finding (B8, B10, B11, B14, B15, B19, B20) was executed. Each needs a Blender host: build the node or light, export, and compare with live Cycles.
 - B6 has no exact expected value, and B16, B19 and B21 have no case at all. Their scenes need shader graphs or Blender.
 - CUDA and Metal ports were compared with CPU only where a case ran or a line is cited.

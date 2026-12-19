@@ -105,6 +105,7 @@ CHECKS = [
           "the two-sweep bias diagnostic mislabelled a synthetic sweep; rerun python3 tests/corpus_bias.py --keep"),
     Check("diagnose", [PY, "tests/diagnose.py"], ["blender-cli"],
           "check paired rendering, injected graph failure and clean replay with python3 tests/diagnose.py"),
+    Check("corpus-reverse", [PY, "tests/corpus_reverse.py"], [], "check reverse Metal corpus routing"),
     Check("corpus-farm", [PY, "tests/corpus_farm.py"], [],
           "check what tools/corpus.py run --farm sends, where it routes, how it falls back and that scores match "
           "a single-machine run; rerun python3 tests/corpus_farm.py --keep to inspect the throwaway farm"),
