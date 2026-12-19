@@ -83,6 +83,15 @@ def blender_scene(dest):
     img = bpy.data.images.load(r.filepath)
     values = [v for i, v in enumerate(img.pixels[:]) if i % 4 != 3]
     (dest / "fog.rgb").write_bytes(struct.pack(f"<{len(values)}f", *values))
+    for scale in (16, 64):
+        noise.inputs["Scale"].default_value = scale
+        bpy.ops.wm.save_as_mainfile(filepath=str(dest / f"fog{scale}.blend"))
+        r.filepath = str(dest / f"fog{scale}.exr")
+        bpy.ops.render.render(write_still=True)
+        pixels = bpy.data.images.load(r.filepath).pixels[:]
+        rgb = [v for i, v in enumerate(pixels) if i % 4 != 3]
+        (dest / f"fog{scale}.rgb").write_bytes(struct.pack(f"<{len(rgb)}f", *rgb))
+    noise.inputs["Scale"].default_value = 1.7
     product.operation = "ADD"
     bpy.ops.wm.save_as_mainfile(filepath=str(dest / "add.blend"))
     link(nodes.new("ShaderNodeLightPath").outputs["Ray Depth"], scatter.inputs["Density"])
@@ -143,7 +152,7 @@ medium -1.2 -.9 -.85 1.2 .9 .85 .171 .266 .38 0 0 0 .2 0 noise_density 3.91 2.55
 def live(blender, br, folder):
     cmd = [blender, "-b", "-Y", "--factory-startup", "--python-exit-code", "1"]
     subprocess.run([*cmd, "-P", __file__, "--", folder], check=True, stdout=subprocess.DEVNULL)
-    for name in ("unsupported", "add", "fog"):
+    for name in ("unsupported", "add", "fog", "fog16", "fog64"):
         scene = folder / (name + ".br")
         p = subprocess.run([*cmd, folder / (name + ".blend"), "-P", ROOT / "tools/export_blender.py",
                             "--", scene], check=True, capture_output=True, text=True)
@@ -160,7 +169,11 @@ def live(blender, br, folder):
         ref = struct.unpack(f"<{len(pixels)}f", scene.with_suffix(".rgb").read_bytes())
         rms = math.sqrt(sum(a*a for a in ref)/len(ref))
         rmse = math.sqrt(sum((a-b)**2 for a, b in zip(pixels, ref))/len(ref))
-        print(f"fog seed {SEED} Cycles RMS {rms:.6g}, RMSE {rmse:.6g}", flush=True)
+        if name != "fog":
+            bias = sum(x-y for x,y in zip(pixels, ref))/len(ref)
+            print(f"{name} seed {SEED} RMS {rms:.6g} RMSE {rmse:.6g} relative {rmse/rms:.3%} bias {bias:.6g}")
+        else:
+            print(f"fog seed {SEED} Cycles RMS {rms:.6g}, RMSE {rmse:.6g}", flush=True)
         assert rms > .02 and rmse < .05*rms, (rms, rmse)
 
 

@@ -18,7 +18,9 @@ python3 tools/corpus.py run blender/openvdb/openvdb_overlap \
 
 The generated controls in [medium_fields.py](../tests/medium_fields.py) use the public exporter, ingestion and renderer. To replay, run `python3 tests/medium_fields.py build/br --seed 89053` or substitute `build/br-metal`. Failures preserve scene files and a replay command. The animated sequence uses a translated, rotated grid, object and world distance conventions, density, color, temperature, and a disjoint unused channel. With constant emission added, the CPU sequence initially missed the first frame at 0.02899. Filling inactive gaps inside the referenced bounds brought its RMSE to 0.01448 and the second frame to 0.01808 against a 0.025 limit.
 
-## Residuals and uncertainty
+## Residuals and uncertainty at the original revision
+
+See the [follow-up controls](#follow-up-controls-for-volume-lighting) for the smoke receiver fix, grid surfaces and spatial phase inputs.
 
 - The largest clean export errors are zero-extinction channels, fitted Mie, Rayleigh, shadow-path shading and OpenVDB smoke. Mie worsened on both backends at the primary seed. The warning-bearing implicit volume also worsened on Metal, as did both light visibility variants by less than 0.001. No baseline pass was lost.
 - Warnings include unclosed meshes, missing smoke.vdb, surfaces on grid bounds, spatial diameter, Ray Depth, Window coordinates and unsupported world graphs. For example, all 507 volume placements export in volume_instance, but its world still falls back. The row remains a warning.
@@ -104,3 +106,38 @@ The tables above compare the media changes at `0ea20df` with `101ae17`, before i
 | --- | ---: | ---: | ---: |
 | blender/reports/volume_phase_mix_background_mis_161678 | 0.21210 | 0.21736 | 0.10860 |
 | blender/volume/volume_scatter_draine | 1.70612 | 2.24594 | 1.31565 |
+
+## Follow-up controls for volume lighting
+
+The smoke floor uses a UV checker whose two linear values are 0.00902 and 0.06839. A phase ray reaching that floor used its fallback albedo of 0.8. Evaluating the bound color at the hit removed the excess light. These paired CPU controls kept the original radius-one point lamp and linear grid interpolation. Blender 5.3.0 `02f0899d78e3` used 128 samples and seed 237. The renderer used 64 samples and seed 89053 at 16 × 16, depth 9. This is a separate draw from the original ledger.
+
+| Control | Bias before | Bias after receiver fix | RMSE before | RMSE after receiver fix |
+| --- | ---: | ---: | ---: | ---: |
+| Original | +0.02065 | −0.00030 | 0.03651 | 0.00677 |
+| Floor hidden | −0.00040 | −0.00040 | 0.00706 | 0.00706 |
+| Lamp hidden | +0.00104 | −0.00007 | 0.00272 | 0.00103 |
+| Zero extra volume bounces | −0.00022 | −0.00022 | 0.00491 | 0.00491 |
+
+With the receiver fix, Metal measured −0.000525 bias and 0.006861 RMSE. The final CPU re-export including grid clipping measured −0.000449 bias and 0.006734 RMSE. Both passed the 0.034791 limit.
+
+To replay, supply the pinned corpus file beside its `smoke.vdb` sidecar. The optional smoke comparison retains the corpus image limit.
+
+```sh
+python3 tests/medium_fields.py build/br --seed 89053 --smoke build/corpus/cache/blender/openvdb/openvdb_smoke.blend
+python3 tests/noise_density.py build/br
+python3 tests/volume_emission_blender/check.py build/br
+```
+
+At seed 4853 the procedural fog comparison uses the same 65³ lattice for all three Noise scales. Increasing scale from 1.7 to 16 and 64 gave CPU linear RMSE of 0.000267, 0.000571 and 0.000699. The last two errors are 1.865% and 2.284% of reference RMS, with signed mean errors of +0.0000235 and +0.0000366. These errors include sampling noise and integration differences. They do not isolate interpolation loss.
+
+The finite disk point light and finite cone Sun at seed 43 exercise 0, 1 and 6 additional volume bounces. At 4096 samples CPU RMSE was 0.000111, 0.000220 and 0.000401 for the disk, and 0.000082, 0.000217 and 0.000501 for the Sun. All six maximum per-channel mean errors were below 0.000033.
+
+At seed 89053 the generated CPU comparisons gave RMSE 0.001045 for spatial Mie diameter, 0.000309 for Fournier–Forand backscatter, 0.002321 for a clipped grid surface with independent transforms, and 0.004554 for linked emission with blackbody. Changing density, temperature and color together gave 0.014477 and 0.017648 for the two sequence frames. The second frame also passed the per-pixel capture and replay comparisons.
+
+For the glossy return control only reflected rays see the white world. Raising the glossy limit from zero to one and two gave mean red 0, 0.21206 and 0.22988 for smooth metal and 0, 0.20918 and 0.22692 at roughness 0.24. A second return requires scattering in the intervening medium. The subpixel panel test compares constant radiance against a bound graph and a legacy squared image at limits 0, 1 and 4.
+
+The pinned `openvdb_bounds` export produced four media and 384 triangles. At 16 × 16, 256 samples, depth 9 and seeds 237 (Cycles) and 89053 (CPU), the signed bias was −0.000262 and linear RMSE was 0.002401 against the 0.071485 corpus limit.
+
+On Metal, the grouped and exhaustive nine-light controls in `tests/media.py` both passed the analytic quadrant checks at seeds 37 through 40. A singleton point light gave matching per-pixel results with either selection mode at every seed.
+
+At seed 7519 the CPU passed all 67 CLI checks and 11 live comparisons. The clipped surface with different grid transforms gave RMSE 0.002451. A mirrored grid with two disconnected groups of occupied leaves, a clipped density between them and ray marching enabled gave 0.001570. The white world remains visible in the gap.
