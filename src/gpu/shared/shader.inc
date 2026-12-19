@@ -218,12 +218,39 @@ struct ShaderSurface {
     BR_VEC averageNormal;
 };
 BR_FN float toonWeight(ShaderSurface lobe, float c) {
-    if (!lobe.toon) return 1;
+    // A negative size marks Oren-Nayar (closure 17), weighted by orenWeight instead.
+    if (!lobe.toon || lobe.size<0) return 1;
     float limit=lower(1.f,lobe.size+lobe.roughness)*1.57079632679f;
     float theta=acos(lower(1.f,higher(c,0.f)));
     if (theta>=limit || c<=0) return 0;
     float falloff=lobe.roughness>0 ? lower(1.f,(lobe.size+lobe.roughness-theta*0.63661977237f)/lobe.roughness) : 1.f;
     return falloff/(2*(1-cos(limit))*c);
+}
+BR_FN float orenG(float c) {
+    if (c<1e-6f) return 1.57079632679f-.666666667f-c;
+    float s=sqrt(higher(1-c*c,0.f));
+    return s*(acos(lower(c,1.f))-.666666667f-s*c)+.666666667f*(s/c)*(1-s*s*s);
+}
+// Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h) relative to
+// cosine-weighted Lambert, pi f / cos(l), per channel. Lobe size holds -1 - sigma.
+BR_FN BR_VEC orenWeight(ShaderSurface lobe, BR_VEC n, BR_VEC wo, BR_VEC wl) {
+    BR_VEC one={1,1,1};
+    if (!lobe.toon || lobe.size>=0) return one;
+    float sigma=lower(1.f,higher(0.f,-1-lobe.size));
+    float a=1/(3.14159265359f+sigma*(1.57079632679f-.666666667f)), b=sigma*a;
+    float nl=higher(dot(n,wl),0.f);
+    if (nl<=0) return one*0.f;
+    if (b<=0) return one;
+    float nv=higher(dot(n,wo),0.f);
+    float t=dot(wo,wl)-nl*nv;
+    if (t>0) t/=higher(nl,nv)+1e-30f;
+    float eavg=a*3.14159265359f+((6.28318530718f-5.6f)/3)*b;
+    float k=(1-(a*3.14159265359f+b*orenG(nv)))*(1-(a*3.14159265359f+b*orenG(nl)));
+    float single=a+b*t;
+    BR_VEC c={lower(1.f,higher(0.f,lobe.base.x)),lower(1.f,higher(0.f,lobe.base.y)),lower(1.f,higher(0.f,lobe.base.z))};
+    float q=.318309886f*eavg/(1-eavg);
+    BR_VEC w={single+q*c.x/(1-c.x*(1-eavg))*k,single+q*c.y/(1-c.y*(1-eavg))*k,single+q*c.z/(1-c.z*(1-eavg))*k};
+    return w*3.14159265359f;
 }
 BR_FN float beckmannMask(float c, float alpha) {
     float a=c/higher(alpha*sqrt(higher(1-c*c,0.f)),1e-12f);
@@ -466,7 +493,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
             }
             if(kind!=0 && kind!=3 && kind!=6 && kind!=7 && kind!=16) {
                 BR_VEC nw=weights[i];
-                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14)
+                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17)
                     nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 BR_VEC n=shaderNormal(arg.w,r);
                 avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
@@ -519,6 +546,10 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 else if (kind==13) {
                     result.toon=true;
                     result.size=shaderUnit(r[int(arg.x)]);
+                } else if (kind==17) {
+                    result.toon=true;
+                    result.size=-1-shaderUnit(r[int(arg.x)]);
+                    result.roughness=1;
                 } else if (kind==14) result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
                 else if (kind==15) {
                     // Hair borrows fields that only glass sheets, random walks and

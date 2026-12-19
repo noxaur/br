@@ -613,7 +613,8 @@ class ShaderGraph:
             return leaf("refraction_beckmann", read(inputs["Color"]), read(inputs["IOR"]), read(inputs["Roughness"]), *normal)
         if node.type == "BSDF_DIFFUSE":
             if inputs["Roughness"].is_linked or inputs["Roughness"].default_value != 0:
-                raise ValueError("%s requires constant zero Roughness" % node.name)
+                # kernel/svm/closure.h: a nonzero Roughness selects the Oren-Nayar closure.
+                return leaf("oren_nayar", read(inputs["Color"]), read(inputs["Roughness"]), *normal)
             return leaf("diffuse", read(inputs["Color"]), *normal)
         def active(name, default=0):
             return name in inputs and (inputs[name].is_linked or inputs[name].default_value != default)
@@ -3836,7 +3837,10 @@ def material_params(mat, images, special_warned=False, graph=None):
                     for k, off in UNMODELLED_LAYERS) or
                 ((shader.inputs["Coat Weight"].default_value or shader.inputs["Coat Weight"].is_linked) and
                  (emits(shader) or any(shader.inputs[k].is_linked for k in ("Coat Tint", "Coat IOR", "Coat Normal")))))
-            if graph and not special_warned and (layered or shader.type in {
+            # A Diffuse BSDF with Roughness is Oren-Nayar, which only a surface program carries.
+            rough_diffuse = shader.type == "BSDF_DIFFUSE" and (
+                shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0)
+            if graph and not special_warned and (layered or rough_diffuse or shader.type in {
                     "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
                     "BSDF_GLASS", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
                 try:
@@ -3876,6 +3880,10 @@ def material_params(mat, images, special_warned=False, graph=None):
             if composition_error or (link.is_valid and not link.is_muted and not shader.mute and link.from_socket.type == "SHADER"):
                 issues.append("unsupported Surface shader %s (%s), using the legacy material fallback"
                               % (shader.name, composition_error or shader.bl_idname))
+        if shader and shader.type == "BSDF_DIFFUSE" and (
+                shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0):
+            issues.append("Diffuse BSDF Roughness (Oren-Nayar) is not exported%s, using Lambert" %
+                          (" (%s)" % composition_error if composition_error else ""))
         if dropped:
             issues.append("emission from %s is not exported" % ", ".join(dropped))
         if issues:

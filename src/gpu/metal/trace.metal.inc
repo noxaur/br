@@ -2104,7 +2104,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // f=a*power*geo, the same products as the exhaustive loop.
                     float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
                     float geo=principled ? cosine/(r*r) : cosine/(M_PI_F*r*r);
-                    float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path);
+                    // Lambert terms carry the Oren-Nayar weight with the power (closure 17).
+                    float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path)*(principled ? float3(1) : orenWeight(lobe,n,wo,l));
                     float3 f=a*lampPower*geo;
                     gf[m]=f; gl[m]=l; gr[m]=r;
                     // Fast math may fold any finiteness test of f, so decide from its finite factors.
@@ -2238,7 +2239,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     cosine*=localLightWeight(light,target.projection,l,r,dot(n,l)*M_1_PI_F);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
-                float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path);
+                float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path)*(principled ? float3(1) : orenWeight(lobe,n,wo,l));
                 if(pointCap>0) {
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (shadowGroup(light) || HIT(o,l,r,true)<0))) continue;
                     // Point clamp: the Lambert contribution, capped at p*cap after the weight. The parser admits
@@ -2295,7 +2296,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float limit=3.4e38f;
                     if(HIT(o,l,limit,true)<0) {
                         float c=cos(.5f*sun[0].w);
-                        float3 f=!principled ? float3(1.f/M_PI_F) : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
+                        float3 f=!principled ? orenWeight(lobe,n,wo,l)/M_PI_F : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
                             : BR_SURFACE_EVAL(l).f;
                         float3 direct=weight*f*sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*(2.f/(1.f+c)*cosine);
                         if(mapped) direct*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
@@ -2340,7 +2341,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             f=pe.f;
                             bp=pe.pdf;
                         } else {
-                            f=M_1_PI_F*toonWeight(lobe,cosine);
+                            f=M_1_PI_F*toonWeight(lobe,cosine)*orenWeight(lobe,n,wo,l);
                             bp=cosine*M_1_PI_F;
                         }
 #ifdef BR_MEDIA
@@ -2407,7 +2408,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if((index || mapped) && dot(ng,d)<=0) break;
                 worldMask=worldVisibility(worldFlags,lobe.translucent ? 32|128 : 32);  // translucent: diffuse and transmitted
                 bsdfPdf=dot(n,d)*M_1_PI_F;
-                weight*=toonWeight(lobe,dot(n,d));
+                weight*=orenWeight(lobe,n,wo,d)*toonWeight(lobe,dot(n,d));
             }
             // A sampled glossy lobe takes no bump shadowing term (B18).
             if(mapped && diffuseLobe) {

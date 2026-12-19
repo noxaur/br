@@ -756,6 +756,26 @@ def fog_on_floor():
     lamp("POINT", (.3, .2, 2.6), 300., shadow_soft_size=.1)
 
 
+@case(depth=4, samples=1024, abs_tol=.01, rel_tol=.04)
+def oren_nayar():
+    """kernel/closure/bsdf_oren_nayar.h: a Diffuse BSDF with Roughness is Cycles' energy-conserving Oren-Nayar,
+    flatter than Lambert near the rim and brighter in retroreflection. A low Sun behind the camera and a dim
+    world light three spheres of roughness 0.5, 1 and a Noise-driven roughness (#54)."""
+    import bpy
+    world(.15, .18, .2)
+    sun = lamp("SUN", energy=3., angle=.05)
+    sun.rotation_euler = (math.radians(20), 0, math.radians(10))
+    material(plane(8, (0, 0, -.8)), "BsdfDiffuse", Color=(.5, .5, .5), Roughness=.8)
+    for x, rough in ((-1.3, .5), (0., 1.)):
+        material(sphere(.6, (x, 0, 0)), "BsdfDiffuse", Color=(.9, .4, .2), Roughness=rough)
+    ob = sphere(.6, (1.3, 0, 0))
+    tree, out = graph(ob)
+    bsdf = node(tree, "BsdfDiffuse", Color=(.3, .7, .9))
+    noise = node(tree, "TexNoise", Scale=4.)
+    link(tree, noise, bsdf, "Fac", "Roughness")
+    link(tree, bsdf, out)
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]

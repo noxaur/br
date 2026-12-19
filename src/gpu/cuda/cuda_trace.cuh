@@ -1933,16 +1933,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (nmOut) power = attenuate(power, transmittance(media, nmOut, p, wl, dist));
         if (sglass || (inside && nmAll > nmOut)) power = power * lightPass(scene, job.ntri, crossings, tri, corners, media, nmAll, nmOut, p, wl, dist * (1.0f - 1e-4f), inside,0,nullptr,-1,false,path,shadowGroup(light));
         // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
-        if (lightCap > 0.0f) L = L + capHit(T * alb * power * (c * invPi / d2), lightCap);
+        if (lightCap > 0.0f) L = L + capHit(T * alb * orenWeight(lobe, n, wo, wl) * power * (c * invPi / d2), lightCap);
         else if (principled) L = L + T * BR_SURFACE_EVAL(wl).f * power * (c / d2);
-        else if (ratio > 0.0f) L = L + T * alb * power * (c * ratio * invPi);
-        else L = L + T * alb * power * (c * invPi / d2);
+        else if (ratio > 0.0f) L = L + T * alb * orenWeight(lobe, n, wo, wl) * power * (c * ratio * invPi);
+        else L = L + T * alb * orenWeight(lobe, n, wo, wl) * power * (c * invPi / d2);
       }
     } else {
       // Unoccluded contribution of a light that passed lightGeometry, as accumulated above.
       auto unoccluded = [&](const V* light, P3 wl, float c, float d2) {
         return principled ? T * BR_SURFACE_EVAL(wl).f * mk(light[1]) * (c / d2)
-                          : T * alb * mk(light[1]) * (c * invPi / d2);
+                          : T * alb * orenWeight(lobe, n, wo, wl) * mk(light[1]) * (c * invPi / d2);
       };
       unsigned bkey = hash(hash(hash((unsigned)job.seed ^ 0x9e3779b9u) ^ (unsigned)pix) ^ hash((unsigned)s ^ 0x85ebca6bu));
       bkey = hash(bkey ^ hash(0x632be5abu + (unsigned)b));
@@ -1973,7 +1973,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             // does, and keep it out of the pick. Its contribution is the exact product of its factors
             // (and T with media), so it is finite whenever the light it adds is.
             if (trace(scene, p, wl[j], dist[j] * (1.0f - 1e-4f), true, ts, uv, true) < 0) {
-              P3 a = principled ? T * BR_SURFACE_EVAL(wl[j]).f : T * alb;
+              P3 a = principled ? T * BR_SURFACE_EVAL(wl[j]).f : T * alb * orenWeight(lobe, n, wo, wl[j]);
               P3 tr = nmOut ? transmittance(media, nmOut, p, wl[j], dist[j]) : mk(1, 1, 1);
               if (sglass || (inside && nmAll > nmOut)) tr = tr * pass(p, wl[j], dist[j] * (1.0f - 1e-4f));
               L = L + exactProduct(a, mk(light[1])*factor, principled ? c / d2 : c * invPi / d2, tr);
@@ -2030,7 +2030,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // From the offset hit point p: o is still the previous vertex until the bounce ends.
         if (trace(scene, p, wl, INFINITY, true, ts, uv, true) < 0) {
           float c = cosf(0.5f * sun[0].w);
-          P3 f = !principled ? alb * invPi
+          P3 f = !principled ? alb * orenWeight(lobe, n, wo, wl) * invPi
                  : mirror && ms.coatScale == 0 ? alb * ((1 - metallic) * ms.diffuse * invPi)
                              : BR_SURFACE_EVAL(wl).f;
           P3 direct = T * f * mk(sun[1]) * sunTint(data + job.sun_offset, k, wl)*skyFactor(data,wl,path,1+job.nlight+k) * (2.0f / (1.0f + c) * cosine);
@@ -2073,7 +2073,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             f = pe.f;
             bp = pe.pdf;
           } else {
-            f = alb * (invPi*toonWeight(lobe,c));
+            f = alb * orenWeight(lobe, n, wo, wl) * (invPi*toonWeight(lobe,c));
             bp = c * invPi;
           }
           if (nmOut) e = attenuate(e, transmittance(media, nmOut, p, wl, dist));
@@ -2139,7 +2139,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       // Translucent rays are diffuse and transmitted: a world hidden from either is hidden.
       worldMask = worldVisibility(worldFlags, lobe.translucent ? 32 | 128 : 32);
       bsdfPdf = dot(n, d) * invPi;
-      T = T * toonWeight(lobe,dot(n,d));
+      T = T * orenWeight(lobe, n, wo, d) * toonWeight(lobe,dot(n,d));
     }
     // A sampled glossy lobe takes no bump shadowing term (B18).
     if (mapped && diffuse) {

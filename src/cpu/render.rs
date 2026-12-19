@@ -447,10 +447,50 @@ fn toon_weight(params: Option<[f64; 2]>, cosine: f64) -> f64 {
     };
     falloff / (2. * (1. - limit.cos()) * cosine)
 }
+/// Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h) relative to
+/// cosine-weighted Lambert: pi f / cos(l). `oren` holds sigma and the closure color.
+fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
+    let Some((roughness, color)) = oren else {
+        return V::splat(1.);
+    };
+    let g = |c: f64| {
+        if c < 1e-6 {
+            return std::f64::consts::FRAC_PI_2 - 2. / 3. - c;
+        }
+        let s = (1. - c * c).max(0.).sqrt();
+        s * (c.clamp(-1., 1.).acos() - 2. / 3. - s * c) + 2. / 3. * (s / c) * (1. - s * s * s)
+    };
+    let sigma = roughness.clamp(0., 1.);
+    let a = 1. / (PI + sigma * (std::f64::consts::FRAC_PI_2 - 2. / 3.));
+    let b = sigma * a;
+    let nl = n.dot(dir).max(0.);
+    if nl <= 0. {
+        return V::ZERO;
+    }
+    if b <= 0. {
+        return V::splat(1.);
+    }
+    let nv = n.dot(view).max(0.);
+    let mut t = view.dot(dir) - nl * nv;
+    if t > 0. {
+        t /= nl.max(nv) + f64::MIN_POSITIVE;
+    }
+    let eavg = a * PI + ((TAU - 5.6) / 3.) * b;
+    let ev = a * PI + b * g(nv);
+    let el = a * PI + b * g(nl);
+    let ms = |albedo: f64| {
+        let albedo = albedo.clamp(0., 1.);
+        FRAC_1_PI * albedo * (eavg / (1. - eavg)) / (1. - albedo * (1. - eavg))
+    };
+    let single = a + b * t;
+    let k = (1. - ev) * (1. - el);
+    V(single + ms(color.0) * k, single + ms(color.1) * k, single + ms(color.2) * k) * PI
+}
 /// A shaded path vertex: lifted origin, geometric, unmapped and final shading
 /// normals, and whether directions below ng are cut off and bump shadowing applies.
 struct Vertex {
     toon: Option<[f64; 2]>,
+    oren: Option<(f64, V)>,
     path: PathState,
     index: usize,
     o: V,
@@ -908,7 +948,8 @@ impl World<'_> {
         };
         let (f, bsdf_pdf) = match bsdf {
             None => (
-                V::splat(FRAC_1_PI * toon_weight(at.toon, cosine)),
+                V::splat(FRAC_1_PI * toon_weight(at.toon, cosine))
+                    * oren_weight(at.oren, at.n, at.view, dir),
                 cosine * FRAC_1_PI,
             ),
             Some(b) => b.eval(at.n, at.view, dir),
@@ -3083,6 +3124,10 @@ impl World<'_> {
             }
             let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
             let toon = graph_lobe.and_then(|g| g.toon);
+            let oren = graph_lobe.and_then(|g| {
+                g.oren
+                    .map(|r| (r, V(g.color.0 as f64, g.color.1 as f64, g.color.2 as f64)))
+            });
             let translucent = graph_lobe.is_some_and(|g| g.translucent);
             if translucent {
                 ng = -ng;
@@ -3394,8 +3439,11 @@ impl World<'_> {
                                 * ratio
                                 * FRAC_1_PI
                                 * toon_weight(toon, n.dot(dir)))
+                            * oren_weight(oren, n, view, dir)
                     }
-                    None => throughput * intensity * (cosine / (r2 * PI)),
+                    None => {
+                        throughput * intensity * (cosine / (r2 * PI)) * oren_weight(oren, n, view, dir)
+                    }
                     Some(b) => {
                         let (value, pdf) = b.eval(n, view, dir);
                         if self.local_mis && finite_light(l) && l.glossy && l.diffuse {
@@ -3481,7 +3529,7 @@ impl World<'_> {
                     let le = sun.irradiance * domains::sun(s, k, l, path) * (2. / (1. + c));
                     let f = match &bsdf {
                         Some(b) => b.sun(n, view, l),
-                        None => V(1. / PI, 1. / PI, 1. / PI),
+                        None => V(1. / PI, 1. / PI, 1. / PI) * oren_weight(oren, n, view, l),
                     };
                     let mut direct = throughput * f * le * cosine;
                     if mapped {
@@ -3499,6 +3547,7 @@ impl World<'_> {
             if !self.emitters.is_empty() {
                 let at = Vertex {
                     toon,
+                    oren,
                     path,
                     index: exit_index,
                     o,
@@ -3598,7 +3647,7 @@ impl World<'_> {
                 } else {
                     hemisphere(n, phi * TAU, r2)
                 };
-                throughput = throughput * toon_weight(toon, n.dot(d));
+                throughput = throughput * toon_weight(toon, n.dot(d)) * oren_weight(oren, n, view, d);
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
                 if sphere_mis {
