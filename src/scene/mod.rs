@@ -255,6 +255,10 @@ pub struct Light {
     pub camera_power: V,
     pub blocker: u32,
     pub no_mis: bool,
+    /// False for `noshadow` (Cast Shadow off): no shadow ray, nothing occludes or attenuates the light.
+    pub shadow: bool,
+    /// `max_bounces N`: light sampling skips the light at path vertices after more than N bounces.
+    pub max_bounces: usize,
     pub link: u32,
     pub position: V,
     pub power: V,
@@ -417,6 +421,8 @@ pub struct Scene {
     pub ortho_height: Option<f64>,
     /// Camera rays start this far along the view axis, as Cycles Clip Start.
     pub clip_start: f64,
+    /// Cycles Clip End: camera rays stop at this camera-space depth (distance for panoramas); 0 is none.
+    pub clip_end: f64,
     pub pixel_aspect: Option<f64>,
     pub mirror_x: bool,
     pub projection: u8,
@@ -553,6 +559,18 @@ impl<'a> Fields<'a> {
             return 0;
         }
         1 << (id as u32 - 1)
+    }
+    /// Optional `max_bounces N`, N in 0..=1024; absent means every bounce.
+    fn max_bounces(&mut self) -> usize {
+        if !self.flag("max_bounces") {
+            return usize::MAX;
+        }
+        let n = self.number();
+        if !integer(n, 0., 1024.) {
+            self.bad = true;
+            return 0;
+        }
+        n as usize
     }
     fn volume(&mut self) -> bool {
         !self.flag("novolume")
@@ -1252,6 +1270,13 @@ impl Parser {
                 }
                 s.clip_start = near;
             }
+            "clip_end" if s.clip_end == 0. => {
+                let far = f.number();
+                if !(far > 0. && far <= 1e30) {
+                    return Err(error("invalid clip end"));
+                }
+                s.clip_end = far;
+            }
             "mirror_x" if !s.mirror_x => s.mirror_x = true,
             mode @ ("fisheye" | "equiangular" | "cylindrical")
                 if s.ortho_height.is_none() && s.panorama.is_none() && s.lens.is_none() =>
@@ -1896,6 +1921,8 @@ impl Parser {
                     link: f.link(),
                     blocker: f.blocker(),
                     no_mis: f.flag("nomis"),
+                    shadow: !f.flag("noshadow"),
+                    max_bounces: f.max_bounces(),
                     radius,
                     sphere,
                     diffuse,
@@ -2230,6 +2257,8 @@ impl Parser {
                     return Err(error("invalid spot radius"));
                 }
                 let sphere = radius > 0. && f.flag("sphere");
+                // Cycles shows a spot light of nonzero radius to camera rays, masked by its cone.
+                let camera = radius > 0. && f.flag("camera");
                 let det = axes[0].cross(axes[1]).dot(axes[2]);
                 if f.bad
                     || !(angle > 0. && angle <= 180. && (0. ..=1.).contains(&blend))
@@ -2243,7 +2272,7 @@ impl Parser {
                 s.lights.push(Light {
                     position,
                     power,
-                    camera_power: V::ZERO,
+                    camera_power: if camera { power } else { V::ZERO },
                     u: axes[0],
                     v: axes[1],
                     back: axes[2],
@@ -2260,13 +2289,25 @@ impl Parser {
                     link: f.link(),
                     blocker: f.blocker(),
                     no_mis: f.flag("nomis"),
+                    shadow: !f.flag("noshadow"),
+                    max_bounces: f.max_bounces(),
                     radius,
                     sphere,
                 });
             }
             // Guarded single-use records reach here only when repeated.
-            "camera" | "pixel_aspect" | "mirror_x" | "camera_motion" | "film_exposure" | "shadow_catcher_pass"
-            | "pass_alpha_threshold" | "transparent_glass" | "film_transparent" | "hit_clamp" => {
+            "camera"
+            | "clip_start"
+            | "clip_end"
+            | "pixel_aspect"
+            | "mirror_x"
+            | "camera_motion"
+            | "film_exposure"
+            | "shadow_catcher_pass"
+            | "pass_alpha_threshold"
+            | "transparent_glass"
+            | "film_transparent"
+            | "hit_clamp" => {
                 return Err(format!("line {ln}: duplicate {kind} record"));
             }
             _ => return Err(format!("line {ln}: unknown record {kind}")),

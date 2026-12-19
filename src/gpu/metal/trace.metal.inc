@@ -1222,13 +1222,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float cap=limits ? (bounce>1 ? data[limits].y : data[limits].x) : 0.f;
             float dist=INFINITY;
             float2 uv;
+            // Clip End limits the camera ray through transparent crossings, not past a portal.
+            if(bounce==0 && portals==0 && primary.far<3.0e38f) dist=max(primary.far-passedDistance,0.f);
             int i=HIT(o,d,dist,false);
             int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
             bool cameraPath=bounce==glassDepth;
             if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
             int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
             if(rayHidden(data,i,visibilityKind)) {
-                dist=INFINITY;
+                dist=bounce==0 && portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance,0.f) : INFINITY;
                 i=LINK_RAY(o,d,dist,-visibilityKind,uv);
             }
             int role=filmRole(data,i);
@@ -1266,6 +1268,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float t=cameraLampDistance(lamp,o,d);
                     if(!(t>0 && (i<0 || t<dist))) continue;
                     float3 le=cameraLampPower(lamp,t)*lampFactor(data,lamp,k,o,d,t,path);
+                    if(lamp[0].w==3) le*=spotAt(lamp,o,-d);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t,inside,rayKind));
 #endif

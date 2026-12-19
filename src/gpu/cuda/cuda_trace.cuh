@@ -1146,12 +1146,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float cap = limits ? (b > 1 ? data[limits].y : data[limits].x) : 0.f;
     float t;
     float2 uv;
-    int h = trace(scene, o, d, 3.0e38f, false, t, uv);
+    // Clip End limits the camera ray through transparent crossings, not past a portal.
+    float reach = b == 0 && portals == 0 && primary.far < 3.0e38f ? fmaxf(primary.far - passedDistance, 0.f) : 3.0e38f;
+    int h = trace(scene, o, d, reach, false, t, uv);
     int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
     bool cameraPath=b==glassDepth;
     if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
     int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
-    if (rayHidden(data,h,visibilityKind)) h=linkedHit(scene,data,job.ntri,o,d,INFINITY,-visibilityKind,t,uv);
+    if (rayHidden(data,h,visibilityKind)) h=linkedHit(scene,data,job.ntri,o,d,reach,-visibilityKind,t,uv);
     int role=filmRole(data,h);
     bool holdout=cameraPath && (role&32);
     if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
@@ -1185,6 +1187,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float distance = cameraLampDistance(lamp, o, d);
         if (!(distance > 0 && (h < 0 || distance < t))) continue;
         P3 le = cameraLampPower(lamp,distance)*lampFactor(data,lamp,k,o,d,distance,path);
+        if (lamp[0].w == 3.0f) le = le * spotAt(lamp, o, d * -1.0f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, distance, inside,rayKind));
         L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap) : T * le);
       }

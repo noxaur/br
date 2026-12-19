@@ -107,6 +107,13 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     Ok(index)
 }
 fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
+    // The device light record has no room for these flags yet; refuse rather than ignore them.
+    if scene.lights.iter().any(|l| !l.shadow) {
+        return Err("lights with noshadow need the CPU renderer".into());
+    }
+    if scene.lights.iter().any(|l| l.max_bounces != usize::MAX) {
+        return Err("lights with max_bounces need the CPU renderer".into());
+    }
     let has_sun_disk = scene.has_sun_disk();
     let local_mis = scene.local_light_mis();
     let eye = frame(scene.eye);
@@ -494,7 +501,13 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             // Scaled axes in u, v and back; cone cosine in power.w, smoothing in u.w.
             Shape::Spot => {
                 center[3] = 3.;
-                power[3] = l.cone as f32;
+                // A cone cosine raised by 4 marks a spot that camera rays see.
+                power[3] = l.cone as f32
+                    + if l.camera_power.largest() > 0. {
+                        4.
+                    } else {
+                        0.
+                    };
                 u[3] = l.smooth as f32;
                 back = frame(l.back);
             }
@@ -906,7 +919,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         ],
         [
             (scene.transparent_roulette.unwrap_or(0) + 1) as f32,
-            0.,
+            scene.clip_end as f32,
             0.,
             0.,
         ],

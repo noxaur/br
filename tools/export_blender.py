@@ -11,6 +11,8 @@ Format (whitespace separated, one record per line, '#' comments):
       fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6)
   orthographic vertical_height | panorama left_deg right_deg bottom_deg top_deg
   clip_start distance  (camera rays begin on the near plane, or that far along a panoramic ray)
+  clip_end distance  (camera rays end on the far plane, that far along an orthographic or panoramic ray,
+      and see the world beyond it; a ray through a portal is no longer limited)
   fisheye fov_deg | equiangular | cylindrical left_deg right_deg bottom_height top_height
   mirror_x
   object id [exclude receiver_mask] [unblock shadow_mask] [blocker group] [nocamera] [nodiffuse] [noglossy] [notransmission]
@@ -76,14 +78,18 @@ Format (whitespace separated, one record per line, '#' comments):
        inverse world 3x3 so dp = rows @ dP_world; distance is signed, negative when inverted)
   point x y z Ir Ig Ib [radius R [sphere]]  (radiant intensity, W/sr; positive radius samples a disk facing the vertex,
        or with sphere a uniformly emitting sphere, which also lights points inside it)
-  spot x y z ux uy uz vx vy vz dx dy dz angle_deg blend Ir Ig Ib [radius R [sphere]]  (point intensity masked by a cone
-       around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size)
+  spot x y z ux uy uz vx vy vz dx dy dz angle_deg blend Ir Ig Ib [radius R [sphere] [camera]]  (point intensity masked
+       by a cone around d; u, v, d are the world object X, Y and -Z axes with scale, angle is the full Spot Size;
+       camera shows the disk of radius R to camera rays with radiance I / (pi R^2) times the cone)
   ellipse x y z ux uy uz vx vy vz R G B  (full diameters, same convention as area)
   area x y z ux uy uz vx vy vz R G B  (full edges, emits along -U cross V, RGB power)
       (point, spot, ellipse and area then end with "nodiffuse", "noglossy" and "notransmission" when the light object is hidden
        from diffuse, glossy or transmission rays respectively; point, spot, ellipse and
        area end with "novolume" when the light is hidden from volume scattering)
       (analytic lights including Suns may end in link N, group 1..16, see docs/medium-fields.md)
+      (point, spot, ellipse and area then end with "noshadow" when Cast Shadow is off, which sends no shadow
+       ray, and "max_bounces N" when Max Bounces is below 1024: light sampling skips the light at vertices
+       after more than N bounces, as Cycles does. The CUDA and Metal renderers refuse both.)
   glass_caustics R T (allow glossy reflection and refraction after diffuse scattering, each 0 or 1, default 1)
   filter_glossy amount (Cycles Filter Glossy in [0, 10], zero or absent disables)
   transparent_bounces N (Cycles transparent crossings including tinted shadows, 0..1024)
@@ -4295,6 +4301,9 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     # Cycles starts camera rays on the near plane. Closer geometry is invisible to them.
     if 0 < cam.clip_start <= 1e12:
         line += "\nclip_start " + f(cam.clip_start)
+    # Cycles stops camera rays at camera depth Clip End (kernel/camera/camera.h cliplength).
+    if 0 < cam.clip_end <= 1e30:
+        line += "\nclip_end " + f(cam.clip_end)
     if cam.type == "PANO":
         if cam.panorama_type == "FISHEYE_EQUIDISTANT":
             line += "\nfisheye " + f(min(360, math.degrees(cam.fisheye_fov)))
@@ -6108,6 +6117,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     linked += " blocker %d" % blocker[0]
                 if not ob.data.cycles.use_multiple_importance_sampling:
                     linked += " nomis"
+                # Cast Shadow off sends no shadow ray; Max Bounces limits light sampling (B15).
+                if not getattr(ob.data, "use_shadow", True):
+                    linked += " noshadow"
+                bounces = getattr(ob.data.cycles, "max_bounces", 1024)
+                if 0 <= bounces < 1024:
+                    linked += " max_bounces %d" % bounces
             CLAMP_FACTS["lights"].append(light_clamp_issue(ob))
             # Cycles leaves a light out of volume scattering when its object is hidden from volume scatter rays.
             novolume = "" if getattr(ob, "visible_volume_scatter", True) else " novolume"
@@ -6182,7 +6197,14 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     record += " radius " + f(radius)
                     if not getattr(light, "use_soft_falloff", True):
                         record += " sphere"
+                    # Cycles shows a spot of nonzero radius to camera rays, masked by its cone (B15).
+                    if getattr(ob, "visible_camera", False):
+                        record += " camera"
                 add_light(record + visibility + novolume + linked)
+            elif ob.data.type == "AREA" and getattr(ob.data.cycles, "is_portal", False):
+                # scene/light.cpp: a portal emits nothing. It only guides world sampling, which br's
+                # unbiased world estimate does not need.
+                continue
             elif ob.data.type == "AREA" and ob.data.shape in {"SQUARE", "RECTANGLE", "DISK", "ELLIPSE"}:
                 light = ob.data
                 axes = mw.to_3x3()
@@ -6674,6 +6696,8 @@ def sun_issues(ob):
     light, issues = ob.data, []
     if not getattr(light, "use_shadow", True):
         issues.append("Cast Shadow off is not represented; it casts shadows")
+    if getattr(light.cycles, "max_bounces", 1024) < 1024:
+        issues.append("Max Bounces is not represented; every bounce samples it")
     return issues
 
 

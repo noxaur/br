@@ -3,7 +3,7 @@
 BR_SHADER(
 struct CameraRay {
     BR_VEC origin, direction;
-    float dp, dd, clip;
+    float dp, dd, clip, far;
 };
 BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
                            float width, float height, float u, float v, bool cyclesBoxMode) {
@@ -14,6 +14,8 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
     result.origin=eye;
     result.dp=0;
     result.clip=0;
+    // Clip End (lens[5].y, 0 for none) as a distance from the lens: camera depth, or distance for panoramas.
+    result.far=lens[5].y>0 ? lens[5].y : 3.0e38f;
     if(projection>=2) {
         x+=dot(center-axis,right)/dot(right,right);
         y+=dot(center-axis,up)/dot(up,up);
@@ -72,6 +74,8 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         result.clip=projection>=2 ? lens[3].w : lens[3].w/(dot(result.direction,axis)>1e-6f ? dot(result.direction,axis) : 1e-6f);
         result.origin=result.origin+result.direction*result.clip;
     }
+    if(lens[5].y>0 && projection==0)
+        result.far=lens[5].y/(dot(result.direction,axis)>1e-6f ? dot(result.direction,axis) : 1e-6f);
     return result;
 }
 )

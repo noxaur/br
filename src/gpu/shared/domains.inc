@@ -30,7 +30,16 @@ BR_FN BR_VEC skyFactor(BR_FRAME data, BR_VEC d, ShaderPath path, int slot=0) {
 }
 BR_FN float cameraLampDistance(BR_FRAME light, BR_VEC o, BR_VEC d) {
     if (light[0].w==0) return cameraPointDistance(light,o,d);
-    if (light[0].w==3 || light[2].w>=0) return -1.f;
+    if (light[0].w==3) {
+        // A camera-visible spot (cone raised by 4): the disk of its radius facing the ray, as for a point.
+        if (!(light[1].w>2.f)) return -1.f;
+        BR_VEC c=BR_GET(light[0])-o;
+        float along=dot(c,d), r=diskRadius(light);
+        BR_VEC off=c-d*along;
+        float disc=r*r-dot(off,off);
+        return disc>=0 ? along-sqrt(disc) : -1.f;
+    }
+    if (light[2].w>=0) return -1.f;
     BR_VEC n=BR_GET(light[4]), c=BR_GET(light[0])-o;
     float facing=dot(n,d);
     if (!(facing>0)) return -1.f;
@@ -44,6 +53,10 @@ BR_FN BR_VEC cameraLampPower(BR_FRAME light,float t) {
     if (light[0].w==0) {
         float r=diskRadius(light);
         return BR_GET(light[2])*(1.f/(3.14159265359f*r*r));
+    }
+    if (light[0].w==3) {
+        float r=diskRadius(light);
+        return BR_GET(light[1])*(1.f/(3.14159265359f*r*r));
     }
     BR_VEC n=cross(BR_GET(light[2]),BR_GET(light[3]));
     float area=sqrt(dot(n,n))*(light[0].w==2 ? .785398163397f : 1.f);

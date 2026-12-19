@@ -1030,6 +1030,10 @@ impl World<'_> {
             let mut sum = V::ZERO;
             let mut dim = 129 + bounce as u64;
             for (li, l) in s.lights.iter().enumerate() {
+                // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                if bounce > l.max_bounces {
+                    continue;
+                }
                 let (u, v) = if finite_light(l) {
                     let pair = st.light(si, (0x0800_0000 + dim + offset) & 0xffff_ffff);
                     dim += 128;
@@ -1062,7 +1066,7 @@ impl World<'_> {
                         path,
                         o: x,
                         d: dir,
-                        tmax: r * (1. - 1e-7),
+                        tmax: if l.shadow { r * (1. - 1e-7) } else { 0. }, // Cast Shadow off: no shadow ray
                         inside,
                         crossings,
                     },
@@ -1395,6 +1399,10 @@ impl World<'_> {
                 ..parent
             };
             for (k, l) in s.lights.iter().enumerate().filter(|(_, l)| local(l)) {
+                // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                if bounce > l.max_bounces {
+                    continue;
+                }
                 let dim = (0x6a00_0000 + bounce as u64 + 128 * k as u64) & 0xffff_ffff;
                 let (u, _) = st.light(si, dim);
                 let (t, proposal) = equiangular(l, interval.0, interval.1, None, u);
@@ -1427,7 +1435,7 @@ impl World<'_> {
                         path,
                         o: x,
                         d: dir,
-                        tmax: r * (1. - 1e-7),
+                        tmax: if l.shadow { r * (1. - 1e-7) } else { 0. }, // Cast Shadow off: no shadow ray
                         inside,
                         crossings: parent.transparent,
                     },
@@ -2051,8 +2059,14 @@ impl World<'_> {
             {
                 break;
             }
+            // Clip End limits the camera ray through transparent crossings, not past a portal.
+            let reach = if bounce == 0 && state.portals == 0 && ray.far.is_finite() {
+                (ray.far - prior_distance).max(0.)
+            } else {
+                1e300
+            };
             let hit = if bounce == 0 {
-                self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
+                self.bvh.trace(&s.triangles, o, d, reach, false, |j| {
                     !(split && s.reference_hidden(s.triangles[j].object))
                         && s.visibility
                             .get(&s.triangles[j].object)
@@ -2172,10 +2186,15 @@ impl World<'_> {
                     if t <= 0. || hit.is_some_and(|h| h.t <= t) {
                         continue;
                     }
+                    let cone = if lamp.shape == Shape::Spot {
+                        lamp.spot_at(o, -d)
+                    } else {
+                        1.
+                    };
                     let mut le = throughput
                         * lamp.camera_power
                         * domains::lamp(s, li, o, d * t, state.path)
-                        * (1. / (PI * r2));
+                        * (cone / (PI * r2));
                     if MEDIA {
                         le = le
                             * medium::transmittance_active(
@@ -2723,6 +2742,10 @@ impl World<'_> {
                             value
                         };
                         for (k, lamp) in s.lights.iter().enumerate() {
+                            // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                            if bounce > lamp.max_bounces {
+                                continue;
+                            }
                             if excluded & lamp.link != 0 {
                                 continue;
                             }
@@ -2780,7 +2803,7 @@ impl World<'_> {
                                     + throughput
                                         * direct(
                                             w.unit(),
-                                            w.length(),
+                                            if lamp.shadow { w.length() } else { 0. },
                                             power * w.dot(w).recip(),
                                             lamp.diffuse,
                                             lamp.glossy,
@@ -3287,6 +3310,10 @@ impl World<'_> {
                 if diffuse { share } else { 1. - share }
             };
             for (li, l) in s.lights.iter().enumerate() {
+                // kernel/light/light.h light_select_reached_max_bounces gates light sampling only.
+                if bounce > l.max_bounces {
+                    continue;
+                }
                 if excluded & l.link != 0 {
                     continue;
                 }
@@ -3333,7 +3360,7 @@ impl World<'_> {
                         path,
                         o,
                         d: dir,
-                        tmax: r * (1. - 1e-7),
+                        tmax: if l.shadow { r * (1. - 1e-7) } else { 0. }, // Cast Shadow off: no shadow ray
                         inside,
                         crossings,
                     },

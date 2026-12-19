@@ -12,6 +12,8 @@ pub struct PrimaryRay {
     pub dd: f64,
     /// Distance from the lens to the origin, skipped by Clip Start.
     pub clip: f64,
+    /// Distance from the lens at which Clip End stops the ray, or infinity.
+    pub far: f64,
 }
 
 pub struct Camera<'a> {
@@ -202,8 +204,19 @@ impl<'a> Camera<'a> {
         if clip > 0. {
             eye = eye + n * clip;
         }
+        // kernel/camera/camera.h: tmax = cliplength / z, so the far plane is at camera depth Clip End.
+        let far = if s.clip_end > 0. && n != V::ZERO {
+            if s.panorama.is_some() || s.ortho_height.is_some() {
+                s.clip_end
+            } else {
+                s.clip_end / n.dot(fw).max(1e-6)
+            }
+        } else {
+            f64::INFINITY
+        };
         PrimaryRay {
             clip,
+            far,
             window: V((x as f64 + jx) / w, 1. - (y as f64 + jy) / h, 0.),
             origin: eye,
             direction: n,
