@@ -358,4 +358,27 @@ BR_FN BR_VEC principledSample(PrincipledPick p, BR_VEC n, BR_VEC tu, BR_VEC tv, 
     float r = sqrt(v);
     return BR_NORM(tu*(r*c) + tv*(r*sn) + n*sqrt(1-v > 0 ? 1-v : 0.f));
 }
+// A phase ray reaching a metallic receiver can reflect back through
+// scattering media. Use the same GGX proposal as a camera-path bounce.
+struct VolumeReflection { BR_VEC wi, weight; };
+BR_FN VolumeReflection phaseReflection(BR_FRAME lut, BR_VEC base, BR_VEC n, BR_VEC wo,
+                                        float rough, bool multi, float u,float v) {
+    float co=dot(n,wo);
+    PrincipledMs ms=principledEnergy(lut,base,rough,co,multi);
+    float alpha=rough*rough>.01f ? rough*rough : .01f;
+    float a2=principledSingular(rough) ? 0.f : alpha*alpha;
+    PrincipledPick pick=principledPick(1.f,a2,ms,u);
+    VolumeReflection result={};
+    if(a2==0) {
+        result.wi=BR_NORM(n*(2*co)-wo);
+        result.weight=principledDelta(base,1.f,co,ms,pick);
+    } else {
+        BR_VEC up=fabs(n.x)>.8f ? BR_VEC{0.f,1.f,0.f} : BR_VEC{1.f,0.f,0.f};
+        BR_VEC t=BR_NORM(cross(n,up));
+        result.wi=principledSample(pick,n,t,cross(n,t),wo,v,ms);
+        Principled e=principledEval(base,1.f,a2,n,wo,result.wi,ms);
+        if(e.pdf>0) result.weight=e.f*(dot(n,result.wi)/e.pdf);
+    }
+    return result;
+}
 )

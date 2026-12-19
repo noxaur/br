@@ -203,42 +203,80 @@ impl Options {
                 if let Some((_, _, mask)) = batch {
                     opts.film.converged = mask.into();
                 }
-                // A partial final interval must not repeat an earlier quantile
-                // or omit a stratum when total isn't a multiple of count.
-                let mut scene = if let Some(shutter) = &scene.shutter {
-                    shutter.evaluate(k, count)?
+                // Global shutters need just one snapshot per sample bin. A
+                // rolling shutter selects a snapshot for each scanline and
+                // uses the same absolute sample range across all of them.
+                let rows = scene
+                    .shutter
+                    .as_ref()
+                    .and_then(|shutter| shutter.scanlines(k, count, self.height));
+                let snapshots = if rows.is_some() {
+                    scene.shutter.as_ref().unwrap().count()
                 } else {
-                    scene.clone()
+                    1
                 };
-                scene.pass = pass;
-                scene.transparent_film = transparent;
-                if moving {
-                    let t = ((k * total / count) + ((k + 1) * total / count)) as f64
-                        / (2. * total as f64);
-                    scene.sample_geometry(t)?;
-                    if let Some([a, b]) = scene.camera_motion {
-                        let basis = |[_, d, u]: [Vec3; 3]| {
-                            let z = -d.unit();
-                            let x = u.cross(z).unit();
-                            [x, z.cross(x), z]
+                for index in 0..snapshots {
+                    if rows.as_ref().is_some_and(|r| !r.contains(&index)) {
+                        continue;
+                    }
+                    let (bin, bins) = if rows.is_some() {
+                        (index, snapshots)
+                    } else {
+                        (k, count)
+                    };
+                    let mut scene = if let Some(shutter) = &scene.shutter {
+                        shutter.evaluate(bin, bins)?
+                    } else {
+                        scene.clone()
+                    };
+                    scene.pass = pass;
+                    scene.transparent_film = transparent;
+                    if moving {
+                        let t = if rows.is_some() {
+                            (bin as f64 + 0.5) / bins as f64
+                        } else {
+                            ((k * total / count) + ((k + 1) * total / count)) as f64
+                                / (2. * total as f64)
                         };
-                        let [_, up, back] = crate::scene::interpolate_frame(basis(a), basis(b), t);
-                        scene.eye = a[0] * (1. - t) + b[0] * t;
-                        scene.target = scene.eye - back;
-                        scene.up = up;
+                        scene.sample_geometry(t)?;
+                        if let Some([a, b]) = scene.camera_motion {
+                            let basis = |[_, d, u]: [Vec3; 3]| {
+                                let z = -d.unit();
+                                let x = u.cross(z).unit();
+                                [x, z.cross(x), z]
+                            };
+                            let [_, up, back] =
+                                crate::scene::interpolate_frame(basis(a), basis(b), t);
+                            scene.eye = a[0] * (1. - t) + b[0] * t;
+                            scene.target = scene.eye - back;
+                            scene.up = up;
+                        }
+                    }
+                    let frame = render(scene, &opts)?;
+                    if rows.is_none() && (pass == Pass::Depth || count == 1 || opts.spp == self.spp)
+                    {
+                        return Ok(frame);
+                    }
+                    if sum.is_empty() {
+                        sum.resize(frame.len(), [0.; 3]);
+                    }
+                    for (y, (dst, src)) in sum
+                        .chunks_mut(self.width)
+                        .zip(frame.chunks(self.width))
+                        .enumerate()
+                    {
+                        if rows.as_ref().is_some_and(|r| r[y] != index) {
+                            continue;
+                        }
+                        for (px, c) in dst.iter_mut().zip(src) {
+                            for i in 0..3 {
+                                px[i] += c[i] as f64 * opts.spp as f64;
+                            }
+                        }
                     }
                 }
-                let frame = render(scene, &opts)?;
-                if pass == Pass::Depth || count == 1 || opts.spp == self.spp {
-                    return Ok(frame);
-                }
-                if sum.is_empty() {
-                    sum.resize(frame.len(), [0.; 3]);
-                }
-                for (px, c) in sum.iter_mut().zip(frame) {
-                    for i in 0..3 {
-                        px[i] += c[i] as f64 * opts.spp as f64;
-                    }
+                if pass == Pass::Depth {
+                    break;
                 }
             }
             Ok(sum

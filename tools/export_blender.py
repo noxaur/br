@@ -6,7 +6,7 @@
 Usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp]
 
 Format (whitespace separated, one record per line, '#' comments):
-  shutter count  (optional first line, see docs/geometry.md for stratum, copy and emit records)
+  shutter count [rolling duration quantile_1 ... quantile_count]  (optional first line, see docs/geometry.md for stratum, copy and emit records)
   camera ex ey ez tx ty tz ux uy uz vfov_deg [shift x y] [pixel_jitter [guided] [offset x y]]  (shift: Blender lens shift as the image center offset in
       fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6.
       offset: Cycles' override_pixel_jitter_sample, one jitter in pixels for every sample; |x|, |y| <= 1000)
@@ -1101,7 +1101,7 @@ class ShaderGraph:
                 # Generated follows the original coordinates, so shading sticks
                 # to a bending mesh. Never guess correspondence after remeshing.
                 import numpy as np
-                if (not source.texco_mesh and len(source.vertices) == len(ob.data.vertices)
+                if (ob.original not in _diced and not source.texco_mesh and len(source.vertices) == len(ob.data.vertices)
                         and np.array_equal(loop_indices(source), loop_indices(ob.data))):
                     origin, size = source.texspace_location, source.texspace_size
                     self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
@@ -1111,7 +1111,7 @@ class ShaderGraph:
                 # Blender propagates rest_position through subdivision and
                 # geometry nodes using the same interpolation as other attributes.
                 evaluated = self.render_mesh or ob.data
-                rest = evaluated.attributes.get("rest_position")
+                rest = evaluated.attributes.get(_rest_sources.get(ob.original, "rest_position"))
                 if (not source.texco_mesh and ob.original in _rest_sources and rest is not None
                         and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR"
                         and len(rest.data) == len(evaluated.vertices)):
@@ -4429,18 +4429,15 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
                 cam.longitude_min, cam.longitude_max, cam.latitude_min, cam.latitude_max)))
     if cam.dof.use_dof:
         dof = cam.dof
-        if cam.type == "PANO":
-            warn("panoramic depth of field is unsupported")
-        else:
-            focus = dof.focus_distance
-            if dof.focus_object:
-                focus = abs((dof.focus_object.matrix_world.translation - eye).dot(fwd))
-            if dof.focus_subtarget:
-                warn("using object origin for depth of field instead of bone")
-            radius = (.5 if cam.type == "ORTHO" else .0005 * cam.lens) / dof.aperture_fstop
-            line += "\nlens " + f(radius, max(1e-6, focus))
-            if dof.aperture_blades or dof.aperture_ratio != 1:
-                line += " aperture " + f(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio)
+        focus = dof.focus_distance
+        if dof.focus_object:
+            focus = abs((dof.focus_object.matrix_world.translation - eye).dot(fwd))
+        if dof.focus_subtarget:
+            warn("using object origin for depth of field instead of bone")
+        radius = (.5 if cam.type == "ORTHO" else .0005 * cam.lens) / dof.aperture_fstop
+        line += "\nlens " + f(radius, max(1e-6, focus))
+        if dof.aperture_blades or dof.aperture_ratio != 1:
+            line += " aperture " + f(dof.aperture_blades, dof.aperture_rotation, dof.aperture_ratio)
     if gain != 1:
         line += "\nfilm_exposure " + f(gain)
     if transparent:
@@ -4527,7 +4524,7 @@ def vertex_field(group, ob, socket):
             raise ValueError("no propagated rest coordinates")
         attr = new("GeometryNodeInputNamedAttribute")
         attr.data_type = "FLOAT_VECTOR"
-        attr.inputs["Name"].default_value = "rest_position"
+        attr.inputs["Name"].default_value = _rest_sources[ob]
         transform = new("ShaderNodeVectorMath")
         transform.operation = "MULTIPLY_ADD"
         link(attr.outputs["Attribute"], transform.inputs[0])
@@ -4550,6 +4547,14 @@ def vertex_field(group, ob, socket):
             raise ValueError("muted field")
         if node.type == "TEX_COORD" and src.identifier == "Generated" and not node.from_instancer:
             result = generated()
+        elif node.type == "UVMAP" or (node.type == "TEX_COORD" and src.identifier == "UV"):
+            layer = getattr(node, "uv_map", "") or next((uv.name for uv in ob.data.uv_layers if uv.active_render), "")
+            if not layer or node.from_instancer:
+                raise ValueError("missing displacement UV layer")
+            attr = new("GeometryNodeInputNamedAttribute")
+            attr.data_type = "FLOAT_VECTOR"
+            attr.inputs["Name"].default_value = layer
+            result = attr.outputs["Attribute"]
         elif node.type == "TEX_IMAGE":
             if (not node.image or node.image.source not in {"FILE", "GENERATED"}
                     or node.projection != "FLAT" or not default_mapping(node)
@@ -4646,7 +4651,7 @@ def adaptive_modifier(ob):
 def dicing_footprint(scene):
     """Return Cycles' pixel width at a world point for the dicing camera (Camera::world_to_raster_size)."""
     camera = scene.cycles.dicing_camera or scene.camera
-    if not camera or camera.type != "CAMERA" or camera.data.type not in {"PERSP", "ORTHO"}:
+    if not camera or camera.type != "CAMERA" or camera.data.type not in {"PERSP", "ORTHO", "PANO"}:
         raise ValueError("unsupported dicing camera")
     r = scene.render
     width = max(1, r.resolution_x * r.resolution_percentage // 100)
@@ -4661,6 +4666,56 @@ def dicing_footprint(scene):
     def local(p):  # Cycles cameras look along +Z.
         x, y, z = (m[0]*p[0] + m[1]*p[1] + m[2]*p[2] + m[3] for m in rows)
         return x, y, -z
+
+    if camera.data.type == "PANO":
+        # Cycles transfers the compact ray differential at film centre to
+        # the distance of each patch sample, including the near clip offset.
+        cam = camera.data
+        aspect = width * r.pixel_aspect_x / (height * r.pixel_aspect_y)
+        sensor = cam.sensor_height if cam.sensor_fit == "VERTICAL" else cam.sensor_width
+        horizontal = cam.sensor_fit == "HORIZONTAL" or (cam.sensor_fit == "AUTO" and aspect >= 1)
+        sx = sensor if horizontal else sensor * aspect
+
+        def direction(x, y):
+            x, y = x + cam.shift_x, y + cam.shift_y
+            kind = cam.panorama_type
+            if kind == "EQUIRECTANGULAR":
+                yaw = cam.longitude_min + (.5+x) * (cam.longitude_max - cam.longitude_min)
+                pitch = cam.latitude_min + (.5+y) * (cam.latitude_max - cam.latitude_min)
+                return Vector((math.cos(yaw)*math.cos(pitch), math.sin(yaw)*math.cos(pitch), math.sin(pitch)))
+            if kind == "EQUIANGULAR_CUBEMAP_FACE":
+                return Vector((1, math.tan(x*math.pi/2), math.tan(y*math.pi/2))).normalized()
+            if kind == "CENTRAL_CYLINDRICAL":
+                yaw = x * (cam.central_cylindrical_range_u_max - cam.central_cylindrical_range_u_min)
+                lo, hi = cam.central_cylindrical_range_v_min, cam.central_cylindrical_range_v_max
+                z = (lo + (.5+y)*(hi-lo)) / cam.central_cylindrical_radius
+                return Vector((math.cos(yaw), math.sin(yaw), z)).normalized()
+            if kind in {"MIRRORBALL", "FISHEYE_EQUIDISTANT"}:
+                radius = 2 * math.hypot(x, y)
+                if radius > 1:
+                    return Vector()
+                theta = 2 * math.asin(radius) if kind == "MIRRORBALL" else radius * cam.fisheye_fov / 2
+            else:
+                x, y = x*sx, y*sx/aspect
+                radius = math.hypot(x, y)
+                if kind == "FISHEYE_EQUISOLID":
+                    if radius > 2 * cam.fisheye_lens * math.sin(cam.fisheye_fov / 4):
+                        return Vector()
+                    theta = 2 * math.asin(radius / (2 * cam.fisheye_lens))
+                elif kind == "FISHEYE_LENS_POLYNOMIAL":
+                    theta = -sum(getattr(cam, "fisheye_polynomial_k%d" % k) * radius**k for k in range(5))
+                    if abs(theta) > cam.fisheye_fov / 2:
+                        return Vector()
+                else:
+                    raise ValueError("unsupported panoramic projection")
+            phi = math.atan2(y, x) if x or y else math.pi/2
+            return Vector((math.cos(theta), math.cos(phi)*math.sin(theta), math.sin(phi)*math.sin(theta)))
+
+        center = direction(0, 0)
+        angle = ((direction(1/width, 0)-center).length + (direction(0, 1/height)-center).length) / 2
+        if not center.length_squared or not angle:
+            raise ValueError("degenerate panoramic ray differential")
+        return lambda p: (math.hypot(*local(p)) + cam.clip_start) * angle
 
     if camera.data.type == "ORTHO":
         pixel = min(px, py)
@@ -4718,7 +4773,7 @@ DSPLIT_NON_UNIFORM, DSPLIT_MAX_DEPTH, DSPLIT_MAX_SEGMENTS = -1, 16, 8
 DICING_TRIANGLES = 1 << 20
 DICING_NORMAL = "br_dicing_normal"  # Cycles' undisplaced smooth normal at each diced vertex.
 # These depend on the original vertices or on a cache, so the diced mesh cannot replace their input.
-DICING_UNSUPPORTED = {"PARTICLE_SYSTEM", "PARTICLE_INSTANCE", "CLOTH", "SOFT_BODY", "FLUID", "DYNAMIC_PAINT", "EXPLODE"}
+DICING_UNSUPPORTED = {"PARTICLE_INSTANCE", "CLOTH", "SOFT_BODY", "FLUID", "DYNAMIC_PAINT", "EXPLODE"}
 
 
 class SubEdge:
@@ -5210,11 +5265,17 @@ def dice_mesh(scene, ob, mod, displaced):
         raise ValueError("a particle or simulation modifier precedes it")
     made = []
     try:
-        if len(ob.modifiers) > 1:
+        if len(ob.modifiers) > 1 or ob.data.shape_keys:
             probe = ob.copy()
             made.append(probe)
             scene.collection.objects.link(probe)
             probe.modifiers.remove(probe.modifiers[-1])
+            # Seed the basis before shape keys. Blender's automatic rest_position
+            # starts after shape deformation and may also be authored by the user.
+            source = rest_mesh(ob)
+            made.insert(0, source)
+            probe.data = source
+            probe.add_rest_position_attribute = False
             probe.hide_viewport = False
             for m in probe.modifiers:
                 m.show_viewport = m.show_render
@@ -5223,7 +5284,7 @@ def dice_mesh(scene, ob, mod, displaced):
             dg = bpy.context.evaluated_depsgraph_get()
             base = bpy.data.meshes.new_from_object(probe.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
         else:
-            base = ob.data.copy()
+            base = rest_mesh(ob)
         made.append(base)
         faces = len(base.polygons)
         if not faces:
@@ -5255,7 +5316,7 @@ def dice_mesh(scene, ob, mod, displaced):
         refine.use_limit_surface, refine.quality, refine.use_adaptive_subdivision = True, 3, False
         # Generated coordinates follow the undeformed surface. After a deforming modifier, subdivide that too.
         rest_corners = None
-        rest = base.attributes.get("rest_position")
+        rest = base.attributes.get(REST)
         if not linear and rest and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR":
             undeformed, deformed = (np.empty(len(base.vertices) * 3, dtype=np.float32) for _ in range(2))
             rest.data.foreach_get("vector", undeformed)
@@ -5400,17 +5461,26 @@ def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, foot
             found = cache[key] = (float(p[0]), float(p[1]), float(p[2]))
         return found
 
-    split = DiagSplit(point, footprint, rate, scene.cycles.max_subdivisions, from_ngon, len(base.vertices))
-    offset = 0
-    for face in range(faces):
-        split.split_face([int(i) for i in base_corners[offset:offset + sizes[face]]], int(first_patch[face]))
-        offset += sizes[face]
-    owner, where, triangles, tri_patch, tri_uv = dice_subpatches(
-        split, lambda which, uv: sample(corner_positions, which, uv, stencil))
+    # Cache only plain patch coordinates and connectivity. Never retain RNA
+    # pointers across frame changes or reuse correspondence after remeshing.
+    key = (ob.name_full, linear, len(base.vertices), sizes.tobytes(), base_corners.tobytes())
+    layout = _shutter_layouts.get(key) if _shutter_layouts is not None else None
+    if layout is None:
+        split = DiagSplit(point, footprint, rate, scene.cycles.max_subdivisions, from_ngon, len(base.vertices))
+        offset = 0
+        for face in range(faces):
+            split.split_face([int(i) for i in base_corners[offset:offset + sizes[face]]], int(first_patch[face]))
+            offset += sizes[face]
+        owner, where, triangles, tri_patch, tri_uv = dice_subpatches(
+            split, lambda which, uv: sample(corner_positions, which, uv, stencil))
+        if _shutter_layouts is not None:
+            _shutter_layouts[key] = owner, where, triangles, tri_patch, tri_uv
+    else:
+        owner, where, triangles, tri_patch, tri_uv = layout
     if not triangles:
         raise ValueError("no triangles")
     used = owner >= 0
-    points = np.zeros((split.verts, 3), dtype=np.float32)
+    points = np.zeros((len(owner), 3), dtype=np.float32)
     base.vertices.foreach_get("co", points[:len(base.vertices)].ravel())
     points[used] = sample(corner_positions, owner[used], where[used], stencil)
     tri_patch, tri_uv = np.array(tri_patch), np.array(tri_uv).reshape(-1, 2)
@@ -5422,10 +5492,15 @@ def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, foot
     try:
         mesh.from_pydata(points.tolist(), [], triangles)
         mesh.update(calc_edges=True)
+        # from_pydata defaults to flat faces even when the source has no
+        # sharp_face layer (all smooth). Copy the actual shading flags.
+        smooth_faces = np.empty(faces, dtype=bool)
+        base.polygons.foreach_get("use_smooth", smooth_faces)
+        mesh.polygons.foreach_set("use_smooth", smooth_faces[patch_face[tri_patch]])
         for material in base.materials:
             mesh.materials.append(material)
         for attr in fine.attributes:
-            if (attr.name.startswith(".") or attr.name in {"position", "rest_position", "br_patch", "br_face",
+            if (attr.name.startswith(".") or attr.name in {"position", REST, "sharp_face", "br_patch", "br_face",
                                                            DICING_NORMAL}
                     or attr.data_type not in ATTRIBUTE_VALUES or attr.domain not in {"POINT", "CORNER", "FACE"}):
                 continue
@@ -5437,7 +5512,7 @@ def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, foot
             elif attr.domain == "CORNER":
                 values = sample(values, np.repeat(tri_patch, 3), tri_uv, smooth)
             else:
-                moved = np.zeros((split.verts, width))
+                moved = np.zeros((len(owner), width))
                 moved[used] = sample(values[fine_corners], owner[used], where[used], smooth)
                 values = moved
             if attr.data_type == "FLOAT2" and attr.domain == "CORNER":
@@ -5448,12 +5523,12 @@ def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, foot
             target.data.foreach_set(key, np.ascontiguousarray(values, dtype=kind).ravel())
         # Store the undeformed positions explicitly. Blender's own rest positions would be the diced ones.
         if rest_corners is None:
-            rest = fine.attributes.get("rest_position")
-            rest_corners = (read(fine, rest)[fine_corners] if rest and rest.domain == "POINT"
+            rest = fine.attributes.get(REST)
+            rest_corners = (read(fine, rest)[fine_corners] if linear and rest and rest.domain == "POINT"
                             and rest.data_type == "FLOAT_VECTOR" else corner_positions)
         moved = points.astype(np.float64)
         moved[used] = sample(rest_corners, owner[used], where[used], stencil)
-        mesh.attributes.new("rest_position", "FLOAT_VECTOR", "POINT").data.foreach_set(
+        mesh.attributes.new(REST, "FLOAT_VECTOR", "POINT").data.foreach_set(
             "vector", moved.astype(np.float32).ravel())
         # Cycles displaces along the limit normal, or along interpolated base normals for linear patches.
         if linear:
@@ -5462,7 +5537,7 @@ def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, foot
             normals = np.cross(sample(corner_positions, owner[used], where[used], 4, (True, False)),
                                sample(corner_positions, owner[used], where[used], 4, (False, True)))
         length = np.linalg.norm(normals, axis=1, keepdims=True)
-        moved = np.zeros((split.verts, 3))
+        moved = np.zeros((len(owner), 3))
         moved[used] = np.where(length > 1e-12, normals / np.maximum(length, 1e-30), (0, 0, 1))
         mesh.attributes.new(DICING_NORMAL, "FLOAT_VECTOR", "POINT").data.foreach_set(
             "vector", moved.astype(np.float32).ravel())
@@ -5488,31 +5563,44 @@ def dice_surface(scene, ob, base, fine, sizes, base_corners, level, linear, foot
     return mesh
 
 
-def prepare_dicing(scene, ob, mod, cleanup, displaced, requested):
-    """Replace the adaptive modifier with Cycles' diced mesh for this evaluation.
+REST = "br_undeformed_position"
 
-    requested lists the objects whose rest positions the caller asked Blender for and will switch off again.
-    """
+
+def rest_mesh(ob):
+    import numpy as np
+    mesh = ob.data.copy()
+    values = np.empty(3 * len(mesh.vertices), dtype=np.float32)
+    mesh.vertices.foreach_get("co", values)
+    mesh.attributes.new(REST, "FLOAT_VECTOR", "POINT").data.foreach_set("vector", values)
+    return mesh
+
+
+def prepare_dicing(scene, ob, mod, cleanup, fields):
+    """Evaluate fields on a local proxy. Keep library IDs and particle emitters intact."""
     try:
-        mesh = dice_mesh(scene, ob, mod, displaced)
-    except (ValueError, RuntimeError) as exc:  # Blender reports failed evaluations as RuntimeError.
+        mesh = dice_mesh(scene, ob, mod, bool(fields))
+    except (ValueError, RuntimeError) as exc:
         warn("object %s: adaptive subdivision uses one uniform level (%s)" % (ob.name, exc))
-        if any(displacement_output(s.material) for s in ob.material_slots):
+        if ob.is_editable and fields:
             uniform_dicing(scene, ob, mod, cleanup)
-        return
+        return False
     cleanup.callback(bpy.data.meshes.remove, mesh)
-    cleanup.callback(setattr, ob, "data", ob.data)
-    ob.data = mesh
-    # The mesh carries its own rest positions.
-    if ob in requested:
-        requested.remove(ob)
-    else:
-        cleanup.callback(setattr, ob, "add_rest_position_attribute", True)
-    ob.add_rest_position_attribute = False
-    # The diced mesh already includes every modifier of the stack.
-    for m in ob.modifiers:
-        cleanup.callback(setattr, m, "show_render", m.show_render)
-        m.show_render = False
+    proxy = bpy.data.objects.new("br diced", mesh)
+    cleanup.callback(bpy.data.objects.remove, proxy, do_unlink=True)
+    scene.collection.objects.link(proxy)
+    proxy.matrix_world = ob.matrix_world
+    _diced[ob] = proxy
+    _rest_sources[ob] = _rest_sources[proxy] = REST
+    if fields:
+        prepare_displacement(proxy, fields, cleanup)
+        if proxy in _displacement_fields:
+            _displacement_fields[ob] = _displacement_fields[proxy]
+    return True
+
+
+def mesh_owner(ob, dg):
+    proxy = _diced.get(ob.original)
+    return proxy.evaluated_get(dg) if proxy else ob
 
 
 def uniform_dicing(scene, ob, mod, cleanup):
@@ -5624,7 +5712,9 @@ def prepare_displacement(ob, fields, cleanup):
         except ValueError:
             continue  # The ordinary evaluated graph still handles attributes and constants.
         store = group.nodes.new("GeometryNodeStoreNamedAttribute")
-        store.domain = "POINT"
+        # Preserve both sides of a UV seam until the first displacing
+        # triangle selects the corner and material for each shared vertex.
+        store.domain = "CORNER" if ob in _diced.values() else "POINT"
         store.data_type = "FLOAT" if socket.type == "VALUE" else "FLOAT_VECTOR"
         name = "br_disp_%x" % store.as_pointer()
         store.inputs["Name"].default_value = name
@@ -5657,8 +5747,15 @@ def displacement_offsets(ob, mesh, matrix, index, mat, socket):
     name = _displacement_fields.get(ob.original, {}).get(mat.original)
     attr = mesh.attributes.get(name) if name else None
     if attr:
-        values = np.empty((len(mesh.vertices), size), dtype=np.float32)
+        values = np.empty((len(attr.data), size), dtype=np.float32)
         attr.data.foreach_get("value" if scalar else "vector", values.ravel())
+        if attr.domain == "CORNER":
+            selected = np.zeros((len(mesh.vertices), size), dtype=np.float32)
+            for face in reversed(list(mesh.polygons)):
+                if face.material_index == index:
+                    for loop in face.loop_indices:
+                        selected[mesh.loops[loop].vertex_index] = values[loop]
+            values = selected
     else:
         values = np.broadcast_to(EvaluatedGraph(mesh=mesh).read(socket), (len(mesh.vertices), size))
     values = (values - mid) * scale
@@ -5685,7 +5782,8 @@ def displacement_offsets(ob, mesh, matrix, index, mat, socket):
                 x, y, z = map(float, values[i])
                 n = corner.normal
                 t, sign = (corner.tangent, corner.bitangent_sign) if uv else (edge, 1.)
-                offsets.setdefault(i, []).append(t*x + n*y + n.cross(t).normalized()*(z*sign))
+                if ob.original not in _diced or i not in offsets:
+                    offsets.setdefault(i, []).append(t*x + n*y + n.cross(t).normalized()*(z*sign))
         return {i: sum(v, Vector()) / len(v) for i, v in offsets.items()}
     result = {}
     diced = mesh.attributes.get(DICING_NORMAL)
@@ -5705,24 +5803,58 @@ def displacement_offsets(ob, mesh, matrix, index, mat, socket):
     return result
 
 
-def apply_displacement(ob, mesh, matrix):
+def apply_displacement(ob, mesh, matrix, frozen, inst):
     if not mesh.vertices:
         return
     changes = {}
-    for index, slot in enumerate(ob.material_slots):
-        mat = slot.material
-        socket = displacement_output(mat)
-        if not socket or mat.displacement_method == "BUMP":
-            continue
-        try:
-            for i, delta in displacement_offsets(ob, mesh, matrix, index, mat, socket).items():
-                changes.setdefault(i, []).append(delta)
-        except ValueError as e:
-            warn("material %s: displacement omitted (%s)" % (mat.name, e))
+    diced = ob.original in _diced
+    # Cycles evaluates one displacement vector per diced vertex at the
+    # reference pose and adds it to every corresponding motion position.
+    cache_key = None
+    if diced and frozen is not None:
+        cache_key = ("displacement", instance_key(inst), len(mesh.vertices), loop_indices(mesh).tobytes())
+    if cache_key is not None and cache_key in frozen:
+        changes = frozen[cache_key]
+    else:
+        owners = {}
+        if diced:
+            for face in mesh.polygons:
+                if face.material_index >= len(ob.material_slots):
+                    continue
+                mat = ob.material_slots[face.material_index].material
+                if displacement_output(mat) and mat.displacement_method != "BUMP":
+                    for i in face.vertices:
+                        owners.setdefault(i, face.material_index)
+        for index, slot in enumerate(ob.material_slots):
+            mat = slot.material
+            socket = displacement_output(mat)
+            if not socket or mat.displacement_method == "BUMP":
+                continue
+            try:
+                for i, delta in displacement_offsets(ob, mesh, matrix, index, mat, socket).items():
+                    if not diced or owners.get(i) == index:
+                        changes.setdefault(i, []).append(delta)
+            except ValueError as e:
+                warn("material %s: displacement omitted (%s)" % (mat.name, e))
+        if cache_key is not None:
+            frozen[cache_key] = changes
     for i, offsets in changes.items():
         mesh.vertices[i].co += sum(offsets, Vector()) / len(offsets)
     if changes:
         mesh.update()
+        if diced and any(face.use_smooth for face in mesh.polygons):
+            # Cycles sums unit triangle normals without Blender's corner-angle weighting.
+            normals = [Vector() for _ in mesh.vertices]
+            for face in mesh.polygons:
+                if face.material_index >= len(ob.material_slots):
+                    continue
+                mat = ob.material_slots[face.material_index].material
+                if displacement_output(mat) and mat.displacement_method == "DISPLACEMENT":
+                    for i in face.vertices:
+                        normals[i] += face.normal
+            limit = mesh.attributes[DICING_NORMAL]
+            mesh.normals_split_custom_set_from_vertices([
+                n.normalized() if n.length_squared else limit.data[i].vector for i, n in enumerate(normals)])
 
 
 def displacement_bump(graph, mat):
@@ -6153,6 +6285,40 @@ def motion_transform(a, b, t):
     return a.copy() if tuple(map(tuple, a)) == tuple(map(tuple, b)) else a.lerp(b, t)
 
 
+# The ingestion bridge supplies a list through runpy. Standalone exports
+# retain their original report and byte stream.
+_instance_trace = globals().get("ingestion_trace")
+
+
+def traced_instances(dg, tris, lights):
+    if _instance_trace is None:
+        yield from dg.object_instances
+        return
+    frame = []
+    _instance_trace.append(frame)
+    for inst in dg.object_instances:
+        ob = inst.object.original
+        if ob in _grid_probes:
+            continue
+        parent = inst.parent.original if inst.is_instance and inst.parent else None
+        row = dict(object=[ob.id_type, ob.name, ob.library.name if ob.library else None],
+                   parent=[parent.id_type, parent.name, parent.library.name if parent.library else None] if parent else None,
+                   type=inst.object.type, persistent_id=list(inst.persistent_id), ranges=[])
+        a, b = len(tris), len(lights)
+        yield inst
+        frame.append(row)
+        for start, lines, section in ((a, tris, "geometry"), (b, lights, "lights")):
+            if len(lines) > start:
+                row["ranges"].append(dict(section=section, start=start, count=len(lines)-start,
+                                          records=dict(Counter(line.split(" ", 1)[0] for line in lines[start:]))))
+    # Shader and world programs are prepended later. Retain the body length
+    # so the writer can locate the original instance span in the final stream.
+    for row in frame:
+        for span in row["ranges"]:
+            if span["section"] == "geometry":
+                span["start"] -= len(tris)
+
+
 def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
@@ -6180,9 +6346,9 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
     shadows = receiver_groups(dg, True)
     curve_like = {"CURVE", "SURF", "META", "FONT"}
     curve_names = {i.object.name for i in dg.object_instances if i.object.type in curve_like}
-    for inst in dg.object_instances:
+    for inst in traced_instances(dg, tris, lights):
         ob = inst.object
-        if ob.original in _grid_probes:
+        if ob.original in _grid_probes or ob.original in _diced.values():
             continue
         particles = inst.show_particles and ob.type == "MESH" and bool(ob.particle_systems)
         if (not inst.show_self and not particles) or (ob.hide_render and not trust_depsgraph):
@@ -6365,9 +6531,27 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             try:
                 if not cycles_volume(ob.active_material):
                     raise ValueError("no linked volume material")
-                if not volume_only(ob.active_material):
-                    warn("object %s: surface on a grid boundary is unsupported" % ob.name)
-                field_records(ob, mw, ob.active_material, images, object_random(inst), lights, dg=dg)
+                mat = ob.active_material
+                boundary = field_records(ob, mw, mat, images, object_random(inst), lights, dg=dg)
+                if boundary and not volume_only(mat):
+                    graph = ShaderGraph(images, ob, mw, mat)
+                    graph.random = object_random(inst)
+                    name = hair_material(ob, mat, mats, images, graph, "volume_surface")
+                    graphs[name] = graph
+                    CLAMP_FACTS["surfaces"][name] = "volume surface " + ob.name
+                    pad = {"LINEAR": 1, "CUBIC": 2}.get(mat.cycles.volume_interpolation, 0)
+                    march = getattr(dg.scene_eval.cycles, "volume_biased", False)
+                    start = len(tris)
+                    transform = next(iter(boundary.values())).transform
+                    origin = Vector(transform.indexToWorld((0,0,0)))
+                    basis = Matrix([Vector(transform.indexToWorld(tuple(axis)))-origin for axis in Matrix.Identity(3)])
+                    for face in volume_export.boundary_faces(boundary, pad, march):
+                        if basis.determinant() < 0:
+                            face.reverse()
+                        for i in (1,2):
+                            tris.append("tri %s " % name + f(*(x for j in (0,i,i+1) for x in face[j])))
+                    objects = linked_instance(tris, start, assets, mw, motion, objects,
+                                              link_options(ob, groups, shadows, inst))
             except ValueError as e:
                 warn("object %s: volume is not exported (%s)" % (ob.name, e))
             continue
@@ -6394,13 +6578,14 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if outside_render(dg.scene_eval, ob, mw):
             continue
-        me = ob.to_mesh()
+        owner = mesh_owner(ob, dg)
+        me = owner.to_mesh()
         if me is None:
             continue
         # Geometry Nodes can leave an empty companion mesh next to the
         # point cloud. Its unused materials have no mesh attributes to read.
         if not me.polygons:
-            ob.to_mesh_clear()
+            owner.to_mesh_clear()
             continue
         if frozen is not None and (not getattr(ob.cycles, "use_motion_blur", True)
                                    or not getattr(ob.cycles, "use_deform_motion", True)):
@@ -6431,7 +6616,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     me.update()
         if ob.type == "MESH" and ob.original in _displacement_fields:
             coarsen_patches(dg.scene_eval, ob, me, mw)
-        apply_displacement(ob, me, mw)
+        apply_displacement(ob, me, mw, frozen, inst)
         me.calc_loop_triangles()
         names = []
         layers, normal_layers, frames, mr_layers, coat_layers = {}, {}, {}, {}, {}
@@ -6714,7 +6899,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                 tris.append("# volume_boundary_triangles %d" % count)
         if tagged:
             tris.append("object -1")
-        ob.to_mesh_clear()
+        owner.to_mesh_clear()
     for index, matrices in placements.values():
         lights[index] += " placements %d " % len(matrices) + " ".join(matrices)
     world = dg.scene_eval.world
@@ -7230,6 +7415,7 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
         raise ValueError("partial glass visibility")
     socket = mat.node_tree.get_output_node("CYCLES").inputs["Volume"]
     pending, variants = [], [0]
+    boundary = {}
     for ray in variants:
         graph = FieldGraph(images, ob, mw, mat)
         graph.random = random
@@ -7243,8 +7429,10 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             raise ValueError("multiple phase or ray-dependent glass fields")
         data = "0 0"
         if grids:
+            if not fluid and graph.attributes:
+                boundary = volume_export.aligned_grids(grids, list(graph.attributes), ob.data.render.clipping)
             result = (volume_export.fluid_grids(ob, fluid, graph.attributes) if fluid else
-                      volume_export.sparse_samples(grids, graph.attributes))
+                      volume_export.sparse_samples(boundary, graph.attributes))
             if not result:
                 return
             shape, transform, samples = result
@@ -7282,11 +7470,11 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             spatial = ("position",) in graph.nodes
             # Emission is integrated directly. Resolve high-frequency noise
             # before interpolation to retain color through thin layers.
-            emitting = any(source != graph.nodes[("color", "0 0 0")] for _, _, _, _, source in lobes)
+            emitting = any(source != graph.nodes[("color", "0 0 0")] for _, _, _, _, source, _ in lobes)
             noise = any(op in {"noise", "fractal", "fractal4"} for op, *_ in graph.nodes)
             shape = [97 if emitting and noise else 49]*3 if spatial else [2]*3
-        for g, alpha, scatter, absorb, emit in lobes:
-            pending.extend(graph.program((scatter, absorb, emit)))
+        for g, alpha, scatter, absorb, emit, params in lobes:
+            pending.extend(graph.program((scatter, absorb, emit, *params[1:])))
             # Header marks which transport paths to request. The loader computes
             # actual coefficients and selection weights from the field outputs.
             zero = graph.nodes[("color", "0 0 0")]
@@ -7295,11 +7483,12 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             if not pending[-1].startswith("medium "):
                 raise ValueError("empty field program")
             pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
-            pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, data)
+            pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, " ".join((*params, data)))
     check = lambda r: r.startswith("medium ") and ("interior" in r.split(None, 16)[:16]) == interior
     if sum(map(check, records)) + sum(map(check, pending)) > (INTERIOR_MEDIA_MAX if interior else MEDIA_MAX):
         raise ValueError("too many media for volume graph")
     records.extend(pending)
+    return boundary
 
 
 def medium_records(ob, me, mw, names, co, records, images, random, boundaries, placements):
@@ -7406,13 +7595,15 @@ def collect_for_render(scene, frozen=None):
         try:
             for time in shutter_times(scene):
                 set_time(scene, time)
-                poses.append(evaluate_render(scene, instance_poses))
+                poses.append(_evaluate_render(scene, instance_poses))
         finally:
             set_time(scene, original)
     return evaluate_render(scene, lambda dg: collect(dg, poses, frozen))
 
 
-_rest_sources = set()
+_rest_sources = {}
+_diced = {}
+_shutter_layouts = None
 _grid_probes = {}
 
 
@@ -7431,30 +7622,35 @@ def prepare_render(scene, extract, cleanup):
     # Do not overwrite user attributes or modify a linked library.
     changed = []
     try:
-        for ob in bpy.data.objects:
+        for ob in list(bpy.data.objects):
             if ob.type != "MESH":
                 continue
             fields = [(s.material, out) for s in ob.material_slots if (out := displacement_output(s.material))
                       and s.material.displacement_method != "BUMP"]
-            if ((not ob.modifiers and not fields) or ob.data.shape_keys or
-                    "rest_position" in ob.data.attributes or
-                    not hasattr(ob, "add_rest_position_attribute")):
+            mod = adaptive_modifier(ob)
+            if mod and prepare_dicing(scene, ob, mod, cleanup, fields):
                 continue
-            if not ob.add_rest_position_attribute:
-                if not ob.is_editable or ob.is_property_readonly("add_rest_position_attribute"):
-                    continue
-                ob.add_rest_position_attribute = True
-                changed.append(ob)
-            _rest_sources.add(ob)
-            if ob.is_editable:
-                mod = adaptive_modifier(ob)
-                if mod:
-                    prepare_dicing(scene, ob, mod, cleanup, bool(fields), changed)
-                if fields:
-                    prepare_displacement(ob, fields, cleanup)
+            if not ob.is_editable or (not ob.modifiers and not fields):
+                continue
+            if ob.data.shape_keys or "rest_position" in ob.data.attributes:
+                source = rest_mesh(ob)
+                cleanup.callback(bpy.data.meshes.remove, source)
+                cleanup.callback(setattr, ob, "data", ob.data)
+                ob.data = source
+                _rest_sources[ob] = REST
+            elif hasattr(ob, "add_rest_position_attribute"):
+                if not ob.add_rest_position_attribute:
+                    if ob.is_property_readonly("add_rest_position_attribute"):
+                        continue
+                    ob.add_rest_position_attribute = True
+                    changed.append(ob)
+                _rest_sources[ob] = "rest_position"
+            if fields:
+                prepare_displacement(ob, fields, cleanup)
         return _evaluate_render(scene, extract)
     finally:
         _rest_sources.clear()
+        _diced.clear()
         for ob in changed:
             ob.add_rest_position_attribute = False
 
@@ -7611,6 +7807,11 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     write_textures(fh, [(name, pixels) for name, pixels, _ in environment])
     fh.write("\n".join(lines) + "\n")
     write_textures(fh, images)
+    if _instance_trace is not None:
+        for row in _instance_trace[-1]:
+            for span in row["ranges"]:
+                span["from_end"] = len(lights) - span.pop("start")
+                del span["section"]
     for line in tris + lights:
         fh.write(line + "\n")
     count = sum(1 for line in tris if line.startswith("tri "))
@@ -7684,7 +7885,7 @@ class MotionKeys:
         import numpy as np
         keys = {}
         for inst in dg.object_instances:
-            if not inst.show_self:
+            if not inst.show_self or inst.object.original in _diced.values():
                 continue
             ob = inst.object
             key = instance_key(inst)
@@ -7700,14 +7901,15 @@ class MotionKeys:
                     and getattr(ob.cycles, "use_motion_blur", True)
                     and (getattr(ob.original.data, "shape_keys", None) or ob.original.modifiers
                          or getattr(ob.original.data, "animation_data", None))):
-                mesh = ob.to_mesh()
+                owner = mesh_owner(ob, dg)
+                mesh = owner.to_mesh()
                 if mesh is not None:
                     try:
                         coords = np.empty(3 * len(mesh.vertices), dtype=np.float32)
                         mesh.vertices.foreach_get("co", coords)
                         indices = loop_indices(mesh)
                     finally:
-                        ob.to_mesh_clear()
+                        owner.to_mesh_clear()
             keys[key] = inst.matrix_world.copy(), coords, indices
         return keys
 
@@ -7758,16 +7960,29 @@ class MotionKeys:
 
 
 def write_shutter(fh, scene, sample_clamp):
+    global _shutter_layouts
+    _shutter_layouts = {}
+    try:
+        return write_shutter_samples(fh, scene, sample_clamp)
+    finally:
+        _shutter_layouts = None
+
+
+def write_shutter_samples(fh, scene, sample_clamp):
     original = scene.frame_current + scene.frame_subframe
-    if getattr(scene.cycles, "rolling_shutter_type", "NONE") != "NONE":
-        warn("rolling shutter is unsupported, using the same exposure interval for every row")
     # Each stratum sees the same dependency graph time for geometry, camera,
     # object attributes, shader sockets, light parameters and volume bounds.
     frozen = {}
     base = io.StringIO()
     counts = write_scene(base, scene, sample_clamp, frozen)
     times = list(shutter_quantiles(scene, 16))
-    fh.write("shutter %d\n" % len(times))
+    header = "shutter %d" % len(times)
+    if getattr(scene.cycles, "rolling_shutter_type", "NONE") != "NONE":
+        start, end = shutter_times(scene)
+        quantiles = [(t-start)/(end-start) for t in times]
+        header += " rolling " + f(scene.cycles.rolling_shutter_duration, *quantiles)
+        times = [start + (end-start)*(i+.5)/len(times) for i in range(len(times))]
+    fh.write(header + "\n")
     fh.write(base.getvalue())
     indices = {}
     for i, line in enumerate(base.getvalue().splitlines()):
@@ -7814,7 +8029,7 @@ def compatibility_report(path, scene_path):
     if scene.render.use_motion_blur and scene.render.motion_blur_shutter > 0:
         issue("motion_blur", "approximated", "16 shutter strata with sampled motion keys")
         if getattr(scene.cycles, "rolling_shutter_type", "NONE") != "NONE":
-            issue("rolling_shutter", "unsupported", "All scanlines use the same exposure interval")
+            issue("rolling_shutter", "approximated", "Scanline exposure uses 16 discrete shutter times")
     if scene.cycles.use_denoising:
         issue("denoising", "manual", "Use --oidn for guided Open Image Denoise on a complete frame")
     if scene.cycles.use_adaptive_sampling:

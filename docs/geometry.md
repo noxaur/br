@@ -17,7 +17,10 @@ strand panel 8 3 -.9 -.8 0 .05 0 -.7 0 .035 .9 -.8 0 0
 ## Sampled shutters
 
 Blender export samples 16 equal-probability shutter intervals. Whole-scene snapshots preserve topology changes and keep lights, cameras and geometry synchronized.
-Fast motion can step between samples. Rolling shutter remains unsupported.
+For top-to-bottom rolling shutter, the header is `shutter N rolling duration q1 ... qN`.
+The sorted quantiles and duration are fractions of the shutter interval. The N snapshots are uniformly spaced at interval midpoints.
+For row `y` counted from the bottom, each quantile `q` selects the snapshot containing `duration*q + (1-duration)*(1-y/height)`.
+Fast motion and short scanline exposures can step between snapshots.
 
 Use [shutter checks](../tests/shutter.py) for split exposures and changing topology.
 Check [media](medium-fields.md) for closed boundaries.
@@ -52,9 +55,12 @@ Tangent displacement uses the render UVs and falls back to a face edge without U
 Combined displacement and bump subtracts interpolated vertex height to avoid counting the slope twice.
 
 Adaptive subdivision follows Cycles' DiagSplit and EdgeDice, so both renderers draw the same triangle edges.
-The exporter dices the limit surface of a trailing subdivision modifier, displaced or not. It supports perspective and orthographic dicing cameras, the offscreen scale, object-space edge length, n-gons and earlier modifiers.
-Displacement follows the limit normal. Generated coordinates follow the undeformed limit surface. Undisplaced smooth faces keep the limit normals.
+The exporter dices the limit surface of a trailing subdivision modifier, displaced or not. It supports perspective, orthographic and panoramic dicing cameras, the offscreen scale, object-space edge length, n-gons and earlier modifiers.
+Displacement follows the limit normal. Generated coordinates follow the undeformed limit surface. Undisplaced smooth faces keep the limit normals. True displacement recomputes smooth normals from adjacent unit triangle normals.
+At UV and material seams the first displacing triangle supplies the offset for a shared vertex.
+Each shutter sample reuses the reference patch coordinates, triangle connectivity and displacement offsets until the base topology changes.
+Temporary meshes preserve shape-key basis coordinates, user `rest_position` attributes, library links and particle emitters.
 Run `python3 tests/dicing.py build/br` for [live Cycles checks](../tests/dicing.py) with a rejected control per case.
 
-A panoramic dicing camera, a particle or simulation modifier, more than 1,048,576 triangles or a base mesh above 262,144 corners falls back with a warning.
+A degenerate panoramic projection, a particle instance or simulation modifier, more than 1,048,576 triangles or a base mesh above 262,144 corners falls back with a warning.
 The fallback uses one power-of-two level for displaced meshes, capped at 262,144 quads, and the modifier's render level otherwise.

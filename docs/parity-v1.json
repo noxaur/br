@@ -3,9 +3,9 @@
   "reference": "Blender 5.3 Cycles",
   "features": {
     "camera-film": {
-      "scope": "Perspective shift and pixel jitter, orthographic and equirectangular rays, thin lens, shutter sampling, coverage, guided OIDN, AgX, adaptive sampling, data passes and float EXR",
+      "scope": "Perspective shift and pixel jitter, orthographic, equirectangular and equidistant fisheye rays, thin lens, rolling shutter sampling, coverage, guided OIDN, AgX, adaptive sampling, data passes and float EXR",
       "gates": ["camera-film", "production-film", "camera-shift", "pixel-jitter"],
-      "limits": "No fisheye or rolling shutter. AgX and OIDN require optional external libraries. Adaptive batches use a distinct convergence rule"
+      "limits": "Rolling shutter uses 16 discrete times. AgX and OIDN require optional external libraries. Adaptive batches use a distinct convergence rule"
     },
     "geometry": {
       "scope": "Linked geometry, attributes, evaluated shutter deformation, animated optics, affine motion, subdivision, displacement, strand and volume controls",

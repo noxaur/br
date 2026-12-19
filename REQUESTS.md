@@ -4,14 +4,10 @@
 
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Resolve the persistent bright bias on openvdb_smoke against pinned Cycles with matched light and grid interpolation controls.
-- Cover spatial Mie diameter and Fournier–Forand phase inputs with analytic angular and energy checks.
-- Reconstruct generated OpenVDB surface boundaries with clipping, active topology and per-grid transforms.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
 - Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
-- Validate propagated rest coordinates through shape keys combined with topology changes.
 
 ## Corpus
 
@@ -20,7 +16,6 @@
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
 - Run `tests/blackbox.py` against br-metal on a Mac to confirm the `metal stage=` lines, which were written without a device.
-- Decide whether to restore or remove `com.apple.metal.aside-parity100-20261218` in the Darwin user cache directory. An earlier run set the 284 MiB Metal cache aside there; nothing reads it now.
 
 ## Shading and lights
 
@@ -48,13 +43,10 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Match subsurface radius scaling per method and the Skin entry rule (B16).
 - Match Specular Tint at grazing angles and the metallic edge tint (B19).
 - Match unnormalized legacy tangent frames (B20). Map Range with equal From values, the 256-entry Constant Ramp table and the Bump strength clamp now match live Cycles.
-- Run `./br run --fixture cycles_correctness_open --device mac --backend metal` once the Mac bridge is connected.
-- Reduce each corpus failure labelled `bias-above-limit` in docs/cycles-correctness.md to a controlled scene, starting with `points_volume`, the multires bakes and the shadow catcher rows.
-- Investigate the passing rows with a detected difference: `metallic_beckmann_physical` (−12%), `camera_equirectangular` (+11%) and `openvdb_interpolation` and `openvdb_slice` (−87%).
-- Render 2048 spp references for `sky_single_default` and `image_mipmap_world_sun` to settle whether their +87% and +24% brightness is bias.
-- Decide whether dark corpus images need a relative term in the score: the 0.02 absolute term passes rows that are 87% too dark.
-- Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
-- Find why the renderer binary hash differs between worker builds of the same source.
+- Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.
+- Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
+- Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
+- Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 - Render a set of corpus inputs on two workers to test worker agreement.
 
 ## Glass and portals
@@ -67,17 +59,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Media and geometry
 
 - Match a volume box whose face lies in a lit surface: `tests/cycles_live.py --only fog-on-floor --strict` gives br 0.91 against Cycles 0.56.
-- Export Principled Volume blackbody and linked emission.
-- Verify finite point and Sun scattering across bounce limits.
-- Sample legacy `image_emission` in homogeneous media.
-- Test multiple scattering from subpixel graph lights.
-- Quantify high-frequency Noise loss on the 65³ density grid.
-- Support repeated phase and glossy surface connections.
-- Test changing topology and fast instances under shaped shutters.
-- Dice adaptive subdivision for a panoramic dicing camera. It needs Cycles' ray differentials at the film centre.
-- Dice adaptive subdivision on linked objects, meshes with shape keys or a user `rest_position`, and objects with particle systems.
-- Keep one dicing across shutter samples for deformation motion blur. Each sample is diced separately today.
-- Compare smooth shading on displaced adaptive meshes with Cycles. `tests/dicing.py` checks edges, displaced positions and undisplaced normals only.
 - Add a curve primitive so 800,000-segment hair (hair/hair_reflection) fits in memory. Tessellation needs 6.4 million triangles.
 - Export Hair and Principled Hair closures on Curves objects. `hair_geometry` passes no shader graph, so they keep the fallback material.
 - Follow the strand axis for hair closures on tessellated tubes. Thick curves use triangle edges today and the exporter warns.
@@ -88,16 +69,11 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds whose Background Strength depends on the ray, such as a Light Path factor. A mapped Vector on the Preetham and Hosek-Wilkie skies and a constant linked Strength now bake (`tests/cycles_live.py --only sky-mapped`).
 - Apply object ray visibility to mesh-light sampling, volume phase rays and subsurface walks.
-- Add the light-centered volume proposal to grouped light selection.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
-- Match adaptive displacement across UV seams and material slots.
 - Match curved, tapered ribbons and round strands with Hair BSDF.
-- Support animated VDB density, temperature and color together.
 
 ## Camera and input
 
-- Test rolling shutter and exposure on a moving grid.
-- Add fisheye and panoramic depth of field.
 - Match OCIO looks, displays and Blender gamma.
 - Check guided OIDN through glossy and transparent edges.
 - Verify EXR normals, depth edges and transparency thresholds.
@@ -109,7 +85,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Compare split Mac/pc1–pc5 renders with unsplit output after disconnects.
 - Install Linux Blender 5.3 with NumPy inside WSL on pc1–pc5, so corpus references stop depending on the Windows install.
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
-- Run corpus farm jobs through the Mac reverse bridge, so a Linux controller can route Metal as well.
 
 ## Ingestion
 
@@ -117,16 +92,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Read named attributes on Curves objects in shader graphs. The exporter warns and drops the link.
 - Export deforming Curves and point clouds for motion blur. Only the object transform moves.
 - Render point clouds above 838,860 points. Their spheres exceed the triangle limit and the exporter omits the object.
-- Record which .br records each object instance produced, so the ingestion report can account per instance.
-- Capture generated Geometry Nodes volumes and Mantaflow caches for snapshot-only lowering alongside file-backed OpenVDB samples.
-- Capture several frames per ingestion package for animation and motion blur.
-- Lower surface graphs from the ingestion snapshot without Blender.
-- Package custom OpenColorIO configurations with the ingestion source.
-- Check ingestion replay between Blender versions and between macOS and Linux.
-- Reload sounds, fonts and cache files after redirecting absolute paths during ingestion replay.
-- Sandbox Blender at the OS level while it loads untrusted libraries for ingestion.
-
-- Investigate deterministic Blender Bevel UV evaluation for the eight texture coordinate scenes while retaining raw evaluated values.
 
 ## Deferred until performance work resumes
 

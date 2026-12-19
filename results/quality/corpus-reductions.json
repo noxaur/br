@@ -1,0 +1,472 @@
+[
+  {
+    "id": "blender/hair/principled_hair_directcoloring",
+    "source_sha256": "b4dcf9533859f0107c1bee99a7073faefee8662c60c417f0385eada607691f02",
+    "spp": 128,
+    "region": [
+      0,
+      6,
+      6,
+      6
+    ],
+    "channel": "R",
+    "original": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 8,
+      "links": 4,
+      "images": 0,
+      "edits": 18
+    },
+    "reduced": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 7,
+      "links": 3,
+      "images": 0,
+      "edits": 17
+    },
+    "effects": [
+      -0.04842670215293765,
+      -0.04465556817336215,
+      -0.04422978446301487,
+      -0.0440267753890819
+    ],
+    "selected": "accepted-10",
+    "edits": [
+      [
+        [
+          "nodes",
+          "lights",
+          "Lamp",
+          "Emission"
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/reports/sobol_uniform_41143",
+    "source_sha256": "cea6e8f0657492717de03d36a896ccba7b2d9dd9cc93645d533287c49227d17e",
+    "spp": 128,
+    "region": [
+      12,
+      12,
+      6,
+      6
+    ],
+    "channel": "R",
+    "original": {
+      "objects": 4,
+      "lights": 1,
+      "nodes": 10,
+      "links": 4,
+      "images": 0,
+      "edits": 25
+    },
+    "reduced": {
+      "objects": 4,
+      "lights": 1,
+      "nodes": 6,
+      "links": 2,
+      "images": 0,
+      "edits": 10
+    },
+    "effects": [
+      1.1747209783643484,
+      1.1647268358824983,
+      1.172760471701622,
+      1.170515556095375
+    ],
+    "selected": "accepted-10",
+    "edits": [
+      [
+        [
+          "nodes",
+          "materials",
+          "Material",
+          "Frame"
+        ],
+        [
+          "nodes",
+          "materials",
+          "Material",
+          "Principled BSDF"
+        ],
+        [
+          "nodes",
+          "materials",
+          "Material",
+          "Diffuse BSDF"
+        ]
+      ],
+      [
+        [
+          "nodes",
+          "worlds",
+          "World",
+          "Frame"
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/render_layer/aov_transparency",
+    "source_sha256": "7b0f2c4f17385ff170f420ac912c48d2911bc3e5af27709b3a976aadabb57d88",
+    "spp": 16,
+    "region": [
+      12,
+      6,
+      6,
+      6
+    ],
+    "channel": "B",
+    "original": {
+      "objects": 7,
+      "lights": 0,
+      "nodes": 50,
+      "links": 43,
+      "images": 0,
+      "edits": 91
+    },
+    "reduced": {
+      "objects": 3,
+      "lights": 0,
+      "nodes": 26,
+      "links": 26,
+      "images": 0,
+      "edits": 57
+    },
+    "effects": [
+      0.31447928158255917,
+      0.3254019022764017,
+      0.32548153889365494,
+      0.29585159932159716
+    ],
+    "selected": "accepted-7",
+    "edits": [
+      [
+        [
+          "objects",
+          "Orange Transparent"
+        ],
+        [
+          "objects",
+          "Grey Transparent"
+        ],
+        [
+          "objects",
+          "Full Transparent"
+        ]
+      ],
+      [
+        [
+          "objects",
+          "Sphere"
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/gsplat/gsplat_radiance_attr",
+    "source_sha256": "9a3b996dc28ce460b901a8e4499f6197485963397feb791a49150595d488366e",
+    "spp": 16,
+    "region": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "channel": "R",
+    "original": {
+      "objects": 2,
+      "lights": 0,
+      "nodes": 10,
+      "links": 5,
+      "images": 0,
+      "edits": 25
+    },
+    "reduced": {
+      "objects": 2,
+      "lights": 0,
+      "nodes": 5,
+      "links": 1,
+      "images": 0,
+      "edits": 3
+    },
+    "effects": [
+      -0.3166667117426793,
+      -0.3430556075440513,
+      -0.341666715633538,
+      -0.3472222749971681
+    ],
+    "selected": "accepted-10",
+    "edits": [
+      [
+        [
+          "nodes",
+          "materials",
+          "Dots Stroke",
+          "Frame"
+        ],
+        [
+          "nodes",
+          "materials",
+          "Dots Stroke",
+          "Principled BSDF"
+        ],
+        [
+          "nodes",
+          "materials",
+          "Dots Stroke",
+          "Diffuse BSDF"
+        ]
+      ],
+      [
+        [
+          "nodes",
+          "materials",
+          "Material",
+          "Attribute"
+        ]
+      ],
+      [
+        [
+          "nodes",
+          "worlds",
+          "World",
+          "Background"
+        ]
+      ],
+      [
+        [
+          "settings",
+          "cycles",
+          "blur_glossy",
+          0.0
+        ],
+        [
+          "settings",
+          "cycles",
+          "glossy_bounces",
+          0
+        ],
+        [
+          "settings",
+          "cycles",
+          "transmission_bounces",
+          0
+        ],
+        [
+          "settings",
+          "cycles",
+          "diffuse_bounces",
+          0
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/opengl/input_texture_coordinate_camera",
+    "source_sha256": "81bf17b652c1d2f9f91171a7ebb6756fa5667dcb1ee1176836b9fe0001e4eaa6",
+    "spp": 16,
+    "region": [
+      12,
+      6,
+      6,
+      6
+    ],
+    "channel": "B",
+    "original": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 7,
+      "links": 4,
+      "images": 0,
+      "edits": 12
+    },
+    "reduced": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 6,
+      "links": 3,
+      "images": 0,
+      "edits": 10
+    },
+    "effects": [
+      -0.2900814331240124,
+      -0.28978412598371506,
+      -0.2897408737076653,
+      -0.28966103287206757
+    ],
+    "selected": "accepted-10",
+    "edits": [
+      [
+        [
+          "nodes",
+          "worlds",
+          "World",
+          "Background"
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/light_linking/light_link_instanced_receiver",
+    "source_sha256": "de5bb017519bdfb72ed501c386c624234d663bc69e30ad057a1a688f0899905b",
+    "spp": 16,
+    "region": [
+      12,
+      12,
+      6,
+      6
+    ],
+    "channel": "B",
+    "original": {
+      "objects": 4,
+      "lights": 1,
+      "nodes": 12,
+      "links": 7,
+      "images": 0,
+      "edits": 21
+    },
+    "reduced": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 7,
+      "links": 3,
+      "images": 0,
+      "edits": 11
+    },
+    "effects": [
+      -0.2546542634566625,
+      -0.26948664606445366,
+      -0.24973157193097803,
+      -0.25100028908087146
+    ],
+    "selected": "accepted-8",
+    "edits": [
+      [
+        [
+          "objects",
+          "Plane"
+        ]
+      ],
+      [
+        [
+          "nodes",
+          "materials",
+          "Material",
+          "Diffuse BSDF"
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/light/light_tree_multi_distant",
+    "source_sha256": "4e90c2927893c3a40ed0cf01fcff31ab66a2eb754002978ef20d9c8a64f89da7",
+    "spp": 16,
+    "region": [
+      0,
+      12,
+      6,
+      6
+    ],
+    "channel": "R",
+    "original": {
+      "objects": 4,
+      "lights": 2,
+      "nodes": 10,
+      "links": 4,
+      "images": 0,
+      "edits": 26
+    },
+    "reduced": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 5,
+      "links": 1,
+      "images": 0,
+      "edits": 9
+    },
+    "effects": [
+      -0.3913639941149288,
+      -0.39759119289616746,
+      -0.4716871562931273,
+      -0.40616155250204933
+    ],
+    "selected": "accepted-9",
+    "edits": [
+      [
+        [
+          "lights",
+          "Sun 2"
+        ]
+      ],
+      [
+        [
+          "nodes",
+          "materials",
+          "Dots Stroke",
+          "Frame"
+        ],
+        [
+          "nodes",
+          "materials",
+          "Dots Stroke",
+          "Principled BSDF"
+        ]
+      ],
+      [
+        [
+          "nodes",
+          "materials",
+          "Dots Stroke",
+          "Diffuse BSDF"
+        ]
+      ]
+    ]
+  },
+  {
+    "id": "blender/sss/subsurface_random_walk_thin",
+    "source_sha256": "01be2ed394f8aec3573d5de3c2a2d1ad6778e1f2486207d426bc7f952fc733a0",
+    "spp": 16,
+    "region": [
+      6,
+      12,
+      6,
+      6
+    ],
+    "channel": "B",
+    "original": {
+      "objects": 4,
+      "lights": 1,
+      "nodes": 10,
+      "links": 6,
+      "images": 0,
+      "edits": 21
+    },
+    "reduced": {
+      "objects": 3,
+      "lights": 1,
+      "nodes": 6,
+      "links": 3,
+      "images": 0,
+      "edits": 13
+    },
+    "effects": [
+      0.14482318749651313,
+      0.13465075885566571,
+      0.1358936039161765,
+      0.14415610338457757
+    ],
+    "selected": "accepted-2",
+    "edits": [
+      [
+        [
+          "objects",
+          "Plane"
+        ]
+      ]
+    ]
+  }
+]

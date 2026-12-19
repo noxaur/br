@@ -6,7 +6,7 @@
 - `radius R` is a disk facing each receiver, Blender's Soft Falloff. `radius R sphere` is a uniformly emitting sphere.
   Receivers inside a sphere see its radiance from every direction. A disk there lost the linked-light corpus scene.
 - Point and spot lights in media also draw a distance centered on each light, balanced against the
-  transmittance draw. Distance sampling alone left the inverse-square peak as noise. Grouped light selection keeps the old estimator.
+  transmittance draw. Distance sampling alone left the inverse-square peak as noise. The grouped GPU estimator balances the selected light against the same per-light distance draw.
 - `object N nodiffuse`, `noglossy` and `notransmission` let rays of that type pass, by the scatter that produced the ray.
   A transmitted ray also sees objects visible to transmission. Mesh emitters hidden this way are still light sampled.
 - Receiver masks filter analytic light contributions. Shadow blocker membership is a separate question. Isolate them before attributing a linking error.
@@ -15,9 +15,9 @@ See the [medium checks](../tests/medium_fields.py) and [open cases](../REQUESTS.
 
 ## Participating media
 
-Blender resolves the frame of an OpenVDB sequence before export. The exporter reads active voxels and tiles in the shader’s grid order and retains a one-voxel zero border. It accepts coincident linear transforms with zero-background float or float-vector grids. Object-space coefficients use the Cycles object scale. World-space coefficients are per world unit. The ray direction keeps its length when transformed into index space so the integration variable stays in world units.
+Blender resolves the frame of an OpenVDB sequence before export. The exporter reads active voxels and tiles in the shader’s grid order and retains a one-voxel zero border. It accepts affine transforms with zero-background float or float-vector grids. The live exporter clips inactive values and resamples independently transformed channels onto the last referenced grid with trilinear filtering. Resampling is bounded to 4,194,304 candidate sites. Object-space coefficients use the Cycles object scale. World-space coefficients are per world unit. The ray direction keeps its length when transformed into index space so the integration variable stays in world units.
 
-The exporter also reads evaluated Mantaflow arrays and uses temporary Geometry Nodes to expose generated grids. A geometry set can contain both mesh and volume components. The probes are removed after collection. Missing grids, bad transforms, unsupported phase inputs and unclosed shells produce diagnostics. A surface on a mesh remains in the scene alongside its medium. A surface on an OpenVDB boundary still needs reconstruction.
+The exporter also reads evaluated Mantaflow arrays and uses temporary Geometry Nodes to expose generated grids. A geometry set can contain both mesh and volume components. The probes are removed after collection. Missing grids, bad transforms, unsupported phase inputs and unclosed shells produce diagnostics. A surface on a mesh remains in the scene alongside its medium. For grid surfaces the exporter pads active voxels according to the interpolation mode. Ray marching uses exposed faces of occupied 8³ leaves clipped to the padded bounds. The other integration mode uses the padded bounding box.
 
 For a file-backed volume, ingestion stores the active indices, a membership bit per grid, RGB values, transform and grid order in the content-addressed snapshot. Snapshot-only export selects the union of grids used by the shader. It handles a subset of the live value operations. Use the normal package export for evaluated modifiers, mesh boundaries and full Blender graphs.
 
@@ -26,10 +26,14 @@ For a file-backed volume, ingestion stores the active indices, a membership bit 
 A `volume_node ID OP ARGS...` uses the same numeric operations and earlier-node references as a material graph. Its scope ends at the next field. The medium header still carries phase parameters. Append the following suffix after any geometry and visibility records.
 
 ```text
-field NX NY NZ SCATTER ABSORPTION EMISSION CHANNELS ACTIVE [scalar] [INDEX RGB ...]...
+field NX NY NZ SCATTER ABSORPTION EMISSION [PHASE] CHANNELS ACTIVE [scalar] [INDEX RGB ...]...
 ```
 
-The three outputs are RGB node IDs. All coefficients must be finite. The loader evaluates the graph on the host for each backend. A dense procedural field uses zero channels and zero active entries. Otherwise each increasing index has one triple per channel. A single scalar channel may use the compact `scalar` form. There are at most eight channels, 1024 sites per axis and 4,194,304 supplied sites. Each sparse row corresponds to an active coordinate, including explicitly active zeros. The shader only sees attributes supplied by the field.
+The three outputs are RGB node IDs. Optional `mie_hg DIAMETER` and `mie_draine DIAMETER` records reference a scalar node in each of the two fitted Mie lobes. The loader apportions scattering between them. Only one lobe carries absorption and emission. The alternative `fournier_forand IOR BACKSCATTER` uses two scalar nodes and samples by inverting the integrated forward cone. Interpolation weights the parameters by local scattering so that a neighboring vacuum cell cannot change the phase.
+
+The phase continuation evaluates bound base colors on diffuse receivers. On metallic Principled receivers it samples a GGX direction and combines the scattering intervals before and after reflection, retaining one continuation with the corresponding probability correction. Each reflected continuation consumes a glossy bounce and a total bounce. Legacy squared image emitters enter the volume light distribution independently of surface light sampling.
+
+All coefficients must be finite. The loader evaluates the graph on the host for each backend. A dense procedural field uses zero channels and zero active entries. Otherwise each increasing index has one triple per channel. A single scalar channel may use the compact `scalar` form. There are at most eight channels, 1024 sites per axis and 4,194,304 supplied sites. Each sparse row corresponds to an active coordinate, including explicitly active zeros. The shader only sees attributes supplied by the field.
 
 Procedural meshes use a finite lattice. Compact sparse fields interpolate input attributes at subvoxel positions before evaluating nonlinear graphs. Subdivision is bounded by 524,288 refined sites and 32 subdivisions per axis. Larger fields retain native spacing. Transport samples trilinear coefficients, so sharp ramps, nonlinear transitions and cubic filtering can still differ from Cycles.
 
@@ -39,6 +43,6 @@ A `shell N` contains N consistently outward-wound triangles. The optional `place
 
 The renderer splits each segment at domain boundaries and ordered shell crossings. Within each step it adds extinction and source across active media and integrates the constant-coefficient source analytically, including the zero-extinction limit. Emission and transmittance use the same subdivisions. Scattering uses a piecewise optical-depth proposal with a uniform tail and a matching density for the light-centered proposal. A zero volume bounce setting still permits one direct scattering event.
 
-Constant world coefficients use a large domain extending at least 800 optical depths in the thinnest nonzero channel. The exporter warns for unbounded emission in a clear channel. Camera-relative coordinates at extreme scene scales, open or implicit boundaries, independently transformed channels, variable Mie diameter, and ray-depth-driven material graphs need further evidence.
+Constant world coefficients use a large domain extending at least 800 optical depths in the thinnest nonzero channel. The exporter warns for unbounded emission in a clear channel. Camera-relative coordinates at extreme scene scales, open or implicit boundaries, highly disparate voxel scales, coated phase receivers, and ray-depth-driven material graphs need further evidence.
 
 The [paired corpus results](medium-replays.md) include errors and missing evidence. The [black-box checks](../tests/medium_fields.py) keep the failed scenes, render logs, reference arrays and seed under the configured artifacts folder.

@@ -74,14 +74,14 @@ def generate(case):
             source.inputs["Strength"].default_value = 2
             lamp.node_tree.links.new(source.outputs[0], nodes["Material Output"].inputs["Surface"])
         else:
-            bpy.ops.object.light_add(type=kind.upper(), location=(2, 0, 2))
+            bpy.ops.object.light_add(type={"disk": "POINT", "cone": "SUN"}.get(kind, kind.upper()), location=(2, 0, 2))
             light = bpy.context.object.data
-            if kind == "point":
+            if kind in ("point", "disk"):
                 light.energy = 128
-                light.shadow_soft_size = 0
+                light.shadow_soft_size = .45 if kind == "disk" else 0
             else:
                 light.energy = 2
-                light.angle = 0
+                light.angle = .3 if kind == "cone" else 0
     volume = coefficients(tree, emission, absorption, scatter)
     if case == "add":
         other = coefficients(tree, (.25, .125, 0), (.5, .5, 0))
@@ -113,6 +113,6 @@ def generate(case):
 for name in ("clear", "absorb", "add", "glass", "scatter", "single", "double", "indirect", "dark", "linked"):
     generate(name)
 generate("hidden_single")
-for source in ("point", "sun", "mesh"):
+for source in ("point", "sun", "mesh", "disk", "cone"):
     for order in ("single", "double", "indirect"):
         generate(f"{source}_{order}")

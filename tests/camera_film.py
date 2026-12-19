@@ -48,13 +48,15 @@ def create(folder, seed):
     tree = mat.node_tree
     tree.links.new(tree.nodes.new("ShaderNodeEmission").outputs[0], tree.nodes["Material Output"].inputs[0])
     bpy.context.object.data.materials.append(mat)
-    for name, projection in (("ortho", "ORTHO"), ("wide", "ORTHO"), ("exposure", "ORTHO"), ("panorama", "PANO"), ("lens", "PERSP"), ("blades", "PERSP"), ("moving", "PERSP")):
+    for name, projection in (("ortho", "ORTHO"), ("wide", "ORTHO"), ("exposure", "ORTHO"), ("panorama", "PANO"),
+                             ("spherical", "PANO"), ("fisheye", "PANO"), ("lens", "PERSP"),
+                             ("blades", "PERSP"), ("moving", "PERSP")):
         c.film_exposure = 1.75 if name == "exposure" else 1.
         r.pixel_aspect_x = 1.5 if name == "wide" else 1.
         cam.data.type = projection
         cam.data.ortho_scale = 4
-        cam.data.panorama_type = "EQUIRECTANGULAR"
-        cam.data.dof.use_dof = name in ("lens", "blades")
+        cam.data.panorama_type = "FISHEYE_EQUIDISTANT" if name == "fisheye" else "EQUIRECTANGULAR"
+        cam.data.dof.use_dof = name in ("lens", "blades", "spherical", "fisheye")
         cam.data.dof.aperture_blades = 5 if name == "blades" else 0
         cam.data.dof.aperture_ratio = 2. if name == "blades" else 1.
         cam.data.dof.aperture_rotation = .4
@@ -220,13 +222,18 @@ def check(args, folder):
     cmd = [args.blender, "-b", "-Y", "--factory-startup", "-t", "4", "--python-exit-code", "1"]
     run([*cmd, "-P", __file__, "--", folder, args.seed])
     for name, token in (("ortho", "orthographic"), ("wide", "pixel_aspect"), ("exposure", "film_exposure"), ("panorama", "panorama"),
-                        ("lens", "lens"), ("blades", "lens"), ("moving", "camera_motion")):
+                        ("spherical", "lens"), ("fisheye", "lens"), ("lens", "lens"), ("blades", "lens"), ("moving", "camera_motion")):
         scene = folder / (name + ".br")
         run([*cmd, scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene])
         assert "\n" + token + " " in scene.read_text() and "\nfilm_transparent\n" in scene.read_text()
         ref = json.loads(scene.with_suffix(".json").read_text())
         got = render(scene=scene, spp=256)[::3]
         rmse = math.sqrt(sum((a-b)**2 for a, b in zip(got, ref, strict=True))/len(got))
+        if name in {"spherical", "fisheye"}:
+            pinhole = folder / (name + "-pinhole.br")
+            pinhole.write_text("".join(line for line in scene.read_text().splitlines(True) if not line.startswith("lens ")))
+            sharp = render(scene=pinhole, spp=256)[::3]
+            assert sum((a-b)**2 for a, b in zip(sharp, ref)) > 4 * len(ref) * rmse**2
         print(f"{name} seed={args.seed} linear RMSE={rmse:.6f}", flush=True)
         assert sum(ref) > 2 and rmse < .025 and abs(sum(got)/sum(ref)-1) < .08, (name, sum(got), sum(ref))
 

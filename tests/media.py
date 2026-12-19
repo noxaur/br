@@ -874,6 +874,16 @@ def main():
         if grouped_supported(exe):
             case_shadow(exe, "many", grouped=True)
             case_scatter(exe, "many", grouped=True)
+            # A singleton pick has probability one. The same seed must
+            # retain both distance proposals even in the grouped kernel.
+            cam, _, geo, media, lights = scatter_scene("point")
+            scene = write("singleton", cam, (0, 0, 0), [BLACK], geo, lights, media)
+            for seed in SEEDS:
+                a, _ = render(exe, scene, cam, 16, 1, seed)
+                b, _ = render(exe, scene, cam, 16, 1, seed, grouped=True)
+                for row, other in zip(a, b):
+                    for pixel, grouped in zip(row, other):
+                        check(exe, "singleton", f"seed {seed}", grouped, pixel)
             case_overflow(exe, grouped=True)
         else:
             NOTES.append("%s: --grouped-lights not accepted, grouped media paths not exercised" % exe)
