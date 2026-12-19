@@ -15,6 +15,8 @@ struct Hair {
     int kind;
     BR_VEC color, tangent, normal;
     float a, b, offset, eta, m0, h;
+    BR_VEC weights;
+    BR_FRAME table;
 };
 struct HairValue { BR_VEC f; float pdf; };
 struct HairSample { BR_VEC wo, weight; float pdf; bool reflected; };
@@ -102,6 +104,18 @@ BR_FN Hair hairSetup(int kind, BR_VEC color, BR_VEC linked, float p0, float p1, 
     BR_VEC x=BR_NORM(e1), y=BR_NORM(cross(x,wi)), z=BR_NORM(cross(x,y));
     float v=p0<.001f ? .001f : p0>1 ? 1.f : p0;
     float s=p1<.001f ? .001f : p1>1 ? 1.f : p1;
+    if(kind==4) {
+        hair.kind=4;
+        hair.tangent=x;
+        hair.normal=y;
+        hair.a=blur>v ? blur : v;
+        hair.b=p1>1 ? 1/p1 : s;
+        hair.offset=-p4;
+        hair.eta=p3>.001f ? p3 : .001f;
+        hair.h=hairClamp(ribbon ? -across : -dot(n,y));
+        hair.weights=BR_VEC{linked.x>0 ? linked.x : 0.f,linked.y>0 ? linked.y : 0.f,linked.z>0 ? linked.z : 0.f};
+        return hair;
+    }
     float coat=p2<0 ? 0.f : p2>1 ? 1.f : p2;
     float m0=(1-coat)*v;
     m0=m0<.001f ? .001f : m0>1 ? 1.f : m0;
@@ -177,10 +191,14 @@ BR_FN HairValue hairChecked(HairValue r) {
     }
     return r;
 }
+)
+#include "huang.inc"
+BR_SHADER(
 BR_FN HairValue hairEval(Hair hair, BR_VEC wi, BR_VEC wo) {
     HairValue r;
     r.f=BR_VEC{0.f,0.f,0.f};
     r.pdf=0;
+    if(hair.kind==4) return hairChecked(huangEval(hair,wi,wo));
     if(hair.kind==3) {
         HairLobes l=hairLobes(hair,wi);
         float phi=atan2(dot(wo,l.z),dot(wo,hair.normal))-l.phiO;
@@ -216,6 +234,7 @@ BR_FN HairSample hairSample(Hair hair, BR_VEC wi, float u0, float u1, float u2) 
     s.weight=BR_VEC{0.f,0.f,0.f};
     s.pdf=0;
     s.reflected=true;
+    if(hair.kind==4) return huangSample(hair,wi,u0,u1,u2);
     if(hair.kind==3) {
         HairLobes l=hairLobes(hair,wi);
         int p=0;

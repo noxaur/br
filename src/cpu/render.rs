@@ -802,8 +802,10 @@ impl World<'_> {
                 .evaluate(
                     tri.a
                         + tri.e1 * h.u
-                        + if tri.is_ribbon() {
-                            tri.ribbon_side(d) * (h.v * tri.ribbon_radius(h.u))
+                        + if tri.curve_flags >= 2 {
+                            tri.curve_normal(d, h.u, h.v) * tri.curve_radius(h.u)
+                        } else if tri.has_radii() {
+                            tri.ribbon_side(d) * (h.v * tri.curve_radius(h.u))
                         } else {
                             tri.e2 * h.v
                         },
@@ -1757,8 +1759,8 @@ impl World<'_> {
 
     fn smooth(&self, h: Hit, ng: V) -> V {
         let tri = &self.scene.triangles[h.index];
-        if tri.is_ribbon() {
-            return tri.ribbon_normal(-ng, h.v);
+        if tri.has_radii() {
+            return tri.curve_normal(-ng, h.u, h.v);
         }
         let Some(i) = tri.smooth else {
             return ng;
@@ -3150,9 +3152,33 @@ impl World<'_> {
             // Hair scatters around the strand in every direction. Its values
             // include the cosine, so no hemisphere of n or ng is culled.
             let hair = graph_lobe.and_then(|g| g.hair).map(|lobe| {
-                let axis = [tri.e1, if tri.is_ribbon() { tri.e1 } else { tri.e2 }];
-                let across = tri.is_ribbon().then_some(h.v);
-                crate::hair::Hair::new(&lobe, albedo, n, ng, view, axis, across, alpha_floor)
+                let axis = [
+                    tri.curve_axis(h.u),
+                    if tri.has_radii() { tri.e1 } else { tri.e2 },
+                ];
+                let across = if tri.has_radii() {
+                    Some(h.v)
+                } else {
+                    tri.curve_tangents
+                        .as_ref()
+                        .map(|_| n.dot(d.cross(axis[0]).unit()))
+                };
+                let coverage = if path.depth == 0 && tri.has_radii() {
+                    0.5 * dp / tri.curve_radius(h.u)
+                } else {
+                    1.
+                };
+                crate::hair::Hair::new(
+                    &lobe,
+                    albedo,
+                    n,
+                    ng,
+                    view,
+                    axis,
+                    across,
+                    alpha_floor,
+                    coverage,
+                )
             });
             let spherical = hair.is_some();
             let (hair, bsdf) = match hair {

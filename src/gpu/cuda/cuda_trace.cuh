@@ -82,13 +82,13 @@ __device__ inline P3 triNormal(const V* t) {
 }
 
 __device__ inline P3 hitNormal(const V* t, P3 d) {
-  return t[1].w == 2.f ? d * -1.f : triNormal(t);
+  return t[1].w >= 2.f ? d * -1.f : triNormal(t);
 }
 
 // Shared by both traversals. Returns t, or -1 when the triangle is missed.
-__device__ __forceinline__ float isect(P3 a, P3 b, P3 c, P3 o, P3 d, float2& uv, bool strand) {
-  if (strand) {
-    P3 hit = ribbonHit(a, b, c, o, d);
+__device__ __forceinline__ float isect(P3 a, P3 b, P3 c, P3 o, P3 d, float2& uv, float strand) {
+  if (strand>=2.f) {
+    P3 hit = ribbonHit(a, b, c, o, d, strand);
     uv = make_float2(hit.x, hit.y);
     return hit.z;
   }
@@ -112,7 +112,7 @@ __device__ __forceinline__ bool passesShadow(float e2w) {
 // Local-ray triangle test of the Screen base color: only triangles of one object,
 // skipping one. Updates tmax/best/uv on a closer hit; returns true when any should stop.
 __device__ __forceinline__ bool localTest(const int* objects, int object, int skip, int i, P3 a, P3 b, P3 c,
-                                          P3 o, P3 d, bool any, float& tmax, int& best, float2& uv, bool strand) {
+                                          P3 o, P3 d, bool any, float& tmax, int& best, float2& uv, float strand) {
   // Encoded skips <= -2 identify free flights with subpixel distances.
   bool flight = skip <= -2;
   if (i == (flight ? -3-skip : skip) || objects[i] != object) return false;
@@ -1371,7 +1371,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 glassNormal = {};
     if (camera.w>=4 && (sk < 0 || lobe.ior > 0) &&
         !(filmPass==FILM_NORMAL && sk<0 && corners[3*(-sk-1)].w==3)) {
-      P3 gn=tri[4*h+1].w==2.f ? ribbonNormal(mk(tri[4*h+1])-mk(tri[4*h]),d,uv.y) : triNormal(tri+4*h);
+      P3 gn=tri[4*h+1].w>=2.f ? ribbonNormal(curveAxis(mk(tri[4*h+1])-mk(tri[4*h]),tri[4*h+1].w,tri[4*h+2].z,uv.x),d,uv.x,uv.y) : triNormal(tri+4*h);
       guide=camera.w==4 ? (composed ? lobe.base : mk(tri[4*h+3])) :
           (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : gn*(dot(gn,d)<0 ? 1.f : -1.f));
       break;
@@ -1411,7 +1411,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         film.z = 1/eta;
         if (!enter) film.y *= film.z;
         P3 n = ng;
-        if (tri[4*h+1].w == 2.f) n = ribbonNormal(mk(tri[4*h+1])-mk(tri[4*h]),d,uv.y);
+        if (tri[4*h+1].w >= 2.f) n = ribbonNormal(curveAxis(mk(tri[4*h+1])-mk(tri[4*h]),tri[4*h+1].w,tri[4*h+2].z,uv.x),d,uv.x,uv.y);
         else if (int gi = composed ? sk : __float_as_int(tri[4 * h + 1].w); gi > 0) {
           const V* gs = corners + 3 * (gi - 1);
           P3 q = mk(gs[0]) * (1 - uv.x - uv.y) + mk(gs[1]) * uv.x + mk(gs[2]) * uv.y;
@@ -1594,8 +1594,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 q = mk(ns[0]) * (1 - uv.x - uv.y) + mk(ns[1]) * uv.x + mk(ns[2]) * uv.y;
       if (dot(q, q) > 1e-12f) n = norm(dot(q, ng) < 0 ? q * -1.0f : q);
     }
-    bool strand = tri[4 * h + 1].w == 2.f;
-    if (strand && index >= 0) n = ribbonNormal(mk(tri[4*h+1])-mk(tri[4*h]), d, uv.y);
+    bool strand = tri[4 * h + 1].w >= 2.f;
+    if (strand && index >= 0) n = ribbonNormal(curveAxis(mk(tri[4*h+1])-mk(tri[4*h]),tri[4*h+1].w,tri[4*h+2].z,uv.x), d, uv.x,uv.y);
     int normalMap = sk < 0 || strand ? 0 : __float_as_int(tri[4 * h + 1].w);
     P3 ns = n;
     if (screen) {
@@ -1607,7 +1607,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float2 huv;
       int k = object >= 0 ? traceLocal(scene, objects, object, -1, p + ng * (c[0].y - 1e-4f), ng * c[0].z, false, reach, huv) : -1;
       if (k >= 0) {
-        P3 hn = tri[4*k+1].w==2.f ? ribbonNormal(mk(tri[4*k+1])-mk(tri[4*k]),ng*c[0].z,huv.y) : triNormal(tri + 4 * k);
+        P3 hn = tri[4*k+1].w>=2.f ? ribbonNormal(curveAxis(mk(tri[4*k+1])-mk(tri[4*k]),tri[4*k+1].w,tri[4*k+2].z,huv.x),ng*c[0].z,huv.x,huv.y) : triNormal(tri + 4 * k);
         int hi = __float_as_int(tri[4 * k + 3].w);
         if (hi > 0) {  // special triangles (hi < 0) have no smooth normals
           const V* hs = corners + 3 * (hi - 1);
@@ -1654,8 +1654,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float metallic = -1, a2 = 0;
     bool mirror = false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
     PrincipledMs ms = {};
-    Hair hairLobe = {};
-#define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe, wo, dir) : principledEval(alb, metallic, a2, n, wo, dir, ms))
+#define BR_SURFACE_EVAL(dir) principledEval(alb,metallic,a2,n,wo,dir,ms)
     if (int po = __float_as_int(data[0].w)) {
       V pr = data[po + h];
       if (composed) {
@@ -1727,11 +1726,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                 alpha=rough*rough;
             }
             if(ms.sheen>0) { mirror=false; alpha=1; }
-            if(lobe.glassFlags>>8) {
-                hairLobe=hairSetup(lobe.glassFlags>>8,alb,lobe.tangent,lobe.sheetTint.x,lobe.sheetTint.y,
-                                   lobe.sheetTint.z,lobe.walkG,lobe.walkIor,n,ng,d*-1.0f,mk(tri[4*h+1])-mk(tri[4*h]),
-                                   mk(tri[4*h+2])-mk(tri[4*h]),tri[4*h+1].w==2.f,uv.y,alphaFloor);
-                if(!hairLobe.kind) break;
+            if(lobe.hairKind) {
+                float tube=index>0 ? corners[3*(index-1)].w : 0.f;
+                P3 axis=tube>0 ? decodeAxis(int(tube)-1) : curveAxis(mk(tri[4*h+1])-mk(tri[4*h]),tri[4*h+1].w,tri[4*h+2].z,uv.x);
+                float across=tube>0 ? dot(n,norm(cross(d,axis))) : uv.y;
+                float radius=tri[4*h+2].x*(1-uv.x)+tri[4*h+2].y*uv.x;
+                float coverage=strand && path.depth==0 && radius>0 ? .5f*rayDP/radius : 1.f;
+                ms.hair=surfaceHair(lobe,alb,n,ng,d*-1.0f,axis,mk(tri[4*h+2])-mk(tri[4*h]),
+                                    strand || tube>0,across,alphaFloor,coverage);
+                if(!ms.hair.kind) break;
                 // Lights hidden from one ray type treat hair as glossy.
                 ms.graphIor=1;
             }
@@ -1876,7 +1879,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float ratio = target.ratio;
         float d2 = dot(tl, tl), dist = sqrtf(d2);
         P3 wl = tl * (1.0f / dist);
-        float c = (hairLobe.kind ? 1.0f : dot(n, wl)) * target.projection, ts;
+        float c = (ms.hair.kind ? 1.0f : dot(n, wl)) * target.projection, ts;
         if (pair) c /= l ? pmf1 : pmf0;
         if (ratio > 0.0f) {
           // The estimate is f L cos_n omega: only the emitter's facing test, no 1/d2 or emitter cosine.
@@ -1931,7 +1934,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (l >= job.nlight) continue;
           const V* light = lit + 5 * l;
           float d2, c, ts;
-          if (!lightGeometry(light, p, n, ng, ns, index, mapped, hairLobe.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
+          if (!lightGeometry(light, p, n, ng, ns, index, mapped, ms.hair.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
           if (int(light[3].w)&excluded) continue;
           c *= toonWeight(lobe,dot(n,wl[j])) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl[j], ms);
           if (principled && (worldFlags & 2048)) {
@@ -1997,7 +2000,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       sobol2(key, mask, (unsigned)s, 0x70000000u + ((unsigned)k << 16) + (unsigned)b, su, sv);
       P3 wl = sunDirection(mk(sun[0]), sun[0].w, su, sv);
       if (int(sun[1].w)&excluded) continue;
-      float cosine = (hairLobe.kind ? 1.0f : fmaxf(0.0f, dot(n, wl))) * toonWeight(lobe,dot(n,wl)) * lampVisibility(int(sun[1].w), principled, alb, metallic, a2, n, wo, wl, ms);
+      float cosine = (ms.hair.kind ? 1.0f : fmaxf(0.0f, dot(n, wl))) * toonWeight(lobe,dot(n,wl)) * lampVisibility(int(sun[1].w), principled, alb, metallic, a2, n, wo, wl, ms);
       if (cosine > 0.0f && (!(index || mapped) || dot(ng, wl) > 0.0f)) {
         float ts;
         // From the offset hit point p: o is still the previous vertex until the bounce ends.
@@ -2028,7 +2031,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 wl = tl * (1.0f / dist);
       P3 e = li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
       if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
-        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = hairLobe.kind ? 1.0f : dot(n, wl);
+        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = ms.hair.kind ? 1.0f : dot(n, wl);
         float shadow = mapped && c > 0.0f ? bumpShadowingOnce(ns, n, wl) : 1.0f, ts;
         float2 suv;
         // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
@@ -2068,11 +2071,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     PrincipledPick pick = principledPick(metallic, a2, ms, r1);
     bool diffuse = !principled || pick.diffuse;
     bool hairReflect = true;
-    if (hairLobe.kind) {
+    if (ms.hair.kind) {
       // Hair draws its lobe from a third number and may leave through the strand.
       float third, unusedHair;
       sobol2(key, mask, (unsigned)s, 0x5b000000u + (unsigned)(b + crossings), third, unusedHair);
-      HairSample hs = hairSample(hairLobe, wo, r1, r2, third);
+      HairSample hs = hairSample(ms.hair, wo, r1, r2, third);
       if (!(hs.pdf > 0.0f)) break;
       d = hs.wo;
       T = T * hs.weight;

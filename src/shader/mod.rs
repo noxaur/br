@@ -95,6 +95,9 @@ fn integer_math(op: u8, a: f32, b: f32, c: f32) -> f32 {
 fn safe_floor_mod(a: f32, b: f32) -> f32 {
     if b == 0. { 0. } else { a - (a / b).floor() * b }
 }
+fn natural_log(a: f32) -> f32 {
+    if a > 0. { a.ln() } else { 0. }
+}
 fn safe_pow(a: f32, b: f32) -> f32 {
     if b == 0. {
         1.
@@ -536,6 +539,18 @@ impl Builder {
                         tangent.first().map(|t| color(t)).transpose()?,
                     )
                 }
+                ("hair_huang", [sigma, r, aspect, ior, offset, weights]) => Closure::Hair(
+                    3,
+                    color(sigma)?,
+                    [
+                        scalar(r)?,
+                        scalar(aspect)?,
+                        0,
+                        scalar(ior)?,
+                        scalar(offset)?,
+                    ],
+                    Some(color(weights)?),
+                ),
                 ("hair_chiang", [sigma, r, radial, coat, ior, offset]) => Closure::Hair(
                     2,
                     color(sigma)?,
@@ -677,6 +692,7 @@ impl Builder {
                     "sqrt" => Op::Sqrt,
                     "sin" => Op::Sin,
                     "asin" => Op::Asin,
+                    "ln" => Op::Ln,
                     "cos" => Op::Cos,
                     _ => return Err(format!("invalid operation or arity for {op}")),
                 };
@@ -917,9 +933,9 @@ impl Program {
             .any(|c| matches!(c, Closure::Subsurface(_, _, _, _, Some(_))))
     }
     pub fn uses_glass_table(&self) -> bool {
-        self.surface
-            .iter()
-            .any(|c| matches!(c, Closure::Glass(_,_,_,_,f) if f.multi))
+        self.surface.iter().any(|c| {
+            matches!(c, Closure::Glass(_,_,_,_,f) if f.multi) || matches!(c, Closure::Hair(3, ..))
+        })
     }
     /// GPU header has a count and output register indices. Zero means
     /// retain the existing material value, including any texture mapping.

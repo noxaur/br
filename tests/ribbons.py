@@ -43,10 +43,34 @@ strand h 4 2 1.5 -2 1.5 .176776695 1.5 2 1.5 .176776695 ribbon"""
         x = i % n
         tolerance = 1/64 + 1e-5 if x in (11, 12, 19, 20) else 1e-5
         assert max(abs(c-float(not 12 <= x < 20)) for c in rgb) <= tolerance, (i, rgb)
+    # A 45 degree mirror turns camera rays through 90 degrees. Its reflection
+    # sees the same width as the side camera even though the strand is off film.
+    mirror = front + """mat mirror 1 1 1 principled 1 0 multiscatter
+patch mirror 0 -1.5 -2 1.5 1.5 -2 -1.5 1.5 2 -1.5 -1.5 2 1.5
+strand m 8 2 3 -1 0 .25 3 1 0 .25 ribbon"""
+    bounce = image("mirror", mirror, 64)
+    # Allow the renderer's glossy sampling tails outside the reflected stripe.
+    columns = [sum(p[0] for p in bounce[x::n])/n for x in range(n)]
+    assert min(columns[13:19]) > .8 and max(columns[:10]+columns[22:]) < .1, columns
+    assert abs(sum(columns)-8) < .6, columns
     # A card .1 above the center hides the ribbon and leaves the tube visible.
     card = "mat b 0 0 0\npatch b 0 -2 -2 .1 2 -2 .1 2 2 .1 -2 2 .1\n"
     assert all(not any(p) for p in image("hidden", front + card + strand))
     assert image("tube", front + card + strand.removesuffix(" ribbon"))[16*n+16][0] > .95
+    tube = strand.replace("ribbon", "round")
+    compare("round", image("round", front + tube), white, 1e-6)
+    assert image("round-depth", front + card + tube)[16*n+16][0] > .95
+    # The outer quadrant of a right-angle join used to be completely open.
+    for shape in ("ribbon", "round"):
+        turn = f"strand m 8 3 -.8 0 0 .25 0 0 0 .25 0 .8 0 .25 {shape}"
+        pixels = image(shape+"-turn", front + turn)
+        assert pixels[14*n+17][0] == 1 and pixels[12*n+19][0] == 0, shape
+    sphere = "sphere m 0 0 0 .375"
+    pixels = image("sphere", front + sphere, 64)
+    assert abs(sum(p[0] for p in pixels)-math.pi*36) < .5
+    assert image("sphere-depth", front + card + sphere)[16*n+16][0] == 1
+    for bad in ("sphere m 0 0 0 0", "sphere m 0 0 0 -1", sphere+" point_attr 0 0"):
+        render.reject(front + bad + "\n", 1, 1, 1, 1, args.seed)
     # Intercept and attributes follow the path, including reflected instances.
     value = rng.uniform(.25, .75)
     graph = ("node m uv0 uv\nnode m u x uv0\nnode m v y uv0\nnode m a attribute 0\n"

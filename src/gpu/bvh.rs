@@ -35,7 +35,7 @@ impl Primitive {
         for k in 0..3 {
             let a = t[0][k];
             let b = t[1][k];
-            let range = if t[1][3] == 2. {
+            let range = if t[1][3] >= 2. {
                 [
                     (a - t[2][0]).min(b - t[2][1]),
                     (a + t[2][0]).max(b + t[2][1]),

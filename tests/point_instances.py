@@ -63,6 +63,112 @@ bpy.ops.wm.save_as_mainfile(filepath=str(spec.with_suffix(".blend")))
 """
 
 
+MOTION = """
+import bpy, json, sys
+from pathlib import Path
+spec = Path(sys.argv[-1])
+distance = json.loads(spec.read_text())
+bpy.ops.wm.read_factory_settings(use_empty=True)
+s = bpy.context.scene
+s.render.engine = 'CYCLES'
+s.render.resolution_x = s.render.resolution_y = 64
+s.render.use_motion_blur, s.render.motion_blur_shutter = True, 1
+s.cycles_curves.shape = 'RIBBONS'
+bpy.ops.object.camera_add(location=(0, 0, 3))
+s.camera = bpy.context.object
+s.camera.data.type, s.camera.data.ortho_scale = "ORTHO", 2
+for kind, y in (("points", -.5), ("curves", .5)):
+    if kind == "points":
+        data = bpy.data.pointclouds.new(kind)
+        data.resize(1)
+        data.points[0].co = (0, y, 0)
+    else:
+        data = bpy.data.hair_curves.new(kind)
+        data.add_curves([2])
+        for i,p in enumerate(data.points):
+            p.position = (0, y + (i-.5)*.45, 0)
+    radius = data.attributes.get("radius") or data.attributes.new("radius", "FLOAT", "POINT")
+    for v in radius.data:
+        v.value = .12
+    ob = bpy.data.objects.new(kind, data)
+    s.collection.objects.link(ob)
+    mat = bpy.data.materials.new(kind)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    emit = tree.nodes.new("ShaderNodeEmission")
+    tree.links.new(emit.outputs[0], tree.get_output_node("CYCLES").inputs["Surface"])
+    data.materials.append(mat)
+    group = bpy.data.node_groups.new(kind, "GeometryNodeTree")
+    for io in ("INPUT", "OUTPUT"):
+        group.interface.new_socket(name="Geometry", in_out=io, socket_type="NodeSocketGeometry")
+    pos = group.nodes.new("GeometryNodeSetPosition")
+    group.links.new(group.nodes.new("NodeGroupInput").outputs[0], pos.inputs[0])
+    group.links.new(pos.outputs[0], group.nodes.new("NodeGroupOutput").inputs[0])
+    ob.modifiers.new("deform", "NODES").node_group = group
+    for frame,x in ((1.5,-distance), (2,0), (2.5,distance)):
+        pos.inputs["Offset"].default_value = (x,0,0)
+        pos.inputs["Offset"].keyframe_insert("default_value", frame=frame)
+s.frame_set(2)
+bpy.ops.wm.save_as_mainfile(filepath=str(spec.with_suffix(".blend")))
+for ob in s.objects:
+    if ob.type in {"POINTCLOUD", "CURVES"}:
+        ob.cycles.use_deform_motion = False
+bpy.ops.wm.save_as_mainfile(filepath=str(spec.with_name("frozen.blend")))
+"""
+
+DENSE = """
+import bpy, sys
+from pathlib import Path
+import numpy as np
+spec = Path(sys.argv[-1])
+bpy.ops.wm.read_factory_settings(use_empty=True)
+s = bpy.context.scene
+s.render.engine = 'CYCLES'
+s.render.resolution_x = s.render.resolution_y = 16
+bpy.ops.object.camera_add(location=(0, 0, 3))
+s.camera = bpy.context.object
+s.camera.data.type, s.camera.data.ortho_scale = "ORTHO", 2
+data = bpy.data.pointclouds.new("large")
+n = 838861
+data.resize(n)
+xyz = np.zeros((n, 3), dtype=np.float32)
+xyz[:-1,0] = 2 + np.arange(n-1)*.01
+data.attributes["position"].data.foreach_set("vector", xyz.ravel())
+radius = data.attributes.get("radius") or data.attributes.new("radius", "FLOAT", "POINT")
+radius.data.foreach_set("value", np.full(n, .25, dtype=np.float32))
+s.collection.objects.link(bpy.data.objects.new("large", data))
+mat = bpy.data.materials.new("white")
+mat.use_nodes = True
+tree = mat.node_tree
+tree.links.new(tree.nodes.new("ShaderNodeEmission").outputs[0], tree.get_output_node("CYCLES").inputs["Surface"])
+data.materials.append(mat)
+bpy.ops.wm.save_as_mainfile(filepath=str(spec.with_suffix(".blend")))
+"""
+
+
+def dense(render, args, folder):
+    script = folder / "large.py"
+    script.write_text(DENSE)
+    blender_run(args.blender, script, None, folder, "large")
+    path = folder / "large.br"
+    code, log, warnings = export(args.blender, args.exporter, path.with_suffix(".blend"), path)
+    assert not code and not warnings, warnings or log[-800:]
+    with path.open() as stream:
+        assert sum(row.startswith("sphere ") for row in stream) == 838861
+    pixels = render.file(path, 16, 16, 8, 2, args.seed)
+    assert pixels[8*16+8][0] == 1 and pixels[0][0] == 0
+    path.unlink()
+    path = folder / "large-hair.br"
+    with path.open("w") as out:
+        out.write("camera 0 0 2 0 0 0 0 1 0 53.13010235\northographic 2\nmat m 0 0 0 emission 1 1 1\n")
+        for i in range(10000):
+            x = 0 if i == 9999 else 2 + i*.01
+            keys = " ".join(f"{x} {(j-40)/40} 0 .125" for j in range(81))
+            out.write(f"strand m 4 81 {keys} round\n")
+    pixels = render.file(path, 16, 16, 8, 2, args.seed)
+    assert pixels[8*16+8][0] == 1 and pixels[0][0] == 0
+
+
 def check(render, args, folder):
     rng = random.Random(args.seed)
     colors = [(rng.uniform(-2, -.1), rng.uniform(.1, 2), rng.uniform(-1, 1)) for _ in range(64)]
@@ -87,10 +193,29 @@ def check(render, args, folder):
         pixel = pixels[(8*(i//8)+4)*64 + 8*(i%8)+4]
         assert max(abs(x-2*y) for x, y in zip(pixel, rgb)) < 1e-5, (i, pixel, rgb)
 
+    script.write_text(MOTION)
+    distance = rng.uniform(.5, .7)
+    blender_run(args.blender, script, distance, folder, "moving")
+    for name in ("moving", "frozen"):
+        path = folder / (name + ".br")
+        code, log, warnings = export(args.blender, args.exporter, path.with_suffix(".blend"), path)
+        assert not code and not warnings, warnings or log[-800:]
+        pixels = render.file(path, 64, 64, 256, 2, args.seed)
+        for y in (16, 48):
+            row = [p[0] for p in pixels[y*64:(y+1)*64]]
+            if name == "moving":
+                for x in (24, 32, 40):
+                    assert abs(row[x] - .12/distance) < .08, (name, x, y, row[x])
+            else:
+                assert row[24] == row[40] == 0 and row[32] == 1, (name, y, row)
+    if args.dense:
+        dense(render, args, folder)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("renderer")
+    parser.add_argument("--dense", action="store_true", help="also exercise 838861 points and 800000 round spans")
     parser.add_argument("--seed", type=int, default=5731)
     parser.add_argument("--blender", default=shutil.which(os.getenv("BLENDER", "blender")) or "none")
     parser.add_argument("--exporter", default=ROOT / "tools/export_blender.py")
@@ -102,7 +227,7 @@ def main():
             dst = Path(os.getenv("ARTIFACTS") or "build/blackbox-failures") / "point-instances" / str(args.seed)
             shutil.copytree(temp, dst, dirs_exist_ok=True)
             replay = shlex.join(["python3", "tests/point_instances.py", args.renderer, "--seed", str(args.seed),
-                                 "--blender", args.blender, "--exporter", str(args.exporter)])
+                                 "--blender", args.blender, "--exporter", str(args.exporter)] + (["--dense"] if args.dense else []))
             (dst / "replay.txt").write_text(replay + "\n")
             print(f"Saved {dst}. Replay with {replay}")
             raise

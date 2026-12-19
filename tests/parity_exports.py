@@ -25,7 +25,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def synthetic(exporter_path, out):
+def synthetic(exporter_path, out, dense):
     import importlib.util
 
     import bpy
@@ -76,6 +76,14 @@ def synthetic(exporter_path, out):
     hair = plane.modifiers.new("hair", "PARTICLE_SYSTEM").particle_system.settings
     hair.type, hair.count, hair.render_step, hair.hair_length = "HAIR", 9000, 3, 0.5
 
+    if dense:
+        # 288,000 segments exceed the old straight-taper threshold.
+        hair.render_step = 5
+        hair.kink, hair.kink_amplitude, hair.kink_frequency = "CURL", .02, 2
+        hair.child_type, hair.rendered_child_count = "SIMPLE", 1
+        hair.use_parent_particles = False
+        scene.cycles_curves.shape = "THICK"
+
     spec = importlib.util.spec_from_file_location("export_blender", exporter_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -107,8 +115,16 @@ def synthetic(exporter_path, out):
     check("curves: no Curves Info warning", not any("Curves Info" in w for w in warnings))
     strands = [line.split() for line in lines if line.startswith("strand ")]
     check("hair: every path exported", len(strands) == 9000)
-    check("hair: four sides and nine points per path", bool(strands)
-          and all(s[2] == "4" and s[3] == "9" for s in strands))
+    if dense:
+        check("hair: all 33 points survive on every round path",
+              bool(strands) and all(s[3] == "33" and s[-1] == "round" for s in strands))
+        def curved(s):
+            points = [tuple(map(float, s[i:i+3])) for i in range(4, 4+4*int(s[3]), 4)]
+            return any(abs(2*m-a-b) > 1e-4 for a,m,b in zip(points[0],points[8],points[16]))
+        check("hair: dense curls retained", any(map(curved, strands)))
+    else:
+        check("hair: four sides and nine points per path", bool(strands)
+              and all(s[2] == "4" and s[3] == "9" for s in strands))
     check("hair: no dense approximation warning", not any("dense paths" in w for w in warnings))
     if warnings:
         print("exporter warnings:\n" + "\n".join(warnings))
@@ -131,9 +147,10 @@ def renderer_checks(exes, out):
 
 if __name__ == "__main__":
     if "bpy" in sys.modules:
-        synthetic(*sys.argv[sys.argv.index("--") + 1:][:2])
+        synthetic(*sys.argv[sys.argv.index("--") + 1:][:3])
     else:
         p = argparse.ArgumentParser()
+        p.add_argument("--dense", action="store_true")
         p.add_argument("--exporter", default=str(ROOT / "tools" / "export_blender.py"))
         p.add_argument("renderers", nargs="*")
         a = p.parse_args()
@@ -143,5 +160,5 @@ if __name__ == "__main__":
         blender = os.environ.get("BLENDER", "blender")
         with tempfile.TemporaryDirectory() as out:
             subprocess.run([blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", __file__, "--",
-                            str(Path(a.exporter).resolve()), out], check=True)
+                            str(Path(a.exporter).resolve()), out, "dense" if a.dense else ""], check=True)
             renderer_checks(exes, out)

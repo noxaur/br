@@ -25,25 +25,29 @@ Check [media](medium-fields.md) for closed boundaries.
 ## Particle hair
 
 Emitter and path visibility are independent. Curves Info Intercept uses strand V, so emitter UVs are unavailable.
-Ribbons face the camera, not each ray. Systems above 65,536 render segments use four-sided tubes and keep every step.
-Above 262,144 segments export keeps each path as a straight taper and warns.
-The dense reflection scene has 800,000 segments. Its 6.4 million triangles exceed the corpus 4 GB guard.
+Each exported particle path retains its distinct render steps at every density. A `strand` record
+ends in `ribbon` for a strip that faces each incident ray, or `round` for a tapered round strand.
+Each span uses one BVH primitive. Adjacent ribbon spans share both edges of the cross section
+at a bend. Without either suffix, the side count selects a tessellated tube.
+
 Curves Info reads zero on mesh geometry, as in Cycles. The emitter of a hair system often shares its material.
-Hair BSDF and Principled Hair (Chiang) export as closures on ribbons. On tubes they follow triangle edges and warn.
-The Huang model and linked Color, Melanin or Tint keep the fallback material and warn.
+Hair BSDF, Chiang and Huang follow the strand axis, including on tessellated tubes.
+Linked Color, Melanin and Tint are evaluated at each hit. See the [hair checks](../tests/hair.py).
 
 ## Curves and point clouds
 
-Curves objects export their control points as Catmull-Rom tubes, or ribbons when Curves Shape is Rounded Ribbons.
-Every curve uses the first material slot, as in Cycles. Small objects get 32-sided tubes with eight pieces per segment.
-Point clouds export as triangulated spheres with the area of the true sphere, also using the first slot.
-Both stop refining near one million triangles per object.
+Curves objects sample Catmull-Rom keys with the first material slot. Small emissive tubes keep
+triangles for mesh light sampling. Point clouds use equal-area triangulated spheres until the
+object exceeds its triangle budget, then switch to `sphere material x y z radius` with optional
+`point_attr r g b a` channels. Native round strands and spheres can emit on hit but do not
+participate in the triangle light distribution.
 
-Generated coordinates are object coordinates on both, not the bounding box.
-Intercept and Thickness are linear between control points even though the tube follows the spline.
-Point Info and point attributes are constant over each sphere. Named attributes on Curves are not exported.
-Light linking, shadow linking and ray visibility apply to both.
-Check [emitter geometry](../tests/emitter_geometry.py) against Cycles before changing any of this.
+Generated coordinates are object coordinates on both. Intercept, Thickness and named point
+attributes interpolate linearly between curve keys. Curve-domain attributes are constant along
+each strand. Point Info and point attributes are constant over each sphere. Light linking,
+shadow linking and ray visibility apply to both. Motion keys include local positions and radii
+when deformation is enabled. Changing topology uses the evaluated shutter snapshot.
+See [emitter geometry](../tests/emitter_geometry.py) and [moving and dense points](../tests/point_instances.py).
 
 ## Displacement
 

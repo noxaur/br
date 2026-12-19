@@ -751,9 +751,10 @@ def audit(manifest, evaluated, authored, records, exporter):
               "Strands are tessellated into segments" if written else
               "The snapshot has hair or curves but no strand record was written", snapshot_strands=strands, records=written)
     if kinds.get("POINTCLOUD"):
+        spheres += records.get("sphere", 0)
         entry("geometry.point_clouds", "approximated" if spheres else "unsupported",
-              "Points are written as triangulated spheres" if spheres else
-              "The snapshot has point clouds but no sphere triangle was written",
+              "Points are written as analytic or triangulated spheres" if spheres else
+              "The snapshot has point clouds but no sphere was written",
               snapshot_instances=kinds["POINTCLOUD"], snapshot_points=points, records=spheres)
     for kind, name in (("GREASEPENCIL", "geometry.grease_pencil"),
                        ("GPENCIL", "geometry.grease_pencil"), ("LIGHT_PROBE", "light_probes")):

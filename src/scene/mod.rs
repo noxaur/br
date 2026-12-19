@@ -87,9 +87,13 @@ pub struct Screen {
 }
 #[derive(Default, Clone)]
 pub struct Triangle {
-    /// Nonzero for a ray-facing tapered segment from a to b. The third
+    /// Endpoint radii for a ribbon, round segment or sphere (a == b). The third
     /// corner duplicates a, including attributes, so u runs along the strand.
-    pub ribbon: [f32; 2],
+    pub radii: [f32; 2],
+    /// Bit 0 closes an interior join, bit 1 selects a round tube, 4 is a sphere.
+    pub curve_flags: u8,
+    /// Shared cross sections on either side of a bend.
+    pub curve_tangents: Option<Box<[V; 2]>>,
     pub a: V,
     // Preserve identical endpoints on both sides of every shared edge.
     // Adding rounded edges back to a can move the endpoint by an ulp.
@@ -1181,12 +1185,17 @@ impl Parser {
         };
         let kind = f.word();
         let error = |s: &str| format!("line {ln}: {s}");
-        if self.asset.is_some() && !matches!(kind, "" | "tri" | "strand" | "patch" | "endasset") {
+        if self.asset.is_some()
+            && !matches!(
+                kind,
+                "" | "tri" | "strand" | "sphere" | "patch" | "endasset"
+            )
+        {
             return Err(error("expected asset geometry or endasset"));
         }
         let s = &mut self.scene;
         match kind {
-            "asset" | "endasset" | "instance" | "strand" | "patch" => {
+            "asset" | "endasset" | "instance" | "strand" | "sphere" | "patch" => {
                 self.geometry_record(kind, &mut f).map_err(|e| error(&e))?;
             }
             "" => return Ok(()),

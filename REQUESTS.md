@@ -16,7 +16,6 @@
 
 ## Corpus
 
-- Preserve curved dense particle paths and ray-facing ribbons through secondary bounces.
 - Isolate light linking with receiver masks across seeds.
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Distinguish optional simulation caches from missing dependencies.
@@ -110,12 +109,9 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Dice adaptive subdivision on linked objects, meshes with shape keys or a user `rest_position`, and objects with particle systems.
 - Keep one dicing across shutter samples for deformation motion blur. Each sample is diced separately today.
 - Compare smooth shading on displaced adaptive meshes with Cycles. `tests/dicing.py` checks edges, displaced positions and undisplaced normals only.
-- Add a curve primitive so 800,000-segment hair (hair/hair_reflection) fits in memory. Tessellation needs 6.4 million triangles.
-- Export Hair and Principled Hair closures on Curves objects. `hair_geometry` passes no shader graph, so they keep the fallback material.
-- Follow the strand axis for hair closures on tessellated tubes. Thick curves use triangle edges today and the exporter warns.
-- Export the Huang Principled Hair model, and linked Color, Melanin or Tint, which need a logarithm in value graphs.
+- Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
+- Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
 - Find why Metal reads zero from members appended to `PrincipledMs` or `ShaderSurface` once the struct is passed by value. Hair borrows existing fields to avoid it.
-- Intersect ribbons facing each ray. Camera-facing strips are wrong for shadow and bounce rays.
 - Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
@@ -124,7 +120,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Add the light-centered volume proposal to grouped light selection.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
 - Match adaptive displacement across UV seams and material slots.
-- Match curved, tapered ribbons and round strands with Hair BSDF.
 - Support animated VDB density, temperature and color together.
 
 ## Camera and input
@@ -158,10 +153,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Warn in the exporter when it skips a Grease Pencil or light probe object.
 - Export the Cycles pixel filter. Blackman-Harris edges leave RMSE 0.015 on light_linking/shadow_link_emissive_curves_points, 0.004 with Box.
-- Close the gaps where bent ribbon segments join. An emissive Curves arc rendered as ribbons is about 1% darker than Cycles.
-- Read named attributes on Curves objects in shader graphs. The exporter warns and drops the link.
-- Export deforming Curves and point clouds for motion blur. Only the object transform moves.
-- Render point clouds above 838,860 points. Their spheres exceed the triangle limit and the exporter omits the object.
 - Record which .br records each object instance produced, so the ingestion report can account per instance.
 - Capture generated Geometry Nodes volumes and Mantaflow caches for snapshot-only lowering alongside file-backed OpenVDB samples.
 - Capture several frames per ingestion package for animation and motion blur.

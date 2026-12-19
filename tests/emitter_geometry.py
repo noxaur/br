@@ -152,6 +152,8 @@ def curve_expectation(g, material, shape):
             if dx > .5 * radius or shape != "THICK":
                 return None
             return (x, y, math.sqrt(radius**2 - dx*dx)), .04
+        if material == "attribute":
+            return (curve["x"]*.3, (k+u)*.2, .25), .02
         if material == "thick":
             return (2 * chord * t["scale"], 1, 0), .02
         length = ys[-1] - ys[0]
@@ -367,11 +369,14 @@ for shape in g["shapes"]:
         if shape == "THICK" or name != "generated":
             swap(ob, mat)
             shoot("curves-%s-%s" % (shape, name), 16)
-# A named attribute on Curves is not exported. The exporter must say so.
+# Combine both attribute domains with key interpolation.
 sc.cycles_curves.shape = "THICK"
-ob.data.attributes.new("tint", "FLOAT_COLOR", "CURVE")
-swap(ob, material("curves-attribute", lambda new, link: attribute(new, "tint", "Color")))
-shoot("curves-attribute", 1, False)
+ob.data.attributes.new("tint", "FLOAT", "CURVE").data.foreach_set("value", [c["x"]*.3 for c in g["curves"]])
+ob.data.attributes.new("weight", "FLOAT", "POINT").data.foreach_set(
+    "value", [i*.2 for c in g["curves"] for i in range(len(c["ys"]))])
+swap(ob, material("curves-attribute", lambda new, link: combine(
+    new, link, attribute(new, "tint", "Fac"), attribute(new, "weight", "Fac"), .25)))
+shoot("curves-attribute", 16)
 bpy.data.objects.remove(ob)
 
 link = g["link"]
@@ -431,17 +436,13 @@ def live(render, blender, args, g, tmp):
     cases = [(f"points-{m}", point_expectation(g, m)) for m in ("generated", "center", "fields", "tint")]
     cases += [(f"curves-{shape}-{m}", curve_expectation(g, m, shape)) for shape in SHAPES
               for m in ("fields", "thick", "generated") if shape == "THICK" or m != "generated"]
+    cases.append(("curves-attribute", curve_expectation(g, "attribute", "THICK")))
     for name, expected in cases:
         compare(f"Cycles {name}", json.loads((tmp / f"{name}.json").read_text()), expected)
         path, warnings = exported(blender, args, tmp, name)
         if warnings:
             raise AssertionError(f"{name}: export warned: {warnings}")
         compare(f"export {name}", render.file(path, SIZE, SIZE, 16, 4, args.seed), expected)
-    path, warnings = exported(blender, args, tmp, "curves-attribute")
-    if not any("curves-attribute" in w and "emission" in w.lower() for w in warnings):
-        raise AssertionError(f"expected an emission warning for a Curves attribute, got {warnings}")
-    if " emission " in path.read_text():
-        raise AssertionError("an unsupported Curves attribute still exported emission")
     for kind in ("curves", "points"):
         means = {}
         for state in STATES:

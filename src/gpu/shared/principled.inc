@@ -37,6 +37,7 @@ struct PrincipledMs {
     float dielectric, diffuse, energy;
     BR_VEC transmission;
     float coatA2, coatIor, coatScale, coatProb, coatAlbedo;
+    Hair hair;
 };
 // Fourier series of the Airy function, integrated over Gaussian bands
 // in reciprocal wavelength. See coat::iridescence for the CPU counterpart.
@@ -219,9 +220,7 @@ BR_FN float principledEllipse(BR_VEC n, BR_VEC w, BR_VEC t, float aspect) {
     float x=dot(t,w)*aspect, y=dot(cross(n,t),w)/aspect;
     return x*x+y*y;
 }
-// Hair replaces every other lobe. Its f includes the cosine. Keep Hair out
-// of PrincipledMs and ShaderSurface: on Metal, members added to either were
-// lost once the struct was passed by value.
+// Hair replaces every other lobe. Its f includes the cosine.
 BR_FN Principled hairPrincipled(Hair hair, BR_VEC wo, BR_VEC wi) {
     HairValue value = hairEval(hair,wo,wi);
     Principled r;
@@ -231,6 +230,7 @@ BR_FN Principled hairPrincipled(Hair hair, BR_VEC wo, BR_VEC wi) {
 }
 // f (without the cosine) and the mixture pdf of wi. pdf 0 marks an invalid wi.
 BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, PrincipledMs ms) {
+    if(ms.hair.kind) return hairPrincipled(ms.hair,wo,wi);
     Principled r;
     r.f = BR_VEC{0.f, 0.f, 0.f};
     r.pdf = 0;
