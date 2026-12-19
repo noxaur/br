@@ -484,7 +484,11 @@ fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
     };
     let single = a + b * t;
     let k = (1. - ev) * (1. - el);
-    V(single + ms(color.0) * k, single + ms(color.1) * k, single + ms(color.2) * k) * PI
+    V(
+        single + ms(color.0) * k,
+        single + ms(color.1) * k,
+        single + ms(color.2) * k,
+    ) * PI
 }
 /// A shaded path vertex: lifted origin, geometric, unmapped and final shading
 /// normals, and whether directions below ng are cut off and bump shadowing applies.
@@ -2122,9 +2126,13 @@ impl World<'_> {
                 let transmitted = state.path.transmitted;
                 self.bvh.trace(&s.triangles, o, d, 1e300, false, |j| {
                     !(split && s.reference_hidden(s.triangles[j].object))
-                        && s.visibility
-                            .get(&s.triangles[j].object)
-                            .is_none_or(|v| if transmitted { v[2] & 8 == 0 } else { v[2] & kind == 0 })
+                        && s.visibility.get(&s.triangles[j].object).is_none_or(|v| {
+                            if transmitted {
+                                v[2] & 8 == 0
+                            } else {
+                                v[2] & kind == 0
+                            }
+                        })
                 })
             } else {
                 self.bvh.post(&s.triangles, o, d, 1e300, false, |_| true)
@@ -3439,7 +3447,10 @@ impl World<'_> {
                             * oren_weight(oren, n, view, dir)
                     }
                     None => {
-                        throughput * intensity * (cosine / (r2 * PI)) * oren_weight(oren, n, view, dir)
+                        throughput
+                            * intensity
+                            * (cosine / (r2 * PI))
+                            * oren_weight(oren, n, view, dir)
                     }
                     Some(b) => {
                         let (value, pdf) = b.eval(n, view, dir);
@@ -3644,7 +3655,8 @@ impl World<'_> {
                 } else {
                     hemisphere(n, phi * TAU, r2)
                 };
-                throughput = throughput * toon_weight(toon, n.dot(d)) * oren_weight(oren, n, view, d);
+                throughput =
+                    throughput * toon_weight(toon, n.dot(d)) * oren_weight(oren, n, view, d);
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
                 if sphere_mis {
