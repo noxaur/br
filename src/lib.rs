@@ -11,7 +11,10 @@ mod scene;
 mod shader;
 pub use math::Vec3;
 pub use scene::*;
-pub use shader::{ClosureSample, Context as ShaderContext, HairLobe, PathState, apply_bump};
+pub use shader::{
+    ClosureSample, Context as ShaderContext, HairLobe, PathState, ShaderValue, ValueBuilder,
+    ValueProgram, apply_bump,
+};
 use std::{
     env,
     fs::File,

@@ -222,7 +222,7 @@ def public_checks(exe, suffix="", queue=""):
             if (ROOT / script).is_file():
                 out.append(Check(Path(script).stem.replace("_", "-") + suffix, [PY, script, exe], deps,
                                  f"check Principled {layer} with python3 {script} {exe}", queue=queue))
-    for name in ("shader_exports", "shader_groups", "shader_transforms", "shader_patterns"):
+    for name in ("shader_exports", "shader_groups", "shader_transforms", "shader_patterns", "shader_domains"):
         script = f"tests/{name}.py"
         if (ROOT / script).is_file():
             out.append(Check(name.replace("_", "-") + suffix, [PY, script, exe, "--artifacts", artifacts()],

@@ -20,6 +20,26 @@ BR_FN float patternSRGB(float c) {
 BR_FN BR_VEC shaderPattern(int kind, int mode, BR_LOCAL const float *a) {
     float x=a[0], y=a[1], z=a[2], w=a[3];
     const float tau=6.283185307179586f;
+    if (kind==43) {
+        x=fabs(x); y=fabs(y); z=fabs(z);
+        float b=shaderUnit(w), h=(1+b)*.5f, l=1-h;
+        if (x>h*(x+y) && x>h*(x+z)) return {1,0,0};
+        if (y>h*(x+y) && y>h*(y+z)) return {0,1,0};
+        if (z>h*(x+z) && z>h*(y+z)) return {0,0,1};
+        if (b==0 || x+y+z==0) return {1,0,0};
+        if (z<l*(x+y)) { float t=shaderUnit((x/(x+y)-l)/b); return {t,1-t,0}; }
+        if (x<l*(y+z)) { float t=shaderUnit((y/(y+z)-l)/b); return {0,t,1-t}; }
+        if (y<l*(x+z)) { float t=shaderUnit((x/(x+z)-l)/b); return {t,0,1-t}; }
+        float k=(2-h)/(x+y+z);
+        return {(k*x-l)/b,(k*y-l)/b,(k*z-l)/b};
+    }
+    if (kind==44) {
+        float radial=x*x+y*y;
+        float u=radial>0 ? .5f-atan2(x,y)/tau : 0.f;
+        float v=mode==1 ? (radial>0 ? (z+1)*.5f : 0.f) :
+                radial+z*z>0 ? .5f+atan2(z,sqrt(radial))*2/tau : 0.f;
+        return {u,v,0};
+    }
     if (kind==32) {
         float t=shaderUnit(x), r=higher(0.999999f-sqrt(x*x+y*y+z*z),0);
         float f=mode==0 ? x : mode==1 ? t*t : mode==2 ? t*t*(3-2*t) :

@@ -143,6 +143,7 @@ BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float 
 #include "overlay.inc"
 #include "bump.inc"
 #include "shader.inc"
+#include "domains.inc"
 #include "transport.inc"
 #include "cycles_sampling.inc"
 #include "camera.inc"
@@ -628,7 +629,7 @@ bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,floa
     float r2=dot(l,l);
     r=sqrt(r2);
     l/=r;
-    float g=area ? max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAttenuation(light,-l) : target.projection;
+    float g=area ? target.projection*max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAttenuation(light,-l) : target.projection;
     if(!(r2>0 && finiteBits(r2) && g>0)) return false;
     // Angular factor: 0 the phase of m, 1 a diffuse receiver, 2 none (the caller sums its media).
     q=g*(angular==2 ? 1.f : angular ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l)))/r2;
@@ -682,7 +683,7 @@ float3 lightPass(constant Job &j,device const float4 *tris,
             }
             tint*=transmittance(media,nm,o,d,end, inside);
             // tris = data + 6. Only a phase ray that escapes sees the world.
-            if(i<0) return world ? incoming+tint*worldRadiance(tris-6,d) : incoming;
+            if(i<0) return world ? incoming+tint*worldRadiance(tris-6,d)*skyFactor(tris-6,d,path) : incoming;
         } else if(inside && nmAll>nmOut) tint*=transmittance(media+5*nmOut,nmAll-nmOut,o,d,i<0 ? limit : t,inside);
         // Offsetting the origin at glass can put the sampled emitter inside
         // the remaining segment. Reaching that triangle completes the ray.
@@ -772,10 +773,11 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
                 float limit=r*(1-1e-4f);
                 if(!sealed(tr) && HIT(x,wl,limit,true)<0) {
                     WATER_PASS(tr,x,wl,r*(1-1e-4f));
-                    sum+=exactProduct(light[1].xyz,tr,q,1);
+                    sum+=exactProduct(light[1].xyz*lampFactor(data,light,li,x,wl,r,path),tr,q,1);
                 }
                 continue;
             }
+            f*=lampFactor(data,light,li,x,wl,r,path);
             gw[n]=max3(abs(f.x),abs(f.y),abs(f.z));
             if(gw[n]>0) { pos[n]=true; npos++; wmax=max(wmax,gw[n]); }
         }
@@ -805,6 +807,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         float rk,qk2;
         bool hk;
         scatterTerm(lights+5*(4*g+kk),m,x,d,key,mask,s,dk,wk,rk,fk,qk2,hk,excluded,receiver>=0);
+        fk*=lampFactor(data,lights+5*(4*g+kk),4*g+kk,x,wk,rk,path);
         // Attenuate before dividing by the pick probability, so a sealed pick never forms inf*0.
         float3 tk=transmittance(media,nmOut,x,wk,rk);
         float limit=rk*(1-1e-4f);
@@ -847,6 +850,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         if(sealed(tr) || HIT(at,wl,limit,true)>=0) continue;
         WATER_PASS(tr,at,wl,r*(1-1e-4f));
         float3 term=huge ? exactProduct(light[1].xyz,tr,q,1) : attenuate(f,tr);
+        term*=lampFactor(data,light,li,at,wl,r,path);
         if(second) {
             // Sum the media at the drawn point, each balanced against its own distance density.
             float total=0,a,b;
@@ -879,7 +883,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
             if(HIT(x,l,limit,true)<0) {
                 float3 tr=transmittance(media,nmOut,x,l,3.4e38f);
                 WATER_PASS(tr,x,l,3.4e38f);
-                sum+=sun[1].xyz*sunTint(data+j.sun_offset,k,l)*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l))));
+                sum+=sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseDraine(m,dot(d,l))));
             }
         }
     }
@@ -922,7 +926,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         if(HIT(x,wi,limit,true)<0) {
             float3 tr=transmittance(media,nmOut,x,wi,3.4e38f);
             WATER_PASS(tr,x,wi,3.4e38f);
-            sum+=tr*worldRadiance(data,wi);
+            sum+=tr*worldRadiance(data,wi)*skyFactor(data,wi,path);
         }
     }
     return sum;
@@ -1251,10 +1255,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(bounce==0 && camera.w==0) {
                 for(int k=0;k<j.nlight;k++) {
                     device const float4 *lamp=lights+5*k;
-                    float t=cameraPointDistance(lamp,o,d);
+                    float t=cameraLampDistance(lamp,o,d);
                     if(!(t>0 && (i<0 || t<dist))) continue;
-                    float r=diskRadius(lamp);
-                    float3 le=lamp[2].xyz/(M_PI_F*r*r);
+                    float3 le=cameraLampPower(lamp,t)*lampFactor(data,lamp,k,o,d,t,path);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t,inside));
 #endif
@@ -1283,7 +1286,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             SphereHit ball=sphereLightHit(light,o,d);
                             float t=ball.t, solid=ball.solid;
                             if(!(t>0 && t<stop)) continue;
-                            float3 le=light[1].xyz/(M_PI_F*radius*radius);
+                            float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/(M_PI_F*radius*radius);
                             if(light[0].w==3) le*=spotAttenuation(light,-d);
                             if(hitPdf>0) le*=misPower(hitPdf*solid,1.f);
 #ifdef BR_MEDIA
@@ -1302,7 +1305,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(!(t>0 && t<stop)) continue;
                         float3 off=d*t-c;
                         if(!(dot(off,off)<=radius*radius)) continue;
-                        float3 le=light[1].xyz/(M_PI_F*radius*radius);
+                        float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/(M_PI_F*radius*radius);
                         if(light[0].w==3) le*=spotAttenuation(light,-d);
                         if(hitPdf>0) le*=misPower(hitPdf*(M_PI_F*radius*radius*facing/(t*t)),1.f);
 #ifdef BR_MEDIA
@@ -1326,8 +1329,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float x=dot(cross(p,ay),nrm)/nn,y=dot(cross(ax,p),nrm)/nn;
                     if(ellipse ? x*x+y*y>.25f : (abs(x)>.5f || abs(y)>.5f)) continue;
                     float area=sqrt(nn)*(ellipse ? M_PI_F/4 : 1.f);
-                    float3 le=light[1].xyz/area*areaFalloff(light,t*t);
-                    if(hitPdf>0) le*=misPower(hitPdf*(lightEvent==8 ? area*dn/(t*t) : glassAreaInvPdf(light,o,area,dn,t)),1.f);
+                    float3 le=light[1].xyz*lampFactor(data,light,k,o,d,t,path)/area*areaFalloff(light,t*t);
+                    if(hitPdf>0) le*=misPower(hitPdf*(lightEvent==8 ? spreadRatio(light,t*dn,area)*area*dn/(t*t) : glassAreaInvPdf(light,o,area,dn,t)),1.f);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t, inside));
 #endif
@@ -1339,7 +1342,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     device const float4 *sun=data+j.sun_offset+1+3*k;
                     float ha=.5f*sun[0].w;
                     if((int(sun[1].w)&(lightEvent|previousExcluded)) || !(ha>0) || dot(d,sun[0].xyz)<cos(ha)) continue;
-                    float3 le=sun[1].xyz*sunTint(data+j.sun_offset,k,d)/(M_PI_F*sin(ha)*sin(ha));
+                    float3 le=sun[1].xyz*sunTint(data+j.sun_offset,k,d)*skyFactor(data,d,path,1+j.nlight+k)/(M_PI_F*sin(ha)*sin(ha));
                     if(hitPdf>0) le*=misPower(hitPdf*(2*M_PI_F*(1-cos(ha))),1.f);
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,3.4e38f, inside));
@@ -1374,12 +1377,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             if(i<0) {
                 if(camera.w==1) {coverage=1-dot(weight,float3(1.f/3)); break;}
                 if(axis.w && bounce==0) break;
-                float3 sky=worldMask*worldRadiance(data,d);
+                float3 sky=worldMask*worldRadiance(data,d)*skyFactor(data,d,path);
                 // Camera rays see each camera-visible finite Sun disk: radiance E/(pi sin^2(angle/2)).
                 for(int k=0,nsun=bounce==0 && j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
                     device const float4 *sun=data+j.sun_offset+1+3*k;
                     float ha=.5f*sun[0].w;
-                    if(sun[2].y!=0 && ha>0 && dot(d,sun[0].xyz)>=cos(ha)) sky+=sun[1].xyz*sunTint(data+j.sun_offset,k,d)/(M_PI_F*sin(ha)*sin(ha));
+                    if(sun[2].y!=0 && ha>0 && dot(d,sun[0].xyz)>=cos(ha)) sky+=sun[1].xyz*sunTint(data+j.sun_offset,k,d)*skyFactor(data,d,path,1+j.nlight+k)/(M_PI_F*sin(ha)*sin(ha));
                 }
                 sum+=capHit(weight*sky,cap); break;
             }
@@ -1572,8 +1575,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                                 a=lightDraw.x; b=lightDraw.y;
                             }
                             GlassLight src=glassLight(lamp,sun,x,a,b,cyclesBoxMode);
-                            if(sun) src.power*=sunTint(data+j.sun_offset,idx,src.l);
+                            if(sun) src.power*=sunTint(data+j.sun_offset,idx,src.l)*skyFactor(data,src.l,path,1+j.nlight+idx);
                             if(!(src.dist>0)) continue;
+                            if(!sun) src.power*=lampFactor(data,lamp,k,x,src.l,src.dist,path);
                             float3 origin=x+ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
                             float limit=src.dist*(1-1e-4f);
                             if(HIT(origin,src.l,limit,true)<0) {
@@ -2004,10 +2008,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // f=a*power*geo, the same products as the exhaustive loop.
                     float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
                     float geo=principled ? cosine/(r*r) : cosine/(M_PI_F*r*r);
-                    float3 f=a*light[1].xyz*geo;
+                    float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path);
+                    float3 f=a*lampPower*geo;
                     gf[m]=f; gl[m]=l; gr[m]=r;
                     // Fast math may fold any finiteness test of f, so decide from its finite factors.
-                    if(hugeFactors(a,light[1].xyz,geo)) {
+                    if(hugeFactors(a,lampPower,geo)) {
                         // No finite pdf represents an inf or NaN term: shadow-test it on its own and keep it
                         // out of the pick. Its contribution is the exact product of its factors (and T with
                         // media), finite whenever the light it adds is, and a sealed light adds nothing.
@@ -2016,7 +2021,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float limit=r;
                         if(!sealed(tr) && HIT(o,l,limit,true)<0) {
                             WATER_PASS(tr,o,l,r);
-                            sum+=exactProduct(a,light[1].xyz,geo,tr);
+                            sum+=exactProduct(a,lampPower,geo,tr);
                         }
                         continue;
                     }
@@ -2137,12 +2142,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     cosine*=localLightWeight(light,target.projection,l,r,dot(n,l)*M_1_PI_F);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
                 // the surface supplies f(wo,l) without the cosine.
+                float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path);
                 if(pointCap>0) {
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (shadowGroup(light) || HIT(o,l,r,true)<0))) continue;
                     // Point clamp: the Lambert contribution, capped at p*cap after the weight. The parser admits
                     // it only for diffuse, media-free scenes. A p*cap that underflows binds to zero rather than
                     // leaving the term unclamped.
-                    float3 c=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    float3 c=weight*lampPower*(cosine/(M_PI_F*r*r));
                     WATER_PASS(c,o,l,r);
                     float pc=pointK*pointCap;
                     if(pc>0) sum+=capHit(c,pc);  // p 0, or p*cap underflowed: nothing
@@ -2162,18 +2168,18 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // of a term only before attenuation).
                     float3 tr=transmittance(media,nmOut,o,l,r);
                     if(untouched(tr)) {
-                        if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*light[1].xyz*(cosine/(r*r));
-                        else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
-                        else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                        if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*lampPower*(cosine/(r*r));
+                        else if(ratio>0) sum+=weight*lampPower*(cosine*ratio/M_PI_F);
+                        else sum+=weight*lampPower*(cosine/(M_PI_F*r*r));
                     } else if(!sealed(tr)) {
                         float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
-                        sum+=exactProduct(a,light[1].xyz,principled ? cosine/(r*r) : ratio>0 ? cosine*ratio/M_PI_F :
+                        sum+=exactProduct(a,lampPower,principled ? cosine/(r*r) : ratio>0 ? cosine*ratio/M_PI_F :
                                           cosine/(M_PI_F*r*r),tr);
                     }
 #else
-                    if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*light[1].xyz*(cosine/(r*r));
-                    else if(ratio>0) sum+=weight*light[1].xyz*(cosine*ratio/M_PI_F);
-                    else sum+=weight*light[1].xyz*(cosine/(M_PI_F*r*r));
+                    if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*lampPower*(cosine/(r*r));
+                    else if(ratio>0) sum+=weight*lampPower*(cosine*ratio/M_PI_F);
+                    else sum+=weight*lampPower*(cosine/(M_PI_F*r*r));
 #endif
 #ifdef BR_WATER
                     weight=unpassed;
@@ -2195,7 +2201,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float c=cos(.5f*sun[0].w);
                         float3 f=!principled ? float3(1.f/M_PI_F) : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
                             : BR_SURFACE_EVAL(l).f;
-                        float3 direct=weight*f*sun[1].xyz*sunTint(data+j.sun_offset,k,l)*(2.f/(1.f+c)*cosine);
+                        float3 direct=weight*f*sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*(2.f/(1.f+c)*cosine);
                         if(mapped) direct*=bumpShadowing(ns,n,l);
 #ifdef BR_MEDIA
                         if(nmOut) direct*=transmittance(media,nmOut,o,l,3.4e38f);
