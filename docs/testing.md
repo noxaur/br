@@ -95,3 +95,11 @@ For a wake test, use an idle worker with a known power state, verify wired link 
 standby power, then check SSH readiness and a public fixture. On Windows, enable
 magic-packet wake, shutdown wake and device wake in the wired adapter settings.
 Check firmware PCIe wake and disable ErP if standby power is cut. Recheck after reboot.
+
+### Metal cache from the December 2026 audit
+
+Leave the regenerated Darwin `com.apple.metal` cache in place. On December 19
+it received writes and the strict Metal fixture completed with the old cache
+still aside. The separate `com.apple.metal.aside-parity100-20261218` directory
+measured 657 MiB and its latest file modification was December 18. It can be
+removed during owner-approved cleanup. Restoring it would replace newer state.

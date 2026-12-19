@@ -42,7 +42,28 @@ python3 tools/corpus.py agree RUN_LOCAL RUN_FARM --pair cpu:cpu --pair metal:met
 ```
 
 `--farm` sends each scene to a trusted worker from the [workers file](testing.md#workers). The worker exports it, renders the Cycles reference in its own Blender 5.3 and renders `cpu` and `cuda`.
-Metal renders here from the `scene.br` and reference that the worker returned. `--plan` prints the workers, the files and their hashes without sending anything.
+By default Metal renders here from the `scene.br` and reference that the worker returned.
+
+For a Linux controller, start the bridge from an updated checkout on the Mac.
+Keep it running while the controller dispatches the Metal job.
+
+```sh
+# Mac
+python3 tools/job_reverse.py connect USER@CONTROLLER
+# Linux controller with the pinned input cached and BR_MAC_HOST unset
+python3 tools/corpus.py run --farm --farm-only --device mac --farm-metal --backend metal blender/shader/blackbody
+```
+
+The Mac runs Blender and Metal and returns the report, scene and linear images.
+On current snapshots Blender releases the CPU queue before the Metal render waits
+for the GPU. An older bridge rejects the corpus request before receiving any files.
+Run `python3 tests/corpus_reverse.py` for an offline check with two synthetic inputs.
+
+On 2026-12-19 the command above passed through the reverse socket on Omarchy.
+The returned report identified the Mac for Blender and rendering, with Blender
+5.3.0 build `02f0899d78e3` matching the pin. At 64×64, 32 spp, depth 9 and seed
+237 the combined linear RMSE was 0.02374 against a 0.17554 limit.
+Both PFM files and the exported scene returned to the controller. `--plan` prints the workers, the files and their hashes without sending anything.
 
 A worker receives the public test snapshot, the run settings and the scene's cached files. Each file must match its pin in `corpus/sources.json`. The worker checks the pins again.
 Scenes with a missing, changed, symlinked or oversized input stay here, as do archives and native configs. Private files, caches, credentials and other paths are never read for sending.
