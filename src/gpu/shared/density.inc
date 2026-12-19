@@ -96,7 +96,7 @@ BR_FN BR_VEC fieldValue(BR_FRAME grid, int i, int lane) {
     }
     return BR_GET(grid[4*i+lane]);
 }
-BR_FN BR_VEC gridValue(BR_FRAME grid, BR_VEC p, int lane) {
+BR_NOINLINE BR_VEC gridValue(BR_FRAME grid, BR_VEC p, int lane) {
     int nx=int(grid[0].x), ny=int(grid[0].y), nz=int(grid[0].z);
     float x=fminf(1.f,fmaxf(0.f,p.x))*(nx-1);
     float y=fminf(1.f,fmaxf(0.f,p.y))*(ny-1);
@@ -196,7 +196,7 @@ BR_FN float fieldRate(BR_FRAME m, BR_VEC x) {
     return (k.x+k.y+k.z)/3.f;
 }
 // The same joint proposal is evaluated at the light-centered distance.
-BR_FN BR_VEC fieldDistance(BR_FRAME m, BR_VEC o, BR_VEC d, float a, float b, float u, float t) {
+BR_NOINLINE BR_VEC fieldDistance(BR_FRAME m, BR_VEC o, BR_VEC d, float a, float b, float u, float t) {
     float tau=0, pdf=0;
     bool drawn=u<0;
     for(int pass=0;pass<2;++pass) {
@@ -236,7 +236,7 @@ BR_FN BR_VEC beer(BR_VEC tau) {
 }
 // Split at domain endpoints. Every active source sees the extinction of
 // every other domain on the same subinterval, before advancing throughput.
-BR_FN BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
     BR_VEC sum={0.f,0.f,0.f}, tr={1.f,1.f,1.f};
     float t=0;
     while(t<end) {

@@ -74,6 +74,7 @@ __device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, 
 
 #define BR_SHADER(...) __VA_ARGS__
 #define BR_FN __device__ inline
+#define BR_NOINLINE BR_FN
 #define BR_VEC P3
 #include "triangle.inc"
 
@@ -190,6 +191,7 @@ __device__ __forceinline__ float emissionLength(float,float);
 #undef BR_FRAME
 #undef BR_VEC
 #undef BR_FN
+#undef BR_NOINLINE
 // Inlined into both kernels, the term contracted into different FMAs, so linear
 // and BVH renders differed in the last bit. One out-of-line body keeps them equal.
 static __device__ __noinline__ float bumpShadowingOnce(P3 ns, P3 n, P3 i) { return bumpShadowing(ns, n, i); }
