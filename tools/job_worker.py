@@ -184,6 +184,7 @@ FIXES = {
     "tests/sun_visibility.py": "a Sun disk or shadow visibility property failed; replay with its printed seed",
     "tests/water.py": "glass, volume or glass-with-volume shading diverged from Blender's Cycles render",
     "tests/water_paths.py": "a water light path property failed; see the assertion",
+    "tests/cli_args.py": "a command line property failed; run the printed --replay command",
 }
 
 
@@ -386,13 +387,14 @@ def parse_render(args):
     limits = [("width", 1, 16384), ("height", 1, 16384), ("spp", 1, 1000000), ("depth", 1, 128),
               ("seed", 0, 2147483647)]
     for value, (name, lo, hi) in zip(args[2:], limits):
-        if not value.isdigit() or not lo <= int(value) <= hi:
+        digits = value.lstrip("0") or "0"
+        if not (value.isascii() and value.isdigit()) or len(digits) > len(str(hi)) or not lo <= int(digits) <= hi:
             raise Failure("%s must be an integer from %d to %d, not %r" % (name, lo, hi, value), 2)
     if not scene.is_file():
         raise Failure("scene not found: %s (paths are relative to %s)" % (scene, os.getcwd()), 2)
     if not frame.resolve().parent.is_dir():
         raise Failure("output directory does not exist: %s" % frame.resolve().parent, 2)
-    return [str(scene.resolve()), str(frame.resolve()), *args[2:]]
+    return [str(scene.resolve()), str(frame.resolve()), *(v.lstrip("0") or "0" for v in args[2:])]
 
 
 def check_sample_range(values, spp):

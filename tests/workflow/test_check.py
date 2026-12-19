@@ -43,7 +43,10 @@ class CheckOutput(unittest.TestCase):
             make = root / "make"
             make.write_text("#!/bin/sh\nexit 0\n")
             make.chmod(0o755)
-            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BR_TEST_GPU="none")
+            # No Blender: blender_path() would put the folder of a real one, such as /usr/bin, ahead of the
+            # stub make and run the host's real toolchain instead.
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BR_TEST_GPU="none",
+                       BLENDER="no-test-blender")
             command = [sys.executable, "tools/check.py", "inputs"]
             script = root / "tests/inputs.py"
             script.write_text("print('passed case\\n' * 844)\n")

@@ -105,6 +105,8 @@ SAMPLE_RANGE = "--sample-range"
 # Render operand limits, as every renderer and tools/job_worker.py enforce them.
 LIMITS = (("width", 1, 16384), ("height", 1, 16384), ("spp", 1, 1000000), ("depth", 1, 128),
           ("seed", 0, 2147483647))
+# Rust trim_start uses Unicode White_Space. Python also treats U+001C..U+001F as spaces.
+RENDER_INTEGER = re.compile(r"[^\S\x1c-\x1f]*\+?([0-9]+)")
 # Committed symlinks followed inside the commit before giving up.
 MAX_LINKS = 16
 
@@ -508,10 +510,16 @@ def render_args(values, sha, root=ROOT):
     parsed = []
     # The renderers' own limits, checked before anything is probed, planned or sent.
     for (name, low, high), text in zip(LIMITS, numbers):
-        try:
-            value = int(text)
-        except ValueError:
+        # The renderer's spelling: optional leading whitespace and +, then ASCII digits only.
+        # Python's int() would also take 4_0, trailing spaces and non-ASCII digits.
+        match = RENDER_INTEGER.fullmatch(text)
+        if not match:
             raise DispatchError(f"{name} must be an integer, got {text!r}", 2)
+        # Strip padding before converting so even long operands stay below Python's digit cap.
+        digits = match[1].lstrip("0") or "0"
+        if len(digits) > len(str(high)):
+            raise DispatchError(f"{name} must be from {low} to {high}, got {digits!r}", 2)
+        value = int(digits)
         if not low <= value <= high:
             raise DispatchError(f"{name} must be from {low} to {high}, got {value}", 2)
         parsed.append(str(value))
@@ -547,7 +555,8 @@ def parse(argv):
                         help="like --split, but as N consecutive ranges of one sample sequence")
     parser.add_argument("job", nargs="*",
                         metavar="scene.br frame.pfm width height spp depth seed")
-    opt = parser.parse_args(argv)
+    # Options may come between the render operands, as with any other command line.
+    opt = parser.parse_intermixed_args(argv)
     if (opt.check + (opt.fixture is not None) + bool(opt.job) != 1
             or opt.job and len(opt.job) != 7):
         parser.error("give one of --check, --fixture NAME, or exactly: "
