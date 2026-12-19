@@ -111,7 +111,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Compare smooth shading on displaced adaptive meshes with Cycles. `tests/dicing.py` checks edges, displaced positions and undisplaced normals only.
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 - Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
-- Find why Metal reads zero from members appended to `PrincipledMs` or `ShaderSurface` once the struct is passed by value. Hair borrows existing fields to avoid it.
 - Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds with a mapped Vector or a linked Background Strength.

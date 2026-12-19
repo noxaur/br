@@ -229,7 +229,7 @@ BR_FN Principled hairPrincipled(Hair hair, BR_VEC wo, BR_VEC wi) {
     return r;
 }
 // f (without the cosine) and the mixture pdf of wi. pdf 0 marks an invalid wi.
-BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, PrincipledMs ms) {
+BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, BR_MS_PARAM ms) {
     if(ms.hair.kind) return hairPrincipled(ms.hair,wo,wi);
     Principled r;
     r.f = BR_VEC{0.f, 0.f, 0.f};

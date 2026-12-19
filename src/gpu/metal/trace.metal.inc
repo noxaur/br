@@ -124,7 +124,11 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #include "normal.inc"
 #include "spot.inc"
 #include "hair.inc"
+// On Apple M4, copying PrincipledMs into principledEval loses the appended
+// Hair lobe. tests/hair.py seed 5309 renders a black reflection with a copy.
+#define BR_MS_PARAM thread const PrincipledMs&
 #include "principled.inc"
+#undef BR_MS_PARAM
 #define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
 BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio);)

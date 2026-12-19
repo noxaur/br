@@ -137,7 +137,9 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #include "normal.inc"
 #include "spot.inc"
 #include "hair.inc"
+#define BR_MS_PARAM const PrincipledMs&
 #include "principled.inc"
+#undef BR_MS_PARAM
 #define BR_BITS(x) __float_as_int(x)
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit);
 static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u, float v, P3& tl, float& ratio);
