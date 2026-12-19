@@ -53,7 +53,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Investigate the passing rows with a detected difference: `metallic_beckmann_physical` (−12%), `camera_equirectangular` (+11%) and `openvdb_interpolation` and `openvdb_slice` (−87%).
 - Render 2048 spp references for `sky_single_default` and `image_mipmap_world_sun` to settle whether their +87% and +24% brightness is bias.
 - Decide whether dark corpus images need a relative term in the score: the 0.02 absolute term passes rows that are 87% too dark.
-- Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
 - Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
 - Find why the renderer binary hash differs between worker builds of the same source.
 - Render a set of corpus inputs on two workers to test worker agreement.

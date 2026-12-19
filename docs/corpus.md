@@ -138,4 +138,6 @@ export BR_INGEST_BLENDER="$runtime/blender"
 python3 tools/corpus.py preflight blender/shader/texture_coordinate_camera --ingest
 ```
 
+On other glibc distributions, preload that distribution's libc instead, such as `/usr/lib/libc.so.6` on Arch Linux. With it, the eight `shader/texture_coordinate_*` inputs replay exactly with Blender 5.3.0; without it they replay within tolerance and the corpus row stops at ingestion.
+
 Set the variable in the process running the corpus on each participating worker. The controller does not forward environment variables. The override applies only to ingestion. The worker continues to use its regular Blender for export and Cycles. The report records the ingestion build and rejects an override that does not match the pinned Blender revision. Keep the allocator local to the launcher. It uses glibc-specific symbols and can increase virtual memory use.
