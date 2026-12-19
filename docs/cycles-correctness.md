@@ -61,6 +61,19 @@ strength, as br does; the Constant ramp now steps on the 256-entry table; legacy
 and 1- or 2-blade apertures are fixed. B3, B8, B13, B14, B16 and B19 remain open; `tests/cycles_live.py` reports B8, B14
 and B19 as `OPEN`.
 
+Found and fixed by live Cycles cases in the same pass, on CPU, CUDA and Metal sources:
+
+| Finding | Cycles source | Before | After |
+| --- | --- | --- | --- |
+| A transmitted ray tests transmission visibility only | `kernel/integrator/path_state.h` `path_state_ray_visibility` | Glass hidden from transmission still refracted its own rays: mean 0.906, Cycles 1.067 | 1.062 |
+| Diffuse BSDF Roughness is energy-conserving Oren-Nayar | `kernel/closure/bsdf_oren_nayar.h` | Exported as Lambert | 0.4785, Cycles 0.4786 |
+| Data passes behind a surface below the Alpha Threshold keep only the samples that pass it | `kernel/film/data_passes.h` | Normal behind a 30% transparent veil at full length | Mean length 0.297, Cycles 0.297 |
+| Simplify's texture limit box-downscales stored bytes | `scene/image_cache.cpp` | Full-resolution 8-bit texture | Matches per block |
+| A custom Pixel Jitter replaces the sequence | `blender/sync.cpp` `override_pixel_jitter_sample` | Warned and ignored | Matches per pixel |
+
+Still open from live cases: Ambient Occlusion is a vertex bake (#27), integers lose precision beyond 2^24 (#15), and a
+volume box sharing a face with a lit floor renders the floor 0.91 against Cycles 0.56.
+
 ### Where each difference lives
 
 | | Cycles | br |
