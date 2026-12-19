@@ -910,7 +910,7 @@ def _exchange(command, where, header, archive, timeout, output=None, cancel=None
         timer.cancel()
         try:
             proc.stdin.close()
-        except OSError:
+        except (OSError, ValueError):  # ValueError: feed() closed it at the same moment
             pass
         try:
             proc.wait(KILL_GRACE)

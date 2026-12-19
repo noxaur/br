@@ -22,7 +22,7 @@ renderer, plus dense, blackbox and camera_shift; on cuda and metal, the renderer
 support the backend. Every backend also runs the Blender-free public gates when the snapshot has
 them: coat, transmission, environment, sun_frozen (tests/sun.py EXE --frozen), sun_visibility_frozen (tests/sun_visibility.py EXE
 --blender none), portal_mirror, portal_mix, portal_emission, ellipse_light_parity, rectangle_light_parity, noise_ramp, noise_density, shader_context, shader_bump, shader_procedural, shader_closures, transparent, pixel_jitter, cycles_sampling, emitter_geometry, point_instances, hair and sky
-(all with --blender none), and water_paths.
+(all with --blender none), water_paths and cli_args.
 Tests that need Blender or NumPy, or take other arguments, never
 run on workers and are listed as skipped. On Omarchy (the controller, detected exactly as br run does)
 nothing builds or tests locally. The unified br test command passes --all, optionally restricted
@@ -139,6 +139,7 @@ GATES = {"coat": "tests/coat.py", "transmission": "tests/transmission.py", "envi
          "emitter_geometry": "tests/emitter_geometry.py",
          "point_instances": "tests/point_instances.py",
          "hair": "tests/hair.py",
+         "cli_args": "tests/cli_args.py",
          "sky": "tests/sky.py",
          "ellipse_light_parity": "tests/ellipse_light_parity.py",
          "rectangle_light_parity": "tests/rectangle_light_parity.py",
