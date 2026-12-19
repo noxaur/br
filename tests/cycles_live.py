@@ -108,6 +108,42 @@ def lamp(kind, location=(0, 0, 3), energy=100., **props):
     return ob
 
 
+def graph(ob, name="Graph"):
+    """An empty node material on ob; returns (tree, output node)."""
+    import bpy
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    ob.data.materials.append(mat)
+    return tree, out
+
+
+def node(tree, kind, **inputs):
+    n = tree.nodes.new("ShaderNode" + kind)
+    for key, value in inputs.items():
+        if key.startswith("_"):
+            setattr(n, key[1:], value)
+            continue
+        socket = n.inputs[key.replace("_", " ")]
+        socket.default_value = (*value, 1) if isinstance(value, tuple) and len(value) == 3 and \
+            socket.type == "RGBA" else value
+    return n
+
+
+def link(tree, a, b, out=0, into=0):
+    tree.links.new(a.outputs[out], b.inputs[into])
+
+
+def sphere(radius=1., location=(0, 0, 0), subdivisions=4, smooth=True):
+    import bpy
+    bpy.ops.mesh.primitive_ico_sphere_add(radius=radius, location=location, subdivisions=subdivisions)
+    if smooth:
+        bpy.ops.object.shade_smooth()
+    return bpy.context.object
+
+
 # ---------------------------------------------------------------- cases
 
 @case(records=("clip_end",))
@@ -166,6 +202,231 @@ def spot_camera():
     lamp("SPOT", (.6, .2, 1.5), 40., shadow_soft_size=.2, spot_size=math.radians(70), spot_blend=.6)
     bpy.context.object.rotation_euler = (math.pi - math.radians(28), 0, 0)
     bpy.context.object.visible_camera = True
+
+
+@case(depth=5, samples=2048, abs_tol=.015, rel_tol=.1)
+def mixed_multiscatter_caustics():
+    """kernel/svm/closure.h: with Reflective Caustics off, a Mix of Multiscatter GGX Glossy and Diffuse drops
+    its glossy part after a diffuse bounce, so the floor sees the ceiling's diffuse half only (#12, B1)."""
+    import bpy
+    bpy.context.scene.cycles.caustics_reflective = False
+    bpy.context.scene.camera.location = (0, 0, 1.9)
+    bpy.context.scene.camera.data.lens = 18
+    material(plane(8), "BsdfDiffuse", Color=(.9, .9, .9))
+    ceiling = plane(8, (0, 0, 2), (math.pi, 0, 0))
+    tree, out = graph(ceiling)
+    glossy = node(tree, "BsdfAnisotropic", Color=(.9, .7, .5), Roughness=.35, _distribution="MULTI_GGX")
+    diffuse = node(tree, "BsdfDiffuse", Color=(.4, .5, .6))
+    mix = node(tree, "MixShader", Fac=.5)
+    link(tree, glossy, mix, 0, 1)
+    link(tree, diffuse, mix, 0, 2)
+    link(tree, mix, out)
+    lamp("POINT", (0, 0, 1.2), 60., shadow_soft_size=0.)
+    bpy.context.object.visible_diffuse = False
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def bump_metal_glass_mix():
+    """Independent Bump normals on the two halves of a metal/glass Mix (#14)."""
+    world(.6, .7, .9)
+    material(plane(8, (0, 0, -1.2)), "BsdfDiffuse", Color=(.5, .45, .4))
+    ob = sphere(1.)
+    tree, out = graph(ob)
+    metal = node(tree, "BsdfPrincipled", Base_Color=(.9, .6, .3), Metallic=1., Roughness=.25)
+    glass = node(tree, "BsdfGlass", Color=(.8, .9, 1.), Roughness=0., IOR=1.45)
+    for target, scale in ((metal, 6.), (glass, 13.)):
+        noise = node(tree, "TexNoise", Scale=scale, Detail=2.)
+        bump = node(tree, "Bump", Strength=.4, Distance=.05)
+        link(tree, noise, bump, 0, "Height")
+        link(tree, bump, target, 0, "Normal")
+    mix = node(tree, "MixShader", Fac=.45)
+    link(tree, metal, mix, 0, 1)
+    link(tree, glass, mix, 0, 2)
+    link(tree, mix, out)
+
+
+@case(samples=512, abs_tol=.02, rel_tol=.06)
+def wireframe_grazing():
+    """svm/wireframe.h: a pixel-size Wireframe on a plane seen at a grazing angle (#18)."""
+    import bpy
+    world(.1, .1, .1)
+    ob = plane(4, (0, 0, 0), (math.radians(78), 0, 0))
+    bpy.ops.object.modifier_add(type="SUBSURF")
+    ob.modifiers[0].subdivision_type = "SIMPLE"
+    ob.modifiers[0].levels = ob.modifiers[0].render_levels = 3
+    tree, out = graph(ob)
+    wire = node(tree, "Wireframe", Size=1.5, _use_pixel_size=True)
+    emit = node(tree, "Emission", Strength=1.)
+    ramp = node(tree, "MixRGB", Color1=(.05, .1, .2), Color2=(1., .8, .3))
+    link(tree, wire, ramp, 0, "Fac")
+    link(tree, ramp, emit, 0, "Color")
+    link(tree, emit, out)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def coat_normal():
+    """Principled Coat Normal linked to its own Bump, independent of the base normal (#20)."""
+    world(.8, .85, .9)
+    ob = sphere(1.2)
+    tree, out = graph(ob)
+    bsdf = node(tree, "BsdfPrincipled", Base_Color=(.2, .4, .8), Roughness=.5, Coat_Weight=1., Coat_Roughness=.05)
+    noise = node(tree, "TexNoise", Scale=9., Detail=1.)
+    bump = node(tree, "Bump", Strength=.6, Distance=.05)
+    link(tree, noise, bump, 0, "Height")
+    link(tree, bump, bsdf, 0, "Coat Normal")
+    link(tree, bsdf, out)
+    lamp("POINT", (2, -2, 3), 400., shadow_soft_size=.3)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def coat_tint_grazing():
+    """A linked Coat Tint on rough metal seen at grazing angles (#21)."""
+    import bpy
+    world(.9, .9, .9)
+    bpy.context.scene.camera.location = (0, -4.6, 1.2)
+    bpy.context.scene.camera.rotation_euler = (math.radians(78), 0, 0)
+    ob = plane(10, (0, 0, 0))
+    tree, out = graph(ob)
+    bsdf = node(tree, "BsdfPrincipled", Base_Color=(.9, .9, .9), Metallic=1., Roughness=.6, Coat_Weight=1.,
+                Coat_Roughness=.1, Coat_IOR=1.6)
+    tint = node(tree, "TexChecker", Color1=(.9, .3, .2), Color2=(.2, .5, .9), Scale=4.)
+    link(tree, tint, bsdf, 0, "Coat Tint")
+    link(tree, bsdf, out)
+
+
+@case(depth=5, samples=2048, abs_tol=.015, rel_tol=.08)
+def steel_coat_indirect():
+    """Textured coated steel lit only by light bounced off a diffuse wall (#22)."""
+    import bpy
+    bpy.context.scene.camera.location = (0, -3, 2.5)
+    bpy.context.scene.camera.rotation_euler = (math.radians(50), 0, 0)
+    ob = plane(4)
+    tree, out = graph(ob)
+    bsdf = node(tree, "BsdfPrincipled", Metallic=1., Roughness=.35, Coat_Weight=.8, Coat_Roughness=.1)
+    checker = node(tree, "TexChecker", Color1=(.75, .75, .78), Color2=(.45, .46, .5), Scale=5.)
+    link(tree, checker, bsdf, 0, "Base Color")
+    link(tree, bsdf, out)
+    material(plane(4, (0, 2, 1.5), (math.radians(90), 0, 0)), "BsdfDiffuse", Color=(.9, .85, .8))
+    lamp("SPOT", (0, -1, 3), 600., shadow_soft_size=.1, spot_size=math.radians(30))
+    bpy.context.object.rotation_euler = (math.radians(50), 0, 0)
+    bpy.context.object.visible_glossy = False
+
+
+@case(depth=6, samples=2048, abs_tol=.015, rel_tol=.08)
+def mixed_bounce_limits():
+    """Separate Diffuse 1 and Glossy 3 limits on a Mix of Diffuse and Glossy in a closed box (#23)."""
+    import bpy
+    cy = bpy.context.scene.cycles
+    cy.diffuse_bounces, cy.glossy_bounces = 1, 3
+    bpy.context.scene.camera.location = (0, 0, 1.5)
+    bpy.context.scene.camera.data.lens = 16
+    for loc, rot in (((0, 0, 0), (0, 0, 0)), ((0, 0, 2), (math.pi, 0, 0)), ((1, 0, 1), (0, -math.pi / 2, 0)),
+                     ((-1, 0, 1), (0, math.pi / 2, 0)), ((0, 1, 1), (math.pi / 2, 0, 0)),
+                     ((0, -1, 1), (-math.pi / 2, 0, 0))):
+        ob = plane(2, loc, rot)
+        tree, out = graph(ob)
+        mix = node(tree, "MixShader", Fac=.4)
+        link(tree, node(tree, "BsdfDiffuse", Color=(.8, .8, .8)), mix, 0, 1)
+        link(tree, node(tree, "BsdfAnisotropic", Color=(.8, .8, .8), Roughness=.3), mix, 0, 2)
+        link(tree, mix, out)
+    lamp("POINT", (.3, .2, 1.6), 30., shadow_soft_size=0.)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def mapped_sky_mixed():
+    """A mixed Diffuse and Glossy sphere under a rotated environment texture (#24)."""
+    import bpy
+    tree = bpy.context.scene.world.node_tree
+    background = tree.nodes["Background"]
+    gradient = tree.nodes.new("ShaderNodeTexGradient")
+    mapping = tree.nodes.new("ShaderNodeMapping")
+    mapping.inputs["Rotation"].default_value = (.4, 0, .9)
+    coord = tree.nodes.new("ShaderNodeTexCoord")
+    tree.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
+    tree.links.new(mapping.outputs[0], gradient.inputs["Vector"])
+    tree.links.new(gradient.outputs["Color"], background.inputs["Color"])
+    ob = sphere(1.3)
+    t, out = graph(ob)
+    mix = node(t, "MixShader", Fac=.5)
+    link(t, node(t, "BsdfDiffuse", Color=(.8, .6, .4)), mix, 0, 1)
+    link(t, node(t, "BsdfAnisotropic", Color=(.8, .8, .8), Roughness=.2), mix, 0, 2)
+    link(t, mix, out)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_coarse_mesh():
+    """Per-hit Ambient Occlusion on a coarse low-poly mesh, not a vertex bake (#27)."""
+    import bpy
+    world(1, 1, 1)
+    bpy.ops.mesh.primitive_cube_add(size=1.6, location=(0, 0, .8))
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    ob = plane(6, (0, 0, .001))
+    ob.data.materials.clear()
+    tree, out = graph(ob)
+    ao = node(tree, "AmbientOcclusion", Distance=1.5, _samples=16)
+    emit = node(tree, "Emission", Strength=1.)
+    link(tree, ao, emit, "AO", "Color")
+    link(tree, emit, out)
+
+
+@case(depth=10, samples=2048, abs_tol=.02, rel_tol=.08)
+def nested_absorbing_shells():
+    """Glass inside glass, each with Volume Absorption, the outer Transmission Weight linked (#46)."""
+    world(.9, .9, .9)
+    material(plane(8, (0, 0, -1.3)), "BsdfDiffuse", Color=(.6, .6, .6))
+    for radius, color, density in ((1.2, (.9, .5, .3), .3), (.6, (.3, .6, .9), .8)):
+        ob = sphere(radius)
+        tree, out = graph(ob)
+        glass = node(tree, "BsdfPrincipled", Base_Color=(1, 1, 1), Roughness=0., IOR=1.4)
+        if radius > 1:
+            value = node(tree, "Value")
+            value.outputs[0].default_value = .9
+            link(tree, value, glass, 0, "Transmission Weight")
+        else:
+            glass.inputs["Transmission Weight"].default_value = 1.
+        absorb = node(tree, "VolumeAbsorption", Color=color, Density=density)
+        link(tree, glass, out)
+        link(tree, absorb, out, 0, "Volume")
+
+
+@case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
+def glass_noise_generated():
+    """Layered glass with a Noise Bump on Generated coordinates (#47)."""
+    world(.7, .8, .9)
+    material(plane(8, (0, 0, -1)), "BsdfDiffuse", Color=(.7, .6, .5))
+    ob = sphere(1.)
+    tree, out = graph(ob)
+    glass = node(tree, "BsdfGlass", Color=(.95, .95, 1.), Roughness=0., IOR=1.5)
+    coord = node(tree, "TexCoord")
+    noise = node(tree, "TexNoise", Scale=4., Detail=3.)
+    tree.links.new(coord.outputs["Generated"], noise.inputs["Vector"])
+    bump = node(tree, "Bump", Strength=.3, Distance=.05)
+    link(tree, noise, bump, 0, "Height")
+    link(tree, bump, glass, 0, "Normal")
+    link(tree, glass, out)
+
+
+@case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
+def sharp_glass_slab():
+    """A sharp glass slab seen across its diagonal, offset from the camera axis (#49)."""
+    import bpy
+    world(.5, .6, .8)
+    material(plane(8, (0, 0, -1)), "BsdfDiffuse", Color=(.8, .8, .8))
+    bpy.ops.mesh.primitive_cube_add(size=1., location=(.4, -.2, 0), rotation=(.3, .5, .7), scale=(1.4, .8, .3))
+    material(bpy.context.object, "BsdfGlass", Color=(1, 1, 1), Roughness=0., IOR=1.5)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.06)
+def fractional_emission_mix():
+    """Fractional and endpoint Mix factors between Emission and Diffuse (#52)."""
+    world(.3, .3, .3)
+    for i, fac in enumerate((0., .25, .5, .75, 1.)):
+        ob = plane(.7, (-1.6 + .8 * i, 0, 0))
+        tree, out = graph(ob)
+        mix = node(tree, "MixShader", Fac=fac)
+        link(tree, node(tree, "Emission", Color=(1., .5, .2), Strength=2.), mix, 0, 1)
+        link(tree, node(tree, "BsdfDiffuse", Color=(.2, .8, .4)), mix, 0, 2)
+        link(tree, mix, out)
 
 
 def build(root, name, seed):
