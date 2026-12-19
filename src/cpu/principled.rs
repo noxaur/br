@@ -123,6 +123,10 @@ impl Bsdf {
         self.film = V::ZERO;
         self
     }
+    /// Every lobe is glossy (Cycles CLOSURE_IS_BSDF_GLOSSY): a full metal or a graph glossy layer.
+    pub fn glossy_only(&self) -> bool {
+        self.hair.is_none() && self.sheen.is_none() && (self.metallic >= 1. || self.coat_ior > 0.)
+    }
     pub fn with_film(mut self, film: V) -> Self {
         self.film = film;
         if film.0 > 0. && self.singular {

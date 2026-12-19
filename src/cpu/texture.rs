@@ -162,6 +162,27 @@ fn bump([strength, scale, width]: [f32; 3], n: V, ng: V, dp: f32, height: impl F
         [height(V::ZERO), height(dx), height(dy)],
     )
 }
+/// kernel/closure/bsdf.h bump_shadowing_term for an evaluated glossy closure: only the test that `i`
+/// and the bumped normal lie on consistent sides of the smooth normal; the softening is for diffuse.
+pub fn shadow_glossy(ns: V, n: V, i: V) -> f64 {
+    if ns == n {
+        return 1.;
+    }
+    let (ci, cd) = (ns.dot(i) as f32, ns.dot(n) as f32);
+    if ci * cd * (n.dot(i) as f32) < 0. {
+        0.
+    } else {
+        1.
+    }
+}
+/// Like [`shadow_glossy`] for a closure that may be diffuse: the full term when it is not all glossy.
+pub fn shadow_for(glossy: bool, ns: V, n: V, i: V) -> f64 {
+    if glossy {
+        shadow_glossy(ns, n, i)
+    } else {
+        shadow(ns, n, i)
+    }
+}
 pub fn shadow(ns: V, n: V, i: V) -> f64 {
     if ns == n {
         return 1.;

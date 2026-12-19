@@ -1663,6 +1663,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     bool mirror = false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
     PrincipledMs ms = {};
     Hair hairLobe = {};
+    bool glossyOnly = false;  // every lobe glossy: bump shadowing keeps only its side test (B18)
 #define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe, wo, dir) : principledEval(alb, metallic, a2, n, wo, dir, ms))
     if (int po = __float_as_int(data[0].w)) {
       V pr = data[po + h];
@@ -1772,6 +1773,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           P3 gap = n - up;
           if (dot(gap, gap) > 1e-12f) n = validSpecularNormal(up, d * -1.0f, n);
         }
+        glossyOnly = !hairLobe.kind && !(ms.sheen > 0) && (metallic >= 1 || ms.graphIor > 0);
       }
     }
     if (camera.w>=4) { guide=camera.w==4 ? alb : n; break; }
@@ -1907,7 +1909,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (area) c *= areaFalloff(light,d2);
         if (spot && c > 0.0f) c *= spotOnce(light, p, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
-        if (mapped && (c *= bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
+        if (mapped && (c *= glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
         if (int(light[3].w)&excluded) continue;
         c *= toonWeight(lobe,dot(n,wl)) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl, ms);
         if (principled && (worldFlags & 2048))
@@ -2029,7 +2031,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
                  : mirror && ms.coatScale == 0 ? alb * ((1 - metallic) * ms.diffuse * invPi)
                              : BR_SURFACE_EVAL(wl).f;
           P3 direct = T * f * mk(sun[1]) * sunTint(data + job.sun_offset, k, wl)*skyFactor(data,wl,path,1+job.nlight+k) * (2.0f / (1.0f + c) * cosine);
-          if (mapped) direct = direct * bumpShadowingOnce(ns, n, wl);
+          if (mapped) direct = direct * (glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl));
           if (nmOut) direct = direct * transmittance(media, nmOut, p, wl, INFINITY);
           if (sglass || (inside && nmAll > nmOut)) direct = direct * pass(p, wl, INFINITY);
           L = L + direct;
@@ -2051,7 +2053,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 e = li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
       if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
         float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = hairLobe.kind ? 1.0f : dot(n, wl);
-        float shadow = mapped && c > 0.0f ? bumpShadowingOnce(ns, n, wl) : 1.0f, ts;
+        float shadow = mapped && c > 0.0f ? (glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) : 1.0f, ts;
         float2 suv;
         // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
         // lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
@@ -2136,7 +2138,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       bsdfPdf = dot(n, d) * invPi;
       T = T * toonWeight(lobe,dot(n,d));
     }
-    if (mapped) {
+    // A sampled glossy lobe takes no bump shadowing term (B18).
+    if (mapped && diffuse) {
       T = T * bumpShadowingOnce(ns, n, d);
       if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
     }

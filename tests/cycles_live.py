@@ -446,6 +446,24 @@ def translucent_bounces():
     bpy.context.object.rotation_euler = (.35, .2, 0)
 
 
+@case(samples=1024, abs_tol=.015, rel_tol=.06)
+def bump_glossy_terminator():
+    """kernel/closure/bsdf.h bump_shadowing_term: only diffuse closures are softened near the terminator, so a
+    bumped rough metal under a grazing lamp keeps its highlight while a bumped diffuse half darkens (B18)."""
+    import bpy
+    for x, metal in ((-.8, 1.), (.8, 0.)):
+        ob = plane(1.5, (x, 0, 0))
+        tree, out = graph(ob)
+        bsdf = node(tree, "BsdfPrincipled", Base_Color=(.8, .8, .8), Metallic=metal, Roughness=.4)
+        noise = node(tree, "TexNoise", Scale=7., Detail=2.)
+        bump = node(tree, "Bump", Strength=.8, Distance=.1)
+        link(tree, noise, bump, 0, "Height")
+        link(tree, bump, bsdf, 0, "Normal")
+        link(tree, bsdf, out)
+    lamp("SUN", energy=4.)
+    bpy.context.object.rotation_euler = (math.radians(80), 0, math.radians(90))
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]

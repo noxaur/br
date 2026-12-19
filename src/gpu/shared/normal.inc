@@ -42,6 +42,11 @@ BR_FN BR_VEC objectNormal(BR_FRAME f, BR_VEC rgb, float u, float v, BR_VEC n, BR
 // ns is the unmapped normal (sd->N), n the mapped one (sc->N) and i the outgoing
 // light or bounce direction. It removes light behind the unmapped surface and
 // smooths the terminator with a GGX G1 whose roughness grows with the tilt.
+// bump_shadowing_term of an evaluated glossy closure: only the side test, no softening (B18).
+BR_FN float bumpHemisphere(BR_VEC ns, BR_VEC n, BR_VEC i) {
+    if (ns.x == n.x && ns.y == n.y && ns.z == n.z) return 1.f;
+    return dot(ns,i)*dot(ns,n)*dot(n,i) < 0 ? 0.f : 1.f;
+}
 BR_FN float bumpShadowing(BR_VEC ns, BR_VEC n, BR_VEC i) {
     if (ns.x == n.x && ns.y == n.y && ns.z == n.z) return 1.f;
     float cosNsI = dot(ns,i), cosNsN = dot(ns,n), cosNI = dot(n,i);

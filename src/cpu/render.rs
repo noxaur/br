@@ -914,7 +914,8 @@ impl World<'_> {
             Some(b) => b.eval(at.n, at.view, dir),
         };
         let shadow = if at.mapped {
-            texture::shadow(at.ns, at.n, dir)
+            // The softening of bump_shadowing_term is for diffuse closures only (B18).
+            texture::shadow_for(bsdf.is_some_and(|b| b.glossy_only()), at.ns, at.n, dir)
         } else {
             1.
         };
@@ -3176,6 +3177,7 @@ impl World<'_> {
             });
             let bsdf = bsdf.map(|b| b.filtered(alpha_floor));
             let view = -d;
+            let glossy_only = bsdf.as_ref().is_some_and(|b| b.glossy_only());
             // kernel/closure/bsdf_util.h maybe_ensure_valid_specular_reflection: a glossy closure
             // raises a shading normal whose mirror reflection would fall below the surface. A fully
             // metallic lobe is all glossy; mixed lobes keep one normal for their diffuse part.
@@ -3378,7 +3380,7 @@ impl World<'_> {
                 };
                 let mut shadow = 1.;
                 if mapped {
-                    shadow = texture::shadow(ns, n, dir);
+                    shadow = texture::shadow_for(glossy_only, ns, n, dir);
                     cosine *= shadow;
                 }
                 // Legacy keeps its exact expression; principled uses f(v, l).
@@ -3483,7 +3485,7 @@ impl World<'_> {
                     };
                     let mut direct = throughput * f * le * cosine;
                     if mapped {
-                        direct = direct * texture::shadow(ns, n, l);
+                        direct = direct * texture::shadow_for(glossy_only, ns, n, l);
                     }
                     if MEDIA {
                         direct = direct * medium::transmittance(self.media(0), o, l, f64::INFINITY);
@@ -3523,6 +3525,7 @@ impl World<'_> {
             {
                 break;
             }
+            let mut sampled_diffuse = true;
             let (phi, r2) = if glass_diffuse.is_some() {
                 // The regular pair selected the lobe, so sample its direction independently.
                 st.light(si, 0x4800_0000 + bounce as u64)
@@ -3558,6 +3561,7 @@ impl World<'_> {
                 let Some((l, w, pdf, diffuse)) = b.sample_lobe(n, view, phi, r2, hemisphere) else {
                     break;
                 };
+                sampled_diffuse = diffuse;
                 d = l;
                 throughput = throughput * w;
                 state.mesh_pdf = (pdf > 0.).then_some(pdf);
@@ -3611,7 +3615,10 @@ impl World<'_> {
                 break;
             }
             if mapped {
-                throughput = throughput * texture::shadow(ns, n, d);
+                // A sampled glossy lobe takes no bump shadowing term (B18).
+                if sampled_diffuse {
+                    throughput = throughput * texture::shadow(ns, n, d);
+                }
                 if throughput.largest() <= 0. {
                     break;
                 }

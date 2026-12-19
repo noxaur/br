@@ -1847,6 +1847,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             bool mirror=false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
             PrincipledMs ms={};
             Hair hairLobe={};
+            bool glossyOnly=false;  // every lobe glossy: bump shadowing keeps only its side test (B18)
 #define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe,wo,dir) : principledEval(albedo,metallic,a2,n,wo,dir,ms))
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
@@ -1955,6 +1956,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float3 up=dot(ng,d)>0 ? -ng : ng;
                         if(distance_squared(n,up)>1e-12f) n=validSpecularNormal(up,-d,n);
                     }
+                    glossyOnly=!hairLobe.kind && !(ms.sheen>0) && (metallic>=1 || ms.graphIor>0);
                 }
             }
             if(camera.w>=4) { guide=camera.w==4 ? albedo : n; break; }
@@ -2092,7 +2094,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
                         cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
-                    if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                    if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
                     if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0))) continue;
                     // f=a*power*geo, the same products as the exhaustive loop.
                     float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
@@ -2226,7 +2228,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))
                     cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
-                if(mapped && cosine>0) cosine*=bumpShadowing(ns,n,l);
+                if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
                 if(cosine>0 && !principled && sphereMis)
                     cosine*=localLightWeight(light,target.projection,l,r,dot(n,l)*M_1_PI_F);
                 // cosine holds every geometric factor (n.l, emitter facing, spot cone, bump shadowing);
@@ -2291,7 +2293,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         float3 f=!principled ? float3(1.f/M_PI_F) : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
                             : BR_SURFACE_EVAL(l).f;
                         float3 direct=weight*f*sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*(2.f/(1.f+c)*cosine);
-                        if(mapped) direct*=bumpShadowing(ns,n,l);
+                        if(mapped) direct*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
 #ifdef BR_MEDIA
                         if(nmOut) direct*=transmittance(media,nmOut,o,l,3.4e38f);
 #endif
@@ -2315,7 +2317,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 e=li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
                     float facing=abs(dot(triNormal(lt),l)),cosine=hairLobe.kind ? 1.f : dot(n,l);
-                    float shadow=mapped && cosine>0 ? bumpShadowing(ns,n,l) : 1.f;
+                    float shadow=mapped && cosine>0 ? (glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l)) : 1.f;
                     // Visible when the closest hit up to just past the sample is the sampled triangle itself,
                     // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
                     // distance in front of the emitter is the closest hit, so it shadows without a margin.
@@ -2402,7 +2404,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 bsdfPdf=dot(n,d)*M_1_PI_F;
                 weight*=toonWeight(lobe,dot(n,d));
             }
-            if(mapped) {
+            // A sampled glossy lobe takes no bump shadowing term (B18).
+            if(mapped && diffuseLobe) {
                 weight*=bumpShadowing(ns,n,d);
                 if(all(weight<=0)) break;
             }
