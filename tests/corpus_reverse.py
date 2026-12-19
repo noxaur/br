@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Offline CLI regression for Linux dispatch to a reverse-connected Metal worker."""
 
+import shutil
 import subprocess
 import tempfile
 import time
@@ -27,6 +28,18 @@ elif sys.argv[-1] != "cleanup":
 def main():
     with tempfile.TemporaryDirectory(prefix="br-reverse-", dir="/tmp") as tmp:
         w = World(Path(tmp))
+        # The fake farm excludes PATH entries containing Blender, including
+        # /usr/bin on some controllers. Keep Git available for the snapshot.
+        if not shutil.which("git", path=w.env["PATH"]):
+            (w.tmp / "bin/git").symlink_to(shutil.which("git"))
+        # Resolve urllib's native proxy backend before pretending to be
+        # Darwin. Linux Python does not ship Apple's _scproxy extension.
+        site = w.tmp / "site/sitecustomize.py"
+        site.write_text("import urllib.request\n" + site.read_text() + """
+if os.environ.get("FAKE_PLATFORM") == "darwin":
+    platform.system = lambda: "Darwin"
+    platform.release = lambda: "25.0.0"
+""")
         executable(w.tmp / "bin/ssh", SSH)
         controller = Path(w.env["HOME"]) / ".cache/br"
         controller.mkdir(parents=True)
