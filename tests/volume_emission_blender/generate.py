@@ -27,7 +27,7 @@ def generate(case):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
-    scene.cycles.samples = 512 if case in ("glass", "scatter", "indirect") else 32
+    scene.cycles.samples = 512 if case in ("glass", "scatter", "indirect", "linked") else 32
     kind, _, order = case.rpartition("_")
     if kind or case in ("single", "double"):
         scene.cycles.samples = 4096

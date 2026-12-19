@@ -50,6 +50,46 @@ def checks(args, folder, render):
         for p in image(f"sparse{i}", CAM + sparse):
             near(p[0], math.exp(-1.5*a*b))
             near(p[1], 1)
+    # More placements than material definitions, with coincident and
+    # mirrored instances. Every chord contributes in world units.
+    transforms = ["1 0 0 0 0 1 0 0 0 0 %g 0" % (.5 if i%2 else -1) for i in range(33)]
+    copies = ("medium -2 -2 -1 2 2 1 0 0 0 .02 0 0 0 0 shell 12 "
+              + shell((-2,-2,-1), (2,2,1)) + " placements 33 " + " ".join(transforms) + "\n")
+    for p in image("placements", CAM + copies):
+        near(p[0], math.exp(-1))
+    render.reject(CAM + copies.replace("placements 33", "placements 0"), 1, 1, 1, 1, args.seed)
+    # Interpolate grid inputs before applying d*(1-d). All eight original
+    # site values of this nonlinear closure are zero. The integral is 1/6.
+    nonlinear = ("volume_node z color 0 0 0\nvolume_node d attribute 0\n"
+                 "volume_node one value 1\nvolume_node inv sub one d\nvolume_node k mul d inv\n"
+                 "medium -2 -2 0 2 2 1 0 0 0 1 1 1 0 0 field 2 2 2 z k z 1 8 scalar "
+                 + " ".join(f"{j} {j//4}" for j in range(8)) + "\n")
+    for p in image("nonlinear", CAM + nonlinear):
+        near(p[0], math.exp(-1/6))
+    # A shared source and extinction preserve unit white at every distance,
+    # including diagonal chords and mixed integration rates.
+    balanced = ("camera 2 2 2 0 0 0 0 1 0 .1\nworld 1 1 1\n"
+                "volume_node z color 0 0 0\nvolume_node k attribute 0\n"
+                "medium 0 0 0 1 1 1 0 0 0 1 1 1 0 0 emission 1 1 1 field 2 2 2 z k k 1 1 7 1 1 1\n")
+    for p in image("balanced", balanced):
+        near(p[0], 1)
+    portal = ("mat gate 1 1 1 portal 10 0 0\n" + "\n".join(plane("gate", 0)) + "\n"
+              "medium 8 -2 -2 12 2 -1 0 0 0 1 1 1 0 0 hidden 1\n")
+    for p in image("portal-camera", CAM + portal):
+        near(p[0], 1)
+    # A diffuse continuation can hit the finite emitter directly. Enable
+    # red absorption only on that path, then hide it from diffuse rays too.
+    area = ("camera 0 0 2 0 0 0 0 1 0 2\northographic 1\nmat d 1 1 1 principled 0 .5\n"
+            + "\n".join(plane("d", 0)) + "\narea 0 0 3 6 0 0 0 6 0 100 100 100\n"
+            "medium -10 -10 1 10 10 2 0 0 0 4 0 0 0 0 hidden ")
+    for mask in (37, 39):
+        pixels = image(f"diffuse-lamp-{mask}", area + str(mask) + "\n", 128, 3)
+        red, green = (sum(p[i] for p in pixels)/len(pixels) for i in range(2))
+        assert green > .01, (red, green)
+        if mask == 39:
+            near(red, green)
+        else:
+            assert red < .95*green, (red, green)
     # Two adjacent linear tents share one sparse domain. The source
     # integrates to one. Only a foreground tent attenuates it.
     nodes = ("volume_node zero color 0 0 0\nvolume_node a attribute 0\n"
@@ -206,6 +246,17 @@ def create(folder, seed):
     tree.links.new(xyz.outputs[0], absorb.inputs["Density"])
     tree.links.new(absorb.outputs[0], output.inputs["Volume"])
     reference("gradient")
+    vector = tree.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+    for _ in range(90):
+        add = tree.nodes.new("ShaderNodeVectorMath")
+        add.operation = "ADD"
+        add.inputs[1].default_value = (.1, .2, .3)
+        tree.links.new(vector, add.inputs[0])
+        vector = add.outputs[0]
+    emission = tree.nodes.new("ShaderNodeEmission")
+    tree.links.new(vector, emission.inputs["Color"])
+    tree.links.new(emission.outputs[0], output.inputs["Volume"])
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "oversized.blend"))
     bpy.data.objects.remove(box, do_unlink=True)
 
     mat = bpy.data.materials.new("fog")
@@ -257,7 +308,11 @@ def create(folder, seed):
         tint.fill((-6,-5,-4), (-1,5,4), (.2, .4, .9))
         temp.fill((-6,-5,-4), (-1,5,4), .75*frame)
         path = folder / f"sequence{frame:04d}.vdb"
-        openvdb.write(str(path), grids=[temp, grid, tint])
+        unused = openvdb.FloatGrid()
+        unused.name, unused.transform = "unused", grid.transform
+        unused.fill((15, 4, 0), (19, 5, 3), 1.)
+        openvdb.write(str(path), grids=[unused, temp, grid, tint])
+    node.inputs["Emission Strength"].default_value = .15
     data.filepath = str(folder / "sequence0001.vdb")
     for frame, space in enumerate(("OBJECT", "WORLD"), 1):
         scene.frame_set(frame)
@@ -304,6 +359,9 @@ def live(args, folder, render):
     code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
                                  folder / "missing.blend", folder / "missing.br")
     assert not code and any("missing volume grid 'missing_fog'" in w for w in warnings), log[-1200:]
+    code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",
+                                 folder / "oversized.blend", folder / "oversized.br")
+    assert not code and any("register capacity" in w for w in warnings), warnings or log[-1200:]
     for name, token in (("sequence1", " field "), ("sequence2", " field "), ("gradient", " sparse_density "), ("torus", " shell "), ("smoke", " sparse_density "), ("linked-spot", " link 1")):
         scene = folder / (name + ".br")
         code, log, warnings = export(args.blender, ROOT / "tools/export_blender.py",

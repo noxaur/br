@@ -1,7 +1,7 @@
 //! Participating box media: clipping, Beer-Lambert transmittance, the Draine phase function and
 //! distance sampling for each scattering event. The CPU renderer uses these in f64; the
 //! devices implement the same formulas in f32 (see `~/.cache/br-haze-contract.txt`, v1).
-use crate::{MAX_INTERIOR_MEDIA, MAX_MEDIA, Medium, Vec3 as V};
+use crate::{Medium, Vec3 as V};
 use std::f64::consts::PI;
 
 /// Below this optical depth a medium's free-flight density is treated as uniform over its chord.
@@ -150,7 +150,7 @@ impl Medium {
     pub fn scattering_at(&self, x: V) -> V {
         if let Some(g) = &self.density
             && !g.shell.is_empty()
-            && !g.crossing(x, V(1., 0.373, 0.511), 0.).1
+            && !g.crossing(self.local(x, 1.), V(1., 0.373, 0.511), 0.).1
         {
             return V::ZERO;
         }
@@ -164,29 +164,11 @@ impl Medium {
         let delta = self.local(d, 0.) * length * (self.max - self.min).map(f64::recip);
         ((grid.lattice(delta).map(f64::abs).largest() * rate).ceil() as usize).clamp(1, 4096)
     }
-    fn optical_depth(&self, o: V, d: V, a: f64, b: f64) -> V {
-        let mut sum = V::ZERO;
-        let mut t = a;
-        while t < b {
-            let (end, occupied) = self.interval(o, d, t, b);
-            if occupied {
-                let n = self.steps(d, end - t, 2.);
-                let dt = (end - t) / n as f64;
-                let mut k = V::ZERO;
-                for i in 0..n {
-                    k = k + self.coefficient(o + d * (t + (i as f64 + 0.5) * dt), 1);
-                }
-                sum = sum + k * dt;
-            }
-            t = end;
-        }
-        sum
-    }
     fn interval(&self, o: V, d: V, t: f64, end: f64) -> (f64, bool) {
         if let Some(grid) = &self.density
             && !grid.shell.is_empty()
         {
-            let (next, exit) = grid.crossing(o, d, t);
+            let (next, exit) = grid.crossing(self.local(o, 1.), self.local(d, 0.), t);
             (end.min(next), exit)
         } else {
             (end, true)
@@ -309,14 +291,7 @@ pub fn transmittance(media: &[Medium], o: V, d: V, t1: f64) -> V {
 }
 
 pub fn transmittance_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, t1: f64) -> V {
-    let inside = inside.into();
-    let mut tau = V::ZERO;
-    for m in media.iter().filter(|m| m.active(inside)) {
-        if let Some((a, b)) = m.clip(o, d, 0., t1) {
-            tau = tau + m.optical_depth(o, d, a, b);
-        }
-    }
-    tau.map(|x| (-x).exp())
+    integrate(media, inside.into(), o, d, t1, false)
 }
 
 /// Integral of transmittance times emission on a unit-direction path segment.
@@ -331,6 +306,12 @@ pub fn emission_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, ten
     if !media.iter().any(|m| m.emission != V::ZERO) {
         return V::ZERO;
     }
+    integrate(media, inside, o, d, tend, true)
+}
+
+// Both queries use identical boundaries, abscissae and optical depths.
+// In particular j == sigma_t against unit white remains exactly white.
+fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: bool) -> V {
     let (mut t, mut tr, mut sum) = (0., V::splat(1.), V::ZERO);
     loop {
         let mut next = f64::INFINITY;
@@ -349,7 +330,7 @@ pub fn emission_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, ten
             }
         }
         if !next.is_finite() {
-            return sum;
+            return if emitting { sum } else { tr };
         }
         let n = active
             .iter()
@@ -363,29 +344,33 @@ pub fn emission_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, ten
             let (mut k, mut source) = (V::ZERO, V::ZERO);
             for m in &active {
                 k = k + m.coefficient(x, 1);
-                source = source + m.coefficient(x, 2);
-            }
-            let integral = k.map(|v| {
-                if v == 0. {
-                    length
-                } else {
-                    -(-v * length).exp_m1() / v
+                if emitting {
+                    source = source + m.coefficient(x, 2);
                 }
-            });
-            sum = sum + tr * source * integral;
+            }
+            if emitting {
+                let integral = k.map(|v| {
+                    if v == 0. {
+                        length
+                    } else {
+                        -(-v * length).exp_m1() / v
+                    }
+                });
+                sum = sum + tr * source * integral;
+            }
             tr = tr * k.map(|v| (-v * length).exp());
         }
         t = next;
     }
 }
 
-type Parts = [(f64, f64, f64); MAX_MEDIA + MAX_INTERIOR_MEDIA];
+type Parts = Vec<(f64, f64, f64)>;
 
 /// Clipped interval and selection weight of every scattering medium on the segment, and their sum.
 fn selection(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, tend: f64) -> (Parts, f64) {
     let inside = inside.into();
     let mean = |x: V| (x.0 + x.1 + x.2) / 3.;
-    let mut parts = [(0., 0., 0.); MAX_MEDIA + MAX_INTERIOR_MEDIA];
+    let mut parts = vec![(0., 0., 0.); media.len()];
     let mut total = 0.;
     for (i, m) in media.iter().enumerate().filter(|(_, m)| m.active(inside)) {
         let s = mean(m.scatter) * m.density.as_ref().map_or(1., |g| g.mean);

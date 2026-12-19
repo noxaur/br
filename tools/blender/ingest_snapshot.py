@@ -677,7 +677,8 @@ def volume_geometry(ob, diagnostics, subject, voxels):
             names = sorted(sources)
             if len(names) > 8:
                 raise ValueError("more than eight volume grids")
-            result = volume_export.sparse_samples(sources, names)
+            active = {}
+            result = volume_export.sparse_samples(sources, names, active)
             if result:
                 shape, transform, samples = result
                 indices = sorted(samples)
@@ -685,6 +686,8 @@ def volume_geometry(ob, diagnostics, subject, voxels):
                               grid_order=names, space=volume.render.space)
                 arrays = [(dict(name="index", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
                            np.asarray(indices, dtype="<i4"))]
+                arrays.append((dict(name="active", domain="VOXEL", dtype="<i4", components=1, count=len(indices)),
+                               np.asarray([active[k] for k in indices], dtype="<i4")))
                 for j, name in enumerate(names):
                     arrays.append((dict(name=name, domain="GRID", dtype="<f4", components=3, count=len(indices)),
                                    np.asarray([samples[k][j] for k in indices], dtype="<f4")))

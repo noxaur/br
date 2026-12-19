@@ -12,6 +12,7 @@ import re
 import sys
 from types import SimpleNamespace
 
+from volume_export import complete_source_domain
 from export_blender import BOX_VISIBILITY, FieldGraph, ShaderGraph, append_medium
 
 POINT_W_TO_SR = 1.0 / (4.0 * math.pi)
@@ -205,8 +206,7 @@ def grid_records(package, record, block, matrix, visibility):
         raise ValueError("expected a volume-only material")
     arrays = read_arrays(package, record)
     indices = arrays["index", "VOXEL"]
-    shape, transform = record["field_shape"], rows(record["index_matrix"])
-    affine = [sum(row[k]*transform[k][j] for k in range(4)) for row in matrix[:3] for j in range(4)]
+    nx, ny, _ = record["field_shape"]
     scale = 1.
     if record["space"] == "OBJECT":
         length = math.hypot(*(sum(row[:3]) for row in matrix[:3]))
@@ -226,8 +226,25 @@ def grid_records(package, record, block, matrix, visibility):
         channels = [arrays[name, "GRID"] for name in graph.attributes]
         if not channels or any(len(channel) != 3*len(indices) for channel in channels):
             raise ValueError("invalid snapshot grid layout")
-        data = " ".join("%d %s" % (index, f(*(x for c in channels for x in c[3*i:3*i+3])))
-                        for i, index in enumerate(indices))
+        selected = sum(1 << record["grid_order"].index(name) for name in graph.attributes)
+        active = arrays["active", "VOXEL"]
+        # A disjoint unused grid must not enlarge the source domain.
+        used = {i: (j%nx, j//nx%ny, j//(nx*ny)) for i, j in enumerate(indices) if active[i] & selected}
+        if not used:
+            continue
+        lo = [min(p[k] for p in used.values())-1 for k in range(3)]
+        shape = [max(p[k] for p in used.values())-lo[k]+2 for k in range(3)]
+        transform = rows(record["index_matrix"])
+        for row, value_at_origin in zip(transform, point(transform, lo)):
+            row[3] = value_at_origin
+        affine = [sum(row[k]*transform[k][j] for k in range(4)) for row in matrix[:3] for j in range(4)]
+        samples = {}
+        for i, p in used.items():
+            x, y, z = (c-d for c, d in zip(p, lo))
+            samples[x+shape[0]*(y+shape[1]*z)] = [c[3*i:3*i+3] for c in channels]
+        complete_source_domain(inputs["Volume"], shape, samples, len(channels))
+        data = " ".join("%d %s" % (index, f(*(x for c in sample for x in c)))
+                        for index, sample in sorted(samples.items()))
         for g, alpha, scatter, absorb, source in lobes:
             records.extend(graph.program((scatter, absorb, source)))
             zero = graph.nodes[("color", "0 0 0")]
@@ -235,7 +252,7 @@ def grid_records(package, record, block, matrix, visibility):
             append_medium(records, [0]*3, [n-1 for n in shape], (*flags[:2], g, alpha, flags[2], None), False)
             records[-1] += " transform " + f(*affine) + (" hidden %d" % hidden if hidden else "")
             records[-1] += " field %d %d %d %s %s %s %d %d %s" % (
-                *shape, scatter, absorb, source, len(channels), len(indices), data)
+                *shape, scatter, absorb, source, len(channels), len(samples), data)
     return records
 
 
@@ -445,7 +462,7 @@ def lower(package, evaluated, stream):
                 slot = inst["material_slots"][0]
                 block = blocks["MATERIAL|%s|%s" % (slot.get("library") or "", slot["material"])]
                 media = grid_records(package, record, block, matrix, inst["visibility"])
-            except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, ImportError) as exc:
                 entry(feature, "unsupported", "Volume unavailable (%s)" % exc)
             else:
                 body.extend(media)

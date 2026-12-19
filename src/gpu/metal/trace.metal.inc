@@ -1211,7 +1211,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float dist=INFINITY;
             float2 uv;
             int i=HIT(o,d,dist,false);
-            int rayKind=bounce==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
+            int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
             if(rayHidden(data,i,rayKind)) {
                 dist=INFINITY;
                 i=LINK_RAY(o,d,dist,-rayKind,uv);

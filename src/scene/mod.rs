@@ -1056,6 +1056,8 @@ struct Parser {
     scene: Scene,
     materials: HashMap<String, usize>,
     field: Option<crate::shader::Builder>,
+    medium_copies: usize,
+    copy_faces: usize,
     shaders: HashMap<usize, crate::shader::Builder>,
     images: HashMap<String, Image>,
     width: usize,
@@ -1947,7 +1949,7 @@ impl Parser {
                         return Err(error("too many interior media"));
                     }
                 } else {
-                    if s.outside_media == MAX_MEDIA {
+                    if s.outside_media - self.medium_copies == MAX_MEDIA {
                         return Err(error("too many media"));
                     }
                     s.outside_media += 1;
@@ -2097,6 +2099,29 @@ impl Parser {
                         .ok_or_else(|| error("missing volume_node"))?;
                     field::compile(&mut f, &mut m, graph, transform, &s.pixels)
                         .map_err(|e| error(&e))?;
+                } else if f.flag("placements") {
+                    let count = f.number();
+                    let faces = m.density.as_ref().map_or(0, |g| g.shell.len());
+                    if faces == 0 || !integer(count, 1., 1024.) || transform.is_some() || interior {
+                        return Err(error("invalid shell placements"));
+                    }
+                    let copies = count as usize - 1;
+                    self.medium_copies += copies;
+                    self.copy_faces += copies * faces;
+                    if self.medium_copies > 1024 || self.copy_faces > 1_048_576 {
+                        return Err(error("too many shell placements"));
+                    }
+                    s.outside_media += copies;
+                    for i in 0..=copies {
+                        m.world_to_box = Some(
+                            geometry::read_transform(&mut f)
+                                .map_err(|e| error(&e))?
+                                .inverse(),
+                        );
+                        if i < copies {
+                            s.media.push(m.clone());
+                        }
+                    }
                 }
                 s.media.push(m);
             }

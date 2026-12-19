@@ -876,7 +876,7 @@ static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
 // Apply throughput before each active clamp. With the clamp off, the caller weights the sum.
 template<bool ClampHits, class Scene>
 static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int ntri, const V* lit, int nlight, const V* media, int nm, unsigned inside, P3 o, P3 d,
-                                                 float tend, int event, float pdf, P3 T, float cap, int excluded) {
+                                                 float tend, int event, float pdf, P3 T, float cap, int excluded, int rayKind) {
   P3 sum = mk(0, 0, 0);
   for (int j = 0; j < nlight; ++j) {
     const V* light = lit + 5 * j;
@@ -898,7 +898,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
         P3 le = mk(light[1]) * (1.0f / (3.14159265359f * r * r));
         if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
         if (pdf > 0) le = le * misPower(pdf * solid, 1.f);
-        if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,event==2 ? 12 : 4));
+        if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
         sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
         continue;
       }
@@ -914,7 +914,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
       P3 le = mk(light[1]) * (1.0f / (3.14159265359f * r * r));
       if (kind == 3.0f) le=le*spotOnce(light,d*(-1.f));
       if (pdf > 0) le = le * misPower(pdf * (3.14159265359f*r*r*facing/(t*t)), 1.f);
-      if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,event==2 ? 12 : 4));
+      if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
       sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
       continue;
     }
@@ -930,7 +930,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
     float area = sqrtf(nn2) * (kind == 2.0f ? .785398163397f : 1.0f);
     P3 le = mk(light[1]) * (areaFalloff(light,t*t) / area);
     if (pdf > 0) le = le * misPower(pdf * (event == 8 ? area*cd/(t*t) : glassAreaInvPdf(light, o, area, cd, t)), 1.f);
-    if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,event==2 ? 12 : 4));
+    if (nm) le = attenuate(le, transmittance(media, nm, o, d, t, inside,rayKind));
     sum = sum + (ClampHits && cap > 0.f ? capHit(T * le, cap) : le);
   }
   return sum;
@@ -1140,7 +1140,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float t;
     float2 uv;
     int h = trace(scene, o, d, 3.0e38f, false, t, uv);
-    int rayKind = b==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
+    int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
     if (rayHidden(data,h,rayKind)) h=linkedHit(scene,data,job.ntri,o,d,INFINITY,-rayKind,t,uv);
     if (camera.w==2 || camera.w==3) {
       if (h>=0) L=camera.w==2 ? mk(t+primary.clip,t+primary.clip,t+primary.clip) : hitNormal(tri+4*h,d);
@@ -1164,7 +1164,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float pathDistance = h < 0 ? 0 : passedDistance + t;
     passedDistance = 0;
     if (lightRay) {
-      P3 hits = glassLightHits<ClampHits>(scene, data, job.ntri, lit, job.nlight, media, nm, inside, o, d, h < 0 ? INFINITY : t, lightRay, lightPdf, T, cap, previousExcluded);
+      P3 hits = glassLightHits<ClampHits>(scene, data, job.ntri, lit, job.nlight, media, nm, inside, o, d, h < 0 ? INFINITY : t, lightRay, lightPdf, T, cap, previousExcluded, rayKind);
       // Finite Sun disks an escaping segment points into, as Cycles shows them to glossy and
       // transmission rays: radiance E / (pi sin^2(angle / 2)).
       for (int k = 0, nsun = h < 0 && lightRay != 8 && job.sun_offset ? int(data[job.sun_offset].x) : 0; k < nsun; ++k) {

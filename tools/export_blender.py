@@ -5671,6 +5671,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
     mats, tris, lights = {}, [], []
+    placements = {}
     assets = {}
     # Alternate light records with finite radii and visibility for glass rays.
     objects = 0
@@ -6040,7 +6041,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             op.endswith("_medium") for op, *_ in graphs[n].nodes)}
         glass = set(boundaries) | {n for n in special_layers if special_layers[n] == "glass"}
         volume_start = len(lights)
-        reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass)
+        reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass,
+                                 placements if inst.is_instance else None)
         if boundaries and glass_mesh(ob, me, mw, names, boundaries):
             alias = interior_medium(ob, me, mw, names, lights, boundaries, mats, tris, images, object_random(inst))
             if alias:
@@ -6186,6 +6188,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if tagged:
             tris.append("object -1")
         ob.to_mesh_clear()
+    for index, matrices in placements.values():
+        lights[index] += " placements %d " % len(matrices) + " ".join(matrices)
     world = dg.scene_eval.world
     if cycles_volume(world):
         try:
@@ -6742,6 +6746,7 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
                         if pending:
                             pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
                     break
+            volume_export.complete_source_domain(socket, shape, samples, len(graph.attributes))
             if len(graph.attributes) == 1 and all(c[0] == c[1] == c[2] for (c,) in samples.values()):
                 data = "1 %d scalar " % len(samples) + " ".join(
                     "%d %.9g" % (i, row[0][0]) for i, row in sorted(samples.items()))
@@ -6750,7 +6755,12 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
                     "%d %s" % (i, f(*(v for c in row for v in c))) for i, row in sorted(samples.items()))
         else:
             lo, hi, geometry = domain
-            shape = [49]*3 if ("position",) in graph.nodes else [2]*3
+            spatial = ("position",) in graph.nodes
+            # Emission is integrated directly. Resolve high-frequency noise
+            # before interpolation to retain color through thin layers.
+            emitting = any(source != graph.nodes[("color", "0 0 0")] for _, _, _, _, source in lobes)
+            noise = any(op in {"noise", "fractal", "fractal4"} for op, *_ in graph.nodes)
+            shape = [97 if emitting and noise else 49]*3 if spatial else [2]*3
         for g, alpha, scatter, absorb, emit in lobes:
             pending.extend(graph.program((scatter, absorb, emit)))
             # Header marks which transport paths to request. The loader computes
@@ -6768,7 +6778,7 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
     records.extend(pending)
 
 
-def medium_records(ob, me, mw, names, co, records, images, random, boundaries):
+def medium_records(ob, me, mw, names, co, records, images, random, boundaries, placements):
     """Volume-only faces and closed meshes carrying both surface and volume."""
     if not names:
         return {}
@@ -6814,6 +6824,23 @@ def medium_records(ob, me, mw, names, co, records, images, random, boundaries):
                 if geometry.startswith(" hull"):
                     lo, hi, geometry = medium_hull(triangles, co, mw.to_3x3().determinant() < 0, force_shell=True)
                 field_records(ob, mw, mat, images, random, records, (lo, hi, geometry))
+                continue
+            if placements is not None and geometry.startswith(" shell") and not params[-1]:
+                # Repeated shells share a definition. Each placement remains an
+                # independent domain, even when two instances coincide.
+                lo, hi, geometry = medium_hull(triangles, [v.co for v in me.vertices], False, force_shell=True)
+                key = (geometry, f(*params[0], *params[1], *params[2:4], *params[4]), hidden)
+                if key not in placements:
+                    start = len(records)
+                    append_medium(records, lo, hi, params, False)
+                    if len(records) == start:
+                        continue
+                    records[-1] += geometry + (" hidden %d" % hidden if hidden else "")
+                    placements[key] = (start, [])
+                matrices = placements[key][1]
+                if len(matrices) >= 1024:
+                    raise ValueError("too many volume placements")
+                matrices.append(affine(mw))
                 continue
             start = len(records)
             append_medium(records, lo, hi, params, False)

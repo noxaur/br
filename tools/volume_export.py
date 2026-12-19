@@ -56,8 +56,31 @@ class VolumeValues:
         for expr, index in reversed(self.nodes.items()):
             if index in required:
                 required.update(expr[1:])
-        return ["volume_node %s %s" % (index, " ".join(expr)) for expr, index in self.nodes.items()
-                if index in required]
+        records, widths, registers = [], {}, 7
+        for expr, index in self.nodes.items():
+            if index not in required:
+                continue
+            op, *args = expr
+            if registers > 253:
+                raise ValueError("volume graph exceeds host register capacity")
+            if op in {"x", "y", "z", "position", "combine"}:
+                width, cost = (1 if op in {"x", "y", "z"} else 3), 0
+            elif op in {"gradient", "checker", "voronoi", "voronoi1", "voronoi4", "voronoi1_w",
+                        "voronoi4_w", "fractal", "fractal4", "wave"}:
+                width, cost = 1, 3
+            elif op == "noise":
+                width, cost = 1, 2
+            elif op == "value" or op.startswith("int_"):
+                width = cost = 1
+            elif op in {*self.arithmetic.values(), *self.unary.values(), "mix", "clamp",
+                        "less", "greater", "equal", "atan2", "asin"}:
+                width = cost = max(widths.get(a, 3) for a in args)
+            else:
+                width = cost = 3
+            registers += cost
+            widths[index] = width
+            records.append("volume_node %s %s" % (index, " ".join(expr)))
+        return records
 
     def grid(self, name, scalar=False):
         if not self.grids or not name:
@@ -253,6 +276,26 @@ class VolumeValues:
         return result
 
 
+def complete_source_domain(socket, shape, samples, channels):
+    """A constant Principled source persists between active regions of a grid.
+    Retain a one-cell vacuum margin around the referenced grid bounds.
+    """
+    node = socket.links[0].from_node
+    if node.type != "PRINCIPLED_VOLUME":
+        return
+    strength = node.inputs["Emission Strength"]
+    if strength.is_linked or strength.default_value <= 0:
+        return
+    nx, ny, nz = shape
+    if (nx-2)*(ny-2)*(nz-2) > 4194304:
+        raise ValueError("constant volume emission exceeds supported grid domain")
+    empty = [(0.,)*3]*channels
+    for z in range(1, nz-1):
+        for y in range(1, ny-1):
+            for x in range(1, nx-1):
+                samples.setdefault(x+nx*(y+ny*z), empty)
+
+
 def vdb_grids(ob):
     """Blender resolves sequence start, offset, frame duration and sequence mode."""
     try:
@@ -272,7 +315,7 @@ def vdb_grids(ob):
         raise ValueError("cannot read OpenVDB frame (%s)" % e) from e
 
 
-def sparse_samples(grids, names):
+def sparse_samples(grids, names, active=None):
     """Union of active coordinates, with a zero border for interpolation."""
     from mathutils import Matrix, Vector
     if not names:
@@ -326,6 +369,8 @@ def sparse_samples(grids, names):
                                 raise ValueError("too many active VDB sites")
                             samples[index] = [(0.,)*3]*len(names)
                         samples[index][j] = rgb
+                        if active is not None:
+                            active[index] = active.get(index, 0) | (1 << j)
     return shape, transform, samples
 
 

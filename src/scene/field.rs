@@ -44,10 +44,28 @@ pub(super) fn compile(
     if n > 4_194_304 {
         return Err("too many field samples".into());
     }
+    // A nonlinear shader can vanish at every original site yet be nonzero
+    // between them. Interpolate the inputs before evaluating subvoxel sites.
+    // Keep a bounded refinement budget and preserve the original sparse
+    // representation when the lattice already exceeds that budget.
+    let factor = if channels == 0. {
+        1
+    } else {
+        [32, 16, 8, 4, 2]
+            .into_iter()
+            .find(|&k| {
+                let fine = shape.map(|n| (n - 1) * k + 1);
+                fine.iter().all(|&n| n <= 1024) && fine.iter().product::<usize>() <= 524_288
+            })
+            .unwrap_or(1)
+    };
+    let mut raw = Vec::new();
+    let mut original = Vec::new();
+    let fine = shape.map(|n| (n - 1) * factor + 1);
     let mut grid = Density {
         values: vec![],
         indices: vec![],
-        shape,
+        shape: fine,
         shell: m.density.take().map_or_else(Vec::new, |g| g.shell),
         mean: 1.,
         coefficients: vec![],
@@ -55,50 +73,102 @@ pub(super) fn compile(
     let mut maxima = [V::ZERO; 3];
     let mut attrs = vec![[[0.; 4]; 3]; channels as usize];
     let mut sum = V::ZERO;
-    for i in 0..n {
+    for _ in 0..count as usize {
+        let j = f.number();
+        if !integer(j, 0., (size - 1) as f64) || original.last().is_some_and(|&k| j <= k as f64) {
+            return Err("invalid sparse field index".into());
+        }
+        original.push(j as u32);
+        for _ in 0..channels as usize {
+            let value = if scalar {
+                [f.number(); 3]
+            } else {
+                f.numbers::<3>()
+            };
+            if f.bad || value.iter().any(|v| v.abs() > 1e12) {
+                return Err("invalid field attribute".into());
+            }
+            raw.push(value.map(|x| x as f32));
+        }
+    }
+    let [fx, fy, _] = fine;
+    let total = fine.iter().product::<usize>();
+    let sites = if factor == 1 { n } else { total };
+    for i in 0..sites {
+        let mut coverage = 1.;
         let index = if attrs.is_empty() {
             i
+        } else if factor == 1 {
+            for (a, &[x, y, z]) in attrs.iter_mut().zip(&raw[i * channels as usize..]) {
+                *a = [[x, y, z, 1.]; 3];
+            }
+            original[i] as usize
         } else {
-            let j = f.number();
-            if !integer(j, 0., (size - 1) as f64)
-                || grid.indices.last().is_some_and(|&k| j <= k as f64)
-            {
-                return Err("invalid sparse field index".into());
-            }
-            grid.indices.push(j as u32);
-            for attr in &mut attrs {
-                let [x, y, z] = if scalar {
-                    [f.number(); 3]
-                } else {
-                    f.numbers::<3>()
-                };
-                if f.bad || [x, y, z].iter().any(|v| v.abs() > 1e12) {
-                    return Err("invalid field attribute".into());
+            attrs.fill([[0.; 4]; 3]);
+            coverage = 0.;
+            let coords = [i % fx, i / fx % fy, i / fx / fy];
+            let [x, y, z] = coords.map(|j| j / factor);
+            let frac = coords.map(|j| (j % factor) as f32 / factor as f32);
+            for corner in 0..8 {
+                let [dx, dy, dz] = [corner & 1, (corner >> 1) & 1, corner >> 2];
+                let weight = [dx, dy, dz]
+                    .into_iter()
+                    .zip(frac)
+                    .map(|(side, t)| if side == 0 { 1. - t } else { t })
+                    .product::<f32>();
+                if weight == 0. {
+                    continue;
                 }
-                *attr = [[x as f32, y as f32, z as f32, 1.]; 3];
+                let j = x + dx + nx * (y + dy + ny * (z + dz));
+                let Ok(site) = original.binary_search(&(j as u32)) else {
+                    continue;
+                };
+                coverage += weight;
+                for (a, v) in attrs.iter_mut().zip(&raw[site * channels as usize..]) {
+                    for (lane, c) in v.iter().enumerate() {
+                        a[0][lane] += weight * c;
+                    }
+                }
             }
-            j as usize
+            if coverage == 0. {
+                continue;
+            }
+            i
         };
-        let [x, y, z] = [index % nx, index / nx % ny, index / nx / ny];
+        if !attrs.is_empty() {
+            grid.indices.push(index as u32);
+        }
+        let [x, y, z] = [index % fx, index / fx % fy, index / fx / fy];
         let uvw = V(
-            x as f64 / (dims[0] - 1.),
-            y as f64 / (dims[1] - 1.),
-            z as f64 / (dims[2] - 1.),
+            x as f64 / ((fine[0] - 1) as f64),
+            y as f64 / ((fine[1] - 1) as f64),
+            z as f64 / ((fine[2] - 1) as f64),
         );
         let local = m.min + (m.max - m.min) * uvw;
         let p = transform.map_or(local, |t| t.point(local));
-        let out = shader.evaluate(p, ShaderContext::volume(&attrs), [0.; 2], |map, u, v| {
-            sampling::sample_uv(pixels, map, [u.into(), v.into()])
-        });
-        let s = out.base.unwrap();
-        let values = [s, s + out.transparent, out.radiance(V::ZERO)];
+        let evaluate = |inputs| {
+            let out = shader.evaluate(p, ShaderContext::volume(inputs), [0.; 2], |map, u, v| {
+                sampling::sample_uv(pixels, map, [u.into(), v.into()])
+            });
+            let scatter = out.base.unwrap();
+            [scatter, scatter + out.transparent, out.radiance(V::ZERO)]
+        };
+        let mut values = evaluate(&attrs);
+        if coverage < 1. {
+            // Inactive sites are vacuum, including the constant part of a shader.
+            let empty = evaluate(&[]);
+            for (v, base) in values.iter_mut().zip(empty) {
+                *v = (*v - base * f64::from(1. - coverage)).max(V::ZERO);
+            }
+            values[1] = values[1].max(values[0]);
+        }
         for (peak, v) in maxima.iter_mut().zip(values) {
             if v.array().iter().any(|x| !x.is_finite() || *x > 2e12) {
                 return Err("invalid field coefficient".into());
             }
             *peak = peak.max(v);
         }
-        sum = sum + s;
+        sum = sum + values[0];
         grid.coefficients
             .push(values.map(|v| v.array().map(|x| x as f32)));
     }
@@ -108,7 +178,7 @@ pub(super) fn compile(
     m.absorb = maxima[1] - m.scatter;
     m.emission = maxima[2];
     if m.scatter != V::ZERO {
-        grid.mean = sum.dot(V::splat(1.)) / (size as f64 * m.scatter.dot(V::splat(1.)));
+        grid.mean = sum.dot(V::splat(1.)) / (total as f64 * m.scatter.dot(V::splat(1.)));
     }
     m.density = Some(grid);
     Ok(())

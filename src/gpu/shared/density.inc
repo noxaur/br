@@ -118,7 +118,7 @@ BR_FN int mediumRay(ShaderPath path) {
 }
 BR_FN BR_VEC fieldInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float a) {
     int shell=BR_BITS(m[5].z);
-    return shell ? shellCrossing(m+shell,o,d,a) : BR_VEC{3.4e38f,1.f,0.f};
+    return shell ? shellCrossing(m+shell,boxLocal(m,o,1),boxLocal(m,d,0),a) : BR_VEC{3.4e38f,1.f,0.f};
 }
 BR_FN BR_VEC inverseDomain(BR_FRAME m) {
     BR_VEC size=BR_GET(m[1])-BR_GET(m[0]);
@@ -186,32 +186,9 @@ BR_FN BR_VEC fieldDistance(BR_FRAME m, BR_VEC o, BR_VEC d, float a, float b, flo
 BR_FN BR_VEC beer(BR_VEC tau) {
     return BR_VEC{BR_EXP(-tau.x),BR_EXP(-tau.y),BR_EXP(-tau.z)};
 }
-BR_FN BR_VEC fieldTransmittance(BR_FRAME media, int nm, BR_VEC o, BR_VEC d, float end, unsigned mask, int kind) {
-    BR_VEC tau={0.f,0.f,0.f};
-    for(int i=0;i<nm;++i) {
-        BR_FRAME m=media+6*i;
-        float a,b;
-        if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,end,a,b)) continue;
-        while(a<b) {
-            BR_VEC interval=fieldInterval(m,o,d,a);
-            float stop=BR_BITS(m[5].z) ? fminf(b,interval.x) : b;
-            if(interval.y>0) {
-                int n=fieldSteps(m,d,stop-a,2.f);
-                float dt=(stop-a)/float(n);
-                BR_VEC sum={0.f,0.f,0.f};
-                for(int j=0;j<n;++j)
-                    sum=sum+coefficient(m,o+d*(a+(float(j)+.5f)*dt),1,BR_GET(m[3]));
-                tau=tau+sum*dt;
-            }
-            if(stop<=a) break;
-            a=stop;
-        }
-    }
-    return beer(tau);
-}
 // Split at domain endpoints. Every active source sees the extinction of
 // every other domain on the same subinterval, before advancing throughput.
-BR_FN BR_VEC fieldEmission(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+BR_FN BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
     BR_VEC sum={0.f,0.f,0.f}, tr={1.f,1.f,1.f};
     float t=0;
     while(t<end) {
@@ -227,7 +204,7 @@ BR_FN BR_VEC fieldEmission(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,fl
             if(a<=t && BR_BITS(m[5].z)) {
                 BR_VEC hit=fieldInterval(m,o,d,t);
                 next=fminf(next,hit.x);
-                if(hit.y==0) shells|=1u<<i;
+                if(i<32 && hit.y==0) shells|=1u<<i;
             }
         }
         if(!found || next<=t) break;
@@ -249,15 +226,21 @@ BR_FN BR_VEC fieldEmission(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,fl
                 BR_FRAME m=media+6*i;
                 float a,b;
                 if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b) || b<=t) continue;
-                if(i<32 && (shells&(1u<<i))) continue;
+                if(i<32 ? (shells&(1u<<i))!=0 : fieldInterval(m,o,d,t).y==0) continue;
                 k=k+coefficient(m,x,1,BR_GET(m[3]));
-                source=source+coefficient(m,x,2,BR_GET(media[offset+i]));
+                if(offset>=0) source=source+coefficient(m,x,2,BR_GET(media[offset+i]));
             }
-            sum=sum+tr*source*BR_VEC{emissionLength(k.x,dt),emissionLength(k.y,dt),emissionLength(k.z,dt)};
+            if(offset>=0) sum=sum+tr*source*BR_VEC{emissionLength(k.x,dt),emissionLength(k.y,dt),emissionLength(k.z,dt)};
             tr=tr*beer(k*dt);
         }
         t=next;
     }
-    return sum;
+    return offset<0 ? tr : sum;
+}
+BR_FN BR_VEC fieldTransmittance(BR_FRAME media,int nm,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+    return fieldIntegral(media,nm,-1,o,d,end,mask,kind);
+}
+BR_FN BR_VEC fieldEmission(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+    return fieldIntegral(media,nm,offset,o,d,end,mask,kind);
 }
 )
