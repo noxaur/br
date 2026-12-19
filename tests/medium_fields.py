@@ -225,7 +225,7 @@ def checks(args, folder, render):
         return sum(p[0] for p in pixels) / len(pixels)
     clear = return_mean("clear", "")
     blocked = return_mean("blocked", wall)
-    hidden = return_mean("hidden", wall.replace("novolume", "novolume noglossy"))
+    hidden = return_mean("hidden", wall.replace("novolume", "noglossy novolume"))
     capped = return_mean("capped", "hit_clamp 0 .01\n")
     near(hidden, clear)
     assert blocked < .01 * clear and 0 < capped < .1 * clear, (clear, blocked, hidden, capped)
