@@ -23,6 +23,8 @@ gives near-axis rays instead."""
 import argparse, array, math, os, shlex, subprocess, sys, tempfile, traceback
 from collections import Counter
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cold_call  # noqa: E402
 
 W, H = 48, 36
 FAILS = []
@@ -227,7 +229,13 @@ class Runner:
         replay = 'env -u BR_SLICES -u BR_GROUP -u BR_ACCEL -u BR_BLACK ' + ' '.join(['%s=%s' % kv for kv in (('BR_ACCEL', accel), ('BR_SLICES', slices)) if kv[1]]
                           + [shlex.quote(x) for x in argv])
         label = '%s %dx%d spp=%d depth=%d seed=%d accel=%s slices=%s' % (path.stem, w, h, spp, depth, seed, accel, slices)
-        p = subprocess.run(argv, env=self.env(accel, slices), capture_output=True, text=True, timeout=900)
+        try:
+            # The first call may compile Metal kernels (tests/cold_call.py).
+            p = cold_call.run(argv, 900, cold=900 + cold_call.COLD, retry=lambda: out.unlink(missing_ok=True),
+                              env=self.env(accel, slices), capture_output=True, text=True)
+        except subprocess.TimeoutExpired as exc:
+            check(False, '%s: no exit within %g s (%s)\n  replay: %s' % (label, exc.timeout, cold_call.stage(exc.stderr), replay))
+            return None
         if not check(p.returncode == 0, '%s exit %d: %s\n  replay: %s' % (label, p.returncode, p.stderr.strip()[-300:], replay)): return None
         if not check(out.is_file(), label + ': missing PFM\n  replay: ' + replay): return None
         raw, hdr = out.read_bytes(), b'PF\n%d %d\n-1.0\n' % (w, h)

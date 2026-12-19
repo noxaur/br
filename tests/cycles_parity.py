@@ -8,6 +8,8 @@ import struct
 import subprocess
 import tempfile
 
+import cold_call
+
 
 def provenance(scene_path, *, frame, camera, width, height, depth, color_space="scene-linear", inputs=()):
     """Record public inputs alongside a reference at generation time.
@@ -101,12 +103,12 @@ class Render:
         self.calls += 1
         frame = self.root / f"frame-{self.calls}.pfm"
         try:
-            proc = subprocess.run([self.exe, Path(scene).resolve(), frame, *map(str, args)],
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  errors="replace", timeout=120,
-                                  env=dict(os.environ, BR_CUDA_DIAGNOSTICS="1"))
+            # The first call may compile GPU kernels (tests/cold_call.py).
+            proc = cold_call.run([self.exe, Path(scene).resolve(), frame, *map(str, args)], 120,
+                                 retry=lambda: frame.unlink(missing_ok=True),
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 errors="replace", env=dict(os.environ, BR_CUDA_DIAGNOSTICS="1"))
         except subprocess.TimeoutExpired as exc:
-            stages = re.findall(rb"cuda stage=([a-z-]+)", exc.stderr or b"")
-            stage = stages[-1].decode() if stages else "no device stage reported"
-            raise AssertionError(f"{scene.name} did not finish within 120 s ({stage})") from None
+            raise AssertionError(f"{scene.name} did not finish within {exc.timeout:g} s "
+                                 f"({cold_call.stage(exc.stderr)})") from None
         return frame, proc

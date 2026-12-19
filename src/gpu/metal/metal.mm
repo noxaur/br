@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
 
 static int number(const char *arg, int low, int high) {
     size_t end;
@@ -33,6 +34,13 @@ static uint32_t sliceCount(const Job &job) {
 // grouped: BR_GROUPED, one shadow ray per group of four analytic lights (trace.metal.inc).
 static int render(Job job, Buffers buffers, bool grouped) noexcept try {
     auto [data, count, pixels, hostNodes, nodeCount, hostTris] = buffers;
+    // As cuda.cu does, name each stage on stderr so a black-box timeout reports whether the kernel was still
+    // compiling or already rendering. The runners set BR_CUDA_DIAGNOSTICS for every GPU backend.
+    const bool diagnostics=getenv("BR_CUDA_DIAGNOSTICS")!=nullptr || getenv("BR_METAL_DIAGNOSTICS")!=nullptr;
+    auto stage=[&](const char *name) {
+        if (diagnostics) { fprintf(stderr,"metal stage=%s\n",name); fflush(stderr); }
+    };
+    stage("runtime-initialization");
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
         if (!device) throw std::runtime_error("Metal unavailable");
@@ -74,8 +82,10 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
             options=[MTLCompileOptions new];
             options.preprocessorMacros=macros;
         }
+        stage("kernel-compile");
         auto lib=[device newLibraryWithSource:source options:options error:&error];
         if (!lib) throw std::runtime_error(error.localizedDescription.UTF8String);
+        stage("pipeline-creation");
         auto pipe=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"trace"] error:&error];
         if (!pipe) throw std::runtime_error(error.localizedDescription.UTF8String);
         Split split{sliceCount(job),uint32_t(job.width*job.height)};
@@ -85,6 +95,7 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
             if (!resolve) throw std::runtime_error(error.localizedDescription.UTF8String);
         }
         size_t size=job.width*job.height*sizeof(V);
+        stage("buffer-upload");
         auto input=[device newBufferWithBytes:data length:count*sizeof(V)
                                      options:MTLResourceStorageModeShared];
         auto output=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
@@ -128,8 +139,10 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
                 threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64,resolve.maxTotalThreadsPerThreadgroup),1,1)];
         }
         [enc endEncoding];
+        stage("render");
         [cmd commit];
         [cmd waitUntilCompleted];
+        stage("resolve-and-download");
         if (cmd.status!=MTLCommandBufferStatusCompleted)
             throw std::runtime_error(cmd.error.localizedDescription.UTF8String);
         memcpy(pixels,output.contents,size);
