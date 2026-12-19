@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 EXPORTER = HERE.parents[1] / "tools/export_blender.py"
 CASES = ("clear", "absorb", "add", "glass", "scatter", "single", "double", "indirect", "dark", "linked")
-LIGHT_CASES = tuple(f"{kind}_{order}" for kind in ("point", "sun", "mesh") for order in ("single", "double", "indirect")) + ("hidden_single",)
+LIGHT_CASES = tuple(f"{kind}_{order}" for kind in ("point", "sun", "mesh", "disk", "cone") for order in ("single", "double", "indirect")) + ("hidden_single",)
 
 
 def run(*cmd):
@@ -155,7 +155,7 @@ def check(root, renderers):
         log = run("blender", "-b", scene.with_suffix(".blend"), "--python-exit-code", 1, "-P", EXPORTER, "--", scene)
         check_export(case, scene, log)
         reference = read(scene.with_suffix(".pfm"))
-        if case != "hidden_single" and case.rpartition("_")[2] in ("single", "double"):
+        if not case.startswith(("hidden_", "disk_", "cone_")) and case.rpartition("_")[2] in ("single", "double"):
             check_reference(case, reference)
         if (max(reference) == 0) != (case in ("dark", "hidden_single")):
             raise AssertionError(f"{case}: unexpected Cycles brightness")

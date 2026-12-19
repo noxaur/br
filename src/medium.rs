@@ -12,7 +12,7 @@ const THIN: f64 = 1e-6;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Density {
     /// RGB scattering, extinction and emission at each populated site.
-    pub coefficients: Vec<[[f32; 3]; 3]>,
+    pub coefficients: Vec<[[f32; 3]; 4]>,
     pub values: Vec<f32>,
     pub indices: Vec<u32>,
     pub shape: [usize; 3],
@@ -265,13 +265,96 @@ impl Medium {
     pub fn extinction(&self) -> V {
         self.scatter + self.absorb
     }
+    pub fn phase_at(&self, x: V) -> Phase {
+        if let Some(grid) = &self.density
+            && !grid.coefficients.is_empty()
+        {
+            let p = (self.local(x, 1.) - self.min) * (self.max - self.min).map(f64::recip);
+            let V(g, a, w) = grid.at(p, 3);
+            if w != 0. {
+                return Phase(g / w.abs(), a / w.abs(), w < 0.);
+            }
+        }
+        Phase(self.g, self.alpha, false)
+    }
+    pub fn phase(&self, mu: f64) -> f64 {
+        Phase(self.g, self.alpha, false).eval(mu)
+    }
+}
+
+pub struct Phase(pub f64, pub f64, pub bool);
+impl Phase {
     /// Draine phase function, normalised over the sphere; Henyey-Greenstein when alpha = 0.
     /// mu is the cosine between the incident direction of travel and the scattered one:
     /// dot(ray direction, direction to the light) for light reaching the eye along the ray.
-    pub fn phase(&self, mu: f64) -> f64 {
-        let (g, a) = (self.g, self.alpha);
+    pub fn eval(&self, mu: f64) -> f64 {
+        if self.2 {
+            return self.fournier(mu).0;
+        }
+        let (g, a) = (self.0, self.1);
         let hg = (1. - g * g) / (4. * PI * (1. + g * g - 2. * g * mu).powf(1.5));
         hg * (1. + a * mu * mu) / (1. + a * (1. + 2. * g * g) / 3.)
+    }
+
+    // Cycles volume_util.h (Blender Foundation, Apache-2.0). Return
+    // solid-angle density and the integrated forward cone probability.
+    fn fournier(&self, mu: f64) -> (f64, f64) {
+        if mu.abs() >= 1. {
+            return (0., if mu < 0. { 1. } else { 0. });
+        }
+        let k = 4. / (3. * (self.0 - 1.).powi(2));
+        let r = k * 0.5 - 1.;
+        let v = if r.abs() < 1e-6 {
+            -2. * self.1
+        } else {
+            -(2. * self.1 * r).ln_1p() / r.ln_1p()
+        };
+        let c = if (k - 1.).abs() < 1e-6 {
+            -v
+        } else {
+            (-v * k.ln()).exp_m1() / (k - 1.)
+        };
+        let s = 0.5 * (1. - mu);
+        let d = k * s;
+        let t = 1. - d;
+        let (pdf, cdf) = if t.abs() < 1e-3 {
+            (
+                v * ((v - 1.) - (v + 1.) / s) / 2.
+                    + v * (v + 1.) * t * (2. * (v - 1.) - (2. * v + 1.) / s) / 6.,
+                1. + v * (1. - s) * (1. - 0.5 * (v + 1.) * t),
+            )
+        } else {
+            let p = d.powf(v);
+            (
+                (v * t - (1. - p) + (d * (1. - p) - v * t) / s) / (t * t * p),
+                (1. - p * d - (1. - p) * s) / (t * p),
+            )
+        };
+        (
+            ((pdf + 0.25 * c * (3. * mu * mu - 1.)) / (4. * PI)).max(0.),
+            cdf + c * mu * (1. - mu * mu) / 8.,
+        )
+    }
+    pub fn sample(&self, u: f64) -> (f64, f64) {
+        if self.2 {
+            let (mut lo, mut hi) = (-1., 1.);
+            for _ in 0..32 {
+                let mid = (lo + hi) * 0.5;
+                if self.fournier(mid).1 > u {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return ((lo + hi) * 0.5, 1.);
+        }
+        let g = self.0.abs();
+        let ratio = (1. - g) / (1. - g + 2. * g * u);
+        let z = (1. - 2. * (1. - u) * (1. + g * u) * ratio * ratio).clamp(-1., 1.);
+        (
+            if self.0 < 0. { -z } else { z },
+            (1. + self.1 * z * z) / (1. + self.1 * (1. + 2. * g * g) / 3.),
+        )
     }
 }
 

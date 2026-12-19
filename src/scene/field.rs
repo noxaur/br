@@ -28,6 +28,19 @@ pub(super) fn compile(
     for slot in ["diffuse_weight", "transparent_weight", "emission_color"] {
         graph.bind(slot, f.word(), false)?;
     }
+    let phase = if f.flag("fournier_forand") {
+        Some((
+            2,
+            graph.scalar_register(f.word())?,
+            graph.scalar_register(f.word())?,
+        ))
+    } else if f.flag("mie_hg") {
+        Some((0, graph.scalar_register(f.word())?, 0))
+    } else if f.flag("mie_draine") {
+        Some((1, graph.scalar_register(f.word())?, 0))
+    } else {
+        None
+    };
     let shader = graph.finish()?;
     let [channels, count] = f.numbers();
     if !integer(channels, 0., 8.)
@@ -147,16 +160,36 @@ pub(super) fn compile(
         let local = m.min + (m.max - m.min) * uvw;
         let p = transform.map_or(local, |t| t.point(local));
         let evaluate = |inputs| {
-            let out = shader.evaluate(p, ShaderContext::volume(inputs), [0.; 2], |map, u, v| {
+            let ctx = ShaderContext::volume(inputs);
+            let regs = shader.evaluate_values(p, ctx, [0.; 2], |map, u, v| {
                 sampling::sample_uv(pixels, map, [u.into(), v.into()])
             });
-            let scatter = out.base.unwrap();
-            [scatter, scatter + out.transparent, out.radiance(V::ZERO)]
+            let out = shader.resolve(&regs, ctx, 0., false, false);
+            let mut scatter = out.base.unwrap();
+            let mut params = V::ZERO;
+            if let Some((kind, a, b)) = phase {
+                let first = f64::from(regs[a as usize]);
+                if kind == 2 {
+                    params = V(
+                        first.clamp(1.001, 1e6),
+                        f64::from(regs[b as usize]).abs().min(0.499),
+                        -1.,
+                    );
+                } else {
+                    let (g, alpha, share) = mie(first.max(0.), kind == 1);
+                    scatter = scatter * share;
+                    params = V(g.clamp(-0.999, 0.999), alpha, 1.);
+                }
+            }
+            (
+                [scatter, scatter + out.transparent, out.radiance(V::ZERO)],
+                params,
+            )
         };
-        let mut values = evaluate(&attrs);
+        let (mut values, params) = evaluate(&attrs);
         if coverage < 1. {
             // Inactive sites are vacuum, including the constant part of a shader.
-            let empty = evaluate(&[]);
+            let (empty, _) = evaluate(&[]);
             for (v, base) in values.iter_mut().zip(empty) {
                 *v = (*v - base * f64::from(1. - coverage)).max(V::ZERO);
             }
@@ -169,8 +202,11 @@ pub(super) fn compile(
             *peak = peak.max(v);
         }
         sum = sum + values[0];
+        // Weight by scattering to avoid pulling parameters towards zero
+        // near the vacuum border. The signed weight selects the phase family.
+        let weighted = params * values[0].largest();
         grid.coefficients
-            .push(values.map(|v| v.array().map(|x| x as f32)));
+            .push([values[0], values[1], values[2], weighted].map(|v| v.array().map(|x| x as f32)));
     }
     // Means are only selection weights. Peaks conservatively flag channels
     // which can emit or scatter, even when most of the domain is vacuum.
@@ -182,4 +218,46 @@ pub(super) fn compile(
     }
     m.density = Some(grid);
     Ok(())
+}
+
+// Cycles volume_util.h, phase_mie_fitted_parameters (Blender Foundation,
+// Apache-2.0). Evaluate each fitted lobe at the same site as its density.
+fn mie(d: f64, draine: bool) -> (f64, f64, f64) {
+    let (hg, g, alpha, weight) = if d <= f64::from(0.1_f32) {
+        (
+            13.8 * d * d,
+            1.1456 * d * (9.29044 * d).sin(),
+            250.,
+            0.252977 - 312.983 * d.powf(4.3),
+        )
+    } else if d < 1.5 {
+        let x = d.ln();
+        let a = (x - 0.238604) * (x + 1.00667) / (0.507522 - 0.15677 * x);
+        (
+            0.862 - 0.143 * x * x,
+            0.379685 * (1.19692 * a.cos() + 1.37932 * x + 0.0625835).cos() + 0.344213,
+            250.,
+            0.146209 * (3.38707 * x + 2.11193).cos() + 0.316072 + 0.0778917 * x,
+        )
+    } else if d < 5. {
+        let x = d.ln();
+        (
+            0.0604931 * x.ln() + 0.940256,
+            0.500411 - 0.081287 / (-2. * x + x.tan() + 1.27551),
+            7.30354 * x + 6.31675,
+            0.026914 * (x - (5.68947 * (x.ln() - 0.0292149)).cos()) + 0.3764,
+        )
+    } else {
+        (
+            (-0.0990567 / (d - 1.67154)).exp(),
+            (-2.20679 / (d + 3.91029) - 0.428934).exp(),
+            (3.62489 - 8.29288 / (d + 5.52825)).exp(),
+            (-0.599085 / (d - 0.641583) - 0.665888).exp(),
+        )
+    };
+    if draine {
+        (g, alpha, weight)
+    } else {
+        (hg, 0., 1. - weight)
+    }
 }
