@@ -10,11 +10,22 @@
 
 By default the runner summarizes each backend and prints occasional progress during long stages. Captured output stays plain. Set `NO_COLOR=1` to disable terminal styling. For individual checks, worker probes and scene results, use `./br test --verbose` or `make test TEST_FLAGS=--verbose`. The standalone check, worker, scene, corpus, parity and black-box runners also accept `--verbose`. Local checks share a progress summary. Other queued commands report waits after five seconds. Set `BR_QUEUE_VERBOSE=1` for immediate notices and reminders every ten seconds.
 
-For a failure, start with the printed diagnostic and replay command. The test report directory contains a log per local step under its backend, a default worker transcript in `workers.log` and a worker failure log with the diagnostics returned by remote jobs. Standalone local failures write logs under `build/check-logs/`. The scene dashboard has a sibling `batches.log` with batch commands and output. Its `report.json` includes every row, comparison and available replay command. The console shows one representative scene failure and up to three failures from other stages.
+For a failure, start with the printed diagnostic and replay command. The test report directory contains a log per local step under its backend, a default worker transcript in `workers.log` and a worker failure log with the diagnostics returned by remote jobs. Standalone local failures write logs under `build/check-logs/`. Beside the scene dashboard, `batches.log` has the batch commands and output, and `report.json` has every row, comparison and available replay command. The console shows one representative scene failure and up to three failures from other stages.
 
 Each reachable worker gets initial work on every eligible backend while fixtures last. Workers share the remaining queue. The local host runs its own checks, including [ingestion](ingestion.md) and live Cycles comparisons. Omarchy only dispatches. The [scene matrix](corpus.md) follows even if a fixture failed.
 
-Reports under `build/test-runs/` identify workers, unavailable hosts, results and the scene dashboard. A cold run can require several hours. Missing Blender skips local live checks. Use `--strict` to require prerequisites and all scene passes.
+Each run writes one new folder under `build/test-runs/`. A cold run can require several hours. Missing Blender skips local live checks. Use `--strict` to require prerequisites and all scene passes.
+
+| In the run folder | Contents |
+| --- | --- |
+| `summary.json` | What ran, on which backends, and what failed. |
+| `workers.json`, `workers.log` | The result of each worker fixture, and the worker transcript. |
+| `cpu/` and its like | A log per local step on that backend. |
+| `report.json`, `index.html`, `batches.log` | The scene report, its dashboard and the batch log. |
+| `blender+bsdf+diffuse.cpu-cuda/` and its like | One scene's logs, images and metadata. The name is the scene and the backends that share its Cycles reference. |
+
+A scene that stops before Blender has rows and no folder. `python3 tools/scene_tests.py` on its own writes the scene files to a new `build/corpus/runs/matrix-*` folder.
+Scenes run in batches through `tools/corpus.py`, and each scene's folder moves into the run when its batch is accepted. A batch that is interrupted or refused stays in its `build/corpus/runs/run-*` folder, and the failure names that folder. Earlier runs, including those whose rows link to `../run-*/` folders, are never changed or removed.
 
 - [Black-box checks and replay](blackbox.md) cover CLI behavior.
 - [Workflow tests](../tests/workflow/) cover job dispatch and recovery.

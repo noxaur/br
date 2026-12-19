@@ -8,13 +8,17 @@ simulated only at their public boundary: a fake ssh on PATH runs the requested r
 this machine as that host (its own HOME, queue and platform), and fake make, cargo, nvcc and
 nvidia-smi stand in for the toolchain, so a "build" writes a stub renderer. Everything observed
 is what a user sees: exit status, output, which host ran which test on which backend, what the
-test scripts found in the shipped tree, and that the checkout is unchanged. The fake Omarchy
-controller is the same interpreter with platform.system() and platform.node() reporting Linux on
-a host named omarchy, which is all br run's own detection reads.
+test scripts found in the shipped tree, and that the checkout is unchanged. Every simulated machine
+declares its role through FAKE_NODE, the host name br run's own detection reads: the fake Omarchy
+controller is the same interpreter reporting Linux on a host named omarchy, the developer's machine
+is devbox and each worker behind the fake ssh is worker. No simulated machine inherits the real
+host name or kernel release, so the suite simulates the same roles on the real Omarchy controller.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -81,7 +85,8 @@ if drop.exists() and n >= int(drop.read_text()):
     sys.stderr.write("Connection reset by peer\n")
     sys.exit(255)
 env = {k: v for k, v in os.environ.items() if k not in ("FAKE_NODE", "BR_WORKERS", "BR_MAC_HOST", "TMPDIR")}
-env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host,
+# A worker is never the controller, even when the controller dispatching to it is.
+env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host, FAKE_NODE=WORKER_NODE,
            FAKE_PLATFORM=(box / "platform").read_text().strip(), BR_JOB_CACHE="0")
 for d in (box / "home", box / "queue"):
     d.mkdir(mode=0o700, exist_ok=True)
@@ -100,16 +105,24 @@ with open(target, "w") as f:
 os.chmod(target, 0o755)
 '''
 
+# The host names each simulated role declares. Only CONTROLLER_NODE is Omarchy to br run's detection.
+CONTROLLER_NODE, DEVELOPER_NODE, WORKER_NODE = "omarchy", "devbox", "worker"
+FAKE_SSH = FAKE_SSH.replace("WORKER_NODE", repr(WORKER_NODE))
+
+# FAKE_NODE is required: a process without a declared role would read the real host, which may be Omarchy.
 SITE = r'''
 import os, sys
 if os.environ.get("FAKE_PLATFORM"):
     sys.platform = os.environ["FAKE_PLATFORM"]
 if os.environ.get("FAKE_NODE"):
     import platform
-    platform.system = lambda: "Linux"
+    if os.environ["FAKE_NODE"] == "CONTROLLER_NODE":
+        platform.system = lambda: "Linux"
     platform.node = lambda: os.environ["FAKE_NODE"]
     platform.release = lambda: "6.0-generic"
-'''
+elif os.environ.get("FAKE_HOSTS"):
+    sys.exit("workflow fixture: this simulated process declares no FAKE_NODE role")
+'''.replace("CONTROLLER_NODE", CONTROLLER_NODE)
 
 # Every public test script in the throwaway repo: record who ran it and what it saw, fail on request.
 FIXTURE = r'''import json, os, sys
@@ -132,6 +145,37 @@ with open(os.environ["FAKE_LOG"], "a") as log:
 if marker and ("broken:" + name) in marker.split():
     print("AssertionError: %s found the renderer broken" % name)
     sys.exit(1)
+'''
+
+# tools/corpus.py at its public boundary, as the scene matrix runs one batch: print a new run folder, number
+# the batch's scenes from 0000 and leave a report and a dashboard of its own.
+RUNNER = r'''import json, os, subprocess, sys, tempfile
+from pathlib import Path
+key, backend = sys.argv[2], sys.argv[sys.argv.index("--backend") + 1]
+proof = json.loads(subprocess.check_output([sys.executable, "tools/ingest.py", "index",
+                                            "build/corpus/cache/" + key + ".blend"]))
+digest = proof["files"][0]["sha256"]
+os.makedirs("build/corpus/runs", exist_ok=True)
+folder = Path(tempfile.mkdtemp(prefix="run-", dir="build/corpus/runs")).resolve()
+print(folder)
+(folder / "0000-none").mkdir()
+for name in (backend + ".log", "cycles.png", backend + ".png", backend + ".error.png"):
+    (folder / "0000-none" / name).write_text(name + " of " + key)
+(folder / "index.html").write_text("the batch's own dashboard")
+row = dict(id=key, backend=backend, category="bsdf", area="materials", folder="0000-none", input_sha256=digest,
+           status="pass", replay="python3 tools/corpus.py run " + key,
+           metrics=dict(combined=dict(rmse=0, limit=.02, within_limit=True)))
+if "--ingest" in sys.argv:
+    row["ingestion"] = dict(source_sha256=digest, package_id="sha256:" + digest, replay="exact", serialized=proof)
+(folder / "report.json").write_text(json.dumps(dict(schema=1, planned=1, results=[row])))
+'''
+
+# tools/ingest.py index at its public boundary: every byte of the file accounted for.
+INDEX = r'''import hashlib, json, sys
+raw = open(sys.argv[2], "rb").read()
+print(json.dumps(dict(files=[dict(path=sys.argv[2], sha256=hashlib.sha256(raw).hexdigest(), size=len(raw),
+                                  decoded_bytes=len(raw), covered_bytes=len(raw), typed_blocks=1,
+                                  opaque_blocks=0, unknown_blocks=0)])))
 '''
 
 CHECK = r'''from typing import NamedTuple
@@ -258,9 +302,7 @@ class Workflow(unittest.TestCase):
         return box
 
     def run_tool(self, *args, controller=False, env=None):
-        full = dict(self.env, **(env or {}))
-        if controller:
-            full["FAKE_NODE"] = "omarchy"
+        full = dict(self.env, FAKE_NODE=CONTROLLER_NODE if controller else DEVELOPER_NODE, **(env or {}))
         proc = subprocess.run([PY, str(self.repo / "tools" / "test_workers.py"), *args], cwd=self.repo,
                               env=full, capture_output=True, text=True, timeout=600)
         return proc.returncode, proc.stdout + proc.stderr
@@ -486,12 +528,14 @@ class Workflow(unittest.TestCase):
 
     # ------------------------------------------------------------ unified command
 
-    def fleet_cli(self, *args, controller=True, fail_scenes=False, clean=False, make=False):
+    def fleet_cli(self, *args, controller=True, fail_scenes=False, clean=False, make=False, scenes=False):
         # Use real launcher, local selectors and SSH dispatcher, with tiny public
         # fixture scripts and a scene stage which records its public contract.
+        # With scenes, the real scene matrix runs instead (see scene_corpus).
         for path in ("br", "Makefile", "tools/check.py"):
             shutil.copy(ROOT / path, self.repo / path)
-        self.edit("tools/scene_tests.py", """import json, os, sys
+        if not scenes:
+            self.edit("tools/scene_tests.py", """import json, os, sys
 print("scenes " + json.dumps([sys.argv[1:], os.environ['BR_TEST_BACKENDS'],
       os.environ['BR_TEST_LOCAL_BACKENDS'], os.environ['BR_TEST_REMOTE_BACKENDS']]))
 sys.exit(int(os.environ.get('FAIL_SCENES', '0')))
@@ -504,9 +548,8 @@ sys.exit(int(os.environ.get('FAIL_SCENES', '0')))
         # The stub Sun does not support the live-mode CLI. Emulate a
         # Blender-free host so only the declared degraded modes are exercised.
         env = dict(self.env, BLENDER="no-test-blender", FAIL_SCENES=str(int(fail_scenes)))
-        if controller:
-            env["FAKE_NODE"] = "omarchy"
-        else:
+        env["FAKE_NODE"] = CONTROLLER_NODE if controller else DEVELOPER_NODE
+        if not controller:
             # Make one local Metal host independently of the actual test platform.
             (self.tmp / "site/sitecustomize.py").write_text(SITE + """
 if not os.environ.get("FAKE_HOST"):
@@ -635,6 +678,73 @@ if not os.environ.get("FAKE_HOST"):
                          {("LOCAL", "metal"), ("LOCAL", "cpu"), ("lab", "cpu"), ("lab", "cuda")}, out)
         self.assertFalse((self.repo / "build/br-cuda").exists())
 
+    def scene_corpus(self):
+        """Two pinned public scenes, already cached, and a corpus runner and indexer that answer at their
+        public boundaries. The first scene is one of the original set, so the two run in separate batches."""
+        ids = ["blender/bsdf/diffuse", "blender/bsdf/glass_furnace"]
+        blobs = {}
+        for key in ids:
+            raw = ("public scene %s\n" % key).encode()
+            path = self.repo / "build/corpus/cache" / (key + ".blend")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            blobs[key.split("/", 1)[1] + ".blend"] = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+        scenes = {key: dict(category="bsdf", path=key.split("/", 1)[1] + ".blend", kind="blend", reference=None)
+                  for key in ids}
+        self.edit("corpus/sources.json", json.dumps(dict(version=1, families=dict(blender=dict(
+            repository="blender/blender", revision="0" * 40, prefix="tests/files/render/", terms="test",
+            metadata="test", scenes=scenes, blobs=blobs)))))
+        self.edit("corpus/expanded.txt", ids[0] + "\n")
+        self.edit("corpus/required.txt", ids[0] + "\n")
+        self.edit("corpus/broad.txt", "\n".join(ids) + "\n")
+        self.edit("tools/corpus.py", RUNNER)
+        self.edit("tools/ingest.py", INDEX)
+        return ids
+
+    def test_fleet_run_is_one_folder_with_its_summary_scene_report_dashboard_and_scene_files(self):
+        self.host("lab")
+        ids = self.scene_corpus()
+        runs = self.repo / "build/test-runs"
+        status, out = self.fleet_cli("--backend", "cuda", scenes=True)
+        self.assertEqual(status, 0, out)
+        folder, = runs.iterdir()
+        self.assertIn("PASS cuda", out)
+        self.assertIn(os.path.relpath(folder, self.tmp), out)
+        names = [key.replace("/", "+") + ".cuda" for key in ids]
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(
+            ["summary.json", "workers.json", "workers.log", "report.json", "index.html", "batches.log", *names]), out)
+        self.assertEqual(json.loads((folder / "summary.json").read_text())["scenes"], "pass")
+        self.assertEqual(json.loads((folder / "workers.json").read_text())["counts"]["cuda"], {"pass": len(CUDA)})
+        report = json.loads((folder / "report.json").read_text())
+        self.assertEqual([(r["id"], r["backend"], r["status"], r["folder"]) for r in report["results"]],
+                         [(key, "cuda", "pass", name) for key, name in zip(ids, names)])
+        self.assertEqual(report["problems"], [])
+        # Each scene ran in a batch of its own that called its folder 0000-none. Here each has its own name.
+        for key, name in zip(ids, names):
+            self.assertEqual(sorted(p.name for p in (folder / name).iterdir()),
+                             ["cuda.error.png", "cuda.log", "cuda.png", "cycles.png"])
+            self.assertEqual((folder / name / "cuda.log").read_text(), "cuda.log of " + key)
+        # The one dashboard links the report and every image, and each link leads to a file of this run.
+        targets = set(re.findall(r'(?:href|src)="([^"]+)"', (folder / "index.html").read_text()))
+        self.assertEqual(targets, {"report.json"} | {"%s/%s.png" % (name, image) for name in names
+                                                     for image in ("cycles", "cuda", "cuda.error")})
+        self.assertEqual([t for t in targets if not (folder / t).is_file()], [])
+        # No batch left a folder, a report or a dashboard beside the run.
+        self.assertEqual(list((self.repo / "build/corpus/runs").iterdir()), [])
+        # A second run takes a folder of its own, names its files, and leaves the first as it was.
+        first = {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+        status, out = self.fleet_cli("--backend", "cuda", "--verbose", scenes=True)
+        self.assertEqual(status, 0, out)
+        second, = set(runs.iterdir()) - {folder}
+        for line in ("Test reports: %s" % second, "Scene dashboard: %s" % (second / "index.html"),
+                     "Scene report: %s" % (second / "report.json")):
+            self.assertIn(line, out)
+        self.assertEqual({str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob("*") if p.is_file()},
+                         first)
+        self.assertEqual(sorted(p.name for p in second.iterdir()), sorted(
+            ["summary.json", "workers.json", "report.json", "index.html", "batches.log", *names]), out)
+        self.assertEqual(list((self.repo / "build/corpus/runs").iterdir()), [])
+
     def test_fleet_filter_no_implicit_cpu_on_controller_and_failure_aggregation(self):
         self.host("lab")
         self.edit("tests/marker.txt", "broken:cuda_dense")
@@ -707,6 +817,28 @@ if not os.environ.get("FAKE_HOST"):
         self.assertFalse(self.runs())
 
     # ------------------------------------------------------------ controller
+
+    def test_declared_role_not_the_real_host_decides_controller_behavior(self):
+        # Negative control: one fixture, one command line, opposite outcomes by declared role alone.
+        self.edit("src/cuda.cu", "// edited\n")
+        status, out = self.run_tool()
+        self.assertEqual(status, 0, out)
+        self.assertIn("SKIP remote tests", out)
+        self.assertNotIn("Omarchy is the controller", out)
+        status, out = self.run_tool(controller=True)
+        self.assertEqual(status, 1, out)
+        self.assertIn("Omarchy is the controller", out)
+        self.assertEqual(self.runs(), [])
+        # The public role report of make test: only the declared controller is the dispatch-only controller.
+        for name, node, expect in (("developer", DEVELOPER_NODE, "local"), ("controller", CONTROLLER_NODE, "controller"),
+                                   ("worker", WORKER_NODE, "local")):
+            probe = subprocess.run([PY, str(ROOT / "tools" / "check.py"), "--role"], cwd=self.tmp,
+                                   env=dict(self.env, FAKE_NODE=node), capture_output=True, text=True, timeout=60)
+            self.assertEqual((probe.returncode, probe.stdout.strip()), (0, expect), (name, probe.stderr))
+        # A simulated process with no declared role fails instead of reading the real host.
+        undeclared = subprocess.run([PY, "-c", "pass"], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(undeclared.returncode, 0)
+        self.assertIn("declares no FAKE_NODE role", undeclared.stderr)
 
     def test_controller_without_workers_fails_with_a_fix(self):
         status, out = self.run_tool(controller=True)

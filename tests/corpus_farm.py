@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Public CLI contracts of tools/corpus.py run --farm: routing, privacy, fallback and fidelity.
+"""Public CLI contracts of tools/corpus.py run --farm: routing, privacy, fallback, fidelity and run folders.
 
   python3 tests/corpus_farm.py [--keep]
 
@@ -16,7 +16,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -153,6 +155,17 @@ SCENES = {
 }
 
 
+def blend(text):
+    """The smallest file tools/ingest.py indexes as a .blend, carrying a scene's text for the fake Blender."""
+    dna = (b"SDNANAME" + struct.pack("<I", 1) + b"val\0" + b"TYPE" + struct.pack("<I", 2) + b"int\0Obj\0"
+           + b"TLEN" + struct.pack("<2H", 4, 4) + b"STRC" + struct.pack("<I4H", 1, 1, 1, 0, 0))
+
+    def record(tag, data=b""):
+        return struct.pack("<4sIIII", tag, len(data), 0, 0, 1) + data
+
+    return b"BLENDER_v279" + record(b"DATA", b"\n" + text.encode()) + record(b"DNA1", dna) + record(b"ENDB")
+
+
 def executable(path, text, **fill):
     text = text.replace("#!PYTHON", "#!" + PY)
     for key, value in fill.items():
@@ -202,7 +215,10 @@ class World:
             # Sidecar candidates of the real catalog are not cached here, so none is sent.
         (repo / "corpus/sources.json").write_text(json.dumps(data))
         (repo / "corpus/pilot.txt").write_text("\n".join(SCENES) + "\n")
-        (repo / "corpus/expanded.txt").write_text("\n".join(SCENES) + "\n")
+        # The scene matrix reads the real lists, where every scene here is one of the original 104.
+        for name in ("expanded.txt", "broad.txt"):
+            shutil.copy(ROOT / "corpus" / name, repo / "corpus" / name)
+        (repo / "corpus/required.txt").write_text("\n".join(list(SCENES)[:2]) + "\n")
         # An unpinned file beside the pinned ones in the cache, and one inside a run folder.
         (cache / "cache/blender/shader/zz-private.blend").write_text(SECRET + " cache\n")
         (cache / "runs").mkdir()
@@ -270,6 +286,18 @@ class World:
                                 text=True, timeout=timeout, env=full, cwd=self.tmp)
         assert result.returncode == code and "Traceback" not in result.stderr, (args, result)
         return result
+
+    def matrix(self, *ids, code=0, wait=True, **backends):
+        """The scene matrix as br test starts it. BR_TEST_* names what is built here and what workers offer."""
+        env = dict(self.env, PATH=str(self.local_blender) + os.pathsep + self.env["PATH"], BR_TEST_STRICT="0",
+                   **backends)
+        proc = subprocess.Popen([PY, str(self.repo / "tools/scene_tests.py"), "--verbose", "--offline", *ids],
+                                cwd=self.tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if not wait:
+            return proc
+        out, err = proc.communicate(timeout=240)
+        assert proc.returncode == code and "Traceback" not in err, (ids, proc.returncode, out, err)
+        return out
 
     def report(self, result):
         folder = Path(result.stdout.splitlines()[0])
@@ -593,6 +621,123 @@ def check_safeguards(w):
     assert result.returncode and "disk reserve (--disk-reserve-mib)" in result.stderr, result
 
 
+def check_matrix(w):
+    """The scene matrix on real batches: a farm batch and a local batch fill one flat run folder."""
+    w.reset()
+    w.host("w1")
+    w.host("w2")
+    repo, ids = w.repo, list(SCENES)
+    runs, pins = repo / "build/corpus/runs", repo / "corpus/sources.json"
+    files = {key: [repo / "build/corpus" / kind / "blender" / (key.split("/", 1)[1] + ".blend")
+                   for kind in ("cache", "pointers")] for key in ids}
+    saved = {path: path.read_bytes() for path in [pins, *sum(files.values(), [])]}
+    earlier = runs / "run-earlier/0000-none/cpu.log"
+    earlier.parent.mkdir(parents=True)
+    earlier.write_text("an earlier run")
+    try:
+        # The matrix indexes every source first, so each scene becomes a real, if tiny, .blend.
+        data = json.loads(pins.read_text())
+        for key, (body, pointer) in files.items():
+            raw = blend(SCENES[key][0])
+            body.write_bytes(raw)
+            pointer.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n" % (
+                hashlib.sha256(raw).hexdigest(), len(raw)))
+            data["families"]["blender"]["blobs"][key.split("/", 1)[1] + ".blend"] = hashlib.sha1(
+                b"blob %d\0" % pointer.stat().st_size + pointer.read_bytes()).hexdigest()
+        pins.write_text(json.dumps(data))
+        files[ids[5]][0].unlink()  # one scene was never fetched
+
+        # As under br test: cuda is on the farm, cpu and metal are built here. Workers export, render the
+        # reference and cuda, metal renders here from what they return, and cpu is a second, local batch.
+        # Both batches number their scenes from 0000.
+        run = repo / "build/test-runs/run-one"
+        run.mkdir(parents=True)
+        (run / "summary.json").write_text("the run's summary")
+        out = w.matrix(*ids, code=1, BR_TEST_BACKENDS="cpu,cuda,metal", BR_TEST_LOCAL_BACKENDS="cpu,metal",
+                       BR_TEST_REMOTE_BACKENDS="cuda", BR_TEST_REPORT_DIR=str(run))
+        assert f"Scene dashboard: {run / 'index.html'}" in out and f"Scene report: {run / 'report.json'}" in out
+        report = json.loads((run / "report.json").read_text())
+        got = rows(report)
+        assert len(got) == len(report["results"]) == report["planned"] == 3 * len(ids)
+        outcomes = dict({key: outcome for key, (_, outcome) in SCENES.items()}, **{ids[5]: "skipped"})
+        names = {(key, b): key.replace("/", "+") + (".cpu" if b == "cpu" else ".cuda-metal")
+                 for key in ids for b in ("cpu", "cuda", "metal")}
+        for (key, backend), row in got.items():
+            assert row["status"] == outcomes[key] and row["folder"] == names[key, backend], row
+            case = run / row["folder"]
+            if "metrics" in row:
+                # Scores are those of one machine, and the folder holds what they were measured from.
+                assert row["metrics"] == got[key, "cpu"]["metrics"], (key, backend)
+                held = {p.name for p in case.iterdir()}
+                assert held >= {"blender.log", "metadata.json", "cycles.pfm", "cycles.png", *(
+                    backend + end for end in (".log", ".pfm", ".png", ".error.png"))}, (key, backend, held)
+                assert "scene.br" not in held, "a matrix batch keeps no exported scene"
+            elif row["status"] == "unsupported":
+                assert (case / "blender.log").is_file() and (case / "metadata.json").is_file()
+            else:
+                assert "offline cache miss" in row["detail"] and not case.exists(), row
+        assert got[ids[0], "cuda"]["provenance"]["route"] == "farm"
+        assert got[ids[0], "metal"]["provenance"]["route"] == "farm+local"
+        assert got[ids[0], "cpu"]["provenance"]["route"] == "local"
+        assert got[ids[5], "cuda"]["provenance"]["route"] == "local-fallback"
+        # The run folder is the whole run: its own files, one report, one dashboard, the batch log and a folder
+        # per scene and backend group that has evidence. A failed scene is a row, not a blocking problem.
+        assert sorted(p.name for p in run.iterdir()) == sorted(
+            ["index.html", "report.json", "summary.json", "batches.log",
+             *{names[k] for k in names if k[0] != ids[5]}])
+        assert (run / "summary.json").read_text() == "the run's summary"
+        assert report["problems"] and all(ids[5] in problem for problem in report["problems"]), report["problems"]
+        assert got["blender/texture/checker", "cuda"]["status"] == "fail"
+        # Neither batch left a folder, a report or a dashboard of its own, and the earlier run is as it was.
+        assert [p.name for p in runs.iterdir()] == ["run-earlier"], list(runs.iterdir())
+        assert earlier.read_text() == "an earlier run" and not list(repo.glob("build/**/.farm"))
+        # Every link of the one dashboard leads to a file of this run.
+        targets = set(re.findall(r'(?:href|src)="([^"]+)"', (run / "index.html").read_text()))
+        assert targets == {"report.json"} | {f"{r['folder']}/{name}.png" for r in report["results"] if "metrics" in r
+                                             for name in ("cycles", r["backend"], r["backend"] + ".error")}
+        # Four compared scenes, each with one reference per backend group: cpu, and cuda with metal.
+        assert len(targets) == 1 + 4 * (3 + 5) and all((run / target).is_file() for target in targets), targets
+
+        # A row's replay reproduces it on this machine, in a run folder of its own as tools/corpus.py lays it out.
+        failed = got["blender/texture/checker", "cuda"]
+        folder, again = w.report(w.run(*shlex.split(failed["replay"])[2:], code=1))
+        row, = again["results"]
+        assert row["status"] == "fail" and row["metrics"] == failed["metrics"] and row["folder"] == "0000-none"
+        assert folder.parent == runs and {p.name for p in folder.iterdir()} == {"index.html", "report.json",
+                                                                                "0000-none"}
+        assert (folder / "0000-none/cuda.log").is_file() and (folder / "0000-none/scene.br").is_file()
+        # A report written before this layout names sibling batch folders. It still compares with a new one.
+        old = runs / "matrix-old"
+        old.mkdir()
+        moved = dict(row, folder=f"../{folder.name}/{row['folder']}")
+        (old / "report.json").write_text(json.dumps(dict(schema=1, settings=report["settings"], runs=[folder.name],
+                                                         results=[moved])))
+        for pair in ((old, run), (run, old)):
+            agree = json.loads(w.run("agree", *pair, "--pair", "cuda:cuda").stdout)
+            assert agree["pairs"][0]["same"] == 1 and not agree["pairs"][0]["differ"], agree
+            assert agree["references"]["compared"] == agree["references"]["identical"] == 1, agree
+        # Two matrices at once, on their own: each fills a new folder and nothing is left beside them.
+        local = dict(BR_TEST_BACKENDS="cpu", BR_TEST_LOCAL_BACKENDS="cpu", BR_TEST_REMOTE_BACKENDS="")
+        procs = [w.matrix(*ids[:2], wait=False, **local) for _ in range(2)]
+        alone = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=240)
+            assert proc.returncode == 0 and "Traceback" not in err, (out, err)
+            alone.append(Path(re.search(r"^Scene dashboard: (.+)/index\.html$", out, re.M)[1]))
+        assert {p.name for p in runs.iterdir()} == {"run-earlier", "matrix-old", folder.name, *(p.name for p in alone)}
+        assert len(set(alone)) == 2 and all(p.parent == runs and p.name.startswith("matrix-") for p in alone)
+        for path in alone:
+            report = json.loads((path / "report.json").read_text())
+            assert [(r["id"], r["status"], r["folder"]) for r in report["results"]] == [
+                (key, "pass", names[key, "cpu"]) for key in ids[:2]] and not report["problems"]
+            assert sorted(p.name for p in path.iterdir()) == sorted(
+                ["index.html", "report.json", "batches.log", *(names[key, "cpu"] for key in ids[:2])])
+            assert all((path / names[key, "cpu"] / "cpu.png").is_file() for key in ids[:2])
+    finally:
+        for path, raw in saved.items():
+            path.write_bytes(raw)
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="br-corpus-farm-")).resolve()
     try:
@@ -603,6 +748,7 @@ def main():
         check_privacy(w, farm)
         check_fallback(w)
         check_safeguards(w)
+        check_matrix(w)
         after = (git(w.repo, "status", "--porcelain", "--untracked-files=all"), git(w.repo, "rev-parse", "HEAD"),
                  git(w.repo, "for-each-ref"), git(w.repo, "stash", "list"))
         assert before == after, "a farm run changed the checkout, its refs or its stash"
@@ -611,7 +757,7 @@ def main():
             print("kept", tmp)
         else:
             shutil.rmtree(tmp, ignore_errors=True)
-    print("corpus farm routing, privacy, fallback, fidelity and safeguards passed")
+    print("corpus farm routing, privacy, fallback, fidelity, safeguards and run folders passed")
 
 
 if __name__ == "__main__":

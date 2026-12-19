@@ -4,8 +4,8 @@
 
   python3 tools/corpus_bias.py SWEEP_A SWEEP_B [--backend cpu] [--json out.json]
 
-A sweep is a scene matrix folder (build/corpus/runs/matrix-*, whose report lists its runs), a single run folder, or
-a text file naming run folders one per line. The two sweeps must use disjoint sets of candidate and
+A sweep is a scene matrix folder (a br test run in build/test-runs, a build/corpus/runs/matrix-* folder, or an
+older matrix whose report lists its runs), a single run folder, or a text file naming run folders one per line. The two sweeps must use disjoint sets of candidate and
 reference seeds and otherwise equal render settings. Each scene/backend must appear once per sweep at most.
 Mutations depend on the seed and cannot be paired. Kept images are enough, so --compact runs work.
 

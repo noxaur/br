@@ -2,6 +2,7 @@
 
 ## Next
 
+- Stop tools/check.py from putting the BLENDER folder (for example /usr/bin) ahead of PATH, which shadows user tools such as make.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Resolve the persistent bright bias on openvdb_smoke against pinned Cycles with matched light and grid interpolation controls.
@@ -135,8 +136,8 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Verify EXR normals, depth edges and transparency thresholds.
 - Check Pixel Jitter schedules and support custom offsets.
 - Document numeric boundaries and texture row order with CLI examples.
+- Make `br tui` and `br bench` reject integers the renderer rejects, such as `4_0` and non-ASCII digits.
 - Diagnose duplicate `camera` and `hit_clamp` records.
-- Fuzz argument order and missing or repeated flags with replays.
 - Check adaptive stopping on rare bright paths and low coverage.
 
 ## Workers
@@ -150,6 +151,8 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Bring pc3 back onto the tailnet. It has been offline for every corpus farm run.
 - Run corpus farm jobs through the Mac reverse bridge, so a Linux controller can route Metal as well.
 - Write `scene.br` with LF line endings on Windows, so exports hash the same on every host.
+- Run `tests/scene_tests.py` and `tests/corpus_farm.py` on the Omarchy controller. Their throwaway checkouts inherit the real `*-omarchy` kernel name, so `tools/corpus.py` refuses to render in them.
+- Let `tests/corpus_farm.py` find `git` and the shell tools when Blender is installed in `/usr/bin`. It drops every `PATH` folder that holds a `blender`.
 
 ## Ingestion
 
