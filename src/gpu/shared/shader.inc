@@ -449,10 +449,13 @@ BR_FN void shaderBumpOffset(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
         begin = i+3;
     }
 }
-BR_NOINLINE ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
+// Metal cannot lower the out-of-line return of the full ShaderSurface with
+// hair data. Write into caller storage and keep the interpreter out of line.
+BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
+                                 BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
                                  int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
                                  float metallic, float roughness, BR_VEC emission,
-                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true, bool domain = false) {
+                                 float pick, bool scatter, bool allowPass, bool refract, bool domain) {
     const int first = 7;
     float r[256];
     r[0] = 0;
@@ -589,7 +592,7 @@ BR_NOINLINE ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FR
                 avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
             }
         }
-        ShaderSurface result = {};
+        result = ShaderSurface{};
         result.averageNormal=dot(avgN,avgN)>1e-30f ? BR_NORM(avgN) : ctx.normal;
         result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
                            lower(higher(le.z,-1e12f),1e12f)};
@@ -732,7 +735,7 @@ BR_NOINLINE ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FR
                 }
             }
         }
-        return result;
+        return;
     }
     if (program[0].y != 0) {
         bool diffuseWeight = program[1].z != 0;
@@ -754,7 +757,15 @@ BR_NOINLINE ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FR
     emission.z = lower(higher(emission.z, 0) * strength, 1e12f);
     auto pass = program[3];
     BR_VEC tint = {higher(r[int(pass.x)], 0), higher(r[int(pass.y)], 0), higher(r[int(pass.z)], 0)};
-    ShaderSurface result = {base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};
+    result = ShaderSurface{base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};
+}
+BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
+                                 int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
+                                 float metallic, float roughness, BR_VEC emission,
+                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true, bool domain = false) {
+    ShaderSurface result;
+    evaluateSurface(result, program, pixels, corners, uvIndex, hit, position, ctx, base,
+                    metallic, roughness, emission, pick, scatter, allowPass, refract, domain);
     return result;
 }
 // Evaluate at the actual triangle sample for both path hits and mesh light samples.
