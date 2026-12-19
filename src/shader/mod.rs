@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 mod closure;
 use closure::Closure;
-pub use closure::HairLobe;
+pub use closure::{HairLobe, WalkMethod};
 mod context;
 pub use context::{Context, PathState};
 use context::{Field, shader_facing, shader_fresnel};
@@ -94,6 +94,9 @@ fn integer_math(op: u8, a: f32, b: f32, c: f32) -> f32 {
 
 fn safe_floor_mod(a: f32, b: f32) -> f32 {
     if b == 0. { 0. } else { a - (a / b).floor() * b }
+}
+fn natural_log(a: f32) -> f32 {
+    if a > 0. { a.ln() } else { 0. }
 }
 fn safe_pow(a: f32, b: f32) -> f32 {
     if b == 0. {
@@ -211,6 +214,7 @@ impl<const N: usize> ValueProgram<N> {
 #[derive(Clone, Copy)]
 enum Instruction {
     Bump {
+        center_normals: bool,
         normal: [u8; 3],
         height: u8,
         strength: u8,
@@ -248,6 +252,7 @@ impl Instruction {
             Self::Texture(t) => t.pack(data),
             Self::Context(field, lane) => data.push([-21., field as u8 as f32, lane.into(), 0.]),
             Self::Bump {
+                center_normals,
                 normal: [x, y, z],
                 height,
                 strength,
@@ -256,7 +261,7 @@ impl Instruction {
             } => data.extend([
                 [-20., x.into(), y.into(), z.into()],
                 [height, strength, distance, width].map(f32::from),
-                [0.; 4],
+                [u8::from(center_normals) as f32, 0., 0., 0.],
             ]),
             Self::TangentNormal([x, y, z], strength, [t, b, n]) => data.extend([
                 [-41., x.into(), y.into(), z.into()],
@@ -377,7 +382,37 @@ impl Builder {
             let scalar = |id| self.get(id)?.scalar();
             let mut optics = None;
             let mut film = None;
+            let mut conductor = None;
+            let mut beckmann = false;
             let args = match (kind, args) {
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [core @ .., "film", t, eta, ior],
+                ) => {
+                    film = Some([scalar(t)?, scalar(eta)?, scalar(ior)?]);
+                    core
+                }
+                _ => args,
+            };
+            let args = match (kind, args) {
+                ("principled" | "anisotropic", [core @ .., "beckmann"]) => {
+                    beckmann = true;
+                    core
+                }
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [
+                        core @ ..,
+                        "conductor",
+                        distribution @ ("beckmann" | "ggx" | "multi_ggx"),
+                        eta,
+                        k,
+                    ],
+                ) => {
+                    conductor = Some([color(eta)?, color(k)?]);
+                    beckmann = *distribution == "beckmann";
+                    core
+                }
                 (
                     "glass"
                     | "glass_multi"
@@ -395,21 +430,16 @@ impl Builder {
                     });
                     core
                 }
-                (
-                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
-                    [core @ .., "film", t, eta, ior],
-                ) => {
-                    film = Some([scalar(t)?, scalar(eta)?, scalar(ior)?]);
-                    core
-                }
                 _ => args,
             };
             let opaque = closure::OpaqueFlags {
+                conductor,
+                beckmann,
                 multi: kind.ends_with("_multi"),
                 film,
             };
             let (args, normal) = match (kind, args) {
-                ("subsurface", [_, _, _, "walk", _, _, _, n])
+                ("subsurface", [_, _, _, "walk" | "skin" | "legacy", _, _, _, n])
                 | ("subsurface", [_, _, _, "walk", _, n])
                 | ("diffuse" | "diffuse_weight" | "translucent", [_, n])
                 | ("toon" | "refraction_beckmann", [_, _, _, n])
@@ -523,14 +553,32 @@ impl Builder {
                     scalar(scale)?,
                     color(radius)?,
                     normal,
-                    Some([scalar(g)?, 0, 0]),
+                    Some(([scalar(g)?, 0, 0], WalkMethod::RandomWalk)),
                 ),
-                ("subsurface", [c, scale, radius, "walk", g, ior, r]) => Closure::Subsurface(
+                (
+                    "subsurface",
+                    [
+                        c,
+                        scale,
+                        radius,
+                        mode @ ("walk" | "skin" | "legacy"),
+                        g,
+                        ior,
+                        r,
+                    ],
+                ) => Closure::Subsurface(
                     color(c)?,
                     scalar(scale)?,
                     color(radius)?,
                     normal,
-                    Some([scalar(g)?, scalar(ior)?, scalar(r)?]),
+                    Some((
+                        [scalar(g)?, scalar(ior)?, scalar(r)?],
+                        match *mode {
+                            "skin" => WalkMethod::Skin,
+                            "legacy" => WalkMethod::Legacy,
+                            _ => WalkMethod::RandomWalk,
+                        },
+                    )),
                 ),
                 ("hair_reflection" | "hair_transmission", [c, offset, u, v, tangent @ ..])
                     if tangent.len() <= 1 =>
@@ -542,6 +590,18 @@ impl Builder {
                         tangent.first().map(|t| color(t)).transpose()?,
                     )
                 }
+                ("hair_huang", [sigma, r, aspect, ior, offset, weights]) => Closure::Hair(
+                    3,
+                    color(sigma)?,
+                    [
+                        scalar(r)?,
+                        scalar(aspect)?,
+                        0,
+                        scalar(ior)?,
+                        scalar(offset)?,
+                    ],
+                    Some(color(weights)?),
+                ),
                 ("hair_chiang", [sigma, r, radial, coat, ior, offset]) => Closure::Hair(
                     2,
                     color(sigma)?,
@@ -572,8 +632,9 @@ impl Builder {
             return Ok(());
         }
         let v = match (op, args) {
-            ("bump", [h, s, d, w, n]) => {
+            ("bump", [h, s, d, w, n] | [h, s, d, w, n, "center_normals"]) => {
                 let first = self.emit(Instruction::Bump {
+                    center_normals: args.len() == 6,
                     height: self.get(h)?.scalar()?,
                     strength: self.get(s)?.scalar()?,
                     distance: self.get(d)?.scalar()?,
@@ -683,6 +744,7 @@ impl Builder {
                     "sqrt" => Op::Sqrt,
                     "sin" => Op::Sin,
                     "asin" => Op::Asin,
+                    "ln" => Op::Ln,
                     "cos" => Op::Cos,
                     _ => return Err(format!("invalid operation or arity for {op}")),
                 };
@@ -924,9 +986,9 @@ impl Program {
             .any(|c| matches!(c, Closure::Subsurface(_, _, _, _, Some(_))))
     }
     pub fn uses_glass_table(&self) -> bool {
-        self.surface
-            .iter()
-            .any(|c| matches!(c, Closure::Glass(_,_,_,_,f) if f.multi))
+        self.surface.iter().any(|c| {
+            matches!(c, Closure::Glass(_,_,_,_,f) if f.multi) || matches!(c, Closure::Hair(3, ..))
+        })
     }
     /// GPU header has a count and output register indices. Zero means
     /// retain the existing material value, including any texture mapping.
@@ -997,13 +1059,25 @@ impl Program {
         let mut r = [0.; 256];
         r[1..4].copy_from_slice(&position.array().map(|v| v as f32));
         r[4..6].copy_from_slice(&uv);
-        // A Bump samples the exact same typed height graph at two neighboring
-        // points. Replaying a prefix avoids cloning nodes or recursively
-        // evaluating earlier normal layers, each with its own filter width.
+        self.bump_prefix(&self.code, &mut r, ctx, &sample, true);
+        r
+    }
+
+    // At each displaced height sample recompute earlier bump normals at
+    // that point, including their own two offsets. Stop at second order.
+    fn bump_prefix(
+        &self,
+        code: &[Instruction],
+        r: &mut [f32; 256],
+        ctx: Context<'_>,
+        sample: &impl Fn(&Mapping, f32, f32) -> Vec3,
+        second_order: bool,
+    ) {
         let mut start = 0;
         let mut dst = FIRST;
-        for (i, &op) in self.code.iter().enumerate() {
+        for (i, &op) in code.iter().enumerate() {
             let Instruction::Bump {
+                center_normals,
                 normal,
                 height,
                 strength,
@@ -1013,22 +1087,26 @@ impl Program {
             else {
                 continue;
             };
-            dst = self.values(&self.code[start..i], dst, &mut r, ctx, &sample);
+            dst = self.values(&code[start..i], dst, r, ctx, sample);
             let load = |id: u8| r[id as usize];
             let width = load(width).max(0.);
             let offset = |dp: Vec3, duv: [f32; 2], db: [f32; 2]| {
                 let mut shifted = ctx;
-                let mut scratch = r;
-                let p = position + dp * width as f64;
+                let mut scratch = *r;
+                let p = Vec3::from([r[1], r[2], r[3]]) + dp * width as f64;
                 scratch[1..4].copy_from_slice(&p.array().map(|v| v as f32));
                 for k in 0..2 {
                     scratch[4 + k] += duv[k] * width;
                     shifted.bary[k] += db[k] * width;
                 }
-                self.values(&self.code[..i], FIRST, &mut scratch, shifted, &sample);
+                if second_order && start > 0 && !center_normals {
+                    self.bump_prefix(&code[..i], &mut scratch, shifted, sample, false);
+                } else {
+                    self.values(&code[..i], FIRST, &mut scratch, shifted, sample);
+                }
                 scratch[height as usize]
             };
-            let n = read_normal(Some(normal), &r).unwrap_or(ctx.normal);
+            let n = read_normal(Some(normal), r).unwrap_or(ctx.normal);
             let q = apply_bump(
                 [load(strength).max(0.), load(distance), width],
                 n,
@@ -1043,8 +1121,7 @@ impl Program {
             dst += op.width();
             start = i + 1;
         }
-        self.values(&self.code[start..], dst, &mut r, ctx, &sample);
-        r
+        self.values(&code[start..], dst, r, ctx, sample);
     }
 
     pub(crate) fn resolve(

@@ -87,9 +87,13 @@ pub struct Screen {
 }
 #[derive(Default, Clone)]
 pub struct Triangle {
-    /// Nonzero for a ray-facing tapered segment from a to b. The third
+    /// Endpoint radii for a ribbon, round segment or sphere (a == b). The third
     /// corner duplicates a, including attributes, so u runs along the strand.
-    pub ribbon: [f32; 2],
+    pub radii: [f32; 2],
+    /// Bit 0 closes an interior join, bit 1 selects a round tube, 4 is a sphere.
+    pub curve_flags: u8,
+    /// Shared cross sections on either side of a bend.
+    pub curve_tangents: Option<Box<[V; 2]>>,
     pub a: V,
     // Preserve identical endpoints on both sides of every shared edge.
     // Adding rounded edges back to a can move the endpoint by an ulp.
@@ -288,6 +292,7 @@ pub struct Light {
 /// rays and rays leaving glass see as Cycles does; a zero angle is a delta no ray sees.
 #[derive(Clone, Copy)]
 pub struct Sun {
+    pub blocker: u32,
     pub link: u32,
     pub direction: V,
     pub angle: f64,
@@ -400,7 +405,7 @@ impl Light {
         }
     }
 }
-/// `hit_clamp D I uniform|tree`: also clamp each sampled point light as Cycles clamps one
+/// `hit_clamp D I uniform|tree` weights each sampled point light as Cycles clamps one
 /// selected light sample, at selection probability times the limit. `Uniform` selects with
 /// 1/N (light tree off); `Tree` with normalized mean RGB power * max(0, cos) / d^2 before
 /// occlusion (light tree on, at most two lights).
@@ -411,6 +416,7 @@ pub enum PointClamp {
 }
 #[derive(Default, Clone)]
 pub struct Scene {
+    /// Direct and indirect mean absolute RGB limits per film contribution.
     pub hit_clamp: Option<[f64; 2]>,
     /// Point light selection for hit_clamp; None when absent or both limits are 0.
     pub point_clamp: Option<PointClamp>,
@@ -1217,12 +1223,17 @@ impl Parser {
         };
         let kind = f.word();
         let error = |s: &str| format!("line {ln}: {s}");
-        if self.asset.is_some() && !matches!(kind, "" | "tri" | "strand" | "patch" | "endasset") {
+        if self.asset.is_some()
+            && !matches!(
+                kind,
+                "" | "tri" | "strand" | "sphere" | "patch" | "endasset"
+            )
+        {
             return Err(error("expected asset geometry or endasset"));
         }
         let s = &mut self.scene;
         match kind {
-            "asset" | "endasset" | "instance" | "strand" | "patch" => {
+            "asset" | "endasset" | "instance" | "strand" | "sphere" | "patch" => {
                 self.geometry_record(kind, &mut f).map_err(|e| error(&e))?;
             }
             "" => return Ok(()),
@@ -1456,7 +1467,7 @@ impl Parser {
                     0
                 };
                 let emitter = f.blocker();
-                // Ray types that pass through the object: 1 camera, 2 diffuse, 4 glossy, 8 transmission.
+                // Ray types that pass through the object: 1 camera, 2 diffuse, 4 glossy, 8 transmission, 64 volume.
                 let mut hidden = 0;
                 for (bit, name) in ["nocamera", "nodiffuse", "noglossy", "notransmission"]
                     .into_iter()
@@ -1464,6 +1475,7 @@ impl Parser {
                 {
                     hidden |= u32::from(f.flag(name)) << bit;
                 }
+                hidden |= u32::from(f.flag("novolume")) << 6;
                 // High bits are film roles, independent of ray visibility.
                 hidden |= u32::from(f.flag("shadow_catcher")) << 4;
                 hidden |= u32::from(f.flag("holdout")) << 5;
@@ -1842,6 +1854,7 @@ impl Parser {
                 }
                 s.suns.push(Sun {
                     link: f.link(),
+                    blocker: f.blocker(),
                     direction: direction * length.recip(),
                     angle,
                     irradiance,

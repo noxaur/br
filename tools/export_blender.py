@@ -18,7 +18,7 @@ Format (whitespace separated, one record per line, '#' comments):
       and see the world beyond it; a ray through a portal is no longer limited)
   fisheye fov_deg | equiangular | cylindrical left_deg right_deg bottom_height top_height
   mirror_x
-  object id [exclude receiver_mask] [unblock shadow_mask] [blocker group] [nocamera] [nodiffuse] [noglossy] [notransmission]
+  object id [exclude receiver_mask] [unblock shadow_mask] [blocker group] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
       (rays of a hidden type pass through: diffuse or glossy by the scatter that produced the ray, and a
        transmitted ray also sees objects visible to transmission)
   pixel_aspect width_over_height
@@ -31,11 +31,10 @@ Format (whitespace separated, one record per line, '#' comments):
       (Camera and Volume Scatter visibility, optionally multiply RGB by a preceding equirectangular texture;
        poles stops latitude filtering at the first and last rows instead of wrapping, for a baked Sky Texture.
        projective samples a repeating tile at mapped ray coordinates (x/z, y/z) with nearest filtering.)
-  hit_clamp direct indirect [uniform|tree]  (only with --sample-clamp and a nonzero Cycles Clamp Direct or Indirect;
-      without a suffix it limits ray hits and world escape only; uniform (Light Tree off) or tree (Light Tree on,
-      at most two lights) also limits each sampled point light at its selection probability times the limit. The
-      suffix is written only when sample_clamp_issues finds nothing; otherwise the plain record and a warning)
-  sun dx dy dz angle Er Eg Eb [disc (bottom rgb) (top rgb) horizon] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume]
+  hit_clamp direct indirect [uniform|tree]  (exported for nonzero Cycles limits)
+      Limits hits, world escape, sampled lights and volume contributions. The optional suffix
+      accounts for point selection probabilities. --sample-clamp reports selection differences.
+  sun dx dy dz angle Er Eg Eb [disc (bottom rgb) (top rgb) horizon] [nocamera] [nodiffuse] [noglossy] [notransmission] [novolume] [link group] [blocker group]
       (one per Blender Sun; direction
       toward the source; angle in [0, pi] is the full angular diameter in radians; RGB is perpendicular irradiance,
       Strength x Color, times pi sin^2(angle/2) when Normalize is off; a finite disk has radiance
@@ -58,7 +57,8 @@ Format (whitespace separated, one record per line, '#' comments):
   tex name width height encoding (follow with height rows of hex RGB32F)
   asset name                     (start reusable local geometry, end with an endasset record)
   instance name (m00 m01 m02 tx m10 m11 m12 ty m20 m21 m22 tz) [motion (closing transform)] [instance_attr r g b a]...
-  strand mat sides point_count (x y z radius)*point_count
+  strand mat sides point_count (x y z radius)*point_count [ribbon|round]
+  sphere mat x y z radius [point_attr r g b a]...
   patch mat level (x y z)*4 [displace h0 h1 h2 h3]
   tri mat ax ay az bx by bz cx cy cz [graph_attr (r g b a)*3]... [graph_uv au av bu bv cu cv] [n nax nay naz nbx nby nbz ncx ncy ncz]
       [uv texture filter au av bu bv cu cv | noise_ramp detail rough (position r g b)*2 (px py pz)*3]
@@ -216,10 +216,6 @@ SPECIAL_MAX = 1e9
 # Ray visibility a medium box must keep for br's volume model to match Cycles.
 BOX_VISIBILITY = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
                   "visible_volume_scatter", "visible_shadow")
-
-
-# Particle paths keep every render step up to this many segments per system (two million triangles).
-HAIR_SEGMENTS_MAX = 262144
 
 
 # src/scene/mod.rs MAX_SUNS: the most sun records br accepts.
@@ -514,17 +510,8 @@ class ShaderGraph:
         return self.emit("add", self.emit("add", x, y), z)
 
     def principled_hair(self, node, path):
-        """Chiang arguments: absorption, roughness, radial roughness, coat, IOR, offset."""
+        """Lower absorption and the model-specific Chiang or Huang parameters."""
         inputs = node.inputs
-        if node.model != "CHIANG":
-            raise ValueError("%s uses the Huang model" % node.name)
-
-        def fixed(name):
-            socket = inputs[name]
-            if socket.is_linked:
-                raise ValueError("%s requires constant %s" % (node.name, name))
-            value = socket.default_value
-            return value if isinstance(value, float) else tuple(value)[:3]
 
         def scalar(name):
             return self.input(inputs[name], path)
@@ -545,30 +532,32 @@ class ShaderGraph:
             factor = self.emit("add", self.constant(1), self.emit("mul", spread, scalar(amount)))
             return self.emit("mul", scalar(name), factor)
 
-        def reflectance(color, radial):
-            x = radial
-            scale = (((((.245*x) + 5.574)*x - 10.73)*x + 2.532)*x - .215)*x + 5.969
-            return [(math.log(max(c, 1e-38)) / scale) ** 2 for c in color]
+        roughness = varied("Roughness", "Random Roughness")
+        radial = roughness if node.model == "HUANG" else varied("Radial Roughness", "Random Roughness")
+
+        def reflectance(name):
+            # Horner form of the Cycles reflectance to absorption mapping.
+            scale = self.constant(.245)
+            for c in (5.574, -10.73, 2.532, -.215, 5.969):
+                scale = self.emit("add", self.emit("mul", radial, scale), self.constant(c))
+            color = self.emit("max", scalar(name), self.constant(1e-37))
+            x = self.emit("div", self.emit("ln", color), scale)
+            return self.emit("mul", x, x)
 
         if node.parametrization == "ABSORPTION":
-            sigma = self.input(inputs["Absorption Coefficient"], path)
+            sigma = scalar("Absorption Coefficient")
+        elif node.parametrization == "COLOR":
+            sigma = reflectance("Color")
         else:
-            # Either mapping needs a logarithm, which value graphs lack.
-            if inputs["Random Roughness"].is_linked or inputs["Random Roughness"].default_value:
-                raise ValueError("%s requires zero Random Roughness for its color" % node.name)
-            radial = fixed("Radial Roughness")
-            if node.parametrization == "COLOR":
-                sigma = reflectance(fixed("Color"), radial)
-            else:
-                if inputs["Random Color"].is_linked or inputs["Random Color"].default_value:
-                    raise ValueError("%s requires zero Random Color" % node.name)
-                melanin = -math.log(max(1 - fixed("Melanin"), .0001))
-                redness = fixed("Melanin Redness")
-                tint = reflectance(fixed("Tint"), radial)
-                sigma = [melanin * ((1-redness)*e + redness*q) + t
-                         for e, q, t in zip((.506, .841, 1.653), (.343, .733, 1.924), tint)]
-            sigma = self.constant(sigma)
-        return (sigma, varied("Roughness", "Random Roughness"), varied("Radial Roughness", "Random Roughness"),
+            amount = varied("Melanin", "Random Color")
+            remaining = self.emit("max", self.emit("sub", self.constant(1), amount), self.constant(.0001))
+            pigment = self.emit("mix", scalar("Melanin Redness"), self.constant((.506, .841, 1.653)),
+                                self.constant((.343, .733, 1.924)))
+            sigma = self.emit("sub", reflectance("Tint"), self.emit("mul", self.emit("ln", remaining), pigment))
+        if node.model == "HUANG":
+            weights = self.emit("combine", *(scalar(key) for key in ("R lobe", "TT lobe", "TRT lobe")))
+            return sigma, roughness, scalar("Aspect Ratio"), scalar("IOR"), scalar("Offset"), weights
+        return (sigma, roughness, radial,
                 scalar("Coat"), scalar("IOR"), scalar("Offset"))
 
     def compose(self, node, path):
@@ -605,7 +594,11 @@ class ShaderGraph:
             return leaf("hair_" + node.component.lower(), read(inputs["Color"]), read(inputs["Offset"]),
                         read(inputs["RoughnessU"]), read(inputs["RoughnessV"]), *tangent)
         if node.type == "BSDF_HAIR_PRINCIPLED":
-            return leaf("hair_chiang", *self.principled_hair(node, path))
+            try:
+                params = self.principled_hair(node, path)
+            except ValueError as reason:
+                raise ValueError("%s (%s): %s" % (node.name, node.model, reason)) from reason
+            return leaf("hair_" + node.model.lower(), *params)
         if node.type == "BSDF_TRANSLUCENT":
             return leaf("translucent", read(inputs["Color"]), *normal)
         if node.type == "BSDF_TOON" and node.component == "DIFFUSE":
@@ -659,9 +652,8 @@ class ShaderGraph:
             return leaf("glass" + multi + medium, read(inputs["Color"]), read(inputs["IOR"]), read(rough), *normal,
                         *optics("Anisotropy", "Rotation"))
         if node.type == "BSDF_METALLIC":
-            if active("Thin Film Thickness"):
-                raise ValueError("metal thin film requires a complex refractive index")
-            if node.fresnel_type != "F82":
+            physical = node.fresnel_type != "F82"
+            if physical:
                 eta, k = read(inputs["IOR"]), read(inputs["Extinction"])
                 kk = self.emit("mul", k, k)
                 def power(op):
@@ -673,12 +665,14 @@ class ShaderGraph:
                     raise ValueError("colored conductor edge tint")
                 base = read(inputs["Base Color"])
             rough = read(inputs["Roughness"])
-            if node.distribution == "BECKMANN":
-                # Match the half-width of the central lobe with an equivalent GGX alpha.
-                rough = self.emit("mul", rough, self.constant(1.137))
+            optics = ("conductor", node.distribution.lower(), eta, k) if physical else (
+                ("beckmann",) if node.distribution == "BECKMANN" else ())
+            if active("Thin Film Thickness"):
+                optics += ("film", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), self.constant(1))
             if active("Anisotropy"):
-                return anisotropic(base, self.constant(1), rough, "Anisotropy", "Rotation")
-            return leaf("principled" + multi, base, self.constant(1), rough, *normal)
+                return leaf("anisotropic" + multi, base, self.constant(1), rough,
+                            read(inputs["Anisotropy"]), read(inputs["Rotation"]), tangent_axis(), *normal, *optics)
+            return leaf("principled" + multi, base, self.constant(1), rough, *normal, *optics)
         if node.type == "BSDF_GLOSSY":
             if node.distribution not in {"GGX", "MULTI_GGX"}:
                 raise ValueError("unsupported Glossy distribution " + node.distribution)
@@ -690,19 +684,22 @@ class ShaderGraph:
             return leaf("sheen", leaf("empty").id, read(inputs["Color"]), self.constant(1),
                         read(inputs["Roughness"]), *normal)
         def subsurface(base, prefix, method):
-            # Preserve the projected disk for explicitly selected Burley materials.
-            walk = () if method == "BURLEY" else ("walk", read(inputs[prefix + "Anisotropy"]),
-                                                  read(inputs["IOR"]), read(inputs["Roughness"]))
-            if method == "RANDOM_WALK_LEGACY":
-                # Legacy uses diffuse entry instead of a refracted GGX direction.
-                walk = ("walk", read(inputs[prefix + "Anisotropy"]), self.constant(0), self.constant(0))
-            elif method == "RANDOM_WALK_SKIN":
-                walk = ("walk", read(inputs[prefix + "Anisotropy"]),
-                        read(inputs[prefix + "IOR"]), read(inputs["Roughness"]))
-            elif method not in {"RANDOM_WALK", "BURLEY"}:
-                raise ValueError("unknown subsurface method " + method)
-            return leaf("subsurface", base, read(inputs[prefix + "Scale"]), read(inputs[prefix + "Radius"]),
-                        *walk, *normal)
+            scale = read(inputs[prefix + "Scale"])
+            walk = ()
+            if method in {"BURLEY", "RANDOM_WALK_LEGACY"}:
+                scale = self.emit("mul", scale, self.constant(.25 / math.pi))
+            if method != "BURLEY":
+                mode = {"RANDOM_WALK": "walk", "RANDOM_WALK_SKIN": "skin",
+                        "RANDOM_WALK_LEGACY": "legacy"}.get(method)
+                if not mode:
+                    raise ValueError("unknown subsurface method " + method)
+                ior = read(inputs[prefix + "IOR" if mode == "skin" else "IOR"])
+                roughness = read(inputs["Roughness"])
+                if not prefix:
+                    # The standalone socket specifies microfacet alpha directly.
+                    roughness = self.emit("sqrt", roughness)
+                walk = (mode, read(inputs[prefix + "Anisotropy"]), ior, roughness)
+            return leaf("subsurface", base, scale, read(inputs[prefix + "Radius"]), *walk, *normal)
 
         if node.type == "SUBSURFACE_SCATTERING":
             return subsurface(read(inputs["Color"]), "", node.falloff)
@@ -1348,7 +1345,10 @@ class ShaderGraph:
         if node.invert:
             distance = self.emit("mul", distance, self.constant(-1))
         width = read(inputs["Filter Width"]) if "Filter Width" in inputs else self.constant(.1)
-        return self.emit("bump", height, strength, distance, width, n)
+        # Cycles 5.3 reuses the inner normal at both displaced samples.
+        # Only a height graph depending on an earlier Bump can observe this.
+        mode = ("center_normals",) if any(op == "bump" for op, *_ in self.nodes) else ()
+        return self.emit("bump", height, strength, distance, width, n, *mode)
 
     def normal_map(self, node, read):
         rgb, strength = read(node.inputs["Color"]), read(node.inputs["Strength"])
@@ -1387,7 +1387,7 @@ class ShaderGraph:
                 owners = (self.particle_settings, self.instancer, *owners)
             return self.constant(numeric_attribute(owners, node.attribute_name, socket.identifier, "Object"))
         cloud = self.ob.type == "POINTCLOUD"
-        if self.ob.type != "MESH" and not cloud:
+        if self.ob.type not in {"MESH", "CURVES"} and not cloud:
             raise ValueError("attributes require a mesh")
         if node.type == "VERTEX_COLOR":
             name = node.layer_name
@@ -1401,10 +1401,10 @@ class ShaderGraph:
         if not attr:
             warn("%s %s: missing shader attribute %r, using zero" % ("point cloud" if cloud else "mesh", mesh.name, name))
             return self.constant(0 if socket.type == "VALUE" else (0, 0, 0))
-        if attr.domain not in {"CORNER", "POINT", "FACE"} or attr.data_type not in {
+        if attr.domain not in {"CORNER", "POINT", "FACE", "CURVE"} or attr.data_type not in {
                 "FLOAT", "INT", "BOOLEAN", "FLOAT_COLOR", "BYTE_COLOR", "FLOAT_VECTOR", "FLOAT2", "QUATERNION"}:
             raise ValueError("unsupported attribute %s %s" % (attr.domain, attr.data_type))
-        slot = self.attribute_slot(name)
+        slot = self.strand_slot(("named", name)) if self.curve_keys else self.attribute_slot(name)
         if socket.identifier == "Alpha":
             return self.emit("attribute_alpha", slot)
         value = self.emit("attribute", slot)
@@ -1444,6 +1444,13 @@ class ShaderGraph:
             origin = p + n * 1e-5
             values.append(sum(tree.ray_cast(origin, rot @ d, distance)[0] is None for d in directions)/count)
         return values
+
+    def strand_slot(self, key):
+        if key not in self.strand_channels:
+            if len(self.strand_channels) >= 8:
+                raise ValueError("more than 8 strand attributes")
+            self.strand_channels.append(key)
+        return str(self.strand_channels.index(key))
 
     def attribute_slot(self, name):
         if self.particle_path:
@@ -1761,9 +1768,7 @@ class ShaderGraph:
             return self.constant(self.particle_index if socket.identifier == "Index" else index_random(self.particle_index))
         if kind == "HAIR_INFO" and self.particle_path and socket.identifier in {"Length", "Thickness", "Tangent Normal"}:
             key = "axis" if socket.identifier == "Tangent Normal" else "dimensions"
-            if key not in self.strand_channels:
-                self.strand_channels.append(key)
-            data = self.emit("attribute", str(self.strand_channels.index(key)))
+            data = self.emit("attribute", self.strand_slot(key))
             if key == "dimensions":
                 return self.emit("x" if socket.identifier == "Length" else "y", data)
             axis = self.unit_vector(data)
@@ -1783,9 +1788,7 @@ class ShaderGraph:
             slot = self.attribute_slot(POINT_CENTER)
             return self.emit("attribute" if socket.identifier == "Position" else "attribute_alpha", slot)
         if kind == "HAIR_INFO" and self.curve_keys and socket.identifier == "Intercept":
-            if "intercept" not in self.strand_channels:
-                self.strand_channels.append("intercept")
-            return self.emit("x", self.emit("attribute", str(self.strand_channels.index("intercept"))))
+            return self.emit("x", self.emit("attribute", self.strand_slot("intercept")))
         if kind == "HAIR_INFO" and self.particle_path and socket.identifier == "Intercept":
             # Strand geometry reserves V for the normalized path parameter.
             return self.emit("y", self.emit("uv"))
@@ -5938,14 +5941,9 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
         parents, children = len(ps.particles), len(ps.child_particles)
         first = parents if children and not settings.use_parent_particles else 0
         end = parents + children
-        # Each tube segment expands to two triangles per side. Above 65,536 segments
-        # use four sides. Only beyond HAIR_SEGMENTS_MAX do bends collapse to chords.
         sides = 8 if (end - first) * steps <= 65536 else 4
         scene = dg.scene_eval
         ribbon = scene.cycles_curves.shape == "RIBBONS"
-        dense = (end - first) * steps > (1048576 if ribbon else HAIR_SEGMENTS_MAX)
-        if dense:
-            warn("hair %s: approximating dense paths with straight tapered segments" % ob.name)
         if not ob.matrix_world.to_3x3().determinant():
             warn("hair %s: singular emitter transform, paths omitted" % ob.name)
             continue
@@ -5957,11 +5955,9 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
         graph.particle_path = True
         name = hair_material(ob, mat, mats, images, graph)
         graphs[name] = graph
-        if not ribbon and any(key[0].startswith("closure_hair_") for key in graph.nodes):
-            warn("hair %s: hair closures on tessellated tubes follow triangle edges, not the strand" % ob.name)
         CLAMP_FACTS["surfaces"][name] = "particle hair on " + ob.name
         divisions = 1 << min(scene.cycles_curves.subdivisions, 10)
-        if dense or steps * divisions * (end - first) > 65536:
+        if steps * divisions * (end - first) > 65536:
             divisions = 1
         shape = settings.shape
         exponent = 1 + shape if shape < 0 else 1 / max(1 - shape, 1e-6)
@@ -5970,7 +5966,7 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
         start = len(tris)
         for i in range(first, end):
             points, lengths = [], []
-            for j in ((0, steps) if dense else range(steps + 1)):
+            for j in range(steps + 1):
                 p = inverse @ ps.co_hair(object=ob, particle_no=i, step=j)
                 if not points or p != points[-1]:
                     lengths.append(lengths[-1] + (p - points[-1]).length if points else 0.)
@@ -5998,7 +5994,7 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
                                      for j in range(len(points))])
             values = (x for p, r in zip(points, radii) for x in (*p, r))
             tris.append("strand %s %d %d " % (name, sides, len(points)) + f(*values)
-                        + (" ribbon" if ribbon else "")
+                        + (" ribbon" if ribbon else " round")
                         + (" strand_u " + f(u0) if graph.strand_random else "")
                         + "".join(" strand_attr " + f(*(x for row in channel for x in row))
                                   for channel in channels))
@@ -6024,7 +6020,51 @@ def spline_keys(keys, divisions):
 MODERN_TRIANGLES = 1 << 20
 
 
-def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
+def point_topology(ob):
+    if ob.type == "CURVES":
+        return tuple(c.points_length for c in ob.data.curves)
+    return len(ob.data.points)
+
+
+def point_keys(ob):
+    """Copy local coordinates and radii before frame_set invalidates the data."""
+    import numpy as np
+    data = ob.data
+    coords = np.empty((len(data.points), 4), dtype=np.float32)
+    if len(coords):
+        xyz = np.empty(3 * len(coords), dtype=np.float32)
+        data.attributes["position"].data.foreach_get("vector", xyz)
+        coords[:, :3] = xyz.reshape(-1, 3)
+        radius = data.attributes.get("radius")
+        if radius:
+            widths = np.empty(len(coords), dtype=np.float32)
+            radius.data.foreach_get("value", widths)
+            coords[:, 3] = widths
+        else:
+            coords[:, 3] = .005 if ob.type == "CURVES" else data.points[0].radius
+    return coords, point_topology(ob)
+
+
+def sampled_points(inst, frozen, sample):
+    ob = inst.object
+    if frozen is not None and not (getattr(ob.cycles, "use_motion_blur", True)
+                                   and getattr(ob.cycles, "use_deform_motion", True)):
+        key = ("point_keys", instance_key(inst))
+        if key not in frozen:
+            frozen[key] = point_keys(ob)
+        coords, topology = frozen[key]
+        if topology == point_topology(ob):
+            return coords
+        warn("object %s: changing topology prevents freezing deformation" % ob.name)
+    elif sample:
+        a, b, t = sample
+        if a[1] is not None and b[1] is not None and a[2] == b[2] == point_topology(ob):
+            import numpy as np
+            return np.where(a[1] == b[1], a[1], a[1] * (1-t) + b[1] * t)
+    return None
+
+
+def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
     # Blender's modern Curves data is not a Mesh. Cycles reads its control points as Catmull-Rom keys with
     # per-point radii and shades every curve with the first material slot (blender/curves.cpp). Legacy beveled
     # Curve objects still use to_mesh.
@@ -6041,7 +6081,14 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
     CLAMP_FACTS["surfaces"][name] = "curves on " + ob.name
     radii = data.attributes.get("radius")
     segments = sum(max(c.points_length - 1, 0) for c in data.curves)
-    if ribbon:
+    # Keep sampled mesh lights for small emissive tubes. Analytic round
+    # segments have no triangle area for the mesh light distribution.
+    native = not ribbon and (" emission " not in mats[name] or segments * 16 > MODERN_TRIANGLES)
+    if native:
+        sides, divisions = 8, 8
+        while divisions > 1 and segments * divisions > MODERN_TRIANGLES:
+            divisions >>= 1
+    elif ribbon:
         # Cycles splits each ribbon segment into this many straight pieces.
         sides, divisions = 8, 1 << min(scene.cycles_curves.subdivisions, 4)
         while divisions > 1 and segments * divisions > MODERN_TRIANGLES:
@@ -6053,13 +6100,14 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
     if not smooth:
         divisions = 1
     # A regular polygon of this radius has the circumference of the round tube, which keeps its mean width.
-    inflate = 1 if ribbon else (math.pi / sides) / math.sin(math.pi / sides)
+    inflate = 1 if ribbon or native else (math.pi / sides) / math.sin(math.pi / sides)
     scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
     start = len(tris)
     for curve in data.curves:
-        keys, lengths = [], []
+        keys, lengths, indices = [], [], []
         for p in curve.points:
-            key = (*p.position, p.radius if radii else .005)
+            key = tuple(map(float, positions[p.index])) if positions is not None else (
+                *p.position, p.radius if radii else .005)
             if not keys:
                 lengths.append(0.)
             elif keys[-1][:3] != key[:3]:
@@ -6067,6 +6115,7 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
             else:
                 continue
             keys.append(key)
+            indices.append(p.index)
         if len(keys) < 2 or not any(k[3] > 0 for k in keys):
             continue
         steps = divisions
@@ -6077,12 +6126,13 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
             warn("hair %s: invalid strand omitted" % ob.name)
             continue
         # Cycles interpolates Intercept and Thickness linearly between keys, unlike the tube itself.
-        points, intercepts, widths = [], [], []
+        points, intercepts, widths, samples = [], [], [], []
         for j, key in enumerate(spline_keys(keys, steps) if steps > 1 else keys):
             if points and points[-1][:3] == key[:3]:
                 continue
             a, t = divmod(j, steps)
             b = min(a + 1, len(keys) - 1)
+            samples.append((indices[a], indices[b], t / steps))
             points.append((*key[:3], min(max(key[3], 0.), 1e9)))
             intercepts.append((lengths[a] + (lengths[b] - lengths[a]) * t / steps) / lengths[-1])
             widths.append(2 * scale * (keys[a][3] + (keys[b][3] - keys[a][3]) * t / steps))
@@ -6092,6 +6142,14 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
         for field in graph.strand_channels:
             if field == "dimensions":
                 channels.append([(lengths[-1], width, 0, 1) for width in widths])
+            elif isinstance(field, tuple):
+                attr = data.attributes[field[1]]
+                if attr.domain == "CURVE":
+                    channels.append([attribute_value(attr, curve.index)] * len(points))
+                else:
+                    values = {i: attribute_value(attr, i) for i in indices}
+                    channels.append([tuple(x + (y-x)*t for x, y in zip(values[a], values[b]))
+                                     for a, b, t in samples])
             elif field == "intercept":
                 channels.append([(v, v, v, 1) for v in intercepts])
             else:
@@ -6100,7 +6158,7 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs):
                                  for j in range(len(points))])
         tris.append("strand %s %d %d " % (name, sides, len(points))
                     + f(*(x for p in points for x in (*p[:3], p[3] * inflate)))
-                    + (" ribbon" if ribbon else "")
+                    + (" ribbon" if ribbon else " round" if native else "")
                     + (" strand_u " + f(index_random(curve.index)) if graph.strand_random else "")
                     + "".join(" strand_attr " + f(*(x for row in channel for x in row)) for channel in channels))
     if len(data.curves) and len(tris) == start:
@@ -6129,34 +6187,37 @@ def unit_sphere(level, cache={}):
     return cache[level]
 
 
-def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options):
+def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions):
     # Cycles renders each point of a point cloud as a sphere shaded by the first material slot.
     ob = inst.object
     cloud = ob.data
     spheres = []
     for i, p in enumerate(cloud.points):
-        if not (all(abs(x) <= COORD_MAX for x in p.co) and 0 <= p.radius <= 1e9):
+        center, radius = ((Vector(positions[i, :3]), float(positions[i, 3])) if positions is not None
+                          else (Vector(p.co), p.radius))
+        if not (all(abs(x) <= COORD_MAX for x in center) and 0 <= radius <= 1e9):
             warn("point cloud %s: invalid point omitted" % ob.name)
-        elif p.radius > 0:
-            spheres.append((i, Vector(p.co), p.radius))
+        elif radius > 0:
+            spheres.append((i, center, radius))
     if not spheres:
         return objects
     level = next((n for n in (3, 2, 1) if len(spheres) * 20 * 4**n <= MODERN_TRIANGLES), 0)
-    if len(spheres) * 20 > 16777216:
-        warn("point cloud %s: %d points exceed the triangle limit, object omitted" % (ob.name, len(spheres)))
-        return objects
+    native = len(spheres) * 20 > MODERN_TRIANGLES
     mat = ob.material_slots[0].material if ob.material_slots else None
     graph = ShaderGraph(images, ob, mw, mat)
     graph.random = object_random(inst)
     name = hair_material(ob, mat, mats, images, graph, "points")
     graphs[name] = graph
     CLAMP_FACTS["surfaces"][name] = "point cloud " + ob.name
-    faces, grow = unit_sphere(level)
+    if not native:
+        faces, grow = unit_sphere(level)
     scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
     # Keep animated points in object space: interpolating their world-space
     # endpoints would change the trajectory when the cloud rotates.
     start = len(tris)
-    if not motion:
+    if native and not motion and options:
+        tris.append("object %d" % objects + options)
+    if not native and not motion:
         tris.append("asset " + name)
         for face in faces:
             tris.append("tri %s %s n %s" % (name, f(*(x for v in face for x in v * grow)),
@@ -6176,8 +6237,15 @@ def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects
             if not all(abs(x) <= COORD_MAX for x in values):
                 warn("point cloud %s: invalid shader attribute, using zero on affected point" % ob.name)
                 values = (0,) * 4
-            suffix += (" graph_attr " + f(*values * 3) if motion else " instance_attr " + f(*values))
-        if motion:
+            if native:
+                suffix += " point_attr " + f(*values)
+            else:
+                suffix += (" graph_attr " + f(*values * 3) if motion else " instance_attr " + f(*values))
+        if native:
+            if not motion:
+                center, radius = mw @ center, radius * scale
+            tris.append("sphere %s " % name + f(*center, radius) + suffix)
+        elif motion:
             for face in faces:
                 tris.append("tri %s %s%s n %s" % (name, f(*(x for v in face for x in center + v * (radius * grow))),
                                                  suffix, f(*(x for v in face for x in v))))
@@ -6228,9 +6296,6 @@ def receiver_groups(dg, shadows=False):
         if not links:
             continue
         c = links.blocker_collection if shadows else links.receiver_collection
-        if shadows and c and ob.type == "LIGHT" and ob.data.type == "SUN":
-            warn("Sun %s: shadow blocker collection is unsupported" % ob.name)
-            continue
         if not c or c in groups:
             continue
         if len(groups) >= (7 if shadows else 16):
@@ -6260,6 +6325,8 @@ def link_options(ob, groups, shadows, inst):
     for kind in ("camera", "diffuse", "glossy", "transmission"):
         if not getattr(ob, "visible_" + kind, True):
             options += " no" + kind
+    if not getattr(ob, "visible_volume_scatter", True):
+        options += " novolume"
     parent = inst.parent if inst.is_instance and inst.parent else ob
     if ob.is_shadow_catcher or parent.is_shadow_catcher:
         options += " shadow_catcher"
@@ -6387,10 +6454,10 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             links = getattr(ob.original, "light_linking", None)
             group = groups.get(links.receiver_collection) if links else None
             linked = " link %d" % group[0] if group else ""
+            blocker = shadows.get(links.blocker_collection) if links else None
+            if blocker:
+                linked += " blocker %d" % blocker[0]
             if ob.data.type != "SUN":
-                blocker = shadows.get(links.blocker_collection) if links else None
-                if blocker:
-                    linked += " blocker %d" % blocker[0]
                 if not ob.data.cycles.use_multiple_importance_sampling:
                     linked += " nomis"
                 # Cast Shadow off sends no shadow ray; Max Bounces limits light sampling (B15).
@@ -6557,7 +6624,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "CURVES":
             start = len(tris)
-            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs)
+            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs, sampled_points(inst, frozen, sample))
             objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
@@ -6567,7 +6634,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
-                                     link_options(ob, groups, shadows, inst))
+                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample))
             continue
         if ob.type == "LIGHT_PROBE":
             message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name
@@ -6767,7 +6834,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         mirrored = mw.to_3x3().determinant() < 0
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers) or any(
-            op == "closure_subsurface" and "walk" in args
+            op == "closure_subsurface" and any(mode in args for mode in ("walk", "skin", "legacy"))
             for n in names if n in graphs for op, *args in graphs[n].nodes)
         options = link_options(ob, groups, shadows, inst)
         tagged = tagged or bool(options)
@@ -6997,7 +7064,7 @@ def sun_issues(ob):
 
 
 def light_clamp_issue(ob):
-    """Why --sample-clamp cannot clamp this light as a selected sample, or None for a positive zero-radius point
+    """Why the point selection model excludes this light, or None for a positive zero-radius point
     light that every ray sees, without nodes, temperature or light linking. Reads the Blender light itself, since
     the point record preserves the authored radius."""
     light = ob.data
@@ -7022,7 +7089,7 @@ def light_clamp_issue(ob):
 
 
 def surface_clamp_issue(mt):
-    """Why --sample-clamp cannot clamp lighting on this material, or None for a Lambertian surface: no material,
+    """Why the point selection model excludes this material, or None for a Lambertian surface: no material,
     no nodes, or a Diffuse BSDF of roughness 0 connected directly to Surface with Normal and Displacement unlinked
     and no Volume. Glass and Ray Portal records are checked in special_slot."""
     if mt is None:
@@ -7772,30 +7839,24 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         lines.append("glass_caustics %d %d" % (cy.caustics_reflective, cy.caustics_refractive))
     limits = scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect
     if any(limits):
+        suffix, issues = sample_clamp_issues(scene, world, mats, tris, lights)
+        lines.append("hit_clamp " + f(*limits) + (suffix or ""))
         if sample_clamp:
-            suffix, issues = sample_clamp_issues(scene, world, mats, tris, lights)
-            lines.append("hit_clamp " + f(*limits) + (suffix or ""))
             if suffix:
                 warn("Cycles clamp (direct %g, indirect %g) applies to ray hits, world escape and each sampled "
                      "point light at its %s selection probability times the limit. Roulette can differ."
                      % (*limits, suffix.strip()))
             else:
-                # One line, so runners that accept only the clamp warning still accept the fallback.
-                warn("Partial Cycles clamp (direct %g, indirect %g) applies only to ray hits and world escape. "
-                     "Sampled lights and volume scattering remain unclamped (%s). MIS and roulette can differ."
+                warn("Cycles clamp (direct %g, indirect %g) applies per contribution. "
+                     "Light selection probabilities can differ (%s). MIS and roulette can differ."
                      % (*limits, "; ".join(issues)))
-        elif has_glass(mats, tris) and (any(" glass " in m for m in mats.values())
-                                        or any(l.startswith(("area ", "ellipse ", "point ", "spot ", "sun "))
-                                               for l in lights)):
-            warn("Cycles sample clamping is unsupported (direct %g, indirect %g); "
-                 "all contributions remain unclamped, including bright lights seen through glass" % limits)
     media = [line.split(None, 20) for line in lights if line.startswith("medium ")]
     source = (world_volume and any(world)) or any("emission" in m for m in media) or any(
         not line.startswith(("medium ", "volume_node ", "shade ")) and not line.endswith(" novolume") for line in lights)
     if media and not source:
         emitters = {name for name, record in mats.items() if " emission " in record and " novolume" not in record}
         source = emitters and any(line.split(None, 2)[1] in emitters for line in tris
-                                  if line.startswith(("tri ", "strand ", "patch ")))
+                                  if line.startswith(("tri ", "strand ", "sphere ", "patch ")))
     # A lamp hidden from direct phase sampling can still illuminate a
     # diffuse receiver along a phase ray.
     indirect = bool(mats) and (any(world) or any(
@@ -7910,6 +7971,9 @@ class MotionKeys:
                         indices = loop_indices(mesh)
                     finally:
                         owner.to_mesh_clear()
+            if (ob.type in {"CURVES", "POINTCLOUD"} and getattr(ob.cycles, "use_deform_motion", True)
+                    and getattr(ob.cycles, "use_motion_blur", True)):
+                coords, indices = point_keys(ob)
             keys[key] = inst.matrix_world.copy(), coords, indices
         return keys
 
@@ -8046,7 +8110,7 @@ def compatibility_report(path, scene_path):
             if line.startswith("emit "):
                 line = line[5:]
             if line.startswith("strand "):
-                issue("hair", "approximated", "Tessellated strand segments")
+                issue("hair", "approximated", "Piecewise strand segments")
             if line.startswith("medium "):
                 issue("volume_transport", "approximated", "Finite density sampling and bounded scattering")
             if line.startswith("node "):
@@ -8059,8 +8123,6 @@ def compatibility_report(path, scene_path):
                         zero_nodes.discard(key)
                 if " closure_subsurface " in line:
                     issue("subsurface", "approximated", "RGB distance sampling and finite transport limits")
-                if " closure_sheen " in line:
-                    issue("sheen", "approximated", "Charlie sheen distribution")
                 if " thin_film " in line or " film " in line:
                     issue("thin_film", "approximated", "RGB interference model")
                 if " optics " in line:

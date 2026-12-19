@@ -6,26 +6,104 @@ BR_SHADER(
 // In a ray's image plane, the foot on the projected segment determines
 // its intercept u. The signed distance in radii gives the rounded normal.
 // Return (u, v, distance) and a negative distance for a miss.
-BR_FN BR_VEC ribbonHit(BR_VEC a, BR_VEC b, BR_VEC radii, BR_VEC o, BR_VEC d) {
+BR_FN BR_VEC sphereAxis(BR_VEC d) {
+    BR_VEC x={1.f,0.f,0.f}, y={0.f,1.f,0.f};
+    BR_VEC q=cross(d,fabs(d.x)>.8f ? y : x);
+    return q*(1.f/sqrt(dot(q,q)));
+}
+BR_FN BR_VEC decodeAxis(int code) {
+    float x=float((code&2047)-1023)/1023.f, y=float((code>>11)-1023)/1023.f;
+    float z=1-fabs(x)-fabs(y);
+    if(z<0) {
+        float orig=x;
+        x=(1-fabs(y))*(orig<0 ? -1.f : 1.f);
+        y=(1-fabs(orig))*(y<0 ? -1.f : 1.f);
+    }
+    BR_VEC q={x,y,z};
+    return q*(1.f/sqrt(dot(q,q)));
+}
+BR_FN int curveFlags(float tag,float code) {
+    return tag>2 ? (int(code)&3) : int(code);
+}
+BR_FN BR_VEC curveAxis(BR_VEC axis,float tag,float code,float u) {
+    return tag>2 ? decodeAxis(int(tag)-3)*(1-u)+decodeAxis(int(code)>>2)*u : axis;
+}
+BR_FN BR_VEC ribbonHit(BR_VEC a, BR_VEC b, BR_VEC radii, BR_VEC o, BR_VEC d, float tag) {
     BR_VEC miss = {0.f,0.f,-1.f};
     BR_VEC axis=b-a, side=cross(d,axis), ao=o-a;
+    float dd=dot(d,d);
+    int flags=curveFlags(tag,radii.z);
+    if(tag>2 && flags<2) {
+        BR_VEC wa=cross(d,decodeAxis(int(tag)-3)), wb=cross(d,decodeAxis(int(radii.z)>>2));
+        if(dot(wa,wa)==0 || dot(wb,wb)==0) return miss;
+        wa=wa*(radii.x/sqrt(dot(wa,wa)));
+        wb=wb*(radii.y/sqrt(dot(wb,wb)));
+        BR_VEC p=a-o-wa,q=b-o-wb,s=a-o+wa,w=b-o+wb;
+        for(int i=0;i<2;i++) {
+            BR_VEC origin=i ? w : p, e=(i ? s : q)-origin, f=(i ? q : s)-origin;
+            BR_VEC ng=cross(e,f);
+            float det=dot(ng,d);
+            if(fabs(det)<1e-25f) continue;
+            float u=dot(cross(f,origin),d)/det, v=dot(cross(origin,e),d)/det;
+            if(u< -1e-6f || v< -1e-6f || u+v>1.000001f) continue;
+            if(i) { u=1-u; v=1-v; }
+            float t=dot(origin,ng)/det;
+            if(t>2*(radii.x*(1-u)+radii.y*u)) {
+                BR_VEC hit={u<0 ? 0.f : u>1 ? 1.f : u,v<0 ? -1.f : v>1 ? 1.f : 2*v-1,t};
+                return hit;
+            }
+        }
+        return miss;
+    }
+    if(flags==4) {
+        float t=-dot(ao,d)/dd, r=radii.x;
+        BR_VEC q=ao+d*t, x=sphereAxis(d);
+        float h=r*r-dot(q,q);
+        if(h<0) return miss;
+        BR_VEC hit={dot(q,x)/r,dot(q,cross(d,x))/r,t-sqrt(h/dd)};
+        return hit;
+    }
     float den=dot(side,side);
     if (!(den>0)) return miss;
     float u=dot(ao,cross(side,d))/den;
-    if (!(u>=0 && u<=1)) return miss;
+    float t=dot(axis*u-ao,d)/dd;
+    float across=dot(ao,side)/sqrt(den);
     float r=radii.x*(1-u)+radii.y*u;
-    float t=dot(axis*u-ao,d)/dot(d,d);
-    if (!(r>0 && t>2*r)) return miss;
-    float v=dot(ao,side)/(sqrt(den)*r);
-    if (!(v>=-1 && v<=1)) return miss;
-    BR_VEC hit = {u,v,t};
+    if(flags&2) {
+        float aa=dot(axis,axis), du=dot(axis,d)/aa, dr=(radii.y-radii.x)*du;
+        float k=den/aa-dr*dr, disc=r*r*den/aa-k*across*across;
+        if(disc>=0 && k!=0) {
+            float dt=(r*dr-sqrt(disc))/k;
+            float v=u+du*dt, width=radii.x*(1-v)+radii.y*v;
+            if(v>=0 && v<=1 && width>0) {
+                float w=across/width;
+                BR_VEC hit={v,w<-1 ? -1.f : w>1 ? 1.f : w,t+dt};
+                return hit;
+            }
+        }
+        if(!(flags&1) || radii.y<=0) return miss;
+        r=radii.y;
+        t=dot(axis-ao,d)/dd;
+        BR_VEC q=ao+d*t-axis;
+        float h=r*r-dot(q,q), w=across/r;
+        if(h<0) return miss;
+        BR_VEC hit={1.f,w<-1 ? -1.f : w>1 ? 1.f : w,t-sqrt(h/dd)};
+        return hit;
+    }
+    if(u<0 || u>1 || r<=0 || t<=2*r || fabs(across)>r) return miss;
+    BR_VEC hit = {u,across/r,t};
     return hit;
 }
 BR_FN BR_VEC ribbonSide(BR_VEC axis, BR_VEC d) {
     BR_VEC side=cross(d,axis);
-    return side*(1.f/sqrt(dot(side,side)));
+    return dot(side,side)>0 ? side*(1.f/sqrt(dot(side,side))) : sphereAxis(d);
 }
-BR_FN BR_VEC ribbonNormal(BR_VEC axis, BR_VEC d, float v) {
+BR_FN BR_VEC ribbonNormal(BR_VEC axis, BR_VEC d, float u, float v) {
+    if(dot(axis,axis)==0) {
+        BR_VEC x=sphereAxis(d);
+        float h=1-u*u-v*v;
+        return x*u+cross(d,x)*v-d*sqrt(h>0 ? h : 0.f);
+    }
     BR_VEC side=ribbonSide(axis,d), center=cross(side,axis);
     return side*v+center*(sqrt(1.f-v*v)*(1.f/sqrt(dot(center,center))));
 }

@@ -287,6 +287,8 @@ def sheen(roughness, albedo):
 
 
 CONTROLS = {
+    "sheen-albedo-1": sheen(1., .3419),
+    "sheen-albedo-0.5": sheen(.5, .0186),
     "depth-perspective": depth_pass(90),
     "normal-back": normal_pass(False),
     "point-lambert": point_lambert,
@@ -300,6 +302,7 @@ CONTROLS = {
     "light-nodiffuse": diffuse_only_light,
     "bokeh-side": bokeh_side,
     "area-lambert": area_unclamped,
+    "clamp-area-direct": area_clamped,
     "clamp-point-direct": point_clamped,
     "portals-depth-3": portals(3),
     "glossy-normal-20deg": tilted_normal(20, 1., .06, "about 1: the reflection clears the surface"),
@@ -315,9 +318,6 @@ CONTROLS = {
 }
 # name: (case, backlog id in docs/cycles-correctness.md)
 OPEN = {
-    "sheen-albedo-0.5": (sheen(.5, .0186), "B13"),
-    "sheen-albedo-1": (sheen(1., .3419), "B13"),
-    "clamp-area-direct": (area_clamped, "B3"),
 }
 
 

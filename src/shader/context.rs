@@ -70,8 +70,8 @@ impl<'a> Context<'a> {
         let g = tri.geometric(d);
         let backfacing = g.dot(d) > 0.;
         let geometric = if backfacing { -g } else { g };
-        let e2 = if tri.is_ribbon() {
-            tri.ribbon_side(d) * tri.ribbon_radius(bary[0] as f64)
+        let e2 = if tri.has_radii() {
+            tri.ribbon_side(d) * tri.curve_radius(bary[0] as f64)
         } else {
             tri.e2
         };
@@ -96,7 +96,12 @@ impl<'a> Context<'a> {
             V(z - y, x + z, -y - x)
         }
         .unit();
-        let dual = g * g.dot(tri.e1.cross(e2)).recip();
+        let area = g.dot(tri.e1.cross(e2));
+        let dual = if area == 0. {
+            V::ZERO
+        } else {
+            g * area.recip()
+        };
         let offset = |dir: V| {
             let p = dir * dp;
             let s = p.dot(e2.cross(dual));

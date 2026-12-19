@@ -41,8 +41,8 @@ BR_FN ShaderContext shaderContext(BR_FRAME tri, BR_FRAME corners, int index, flo
         if (dot(n,n) > 1e-12f) ctx.normal = BR_NORM(n) * (dot(n,ctx.geometric) < 0 ? -1.f : 1.f);
     }
     BR_VEC e1 = BR_GET(tri[1]) - BR_GET(tri[0]), e2 = BR_GET(tri[2]) - BR_GET(tri[0]);
-    if (tri[1].w==2.f) {
-        ctx.normal = ribbonNormal(e1,d,hit.y);
+    if (tri[1].w>=2.f) {
+        ctx.normal = ribbonNormal(curveAxis(e1,tri[1].w,tri[2].z,hit.x),d,hit.x,hit.y);
         e2 = ribbonSide(e1,d)*(tri[2].x*(1-hit.x)+tri[2].y*hit.x);
     }
     float du = 0, dv = 0, eu = 0, ev = 0;

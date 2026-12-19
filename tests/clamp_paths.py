@@ -12,9 +12,8 @@ exports (tools/export_blender.py -- OUT --sample-clamp) and the Cycles reference
 a channel of an ROI mean matches when it lies within REL x |Cycles| + ABS + 3 x (Cycles seed spread + renderer
 seed spread). REL and ABS are one pair for every case.
 
-SUPPORTED cases are every clamp-off control and the clamped scenes whose whole signal reaches the camera through
-ray hits on lights and the world (Fresnel reflection and IOR != 1 refraction, direct vs indirect, world escape)
-with roulette suppressed or unable to act. REPRO cases are clamped scenes whose clamp-off controls match, so each
+SUPPORTED includes the clamp-off controls, camera and indirect hits, world escape, sampled area
+lights and mesh emission with MIS. REPRO cases are clamped scenes whose clamp-off controls match, so each
 nonzero gap isolates one stated limitation; --repro fails while any of them mismatches.
 """
 import hashlib
@@ -42,14 +41,14 @@ SUPPORTED = {
     "reflect150": "Area light in one IOR 1.5 Fresnel reflection, Clamp Direct binds",
     "reflect150_indirect": "Indirect limit affects internal bounces but leaves the first Fresnel reflection alone",
     "world": "bright world seen directly and through a 30 degree slab, both clamps bind",
+    "mesh_mis": "clamped mesh emitter sample and MIS-weighted hit",
+    "area_mis": "clamped area light with MIS",
+    "area_nomis": "clamped area light without MIS",
     "roulette_suppressed": "six grey interfaces, Clamp Indirect binds, Min Light Bounces = depth",
 }
 REPRO = {
-    "roulette_on": "Cycles roulette boosts survivors by 1/p before clamping; the renderer has no roulette",
-    "mesh_mis": "light samples of the mesh emitter stay unclamped; only its MIS-weighted BSDF hits are clamped",
-    "mesh_nomis": "Emission Sampling None is not exported: the renderer still light-samples (unclamped) with MIS",
-    "area_mis": "Area light samples stay unclamped and Cycles' clamped MIS BSDF hits on the light are not traced",
-    "area_nomis": "Area light samples stay unclamped",
+    "roulette_on": "the frozen export omits the Cycles roulette setting",
+    "mesh_nomis": "the frozen export is identical to mesh_mis and omits Emission Sampling None",
 }
 
 

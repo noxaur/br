@@ -21,7 +21,19 @@
 // ED(roughness, nv), the albedo weighted by Fd(VdotH), come from the 17x17 LUT
 // (br::ggx_energy) that gpu.rs packs just before the per-triangle frames.
 // Sampling is unchanged.
+#include "sheenTable.inc"
+#include "filmTable.inc"
 BR_SHADER(
+BR_FN float sheenLookup(int plane,float mu,float roughness) {
+    float x=(mu>1 ? 1 : mu<0 ? 0 : mu)*31;
+    float y=(roughness<.001f ? .001f : roughness)*31;
+    int i=x>=31 ? 30 : int(x), j=y>=31 ? 30 : int(y);
+    int k=1024*plane+32*j+i;
+    float u=x-i, v=y-j;
+    float lo=sheenTable[k]*(1-u)+sheenTable[k+1]*u;
+    float hi=sheenTable[k+32]*(1-u)+sheenTable[k+33]*u;
+    return lo*(1-v)+hi*v;
+}
 struct Principled { BR_VEC f; float pdf; };
 // data[5].z flags from gpu.rs. Only apply the mask on escape; surfaces,
 // volume light and emitters still see the full path weight.
@@ -32,12 +44,29 @@ BR_FN float worldVisibility(int flags, int eventBit) {
 // for the dielectric Fresnel (1 for single scattering), and the diffuse
 // remainder under the dielectric.
 struct PrincipledMs {
-    BR_VEC conductor, tangent, film;
+    BR_VEC conductor, tangent, film, etaMetal, kMetal;
+    bool physicalMetal, beckmann;
     float aspect, graphIor, sheen;
     float dielectric, diffuse, energy;
     BR_VEC transmission;
     float coatA2, coatIor, coatScale, coatProb, coatAlbedo;
+    Hair hair;
 };
+BR_FN float metalChannel(float c,float n,float k) {
+    n=n>0 ? n : 0.f; k=k>0 ? k : 0.f;
+    float s2=1-c*c,t=n*n-k*k-s2,q=sqrt(t*t+4*n*n*k*k);
+    float b=2*c*sqrt(q+t>0 ? .5f*(q+t) : 0.f);
+    float rs=(q+c*c-b)/(q+c*c+b+1e-30f),p=q*c*c+s2*s2;
+    return .5f*rs*(1+(p-b*s2)/(p+b*s2+1e-30f));
+}
+BR_FN BR_VEC metalFresnel(float c,PrincipledMs ms) {
+    return BR_VEC{metalChannel(c,ms.etaMetal.x,ms.kMetal.x),metalChannel(c,ms.etaMetal.y,ms.kMetal.y),
+                  metalChannel(c,ms.etaMetal.z,ms.kMetal.z)};
+}
+BR_FN float beckmannLambda(float c,float alpha) {
+    float a=c/(alpha*sqrt(1-c*c>0 ? 1-c*c : 0.f)+1e-12f);
+    return a>=1.6f ? 0.f : (1-1.259f*a+.396f*a*a)/(3.535f*a+2.181f*a*a);
+}
 // Fourier series of the Airy function, integrated over Gaussian bands
 // in reciprocal wavelength. See coat::iridescence for the CPU counterpart.
 BR_FN float airyBand(float a,float b,float phase,float width) {
@@ -70,15 +99,58 @@ BR_FN BR_VEC iridescence(float c,BR_VEC film,BR_VEC eta) {
                   filmBand(c,nf*nf,cf,eta.y,path/545,.05f),
                   filmBand(c,nf*nf,cf,eta.z,path/450,.049f)};
 }
-BR_FN float filmMetalIndex(float x) {
-    float r=sqrt(x);
-    return (1+r)/(1-r>1e-5f ? 1-r : 1e-5f);
+BR_FN float filmSensitivity(int channel,float x) {
+    x=x>511 ? 511.f : x;
+    int i=x>=511 ? 510 : int(x);
+    int k=channel*512+i;
+    return filmTable[k]+(filmTable[k+1]-filmTable[k])*(x-i);
+}
+BR_FN float metalAiry(int channel,float a,float r23,float re,float im,float opd) {
+    float r12=a*a, den=1-r12*r23;
+    float rs=(1-r12)*(1-r12)*r23/(den>1e-12f ? den : 1e-12f);
+    float value=rs+r12, cm=value-1, phase=atan2(im,re)+(a>=0 ? 3.14159265f : 0.f);
+    for(int m=1;m<=3;m++) {
+        cm*=sqrt(r12*r23);
+        value+=2*cm*(cos(m*phase)*filmSensitivity(channel,m*opd)+sin(m*phase)*filmSensitivity(channel+3,m*opd));
+    }
+    return value;
+}
+BR_FN float metalFilm(int channel,float c,BR_VEC film,float f0,bool physical,float eta,float k) {
+    float nf=film.y>1e-5f ? film.y : 1e-5f, s2=1-c*c;
+    if(nf*nf<=s2) return 1;
+    float cf=sqrt(nf*nf-s2), ct=cf/nf, r=f0>.999f ? .999f : f0;
+    float f=6.f/7, f5=f*f*f*f*f, g=f0+(1-f0)*f5;
+    float n=(1-g)*(1+sqrt(r))/(1-sqrt(r))+g*(1-r)/(1+r);
+    float k2=(r*(n+1)*(n+1)-(n-1)*(n-1))/(1-r);
+    k2=k2>0 ? k2 : 0.f;
+    if(physical) {n=eta; k2=k*k;}
+    float q=n*n-k2,nk=2*n*sqrt(k2),t=q-s2,len=sqrt(t*t+nk*nk);
+    float u=sqrt(len+t>0 ? .5f*(len+t) : 0.f),v=sqrt(len-t>0 ? .5f*(len-t) : 0.f);
+    f0=((n-nf)*(n-nf)+k2)/((n+nf)*(n+nf)+k2);
+    float b=7*(f0+(1-f0)*f5-g)/(f5*f), w=1-ct;
+    float r23=f0+(1-f0-b*ct*w)*w*w*w*w*w;
+    r23=r23<0 ? 0.f : r23>1 ? 1.f : r23;
+    float opd=12.5663706f*cf*film.x*511/60000;
+    float z=(n*n+k2)*ct;
+    float rs=r23,rp=r23;
+    if(physical) {
+        float den=(cf+u)*(cf+u)+v*v;
+        rs=den>0 ? ((cf-u)*(cf-u)+v*v)/den : 0.f;
+        float x=z*z+nf*nf*len,y=2*cf*(q*u+nk*v);
+        rp=x+y>0 ? (x-y)/(x+y) : 0.f;
+    }
+    float s=metalAiry(channel,(c-cf)/(c+cf),rs,cf*cf-len,-2*cf*v,opd);
+    float p=metalAiry(channel,(nf*c-ct)/(nf*c+ct),rp,z*z-nf*nf*len,2*cf*(nk*u-q*v),opd);
+    float result=.5f*(s+p);
+    return result<0 ? 0.f : result>1 ? 1.f : result;
 }
 BR_FN BR_VEC filmSpecular(float c,BR_VEC base,float m,PrincipledMs ms) {
     BR_VEC fd=iridescence(c,ms.film,BR_VEC{1,1,1}*ms.film.z);
     if(m==0) return fd*ms.dielectric;
-    BR_VEC eta={filmMetalIndex(base.x),filmMetalIndex(base.y),filmMetalIndex(base.z)};
-    return iridescence(c,ms.film,eta)*ms.conductor*m+fd*((1-m)*ms.dielectric);
+    BR_VEC fm={metalFilm(0,c,ms.film,base.x,ms.physicalMetal,ms.etaMetal.x,ms.kMetal.x),
+               metalFilm(1,c,ms.film,base.y,ms.physicalMetal,ms.etaMetal.y,ms.kMetal.y),
+               metalFilm(2,c,ms.film,base.z,ms.physicalMetal,ms.etaMetal.z,ms.kMetal.z)};
+    return fm*ms.conductor*m+fd*((1-m)*ms.dielectric);
 }
 BR_FN float principledC(float e, float eavg, float f) {
     return 1 + (1-e)/e*f*eavg/(1 - f*(1-eavg));
@@ -219,9 +291,7 @@ BR_FN float principledEllipse(BR_VEC n, BR_VEC w, BR_VEC t, float aspect) {
     float x=dot(t,w)*aspect, y=dot(cross(n,t),w)/aspect;
     return x*x+y*y;
 }
-// Hair replaces every other lobe. Its f includes the cosine. Keep Hair out
-// of PrincipledMs and ShaderSurface: on Metal, members added to either were
-// lost once the struct was passed by value.
+// Hair replaces every other lobe. Its f includes the cosine.
 BR_FN Principled hairPrincipled(Hair hair, BR_VEC wo, BR_VEC wi) {
     HairValue value = hairEval(hair,wo,wi);
     Principled r;
@@ -230,7 +300,8 @@ BR_FN Principled hairPrincipled(Hair hair, BR_VEC wo, BR_VEC wi) {
     return r;
 }
 // f (without the cosine) and the mixture pdf of wi. pdf 0 marks an invalid wi.
-BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, PrincipledMs ms) {
+BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n, BR_VEC wo, BR_VEC wi, BR_MS_PARAM ms) {
+    if(ms.hair.kind) return hairPrincipled(ms.hair,wo,wi);
     Principled r;
     r.f = BR_VEC{0.f, 0.f, 0.f};
     r.pdf = 0;
@@ -244,15 +315,18 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     float voh = dot(wo,h), ch = dot(n,h);
     float s = 1-(voh > 0 ? voh < 1 ? voh : 1.f : 0.f), s5 = s*s*s*s*s;
     if (ms.sheen>0) {
-        float inv=1/ms.sheen;
-        float sin2=1-ch*ch;
-        float D=(2+inv)*pow(sin2>0 ? sin2 : 0.f,.5f*inv)*.159154943f;
-        r.f=base*(.25f*D/(ci+co-ci*co));
+        float a=sheenLookup(0,co,ms.sheen), b=sheenLookup(1,co,ms.sheen);
+        BR_VEC tangent=wo-n*co;
+        float t2=dot(tangent,tangent);
+        float x=t2>1e-14f ? dot(tangent,wi)/sqrt(t2) : 0;
+        float y2=1-ci*ci-x*x;
+        float q=a/((a*x+b*ci)*(a*x+b*ci)+a*a*(y2>0 ? y2 : 0.f)+ci*ci);
+        r.f=base*(.318309886f*q*q);
         r.pdf=ci*.318309886f;
         return r;
     }
     float fd = ms.graphIor>0 ? coatFresnel(1-s,ms.graphIor) : principledFresnel(1-s);
-    BR_VEC Fm = base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
+    BR_VEC Fm = ms.physicalMetal ? metalFresnel(1-s,ms) : base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
     r.f = base*((1-metallic)*ms.diffuse*.318309886f);
     if(ms.film.x>0) r.f=base*(BR_VEC{1,1,1}-iridescence(co,ms.film,BR_VEC{1,1,1}*ms.film.z))*((1-metallic)*.318309886f);
     float ps = specProbability(metallic,ms);
@@ -272,7 +346,18 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
                 k=ci*sqrt(a2*principledEllipse(n,wo,ms.tangent,1/ms.aspect)+co*co)
                  +co*sqrt(a2*principledEllipse(n,wi,ms.tangent,1/ms.aspect)+ci*ci);
             }
-            r.f = r.f + Fc*(.5f*D/k);
+            if(ms.beckmann) {
+                float s2=dot(cross(n,h),cross(n,h));
+                float av=sqrt(a2), al=av;
+                if(ms.aspect>0 && ms.aspect!=1) {
+                    s2=principledEllipse(n,h,ms.tangent,ms.aspect);
+                    av=sqrt(a2*principledEllipse(n,wo,ms.tangent,1/ms.aspect)/(1-co*co+1e-7f));
+                    al=sqrt(a2*principledEllipse(n,wi,ms.tangent,1/ms.aspect)/(1-ci*ci+1e-7f));
+                }
+                float db=exp(-s2/(a2*ch*ch))*.318309886f/(a2*ch*ch*ch*ch);
+                float g=1/(1+beckmannLambda(co,av)+beckmannLambda(ci,al));
+                r.f=r.f+Fc*(.25f*db*g/(co*ci));
+            } else r.f = r.f + Fc*(.5f*D/k);
         }
         r.pdf += ps*D*ch/(4*voh);
     }
@@ -310,7 +395,7 @@ BR_FN BR_VEC validSpecularNormal(BR_VEC ng, BR_VEC i, BR_VEC n) {
 BR_FN bool principledSingular(float rough) { return rough*rough*rough*rough <= 2e-10f; }
 BR_FN BR_VEC principledMirror(BR_VEC base, float metallic, float co, PrincipledMs ms) {
     float s = 1-(co > 0 ? co < 1 ? co : 1.f : 0.f), s5 = s*s*s*s*s;
-    BR_VEC Fm = base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
+    BR_VEC Fm = ms.physicalMetal ? metalFresnel(1-s,ms) : base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
     if(ms.film.x>0) return filmSpecular(co,base,metallic,ms);
     if (ms.graphIor>0) return BR_VEC{1,1,1}*coatFresnel(co,ms.graphIor);
     return Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*principledFresnel(1-s)*ms.dielectric);

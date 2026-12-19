@@ -45,6 +45,21 @@ unsafe extern "C" {
     fn br_render_grouped(job: Job, buffers: Buffers) -> i32;
 }
 
+// Octahedral unit-vector encoding. Two 11-bit components and two flag
+// bits fit exactly in a float, including when Metal flushes subnormals.
+fn curve_direction(v: Vec3) -> u32 {
+    let v = v * (v.0.abs() + v.1.abs() + v.2.abs()).recip();
+    let encode = |a: f64, b: f64| {
+        let x = if v.2 < 0. {
+            (1. - b.abs()).copysign(a)
+        } else {
+            a
+        };
+        (x * 1023.).round() as i32 + 1023
+    };
+    (encode(v.0, v.1) + (encode(v.1, v.0) << 11)) as u32
+}
+
 fn frame(v: Vec3) -> Frame {
     [v.0 as f32, v.1 as f32, v.2 as f32, 0.]
 }
@@ -350,6 +365,11 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             for n in scene.normals[i] {
                 corners.push(unit(frame(n))?);
             }
+            if let Some(axes) = &t.curve_tangents {
+                // Shading only. The tessellated tube keeps triangle traversal.
+                let start = corners.len() - 3;
+                corners[start][3] = (1 + curve_direction(axes[0])) as f32;
+            }
         }
         if let Some(i) = t.noise_ramp {
             a[3] = bits(index(&corners)?);
@@ -470,11 +490,15 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 },
             });
         }
-        if t.is_ribbon() {
+        if t.has_radii() {
             // b.w = 2.0 (index 2^30) is beyond the corner buffer's maximum
             // triplet index. Keep c.w for all existing shadow visibility flags.
             b[3] = 2.;
-            c[..3].copy_from_slice(&[t.ribbon[0], t.ribbon[1], 0.]);
+            c[..3].copy_from_slice(&[t.radii[0], t.radii[1], f32::from(t.curve_flags)]);
+            if let Some(axes) = &t.curve_tangents {
+                b[3] = (3 + curve_direction(axes[0])) as f32;
+                c[2] = (4 * curve_direction(axes[1]) + u32::from(t.curve_flags)) as f32;
+            }
         }
         data.extend([a, b, c, color]);
         if !scene.exclusions.is_empty() {
@@ -653,6 +677,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
     }
     let shadow_glass = scene.visibility.values().any(|v| v[0] != 0 || v[1] != 0)
         || scene.lights.iter().any(|l| l.blocker != 0)
+        || scene.suns.iter().any(|l| l.blocker != 0)
         || scene
             .shaders
             .iter()
@@ -833,7 +858,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         data[header][0] = volume;
     }
     // data[5].w points at the hit limits {direct, indirect, point mode, 0}. Keep the original
-    // layout when both are off. Point mode (scene.rs PointClamp): 0 hit clamp only, 1 uniform,
+    // layout when both are off. Point mode (scene.rs PointClamp): 0 per contribution, 1 uniform,
     // 2 tree; br_render also clamps each sampled point light at selection probability * limit.
     if let Some([direct, indirect]) = scene.hit_clamp.filter(|v| *v != [0., 0.]) {
         data[5][3] = bits(count(data.len())?);
@@ -864,7 +889,12 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 | (2 * u8::from(!sun.transmission))
                 | (4 * u8::from(!sun.diffuse))) as f32
                 + (sun.link << 4) as f32;
-            let flags = [sun.volume as u8 as f32, sun.camera as u8 as f32, 0., 0.];
+            let flags = [
+                sun.volume as u8 as f32,
+                sun.camera as u8 as f32,
+                sun.blocker as f32,
+                0.,
+            ];
             data.extend([direction, irradiance, flags]);
         }
         for sun in scene.suns.iter().filter(|_| profiled) {
@@ -970,14 +1000,7 @@ fn use_bvh(n: i32) -> Result<bool> {
 fn run() -> Result<()> {
     let start = Instant::now();
     let opts = Options::parse(false)?;
-    opts.develop(true, |mut scene, opts| {
-        // The point clamp is br_render's alone: the grouped estimator keeps the hit clamp only.
-        if scene.point_clamp.is_some() && opts.grouped_lights {
-            eprintln!(
-                "warning: hit_clamp uniform/tree ignored with --grouped-lights; clamping hits only"
-            );
-            scene.point_clamp = None;
-        }
+    opts.develop(true, |scene, opts| {
         let mut job = Job {
             width: opts.width as i32,
             height: opts.height as i32,
@@ -1004,7 +1027,9 @@ fn run() -> Result<()> {
             #[cfg(feature = "cuda")]
             fp64_accum: opts.fp64_accum as i32,
         };
-        let grouped_lights = opts.grouped_lights && !scene.lights.iter().any(|l| l.blocker != 0);
+        let grouped_lights = opts.grouped_lights
+            && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
+            && !scene.lights.iter().any(|l| l.blocker != 0);
         let mut data = pack(scene, &mut job)?;
         if !opts.film.converged.is_empty() {
             data[job.camera_offset as usize + 4][0] = f32::from_bits(count(data.len())? as u32);

@@ -216,6 +216,19 @@ def checks(args, folder, render):
             means.append(sum(p[0] for p in values)/len(values))
         print(f"phase glossy {roughness} means {means}")
         assert means[0] == 0 and 0 < means[1] < means[2], means
+    # The same wall is invisible on the phase leg and opaque on the
+    # glossy return unless both ray types are excluded.
+    wall = ("object 7 novolume\nmat black 0 0 0\n"
+            + panel("black", 2.5, -100, 100, h=100))
+    def return_mean(name, suffix):
+        pixels = image("phase-return-" + name, scene + suffix, 512, 8)
+        return sum(p[0] for p in pixels) / len(pixels)
+    clear = return_mean("clear", "")
+    blocked = return_mean("blocked", wall)
+    hidden = return_mean("hidden", wall.replace("novolume", "noglossy novolume"))
+    capped = return_mean("capped", "hit_clamp 0 .01\n")
+    near(hidden, clear)
+    assert blocked < .01 * clear and 0 < capped < .1 * clear, (clear, blocked, hidden, capped)
     # The phase receiver must evaluate its graph. A fallback of white
     # instead of black was responsible for the smoke floor's bright bias.
     fog = ("camera 0 0 2 0 0 0 0 1 0 2\nworld 0 0 0\nvolume_bounces 2\n"

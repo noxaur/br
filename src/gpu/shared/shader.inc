@@ -10,6 +10,7 @@ BR_FN float safe_div(float a, float b) { return b == 0 ? 0 : a / b; }
 BR_FN float safe_asin(float x) { return asin(x < -1.f ? -1.f : x > 1.f ? 1.f : x); }
 BR_FN float safe_mod(float a, float b) { return b == 0 ? 0 : fmod(a, b); }
 BR_FN float safe_floor_mod(float a, float b) { return b == 0 ? 0 : a - floor(a / b) * b; }
+BR_FN float natural_log(float a) { return a>0 ? log(a) : 0.f; }
 BR_FN float safe_pow(float a, float b) {
     if (b == 0) return 1;
     if (a == 0 || (a < 0 && b != floor(b))) return 0;
@@ -158,6 +159,54 @@ BR_FN float walkAlbedo(float color, float g) {
     float s = 4.20863f*color - sqrt(9.59217f + 41.6808f*color + 17.7126f*color*color) + 4.09712f;
     return shaderUnit((1-s*s)/(1-g*s*s));
 }
+BR_FN float skinRadius(float c,float eta) {
+    float f=(.710f-1.440f/eta)/eta+.668f+.0636f*eta;
+    float a=4.f/3*(1+f)/(1-f);
+    float lo=0, hi=1, mid=0;
+    for(int i=0;i<12;i++) {
+        mid=.5f*(lo+hi);
+        float s=sqrt(3*(1-mid));
+        if(.5f*mid*(1+exp(-a*s))*exp(-s)<c) lo=mid; else hi=mid;
+    }
+    return sqrt(3*(1-(c<1e-4f ? 0.f : c>=.995f ? .999999f : mid)));
+}
+BR_FN float legacyAlbedo(float albedo,float g) {
+  const float g2 = g * g;
+  const float g3 = g2 * g;
+  const float g4 = g3 * g;
+  const float g5 = g4 * g;
+  const float g6 = g5 * g;
+  const float g7 = g6 * g;
+
+  const float A = 1.8260523782f + -1.28451056436f * g + -1.79904629312f * g2 +
+                  9.19393289202f * g3 + -22.8215585862f * g4 + 32.0234874259f * g5 +
+                  -23.6264803333f * g6 + 7.21067002658f * g7;
+  const float B = 4.98511194385f +
+                  0.127355959438f *
+                      exp(31.1491581433f * g + -201.847017512f * g2 + 841.576016723f * g3 +
+                           -2018.09288505f * g4 + 2731.71560286f * g5 + -1935.41424244f * g6 +
+                           559.009054474f * g7);
+  const float C = 1.09686102424f + -0.394704063468f * g + 1.05258115941f * g2 +
+                  -8.83963712726f * g3 + 28.8643230661f * g4 + -46.8802913581f * g5 +
+                  38.5402837518f * g6 + -12.7181042538f * g7;
+  const float D = 0.496310210422f + 0.360146581622f * g + -2.15139309747f * g2 +
+                  17.8896899217f * g3 + -55.2984010333f * g4 + 82.065982243f * g5 +
+                  -58.5106008578f * g6 + 15.8478295021f * g7;
+  const float E = 4.23190299701f +
+                  0.00310603949088f *
+                      exp(76.7316253952f * g + -594.356773233f * g2 + 2448.8834203f * g3 +
+                           -5576.68528998f * g4 + 7116.60171912f * g5 + -4763.54467887f * g6 +
+                           1303.5318055f * g7);
+  const float F = 2.40602999408f + -2.51814844609f * g + 9.18494908356f * g2 +
+                  -79.2191708682f * g3 + 259.082868209f * g4 + -403.613804597f * g5 +
+                  302.85712436f * g6 + -87.4370473567f * g7;
+
+  const float blend = pow(albedo, 0.25f);
+
+  float alpha = (1.0f - blend) * A * pow(atan(B * albedo), C) +
+           blend * D * pow(atan(E * albedo), F);
+    return lower(.999999f,higher(0.f,alpha));
+}
 struct Walk {
     BR_VEC weight, alpha, dir;
     float radius;
@@ -180,7 +229,7 @@ BR_FN BR_VEC walkBalance(BR_VEC w, BR_VEC r, float t, bool escaped) {
     if(!escaped) pdf=pdf*sigma;
     return w*pdf*((w.x+w.y+w.z)/higher(dot(w,pdf),1e-30f));
 }
-BR_FN Walk walkStart(BR_VEC n, BR_VEC color, BR_VEC radii, float g, float u, float az) {
+BR_FN Walk walkStart(BR_VEC n, BR_VEC color, BR_VEC radii, float g, float u, float az, int mode) {
     Walk walk = {};
     walk.weight = BR_VEC{1,1,1};
     int c = int(3*u);
@@ -191,6 +240,8 @@ BR_FN Walk walkStart(BR_VEC n, BR_VEC color, BR_VEC radii, float g, float u, flo
     walk.radius = c==0 ? radii.x : c==1 ? radii.y : radii.z;
     if (walk.radius==0) walk.weight = walk.weight*color;
     walk.alpha = BR_VEC{walkAlbedo(color.x,g),walkAlbedo(color.y,g),walkAlbedo(color.z,g)};
+    if(mode!=0 && g>=0)
+        walk.alpha=BR_VEC{legacyAlbedo(color.x,g),legacyAlbedo(color.y,g),legacyAlbedo(color.z,g)};
     walk.dir = directionAbout(n*(-1.f),sqrt(3*u-floor(3*u)),az);
     return walk;
 }
@@ -210,13 +261,32 @@ struct ShaderSurface {
     float invAbbe;
     float aspect, coatIor, sheen, walkG, walkIor, walkRough;
     bool walk;
+    int walkMode;
     int glassFlags;
     BR_VEC sheetTint;
     float boundary;
     bool translucent, toon;
     float size, refraction;
     BR_VEC averageNormal;
+    int hairKind;
+    BR_VEC hairParams;
+    float hairIor, hairOffset;
+    BR_FRAME hairTable;
+    BR_VEC etaMetal, kMetal;
+    bool physicalMetal, beckmann;
 };
+// Keep hair parameters in the selected closure through the by-value
+// ShaderSurface and PrincipledMs calls, including nested Mix Shader graphs.
+BR_FN Hair surfaceHair(ShaderSurface lobe, BR_VEC albedo, BR_VEC n, BR_VEC ng, BR_VEC view,
+                       BR_VEC axis, BR_VEC e2, bool curve, float across, float blur, float coverage) {
+    Hair hair=hairSetup(lobe.hairKind,albedo,lobe.tangent,lobe.hairParams.x,lobe.hairParams.y,
+                        lobe.hairParams.z,lobe.hairIor,lobe.hairOffset,n,ng,view,axis,e2,curve,across,blur);
+    if(hair.kind==4) {
+        hair.table=lobe.hairTable;
+        hair.m0=coverage>1e-6f ? coverage : 1e-6f;
+    }
+    return hair;
+}
 BR_FN float toonWeight(ShaderSurface lobe, float c) {
     // A negative size marks Oren-Nayar (closure 17), weighted by orenWeight instead.
     if (!lobe.toon || lobe.size<0) return 1;
@@ -257,6 +327,10 @@ BR_FN float beckmannMask(float c, float alpha) {
     return a>=1.6f ? 1.f : (3.535f*a+2.181f*a*a)/(1+2.276f*a+2.577f*a*a);
 }
 BR_FN BR_VEC walkEntry(ShaderSurface lobe, BR_VEC n, BR_VEC d, float u, float az) {
+    if(lobe.walkMode==1) {
+        if(az<.5f) return directionAbout(n*(-1.f),sqrt(3*u-floor(3*u)),2*az);
+        az=2*az-1;
+    }
     float alpha=lobe.walkRough*lobe.walkRough;
     BR_VEC view=BR_NORM(d*(-alpha)+n*((alpha-1)*dot(n,d)));
     float z=1-az*(1+dot(view,n));
@@ -274,7 +348,7 @@ BR_FN BR_VEC shaderNormal(float packed, BR_LOCAL const float *r) {
     BR_VEC n = shaderTriple(packed,r);
     return dot(n,n)>1e-30f ? BR_NORM(n) : BR_VEC{};
 }
-BR_FN int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
+BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
                        ShaderContext ctx, BR_LOCAL float *r, int begin, int end, bool shifted) {
     const int first = 7;
     for (int i = begin; i < end; ++i) {
@@ -369,10 +443,46 @@ BR_FN BR_VEC graphGlassEnergy(BR_FRAME table, BR_VEC tint, float rough, float et
     return BR_VEC{glassChannel(tint.x,f,avg,missing),glassChannel(tint.y,f,avg,missing),
                   glassChannel(tint.z,f,avg,missing)};
 }
-BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
+// Evaluate an offset height prefix through second order without GPU recursion.
+BR_FN void shaderBumpOffset(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
+                            BR_VEC position, ShaderContext ctx, BR_LOCAL float *r, int end) {
+    const int first = 7;
+    for (int begin = 0; begin < end;) {
+        int i = shaderValues(program, pixels, corners, uvIndex, ctx, r, begin, end, false);
+        if (i == end) break;
+        auto inst = program[4+i];
+        auto args = program[4+i+1];
+        float width = higher(r[int(args.w)],0);
+        BR_VEC v = {r[int(inst.y)],r[int(inst.z)],r[int(inst.w)]};
+        BR_VEC n = dot(v,v)>1e-30f ? BR_NORM(v) : ctx.normal;
+        float height[2];
+        for (int axis = 0; axis < 2; ++axis) {
+            ShaderContext shifted = ctx;
+            float2 db = axis ? ctx.dbdy : ctx.dbdx;
+            shifted.bary.x += db.x*width;
+            shifted.bary.y += db.y*width;
+            float scratch[256];
+            for (int k=0; k<first+i; ++k) scratch[k]=r[k];
+            BR_VEC p = position + (axis ? ctx.dpdy : ctx.dpdx)*width;
+            scratch[1]=p.x; scratch[2]=p.y; scratch[3]=p.z;
+            float2 duv = axis ? ctx.duvdy : ctx.duvdx;
+            scratch[4]+=duv.x*width; scratch[5]+=duv.y*width;
+            shaderValues(program, pixels, corners, uvIndex, shifted, scratch, 0, i, true);
+            height[axis] = scratch[int(args.x)];
+        }
+        BR_VEC q = applyBump(n,ctx.dpdx,ctx.dpdy,higher(r[int(args.y)],0),r[int(args.z)],width,
+                             r[int(args.x)],height[0],height[1]);
+        r[first+i]=shaderFinite(q.x); r[first+i+1]=shaderFinite(q.y); r[first+i+2]=shaderFinite(q.z);
+        begin = i+3;
+    }
+}
+// Metal cannot lower the out-of-line return of the full ShaderSurface with
+// hair data. Write into caller storage and keep the interpreter out of line.
+BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
+                                 BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
                                  int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
                                  float metallic, float roughness, BR_VEC emission,
-                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true, bool domain = false) {
+                                 float pick, bool scatter, bool allowPass, bool refract, bool domain) {
     const int first = 7;
     float r[256];
     r[0] = 0;
@@ -410,7 +520,11 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
             scratch[1]=p.x; scratch[2]=p.y; scratch[3]=p.z;
             float2 duv = axis ? ctx.duvdy : ctx.duvdx;
             scratch[4]+=duv.x*width; scratch[5]+=duv.y*width;
-            shaderValues(program, pixels, corners, uvIndex, shifted, scratch, 0, i, true);
+            if (begin > 0 && program[4+i+2].x==0) {
+                shaderBumpOffset(program,pixels,corners,uvIndex,p,shifted,scratch,i);
+            } else {
+                shaderValues(program,pixels,corners,uvIndex,shifted,scratch,0,i,true);
+            }
             height[axis] = scratch[int(args.x)];
         }
         BR_VEC q = applyBump(n,ctx.dpdx,ctx.dpdy,higher(r[int(args.y)],0),r[int(args.z)],width,
@@ -446,8 +560,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 if (dot(n,n)==0) n = ctx.normal;
                 float nv = shaderUnit(dot(n,ctx.incoming));
                 float amount = shaderUnit(r[int(arg.z)]);
-                float x = 1-nv;
-                float f = .08f*shaderUnit(r[int(arg.y)])+.8f*x*x*x;
+                float f = 0, albedo = 1;
                 BR_VEC tr = white;
                 if (kind == 8) {
                     float eta = lower(higher(r[int(nodes[3*i+2].x)],1),1000);
@@ -456,13 +569,20 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                     tr = BR_VEC{pow(shaderUnit(r[int(leaf.y)]),depth),pow(shaderUnit(r[int(leaf.z)]),depth),
                                 pow(shaderUnit(r[int(leaf.w)]),depth)};
                 }
+                if(kind==9) {
+                    float rough=shaderUnit(r[int(arg.y)]);
+                    float a=sheenLookup(0,nv,rough);
+                    albedo=sheenLookup(2,nv,rough);
+                    if(a*a<1e-10f || albedo<1e-5f) albedo=0;
+                    f=albedo*shaderUnit(higher(r[int(leaf.y)],higher(r[int(leaf.z)],r[int(leaf.w)])));
+                }
                 BR_VEC spec=white;
                 if(kind==8 && nodes[3*i+2].y!=0) {
                     spec=BR_VEC{shaderUnit(r[int(leaf.y)]),shaderUnit(r[int(leaf.z)]),shaderUnit(r[int(leaf.w)])};
                     tr=white;
                 }
                 weights[int(arg.x)] = weights[int(arg.x)] + w*(white*(1-amount)+tr*(amount*(1-f)));
-                weights[i] = w*spec*amount;
+                weights[i] = w*spec*(amount*albedo);
                 if (scatter) total += higher(weights[i].x,higher(weights[i].y,weights[i].z));
             } else if (kind >= 4 || (kind == 1 && arg.w != 0)) {
                 if (kind==5 && (int(arg.z)&8) && ctx.path.depth>0) {
@@ -499,7 +619,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
             }
         }
-        ShaderSurface result = {};
+        result = ShaderSurface{};
         result.averageNormal=dot(avgN,avgN)>1e-30f ? BR_NORM(avgN) : ctx.normal;
         result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
                            lower(higher(le.z,-1e12f),1e12f)};
@@ -550,20 +670,22 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                     result.toon=true;
                     result.size=-1-shaderUnit(r[int(arg.x)]);
                     result.roughness=1;
-                } else if (kind==14) result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
+                } else if (kind==14) {
+                    result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
+                    float a=result.roughness*result.roughness;
+                    if(a*a>2e-10f && fabs(result.refraction-1)>=1e-4f) result.ior=result.refraction;
+                }
                 else if (kind==15) {
-                    // Hair borrows fields that only glass sheets, random walks and
-                    // anisotropy read, so this struct keeps its size. glassFlags>>8 is
-                    // the hair kind plus one, sheetTint and walkG, walkIor its five
-                    // parameters and tangent the linked Tangent. See hair.inc.
                     result.metallic = 0;
                     result.roughness = 1;
-                    result.glassFlags = 256*(int(extra.w)+1);
+                    result.hairKind = int(extra.w)+1;
                     // An absorption coefficient is unbounded, unlike a color.
-                    if (int(extra.w)==2) result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
-                    result.sheetTint = BR_VEC{r[int(arg.x)],r[int(arg.y)],r[int(arg.z)]};
-                    result.walkG = r[int(extra.x)];
-                    result.walkIor = r[int(extra.y)];
+                    if (int(extra.w)>=2) result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
+                    bool huang = result.hairKind==4;
+                    result.hairParams = BR_VEC{r[int(arg.x)],r[int(arg.y)],huang ? 0.f : r[int(arg.z)]};
+                    if(huang) result.hairTable=nodes+3*selected-BR_BITS(arg.z);
+                    result.hairIor = r[int(extra.x)];
+                    result.hairOffset = r[int(extra.y)];
                     result.tangent = shaderTriple(extra.z,r);
                 }
                 else if (kind == 5) {
@@ -589,9 +711,15 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                                                       result.roughness,eta,shaderUnit(dot(n,ctx.incoming)),refract);
                     }
                 } else if (kind==4 || kind==11) {
-                    result.metallic = shaderUnit(r[int(arg.x)]);
-                    result.multi = arg.z;
-                    if(extra.w!=0) {
+                    result.physicalMetal = (int(arg.z)&4)!=0;
+                    result.beckmann = (int(arg.z)&2)!=0;
+                    result.multi = int(arg.z)&1;
+                    result.metallic = result.physicalMetal ? 1.f : shaderUnit(r[int(arg.x)]);
+                    if(result.physicalMetal) {
+                        result.etaMetal=shaderTriple(extra.w,r);
+                        result.kMetal=shaderTriple(arg.x,r);
+                        if(int(arg.z)>>8) result.film=BR_VEC{r[(int(arg.z)>>8)&255],r[int(arg.z)>>16],1.f};
+                    } else if(extra.w!=0) {
                         result.film=shaderTriple(extra.w,r);
                         result.film.z=lower(higher(result.film.z,1e-5f),1e5f);
                     }
@@ -600,18 +728,25 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                     if (kind==8) {
                         result.coatIor = lower(higher(r[int(extra.x)],1),1000);
                         result.base = BR_VEC{};
-                    } else result.sheen = higher(result.roughness,.05f);
+                    } else result.sheen = higher(result.roughness,.001f);
                 } else if (kind==10) {
                     result.walk = extra.y!=0;
                     if (result.walk) {
                         BR_VEC params=shaderTriple(extra.y,r);
-                        result.walkG=lower(.99f,higher(-.99f,params.x));
+                        result.walkMode=int(extra.z);
+                        result.walkG=lower(result.walkMode ? .9f : .99f,higher(-.99f,params.x));
                         result.walkIor=params.y;
-                        result.walkRough=shaderUnit(params.z);
+                        result.walkRough=result.walkMode==1 ? 1.f : shaderUnit(params.z);
                     }
                     BR_VEC radius = shaderTriple(extra.x,r)*r[int(arg.x)];
                     result.radius = BR_VEC{lower(higher(radius.x,0),1e6f),lower(higher(radius.y,0),1e6f),
                                            lower(higher(radius.z,0),1e6f)};
+                    if(result.walkMode==1) {
+                        float eta=lower(3.8f,higher(1.01f,result.walkIor));
+                        result.radius=result.radius*BR_VEC{skinRadius(result.base.x,eta),skinRadius(result.base.y,eta),
+                                                          skinRadius(result.base.z,eta)};
+                    }
+                    if(result.walkMode && result.walkG>=0) result.radius=result.radius*(1-result.walkG);
                 }
                 if (kind==11 || (kind==5 && !(result.glassFlags&8) && extra.z!=0)) {
                         BR_VEC n = dot(result.normal,result.normal)>0 ? result.normal : ctx.normal;
@@ -631,7 +766,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
                 }
             }
         }
-        return result;
+        return;
     }
     if (program[0].y != 0) {
         bool diffuseWeight = program[1].z != 0;
@@ -653,7 +788,15 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
     emission.z = lower(higher(emission.z, 0) * strength, 1e12f);
     auto pass = program[3];
     BR_VEC tint = {higher(r[int(pass.x)], 0), higher(r[int(pass.y)], 0), higher(r[int(pass.z)], 0)};
-    ShaderSurface result = {base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};
+    result = ShaderSurface{base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};
+}
+BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
+                                 int uvIndex, float2 hit, BR_VEC position, ShaderContext ctx, BR_VEC base,
+                                 float metallic, float roughness, BR_VEC emission,
+                                 float pick = 0, bool scatter = false, bool allowPass = false, bool refract = true, bool domain = false) {
+    ShaderSurface result;
+    evaluateSurface(result, program, pixels, corners, uvIndex, hit, position, ctx, base,
+                    metallic, roughness, emission, pick, scatter, allowPass, refract, domain);
     return result;
 }
 // Evaluate at the actual triangle sample for both path hits and mesh light samples.
@@ -664,8 +807,10 @@ BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, fl
     auto tri = data + 6 + 4 * h;
     BR_VEC a = BR_GET(tri[0]);
     BR_VEC e1 = BR_GET(tri[1])-a, e2 = BR_GET(tri[2])-a;
-    if (tri[1].w==2.f) e2 = ribbonSide(e1,d)*(tri[2].x*(1-uv.x)+tri[2].y*uv.x);
+    if (tri[1].w>=2.f) e2 = ribbonSide(e1,d)*(tri[2].x*(1-uv.x)+tri[2].y*uv.x);
     BR_VEC position = a + e1 * uv.x + e2 * uv.y;
+    if (tri[1].w>=2.f && curveFlags(tri[1].w,tri[2].z)>=2)
+        position = a + e1 * uv.x + ribbonNormal(e1,d,uv.x,uv.y)*(tri[2].x*(1-uv.x)+tri[2].y*uv.x);
     return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
                          BR_BITS(entry.y), uv, position,
                          shaderContext(tri, corners, BR_BITS(entry.y), uv, d, dp, path),

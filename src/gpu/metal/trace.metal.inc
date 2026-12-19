@@ -70,6 +70,9 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
 #define BR_SHADER(...) BR_STRING(__VA_ARGS__)
 #define BR_STRING(...) #__VA_ARGS__
 #define BR_FN inline
+// Inlining the shader interpreter and field walks at every scattering and
+// shadow call site stalls Metal pipeline compilation on medium_fields.py shell0.
+#define BR_NOINLINE __attribute__((noinline))
 #define BR_VEC float3
 #include "triangle.inc"
 R"MSL(
@@ -78,13 +81,13 @@ float3 triNormal(device const float4 *t) {
 }
 
 float3 hitNormal(device const float4 *t,float3 d) {
-    return t[1].w==2.f ? -d : triNormal(t);
+    return t[1].w>=2.f ? -d : triNormal(t);
 }
 
 float intersectTri(device const float4 *tri,float3 o,float3 d,thread float2 &uv) {
     float3 a=tri[0].xyz,b=tri[1].xyz,c=tri[2].xyz;
-    if(tri[1].w==2.f) {
-        float3 hit=ribbonHit(a,b,c,o,d);
+    if(tri[1].w>=2.f) {
+        float3 hit=ribbonHit(a,b,c,o,d,tri[1].w);
         uv=hit.xy;
         return hit.z;
     }
@@ -124,7 +127,11 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #include "normal.inc"
 #include "spot.inc"
 #include "hair.inc"
+// On Apple M4, copying PrincipledMs into principledEval loses the appended
+// Hair lobe. tests/hair.py seed 5309 renders a black reflection with a copy.
+#define BR_MS_PARAM thread const PrincipledMs&
 #include "principled.inc"
+#undef BR_MS_PARAM
 #define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
 BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio);)
@@ -171,6 +178,7 @@ BR_SHADER(float emissionLength(float k,float len);)
 #undef BR_FRAME
 #undef BR_VEC
 #undef BR_FN
+#undef BR_NOINLINE
 #undef BR_SHADER
 #undef BR_STRING
 R"MSL(
@@ -683,17 +691,19 @@ float3 lightPass(constant Job &j,device const float4 *tris,
 }
 #ifdef BR_WATER
 #ifdef BR_BVH
-#define LIGHT_PASS(o,d,limit) lightPass(j,tris,nodes,bvhTris,corners,media,nmAll,nmOut,crossings,o,d,limit,inside,0,nullptr,-1,false,path)
+#define GROUP_PASS(o,d,limit,group) lightPass(j,tris,nodes,bvhTris,corners,media,nmAll,nmOut,crossings,o,d,limit,inside,0,nullptr,-1,false,path,group)
 #else
-#define LIGHT_PASS(o,d,limit) lightPass(j,tris,corners,media,nmAll,nmOut,crossings,o,d,limit,inside,0,nullptr,-1,false,path)
+#define GROUP_PASS(o,d,limit,group) lightPass(j,tris,corners,media,nmAll,nmOut,crossings,o,d,limit,inside,0,nullptr,-1,false,path,group)
 #endif
-#define WATER_PASS(x,o,d,limit) x*=LIGHT_PASS(o,d,limit)
+#define WATER_PASS(x,o,d,limit) x*=GROUP_PASS(o,d,limit,0)
+#define LINK_PASS(x,o,d,limit,group) x*=GROUP_PASS(o,d,limit,group)
 #define WATER_PARAMS ,int crossings,int nmOut,int nmAll,unsigned inside,device const float4 *corners
 #define WATER_ARGS ,crossings,nmOut,nmAll,inside,corners
 #else
 // Without shadow glass or interior media every medium is global: the outside count is nm.
 #define nmOut nm
 #define WATER_PASS(x,o,d,limit)
+#define LINK_PASS(x,o,d,limit,group)
 #define WATER_PARAMS
 #define WATER_ARGS
 #endif
@@ -711,7 +721,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
                  device const float4 *nodes,device const float4 *bvhTris,
 #endif
                  device const float4 *media,int nm,float3 x,float3 d,device const float4 *m,uint key,uint mask,int s,
-                 int bounce,uint id,uint order,ShaderPath path WATER_PARAMS,int receiver=-1,
+                 int bounce,uint id,uint order,ShaderPath path WATER_PARAMS,float3 pathWeight,float cap,float3 throughput,int receiver=-1,
                  float3 segO=0,float3 segD=0,float segA=0,float segB=0,float segT=0,float segEnd=0,
                  float distancePdf=0,thread float3 *centered=nullptr,int segKind=1) {
     if(receiver>=0) { ++path.depth; path.volume=false; }
@@ -746,7 +756,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
                 float limit=r*(1-1e-4f);
                 if(!sealed(tr) && HIT(x,wl,limit,true)<0) {
                     WATER_PASS(tr,x,wl,r*(1-1e-4f));
-                    sum+=exactProduct(light[1].xyz*lampFactor(data,light,li,x,wl,r,path),tr,q,1)*phaseBalance(light,centered!=nullptr,distancePdf,segO,segD,segA,segB,segT);
+                    sum+=volumeClamp(exactProduct(light[1].xyz*lampFactor(data,light,li,x,wl,r,path),tr,q,1)*phaseBalance(light,centered!=nullptr,distancePdf,segO,segD,segA,segB,segT),pathWeight,cap);
                 }
                 continue;
             }
@@ -786,7 +796,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         float limit=rk*(1-1e-4f);
         if(sealed(tk) || HIT(x,wk,limit,true)>=0) continue;
         WATER_PASS(tk,x,wk,rk*(1-1e-4f));
-        sum+=attenuate(fk,tk)*(phaseBalance(lights+5*(4*g+kk),centered!=nullptr,distancePdf,segO,segD,segA,segB,segT)*tot/qk);
+        sum+=volumeClamp(attenuate(fk,tk)*(phaseBalance(lights+5*(4*g+kk),centered!=nullptr,distancePdf,segO,segD,segA,segB,segT)*tot/qk),pathWeight,cap);
     }
     int start=j.nlight;
 #else
@@ -823,8 +833,8 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         if(!ok) continue;
         float3 tr=transmittance(media,nmOut,at,wl,r);
         float limit=r*(1-1e-4f);
-        if(sealed(tr) || HIT(at,wl,limit,true)>=0) continue;
-        WATER_PASS(tr,at,wl,r*(1-1e-4f));
+        if(sealed(tr) || (!shadowGroup(light) && HIT(at,wl,limit,true)>=0)) continue;
+        LINK_PASS(tr,at,wl,r*(1-1e-4f),shadowGroup(light));
         float3 term=huge ? exactProduct(light[1].xyz,tr,q,1) : attenuate(f,tr);
         term*=lampFactor(data,light,li,at,wl,r,path);
         if(second) {
@@ -841,10 +851,10 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
                 if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,segO,segD,a,b,-1,e.t).y;
                 local+=scatteringAt(mi,at)*(phaseEval(mi,at,dot(d,wl))/(e.pdf+pa));
             }
-            *centered+=term*local*transmittance(media,nm,segO,segD,e.t,segInside,segKind);
+            *centered+=volumeClamp(term*local*transmittance(media,nm,segO,segD,e.t,segInside,segKind),throughput,cap);
             continue;
         }
-        sum+=term*phaseBalance(light,centered!=nullptr,distancePdf,segO,segD,segA,segB,segT);
+        sum+=volumeClamp(term*phaseBalance(light,centered!=nullptr,distancePdf,segO,segD,segA,segB,segT),pathWeight,cap);
     }
     for(int k=0,nsun=j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
         device const float4 *sun=data+j.sun_offset+1+3*k;
@@ -853,10 +863,10 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
             strata(key,mask,uint(s),0x59000000u+(uint(k)<<16)+2u*uint(bounce)+shift,su,sv);
             float3 l=sunDirection(sun[0].xyz,sun[0].w,su,sv);
             float limit=3.4e38f;
-            if(HIT(x,l,limit,true)<0) {
+            if(sun[2].z || HIT(x,l,limit,true)<0) {
                 float3 tr=transmittance(media,nmOut,x,l,3.4e38f);
-                WATER_PASS(tr,x,l,3.4e38f);
-                sum+=sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l))));
+                LINK_PASS(tr,x,l,3.4e38f,int(sun[2].z));
+                sum+=volumeClamp(sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))),pathWeight,cap);
             }
         }
     }
@@ -877,7 +887,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
             l/=r;
             float facing=abs(dot(triNormal(lt),l));
             int k=LIGHT_HIT(x,l,limit);
-            if(facing>0 && (k<0 || k==li || limit>=r)) {
+            if(facing>0 && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k<0 || k==li || limit>=r)) {
                 device const float4 *maps=lights+5*j.nlight;
                 int special=as_type<int>(lt[3].w);
                 float3 e;
@@ -896,7 +906,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
 #endif
                               corners,media,nmAll,nmOut,crossings,x,l,r,inside,0,nullptr,li,false,path,emitterGroup(data,li));
 #endif
-                sum+=attenuate(e,tr)*((receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))*facing/(density*r2));
+                sum+=volumeClamp(attenuate(e,tr)*((receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))*facing/(density*r2)),pathWeight,cap);
             }
         }
     }
@@ -908,7 +918,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         if(HIT(x,wi,limit,true)<0) {
             float3 tr=transmittance(media,nmOut,x,wi,3.4e38f);
             WATER_PASS(tr,x,wi,3.4e38f);
-            sum+=tr*worldRadiance(data,wi)*skyFactor(data,wi,path);
+            sum+=volumeClamp(tr*worldRadiance(data,wi)*skyFactor(data,wi,path),pathWeight,cap);
         }
     }
     return sum;
@@ -919,7 +929,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                  device const float4 *nodes,device const float4 *bvhTris,
 #endif
                  device const float4 *media,int nm,float3 o,float3 d,float tend,uint key,uint mask,int s,
-                 int bounce,uint id,ShaderPath path WATER_PARAMS) {
+                 int bounce,uint id,ShaderPath path WATER_PARAMS,float3 throughput,float sampleCap,float indirectCap) {
 #ifndef BR_WATER
     unsigned inside=0;
 #endif
@@ -931,6 +941,9 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
     device const float4 *m=media+6*pick;
     float3 x=o+d*t, sum=0;
     float3 weight=1,axis=d;
+    float3 initialWeight=0;
+    if(sampleCap>0 || indirectCap>0)
+        initialWeight=exactQuotient(scatteringAt(m,x),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
     device const float4 *current=m;
     int offset=as_type<int>(media[-1].z);
     bool world=!(int(tris[-1].z)&4) && any(tris[-2].xyz>0);
@@ -957,7 +970,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
 #ifdef BR_BVH
                                   nodes,bvhTris,
 #endif
-                                  media,nm,x,axis,current,key,mask,s,bounce,id,uint(order),path WATER_ARGS,-1,
+                                  media,nm,x,axis,current,key,mask,s,bounce,id,uint(order),path WATER_ARGS,initialWeight*weight,order ? indirectCap : sampleCap,throughput,-1,
                                   o,d,segA,segB,t,tend,pdf,order==0 && center ? &centered : nullptr,kind);
         if(!offset && !world && order==extra) break;
         // Henyey-Greenstein proposal and Draine phase / pdf (render.rs in_scatter).
@@ -974,11 +987,12 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                                   nodes,bvhTris,
 #endif
                                   corners,media,nmAll,nmOut,crossings,x,dir,3.4e38f,inside,offset,
-                                  order<extra ? &next : nullptr,-1,world,path);
+                                  order<extra ? &next : nullptr,-1,world,path,-64);
+        incoming=volumeClamp(incoming,initialWeight*weight*correction,order ? indirectCap : sampleCap);
         if(order<extra && (path.diffuse<j.max_diffuse || path.glossy<j.max_glossy)) {
             float distance=3.4e38f;
             float2 uv;
-            int h=HIT(x,dir,distance,false);
+            int h=LINK_RAY(x,dir,distance,-64,uv);
             if(h>=0) {
                 device const float4 *face=tris+4*h;
                 device const float4 *data=tris-6;
@@ -1009,7 +1023,8 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
 #ifdef BR_BVH
                             nodes,bvhTris,
 #endif
-                            media,nm,p,ng,current,key,mask,s,bounce,id,uint(order)+0x10000u,path WATER_ARGS,h);
+                        media,nm,p,ng,current,key,mask,s,bounce,id,uint(order)+0x10000u,path WATER_ARGS,
+                        initialWeight*weight*correction*tr*base*diffuse,indirectCap,throughput,h);
                         incoming+=tr*base*reflected*diffuse;
                     }
                     if(diffuse<1 && path.glossy<j.max_glossy && path.depth+2<=j.depth) {
@@ -1019,7 +1034,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                         if(dot(ng,sample.wi)>0) {
                             float3 wi=sample.wi, throughput=tr*sample.weight*(1.f-diffuse);
                             float end=3.4e38f;
-                            int target=HIT(p,wi,end,false);
+                            int target=LINK_RAY(p,wi,end,-4,uv);
                             if(target<0) end=3.4e38f;
                             ShaderPath arrival=path;
                             arrival.depth+=2;
@@ -1034,7 +1049,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                             int count=inside ? nmAll : nmOut;
                             float3 light=transmittance(media,count,p,wi,end,inside,4)*le;
                             if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
-                            incoming=incoming+throughput*light;
+                            incoming=incoming+throughput*volumeClamp(light,initialWeight*weight*correction*throughput,indirectCap);
                             float dist,pdf2;
                             int pick2=arrival.depth<j.depth ? scatterDistance(media,count,p,wi,end,key,mask,uint(s),0x72000000u+dim,dist,pdf2,inside,4) : -1;
                             if(pick2>=0) {
@@ -1070,13 +1085,13 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
     return centered+exactQuotient(scatteringAt(m,o+d*t),sum,transmittance(media,nm,o,d,t,initial,kind),pdf);
 }
 
-// Opt-in hit clamp (scene.rs hit_clamp): scale a hit contribution, after its throughput, down to a mean of cap.
+// Clamp the mean absolute RGB of each throughput-weighted contribution.
 // cap <= 0 (unconfigured) returns rgb untouched.
 float3 capHit(float3 rgb,float cap) {
     if(!(cap>0)) return rgb;
     // As in CUDA, rescale extreme values before adding. The limit is at most 1e12.
-    if(max3(rgb.x,rgb.y,rgb.z)>1e35f) rgb*=0x1p-64f;
-    float mean=(rgb.x+rgb.y+rgb.z)/3;
+    if(max3(abs(rgb.x),abs(rgb.y),abs(rgb.z))>1e35f) rgb*=0x1p-64f;
+    float mean=(abs(rgb.x)+abs(rgb.y)+abs(rgb.z))/3;
     return mean>cap ? rgb*(cap/mean) : rgb;
 }
 
@@ -1284,7 +1299,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             lightPdf=0;
             lightRay=0;
             // Non-portal scatters 0 and 1 clamp as direct, 2 and more as indirect.
-            float cap=limits ? (bounce>1 ? data[limits].y : data[limits].x) : 0.f;
+            float sampleCap=limits ? (bounce>portals ? data[limits].y : data[limits].x) : 0.f;
+            float cap=limits ? (bounce-portals>1 ? data[limits].y : data[limits].x) : 0.f;
             float dist=INFINITY;
             float2 uv;
             // Clip End limits the camera ray through transparent crossings, not past a portal.
@@ -1416,10 +1432,16 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
                 // Finite Sun disks an escaping segment points into: uniform radiance E/(pi sin^2(angle/2)),
                 // as Cycles shows them to glossy and transmission rays (never to camera rays).
-                for(int k=0,nsun=i<0 && lightEvent!=8 && j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
+                for(int k=0,nsun=lightEvent!=8 && j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
                     device const float4 *sun=data+j.sun_offset+1+3*k;
                     float ha=.5f*sun[0].w;
                     if((int(sun[1].w)&(lightEvent|previousExcluded)) || !(ha>0) || dot(d,sun[0].xyz)<cos(ha)) continue;
+                    if(i>=0) {
+                        int group=int(sun[2].z);
+                        float stop=INFINITY;
+                        float2 unused;
+                        if(!(unblocked(data,i)&group) || LINK_RAY(o,d,stop,group,unused)>=0) continue;
+                    }
                     float3 le=sun[1].xyz*sunTint(data+j.sun_offset,k,d)*skyFactor(data,d,path,1+j.nlight+k)/(M_PI_F*sin(ha)*sin(ha));
                     if(hitPdf>0) le*=misPower(hitPdf*(2*M_PI_F*(1-cos(ha))),1.f);
 #ifdef BR_MEDIA
@@ -1437,14 +1459,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float tend=i<0 ? 3.4e38f : dist;
                 if(canScatter && (filmPass!=FILM_REFERENCE || catcherHit)) {
 #ifdef BR_BVH
-                    float3 scattered=inScatter(j,tris,lights,nodes,bvhTris,media,nm,o,d,tend,key,mask,s,bounce,id,path WATER_ARGS);
+                    float3 scattered=inScatter(j,tris,lights,nodes,bvhTris,media,nm,o,d,tend,key,mask,s,bounce,id,path WATER_ARGS,weight,sampleCap,limits ? data[limits].y : 0.f);
 #else
-                    float3 scattered=inScatter(j,tris,lights,media,nm,o,d,tend,key,mask,s,bounce,id,path WATER_ARGS);
+                    float3 scattered=inScatter(j,tris,lights,media,nm,o,d,tend,key,mask,s,bounce,id,path WATER_ARGS,weight,sampleCap,limits ? data[limits].y : 0.f);
 #endif
                     if(any(as_type<uint3>(scattered)!=0u)) sum+=weight*scattered;
                 }
                 int offset=as_type<int>(media[-1].z);
-                if(offset) sum+=weight*volumeEmission(media,nm,offset,o,d,tend, inside,rayKind);
+                if(offset) sum+=capHit(weight*volumeEmission(media,nm,offset,o,d,tend, inside,rayKind),cap);
                 float3 tr=transmittance(media,nm,o,d,tend, inside,rayKind);
                 if(!untouched(tr)) {
                     weight*=tr;
@@ -1493,7 +1515,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 for(int k=0,nsun=bounce==0 && j.sun_offset ? int(data[j.sun_offset].x) : 0;k<nsun;k++) {
                     device const float4 *sun=data+j.sun_offset+1+3*k;
                     float ha=.5f*sun[0].w;
-                    if(sun[2].y!=0 && ha>0 && dot(d,sun[0].xyz)>=cos(ha)) sky+=sun[1].xyz*sunTint(data+j.sun_offset,k,d)*skyFactor(data,d,path,1+j.nlight+k)/(M_PI_F*sin(ha)*sin(ha));
+                    if(sun[2].y!=0 && ha>0 && dot(d,sun[0].xyz)>=cos(ha)) {
+                        float3 disk=sun[1].xyz*sunTint(data+j.sun_offset,k,d)*skyFactor(data,d,path,1+j.nlight+k)/(M_PI_F*sin(ha)*sin(ha));
+                        if(cap>0) sum+=capHit(weight*disk,cap);
+                        else sky+=disk;
+                    }
                 }
                 sum+=capHit(weight*sky,cap); break;
             }
@@ -1602,7 +1628,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 glassNormal=0;
             if(camera.w>=4 && (special<0 || lobe.ior>0) &&
                !(filmPass==FILM_NORMAL && special<0 && corners[3*(-special-1)].w==3)) {
-                float3 gn=tris[4*i+1].w==2.f ? ribbonNormal(tris[4*i+1].xyz-tris[4*i].xyz,d,uv.y) : triNormal(tris+4*i);
+                float3 gn=tris[4*i+1].w>=2.f ? ribbonNormal(curveAxis(tris[4*i+1].xyz-tris[4*i].xyz,tris[4*i+1].w,tris[4*i+2].z,uv.x),d,uv.x,uv.y) : triNormal(tris+4*i);
                 guide=camera.w==4 ? (composed ? lobe.base : tris[4*i+3].xyz) :
                     (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : (dot(gn,d)<0 ? gn : -gn));
                 break;
@@ -1622,7 +1648,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     bool mirror=false;
                     // b.w: one-based smooth corner triplet, aligned with the oriented geometric facing.
                     float3 n=ng;
-                    if(tri[1].w==2.f) n=ribbonNormal(tri[1].xyz-tri[0].xyz,d,uv.y);
+                    if(tri[1].w>=2.f) n=ribbonNormal(curveAxis(tri[1].xyz-tri[0].xyz,tri[1].w,tri[2].z,uv.x),d,uv.x,uv.y);
                     else if(int sm=composed ? special : as_type<int>(tri[1].w)) {
                         device const float4 *sn=corners+3*(sm-1);
                         float3 q=sn[0].xyz*(1-uv.x-uv.y)+sn[1].xyz*uv.x+sn[2].xyz*uv.y;
@@ -1689,7 +1715,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     gf={n,-d,composed ? lobe.base : tri[3].xyz,ior==1 ? 0.f : max(alpha,alphaFloor),ior,enter ? ior : 1/ior,
                         sp.y<0 ? 1.f : sp.y,sp.y>=0,
                         !path.fromDiffuse || !(worldFlags&256),!path.fromDiffuse || !(worldFlags&512),
-                        lobe.tangent,film,lobe.aspect,sheet ? (mirror ? 1 : -1) : 0};
+                        lobe.tangent,film,lobe.aspect,lobe.refraction>0,sheet ? (mirror ? 1 : -1) : 0};
                     if(sheet) { gf.tint=tint; gf.alpha=max(alpha,alphaFloor); }
                     if(!composed) gf.tint=glassCompensate(gf,corners+3*(-special-1),enter);
                     if(gf.alpha>0) {
@@ -1713,7 +1739,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             if(!sun) src.power*=lampFactor(data,lamp,k,x,src.l,src.dist,path);
                             float3 origin=x+ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
                             float limit=src.dist*(1-1e-4f);
-                            if(HIT(origin,src.l,limit,true)<0) {
+                            int group=sun ? int(lamp[2].z) : shadowGroup(lamp);
+                            if(group || HIT(origin,src.l,limit,true)<0) {
                                 Principled e=glassEvalVisible(gf,src.l,hidden);
                                 float3 value=weight*src.power*e.f*misPower(1.f,e.pdf*src.invPdf);
 #ifdef BR_MEDIA
@@ -1722,10 +1749,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_WATER
                                 unsigned previous=inside;
                                 if(dot(ng,src.l)<0) inside=crossBoundary(inside,sp.z,enter);
-                                WATER_PASS(value,origin,src.l,src.dist*(1-1e-4f));
+                                LINK_PASS(value,origin,src.l,src.dist*(1-1e-4f),group);
                                 inside=previous;
 #endif
-                                sum+=value;
+                                sum+=capHit(value,sampleCap);
                             }
                         }
                         float a,b;
@@ -1848,8 +1875,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
-            bool strand=tri[1].w==2.f;
-            if(strand && index>=0) n=ribbonNormal(tri[1].xyz-tri[0].xyz,d,uv.y);
+            bool strand=tri[1].w>=2.f;
+            if(strand && index>=0) n=ribbonNormal(curveAxis(tri[1].xyz-tri[0].xyz,tri[1].w,tri[2].z,uv.x),d,uv.x,uv.y);
             int normalMap=special<0 || strand ? 0 : as_type<int>(tri[1].w);
             float3 ns=n;
             if(normalMap) {
@@ -1877,7 +1904,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 int k=object>=0 ? LOCAL(o+ng*(c[0].y-1e-4f),ng*c[0].z,reach,false,-1,huv) : -1;
                 if(k>=0) {
                     device const float4 *ht=tris+4*k;
-                    float3 hn=ht[1].w==2.f ? ribbonNormal(ht[1].xyz-ht[0].xyz,ng*c[0].z,huv.y) : triNormal(ht);
+                    float3 hn=ht[1].w>=2.f ? ribbonNormal(curveAxis(ht[1].xyz-ht[0].xyz,ht[1].w,ht[2].z,huv.x),ng*c[0].z,huv.x,huv.y) : triNormal(ht);
                     int hi=as_type<int>(ht[3].w);
                     if(hi>0) {  // Negative indices identify special materials without smooth normals.
                         device const float4 *hs=corners+3*(hi-1);
@@ -1913,9 +1940,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float metallic=-1,a2=0;
             bool mirror=false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
             PrincipledMs ms={};
-            Hair hairLobe={};
             bool glossyOnly=false;  // every lobe glossy: bump shadowing keeps only its side test (B18)
-#define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe,wo,dir) : principledEval(albedo,metallic,a2,n,wo,dir,ms))
+#define BR_SURFACE_EVAL(dir) principledEval(albedo,metallic,a2,n,wo,dir,ms)
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
                 if(composed) {
@@ -1979,6 +2005,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         ms.film=lobe.film;
                         ms.graphIor=lobe.coatIor;
                         ms.sheen=lobe.sheen;
+                        ms.physicalMetal=lobe.physicalMetal; ms.beckmann=lobe.beckmann;
+                        ms.etaMetal=lobe.etaMetal; ms.kMetal=lobe.kMetal;
                         ms.tangent=lobe.tangent;
                         ms.aspect=lobe.aspect;
                         if(ms.graphIor>0) {
@@ -1987,18 +2015,22 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             alpha=rough*rough;
                         }
                         if(ms.sheen>0) { mirror=false; alpha=1; }
-                        if(lobe.glassFlags>>8) {
-                            hairLobe=hairSetup(lobe.glassFlags>>8,albedo,lobe.tangent,lobe.sheetTint.x,lobe.sheetTint.y,
-                                               lobe.sheetTint.z,lobe.walkG,lobe.walkIor,n,ng,-d,tri[1].xyz-tri[0].xyz,
-                                               tri[2].xyz-tri[0].xyz,tri[1].w==2.f,uv.y,alphaFloor);
-                            if(!hairLobe.kind) break;
+                        if(lobe.hairKind) {
+                            float tube=index>0 ? corners[3*(index-1)].w : 0.f;
+                            float3 axis=tube>0 ? decodeAxis(int(tube)-1) : curveAxis(tri[1].xyz-tri[0].xyz,tri[1].w,tri[2].z,uv.x);
+                            float across=tube>0 ? dot(n,normalize(cross(d,axis))) : uv.y;
+                            float radius=tri[2].x*(1-uv.x)+tri[2].y*uv.x;
+                            float coverage=strand && path.depth==0 && radius>0 ? .5f*rayDP/radius : 1.f;
+                            ms.hair=surfaceHair(lobe,albedo,n,ng,-d,axis,tri[2].xyz-tri[0].xyz,
+                                                strand || tube>0,across,alphaFloor,coverage);
+                            if(!ms.hair.kind) break;
                             // Lights hidden from one ray type treat hair as glossy.
                             ms.graphIor=1;
                         }
                     }
                     // Reflective Caustics off after a diffuse scatter (kernel/svm/closure.h): drop the metallic lobe,
                     // which still attenuates the layers below, and the specular lobe, which then does not.
-                    if(path.fromDiffuse && (worldFlags&256) && !(ms.graphIor>0) && !(ms.sheen>0) && !hairLobe.kind) {
+                    if(path.fromDiffuse && (worldFlags&256) && !(ms.graphIor>0) && !(ms.sheen>0) && !ms.hair.kind) {
                         ms.conductor=float3(0);
                         ms.dielectric=0;
                         ms.diffuse=1;
@@ -2019,11 +2051,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     a2=mirror && (composed || ms.film.x>0 || ms.graphIor>0 || ms.coatScale>0 || (j.sun_offset && data[j.sun_offset].y!=0)) ? 0.f : alpha*alpha;
                     // A fully metallic lobe is all glossy: raise a shading normal that reflects below the surface.
-                    if(metallic>=1 && !hairLobe.kind && !(ms.sheen>0)) {
+                    if(metallic>=1 && !ms.hair.kind && !(ms.sheen>0)) {
                         float3 up=dot(ng,d)>0 ? -ng : ng;
                         if(distance_squared(n,up)>1e-12f) n=validSpecularNormal(up,-d,n);
                     }
-                    glossyOnly=!hairLobe.kind && !(ms.sheen>0) && (metallic>=1 || ms.graphIor>0);
+                    glossyOnly=!ms.hair.kind && !(ms.sheen>0) && (metallic>=1 || ms.graphIor>0);
                 }
             }
             if(camera.w>=4) { guide=camera.w==4 ? albedo : n; break; }
@@ -2062,7 +2094,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 uint flightDim=0x58000000u+uint(bounce+crossings)*1024u;
                 float u,v;
                 strata(key,mask,uint(s),++flightDim,u,v);
-                Walk walk=walkStart(ng,albedo,lobe.radius,lobe.walkG,u,v);
+                Walk walk=walkStart(ng,albedo,lobe.radius,lobe.walkG,u,v,lobe.walkMode);
                 bool escaped=walk.radius==0;
                 if(!escaped && lobe.walkIor>0) {
                     walk.dir=walkEntry(lobe,n,d,u,v);
@@ -2153,7 +2185,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float r=length(l);
                     if(r<=1e-5f) continue;
                     l/=r;
-                    float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
+                    float cosine=(ms.hair.kind ? 1.f : dot(n,l))*target.projection;
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAt(light,o,-l);
@@ -2284,7 +2316,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
-                float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
+                float cosine=(ms.hair.kind ? 1.f : dot(n,l))*target.projection;
                 if(pair) cosine/=pointP[k];
                 if(ratio>0) {
                     // The estimate is f L cos_n omega: only the emitter's facing test, no 1/r^2 or emitter cosine.
@@ -2308,7 +2340,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // it only for diffuse, media-free scenes. A p*cap that underflows binds to zero rather than
                     // leaving the term unclamped.
                     float3 c=weight*lampPower*(cosine/(M_PI_F*r*r));
-                    WATER_PASS(c,o,l,r);
+                    LINK_PASS(c,o,l,r,shadowGroup(light));
                     float pc=pointK*pointCap;
                     if(pc>0) sum+=capHit(c,pc);  // p 0, or p*cap underflowed: nothing
                 } else if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (shadowGroup(light) || HIT(o,l,r,true)<0)) {
@@ -2327,18 +2359,18 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // of a term only before attenuation).
                     float3 tr=transmittance(media,nmOut,o,l,r);
                     if(untouched(tr)) {
-                        if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*lampPower*(cosine/(r*r));
-                        else if(ratio>0) sum+=weight*lampPower*(cosine*ratio/M_PI_F);
-                        else sum+=weight*lampPower*(cosine/(M_PI_F*r*r));
+                        if(principled) sum+=capHit(weight*BR_SURFACE_EVAL(l).f*lampPower*(cosine/(r*r)),sampleCap);
+                        else if(ratio>0) sum+=capHit(weight*lampPower*(cosine*ratio/M_PI_F),sampleCap);
+                        else sum+=capHit(weight*lampPower*(cosine/(M_PI_F*r*r)),sampleCap);
                     } else if(!sealed(tr)) {
                         float3 a=principled ? weight*BR_SURFACE_EVAL(l).f : weight;
-                        sum+=exactProduct(a,lampPower,principled ? cosine/(r*r) : ratio>0 ? cosine*ratio/M_PI_F :
-                                          cosine/(M_PI_F*r*r),tr);
+                        sum+=capHit(exactProduct(a,lampPower,principled ? cosine/(r*r) : ratio>0 ? cosine*ratio/M_PI_F :
+                                          cosine/(M_PI_F*r*r),tr),sampleCap);
                     }
 #else
-                    if(principled) sum+=weight*BR_SURFACE_EVAL(l).f*lampPower*(cosine/(r*r));
-                    else if(ratio>0) sum+=weight*lampPower*(cosine*ratio/M_PI_F);
-                    else sum+=weight*lampPower*(cosine/(M_PI_F*r*r));
+                    if(principled) sum+=capHit(weight*BR_SURFACE_EVAL(l).f*lampPower*(cosine/(r*r)),sampleCap);
+                    else if(ratio>0) sum+=capHit(weight*lampPower*(cosine*ratio/M_PI_F),sampleCap);
+                    else sum+=capHit(weight*lampPower*(cosine/(M_PI_F*r*r)),sampleCap);
 #endif
 #ifdef BR_WATER
                     weight=unpassed;
@@ -2353,10 +2385,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 strata(key,mask,uint(s),0x70000000u+(uint(k)<<16)+uint(bounce),su,sv);
                 float3 l=sunDirection(sun[0].xyz,sun[0].w,su,sv);
                 if(int(sun[1].w)&excluded) continue;
-                float cosine=(hairLobe.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                float cosine=(ms.hair.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0)) {
                     float limit=3.4e38f;
-                    if(HIT(o,l,limit,true)<0) {
+                    if(sun[2].z || HIT(o,l,limit,true)<0) {
                         float c=cos(.5f*sun[0].w);
                         float3 f=!principled ? orenWeight(lobe,n,wo,l)/M_PI_F : mirror && ms.coatScale==0 ? albedo*((1-metallic)*ms.diffuse/M_PI_F)
                             : BR_SURFACE_EVAL(l).f;
@@ -2365,8 +2397,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_MEDIA
                         if(nmOut) direct*=transmittance(media,nmOut,o,l,3.4e38f);
 #endif
-                        WATER_PASS(direct,o,l,3.4e38f);
-                        sum+=direct;
+                        LINK_PASS(direct,o,l,3.4e38f,int(sun[2].z));
+                        sum+=capHit(direct,sampleCap);
                     }
                 }
             }
@@ -2384,7 +2416,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 l/=r;
                 float3 e=li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
-                    float facing=abs(dot(triNormal(lt),l)),cosine=hairLobe.kind ? 1.f : dot(n,l);
+                    float facing=abs(dot(triNormal(lt),l)),cosine=ms.hair.kind ? 1.f : dot(n,l);
                     float shadow=mapped && cosine>0 ? (glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l)) : 1.f;
                     // Visible when the closest hit up to just past the sample is the sampled triangle itself,
                     // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
@@ -2417,7 +2449,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #endif
                                      corners,media,nmAll,nmOut,crossings,o,l,r*(1-1e-4f),inside,0,nullptr,li,false,path,emitterGroup(data,li));
 #endif
-                        sum+=meshContribution(weight,f,e,cosine,shadow,lp,bp);
+                        int hidden=(rayHidden(data,li,2) ? 4 : 0) | (rayHidden(data,li,4) ? 1 : 0);
+                        f*=lampVisibility(hidden,principled,albedo,metallic,a2,n,wo,l,ms);
+                        sum+=capHit(meshContribution(weight,f,e,cosine,shadow,lp,bp),sampleCap);
                     }
                 }
             }
@@ -2427,11 +2461,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             PrincipledPick pick=principledPick(metallic,a2,ms,az);
             bool diffuseLobe=!principled || pick.diffuse;
             bool hairReflect=true;
-            if(hairLobe.kind) {
+            if(ms.hair.kind) {
                 // Hair draws its lobe from a third number and may leave through the strand.
                 float third,unusedHair;
                 strata(key,mask,uint(s),0x5b000000u+uint(bounce+crossings),third,unusedHair);
-                HairSample hs=hairSample(hairLobe,wo,az,u,third);
+                HairSample hs=hairSample(ms.hair,wo,az,u,third);
                 if(!(hs.pdf>0)) break;
                 d=hs.wo;
                 weight*=hs.weight;

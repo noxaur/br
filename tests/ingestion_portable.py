@@ -23,7 +23,7 @@ twin.location.x = 4
 scene.frame_set(1)
 
 # Keep absolute paths to exercise replay with an unavailable original.
-resources = Path(bpy.utils.resource_path("LOCAL")) / "datafiles"
+resources = Path(bpy.utils.system_resource("DATAFILES"))
 shutil.copytree(resources / "colormanagement", root / "color")
 with (root / "color/config.ocio").open("a") as stream:
     stream.write("\n# custom configuration for seed %s\n" % sys.argv[-1])

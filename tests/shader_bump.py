@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = ("Wavelet", "Layered", "Tangent", "Mixed", "Object", "Nested")
+NAMES = ("Wavelet", "Layered", "Tangent", "Mixed", "Object", "Nested", "Curvature")
 WIDTH, HEIGHT, SAMPLES = len(NAMES)*8, 16, 256
 
 
@@ -62,6 +62,24 @@ node m bumpn bump h one d width n
         error = max(abs(c-w) for pixel in pixels for c, w in zip(pixel, want, strict=True))
         assert error < .0001, (path, error, pixels[0], want)
         worst = max(worst, error)
+    # For h=x², the first normal's x/z ratio is -2x plus a constant
+    # finite-difference offset. The second bump sees slope -2 exactly.
+    program = head + """node m h mul x x
+node m inner bump h one one half n
+node m nx x inner
+node m nz z inner
+node m slope div nx nz
+node m outer bump slope one half one n
+node m rgb mul half outer
+node m enc add bias rgb
+node m light closure_emission enc one
+bind m surface light
+"""
+    path = folder / "curvature.br"
+    path.write_text(program + plane)
+    pixels = render.file(path, 6, 6, 4, 1, args.seed)
+    want = (.5+.5/math.sqrt(2), .5, .5+.5/math.sqrt(2))
+    assert max(abs(c-w) for pixel in pixels for c,w in zip(pixel,want)) < .0001, pixels[0]
     # The UV layer spans eight world units. This height has derivative four
     # in U, therefore one half in world X. Use a non-unit transformed tangent
     # in a second closure so treating the frame as orthonormal also fails.
@@ -166,6 +184,13 @@ def create(folder, seed):
         h = op("SINE", op("MULTIPLY", x, 10))
         if name == "Wavelet":
             normal = bump(h, .07)
+        elif name == "Curvature":
+            # Height is the inner normal's x component, so the outer
+            # shading normal depends on the second derivative of x².
+            inner = bump(op("POWER", x, 2), .35)
+            slope = new("ShaderNodeSeparateXYZ")
+            link(inner, slope.inputs[0])
+            normal = bump(slope.outputs[0], .4)
         elif name == "Layered":
             noise = new("ShaderNodeTexNoise")
             noise.inputs["Scale"].default_value = 1.9

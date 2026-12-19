@@ -2,6 +2,15 @@
 //! earlier closures. Leaf parameters refer to typed value registers.
 use super::{Frame, LIMIT, Vec3};
 
+/// Numeric values are also carried in the device closure record.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum WalkMethod {
+    RandomWalk = 0,
+    Skin = 1,
+    Legacy = 2,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Closure {
     Empty,
@@ -19,10 +28,11 @@ pub(super) enum Closure {
     Anisotropic([u8; 3], u8, u8, OpaqueFlags, Normal, u8, u8, [u8; 3]),
     // Child, tint, weight, roughness, optional coat IOR (None for sheen), normal.
     Layer(u8, [u8; 3], u8, u8, Option<u8>, Normal, bool),
-    Subsurface([u8; 3], u8, [u8; 3], Normal, Option<[u8; 3]>),
+    Subsurface([u8; 3], u8, [u8; 3], Normal, Option<([u8; 3], WalkMethod)>),
     // Kind (0 reflection, 1 transmission, 2 Chiang), color or absorption,
     // parameters and optional tangent. Legacy: offset, roughness U, roughness V.
     // Chiang: roughness, radial roughness, coat, IOR, offset.
+    // Huang (3): roughness, aspect, unused, IOR, offset and R/TT/TRT weights.
     Hair(u8, [u8; 3], [u8; 5], Normal),
     Add(u8, u8),
     Mix(u8, u8, u8),
@@ -30,6 +40,8 @@ pub(super) enum Closure {
 
 #[derive(Clone, Copy)]
 pub(super) struct OpaqueFlags {
+    pub conductor: Option<[[u8; 3]; 2]>,
+    pub beckmann: bool,
     pub multi: bool,
     pub film: Option<[u8; 3]>,
 }
@@ -169,24 +181,43 @@ impl Closure {
                     super::pack_normal(tangent),
                     kind.into(),
                 ];
+                if kind == 3 {
+                    return [
+                        [15, c[0], c[1], c[2]].map(f32::from),
+                        [p[0].into(), p[1].into(), glass_offset, 0.],
+                        extra,
+                    ];
+                }
                 (15, c, p[0], p[1], p[2])
             }
             Subsurface(c, scale, radius, _, walk) => {
-                extra[1] = super::pack_normal(walk);
+                extra[1] = super::pack_normal(walk.map(|w| w.0));
+                extra[2] = walk.map_or(0., |w| w.1 as u8 as f32);
                 extra[0] = super::pack_normal(Some(radius));
                 (10, c, scale, 0, 0)
             }
             Add(a, b) => (6, [0; 3], a, b, 0),
             Mix(a, b, f) => (7, [0; 3], a, b, f),
         };
+        // Physical conductors are fully metallic. Reuse the metallic
+        // register and film slot for their two RGB optical constants.
+        let (x, z) = if let Principled(_, _, _, flags, _) | Anisotropic(_, _, _, flags, ..) = self {
+            let z = z | (u8::from(flags.beckmann) << 1);
+            if let Some([eta, k]) = flags.conductor {
+                if let Some([t, ior, _]) = flags.film {
+                    axis = super::pack_normal(Some([0, t, ior]));
+                }
+                extra[3] = super::pack_normal(Some(eta));
+                (super::pack_normal(Some(k)), z | 4)
+            } else {
+                (f32::from(x), z)
+            }
+        } else {
+            (f32::from(x), z)
+        };
         [
             [op, rgb[0], rgb[1], rgb[2]].map(f32::from),
-            [
-                x.into(),
-                y.into(),
-                f32::from(z) + axis,
-                super::pack_normal(normal),
-            ],
+            [x, y.into(), f32::from(z) + axis, super::pack_normal(normal)],
             extra,
         ]
     }
@@ -212,10 +243,12 @@ pub struct Scattering {
     pub sheet_tint: Option<Vec3>,
     pub coat_ior: f64,
     pub sheen: bool,
+    pub conductor: Option<[Vec3; 2]>,
+    pub beckmann: bool,
     pub tangent: Vec3,
     pub aspect: f64,
     pub radius: Vec3,
-    pub walk: Option<Vec3>,
+    pub walk: Option<(Vec3, WalkMethod)>,
     /// Thickness in nm, film index, substrate index (opaque only).
     pub film: Vec3,
     pub inv_abbe: f64,
@@ -303,9 +336,12 @@ pub(super) fn interpret(
                         (eta / (eta * eta - 1. + nv * nv).max(1e-12).sqrt()) as f32,
                     )
                 } else {
-                    // Directional albedo fit for the grazing cloth layer.
-                    let x = 1. - nv as f32;
-                    (0.08 * unit(r) + 0.8 * x.powi(3), 0.)
+                    let albedo = crate::sheen_ltc(nv, unit(r) as f64)[2] as f32;
+                    let peak = c.map(unit).into_iter().fold(0f32, f32::max);
+                    for weight in &mut weights[i] {
+                        *weight *= albedo;
+                    }
+                    (albedo * peak, 0.)
                 };
                 for j in 0..3 {
                     let tint = if spec {
@@ -487,7 +523,7 @@ pub(super) fn interpret(
                 }
                 Hair(kind, c, p, tangent) => {
                     // The absorption coefficient is unbounded, unlike a color.
-                    selected.color = if kind == 2 {
+                    selected.color = if kind >= 2 {
                         c.map(|id| read(id).max(0.)).into()
                     } else {
                         c.map(unit).into()
@@ -501,7 +537,7 @@ pub(super) fn interpret(
                     });
                 }
                 Subsurface(c, scale, radius, n, walk) => {
-                    selected.walk = walk.map(|ids| Vec3::from(ids.map(read)));
+                    selected.walk = walk.map(|(ids, mode)| (Vec3::from(ids.map(read)), mode));
                     normal = n;
                     selected.color = c.map(unit).into();
                     selected.radius = radius
@@ -516,6 +552,13 @@ pub(super) fn interpret(
                     selected.color = c.map(unit).into();
                     selected.metallic = Some(unit(m));
                     selected.multiscatter = multi.multi;
+                    selected.beckmann = multi.beckmann;
+                    selected.conductor = multi
+                        .conductor
+                        .map(|pair| pair.map(|v| Vec3::from(v.map(|i| read(i).max(0.)))));
+                    if selected.conductor.is_some() {
+                        selected.metallic = Some(1.);
+                    }
                     if let Some(rgb) = multi.film {
                         selected.film = rgb.map(read).into();
                     }
