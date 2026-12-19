@@ -210,6 +210,7 @@ fn shader_ops() {
         ("Facing", "shader_facing(a, b)"),
         ("Atan2", "atan2(a, b)"),
         ("Asin", "safe_asin(a)"),
+        ("Ln", "natural_log(a)"),
     ];
     let integer_ops = [
         ("add", 2),

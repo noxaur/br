@@ -1,10 +1,10 @@
-"""Hair BSDF and Principled Hair (Chiang) through the public CLI and live Cycles.
+"""Hair BSDF and Principled Hair (Chiang and Huang) through the public CLI and live Cycles.
 
 python3 tests/hair.py EXE [--seed S] [--blender PATH|none]
 
 The analytic part lights one ray-facing ribbon with a zero-angle Sun or a uniform
 world and compares the frame with an independent evaluation of the Cycles 5.3
-closures. The live part exports particle hair from Blender and compares the
+closures. The live part exports Curves and particle hair from Blender and compares the
 frame with a fresh Cycles render.
 """
 import argparse
@@ -22,7 +22,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 N = 32
 PI = math.pi
-LIVE = ("reflection", "transmission", "mixed", "color", "melanin", "absorption")
+LIVE = ("reflection", "transmission", "mixed", "color", "melanin", "absorption", "linked", "curves", "curves-chiang", "bent", "round", "arc", "huang")
 
 
 def dot(a, b):
@@ -270,6 +270,17 @@ def checks(args, folder, render):
     value = legacy("reflection", 0., u, v, (0., 1., 0.), (0., 0., 1.), (0., 0., 1.), sun)
     near("triangle", pixels[15*N + 10], tuple(c*power*value for c in color), 1e-3 + 1e-3*power*value)
 
+    # A tessellated tube has circumferential and diagonal edges. Both halves
+    # of each quad must use the longitudinal axis and keep the hair offset.
+    tube = strand(0.)[1].removesuffix(" ribbon").replace("m 8 ", "m 32 ")
+    text = (material("hair_reflection", color, .15, u, v) + tube
+            + "\nsun %.9g %.9g %.9g 0 1 1 1" % sun)
+    pixels = image("tube", text, 256)
+    for x in (15, 16):
+        h = (x + .5 - N/2)/4
+        value = legacy("reflection", .15, u, v, (0., 1., 0.), (h, 0., math.sqrt(1-h*h)), (0., 0., 1.), sun)
+        near("tube", column(pixels, x), tuple(c*value for c in color), .005 + .025*value)
+
     # A linked Tangent replaces the strand axis and keeps the offset.
     tangent, geometry = strand(0.)
     axis = unit((0., 1., .5))
@@ -284,6 +295,18 @@ def checks(args, folder, render):
                 for k in range(512)) / 512
     got = sum(column(pixels, x)[0] for x in range(12, 20)) / 8
     near("tangent", (got,), (.5*total,), .005 + .02*total)
+
+    # A front-lit Huang strand with only R enabled scales with the R weight.
+    # A render with no world isolates the direct evaluation on both devices.
+    def highlight(weight):
+        bsdf = material("hair_huang", (.2, .3, .5), .35, .8, 1.55, .03, (weight, 0., 0.))
+        pixels = image(f"huang-{weight}", bsdf + geometry + "\nsun 0 0 1 0 1 1 1", 16)
+        return column(pixels, 16)
+
+    full = highlight(1.)
+    assert min(full) > .001, full
+    near("Huang reflection", highlight(.25), tuple(x*.25 for x in full), 1e-5)
+    near("Huang disabled", highlight(0.), (0., 0., 0.), 1e-6)
 
     head = camera + "mat m 0 0 0\nnode m c color 1 1 1\nnode m s value .5\n"
     for bad in ("closure_hair_reflection c s s", "closure_hair_transmission c s s s c c",
@@ -382,11 +405,41 @@ def create(folder, seed):
     reference("color", principled("COLOR"))
     reference("melanin", principled("MELANIN"))
     reference("absorption", principled("ABSORPTION"))
-    reference("huang", principled("COLOR", "HUANG"), False)
+    huang = principled("COLOR", "HUANG")
+    huang.inputs["Aspect Ratio"].default_value = 1
+    huang.inputs["Color"].default_value = (.11, .22, .35, 1)
+    reference("huang", huang)
     linked = principled("COLOR")
     ramp = tree.nodes.new("ShaderNodeRGB")
     tree.links.new(ramp.outputs[0], linked.inputs["Color"])
-    reference("linked", linked, False)
+    ramp.outputs[0].default_value = rgb()
+    reference("linked", linked)
+    bpy.data.objects.remove(emitter, do_unlink=True)
+    curves = bpy.data.hair_curves.new("curves")
+    curves.add_curves([3]*12)
+    curves.attributes.new("radius", "FLOAT", "POINT")
+    for i, p in enumerate(curves.points):
+        p.position = ((i%3-1)*.85, (i//3-5.5)*.15, 0)
+        p.radius = .055
+    curves.materials.append(mat)
+    scene.collection.objects.link(bpy.data.objects.new("curves", curves))
+    scene.cycles_curves.shape = "RIBBONS"
+    reference("curves", reflection)
+    melanin = principled("MELANIN")
+    tree.links.new(ramp.outputs[0], melanin.inputs["Tint"])
+    amount = tree.nodes.new("ShaderNodeValue")
+    amount.outputs[0].default_value = .35
+    tree.links.new(amount.outputs[0], melanin.inputs["Melanin"])
+    reference("curves-chiang", melanin)
+    for i, p in enumerate(curves.points):
+        p.position.y += .12 if i%3 == 1 else -.04
+        p.radius = (.067, .05, .03)[i%3]
+    scene.cycles_curves.subdivisions = 3
+    reference("bent", reflection)
+    emission = tree.nodes.new("ShaderNodeEmission")
+    reference("arc", emission)
+    scene.cycles_curves.shape = "THICK"
+    reference("round", reflection)
 
 
 def live(args, folder, render):
@@ -406,9 +459,11 @@ def live(args, folder, render):
             raise AssertionError(warnings or log[-1200:])
         lines = scene.read_text().splitlines()
         strands = [line for line in lines if line.startswith("strand ")]
-        assert len(strands) == 40 and all(line.endswith(" ribbon") for line in strands), name
+        assert len(strands) == (12 if name.startswith("curves") or name in ("bent", "round", "arc") else 40), name
+        assert all(line.endswith(" round" if name == "round" else " ribbon") for line in strands), name
         closures = [line.split()[3] for line in lines if line.startswith("node ") and "closure_hair_" in line]
-        expected = {"reflection": ["closure_hair_reflection"], "transmission": ["closure_hair_transmission"],
+        expected = {"arc": [], "huang": ["closure_hair_huang"], "bent": ["closure_hair_reflection"], "round": ["closure_hair_reflection"],
+                    "curves": ["closure_hair_reflection"], "reflection": ["closure_hair_reflection"], "transmission": ["closure_hair_transmission"],
                     "mixed": ["closure_hair_reflection", "closure_hair_transmission"]}.get(name, ["closure_hair_chiang"])
         assert sorted(closures) == expected, (name, closures)
         ref = json.loads(scene.with_suffix(".json").read_text())
@@ -418,14 +473,11 @@ def live(args, folder, render):
         rmse = math.sqrt(sum((a-b)**2 for p, q in zip(pixels, ref) for a, b in zip(p, q))/(N*N*3))
         rms = math.sqrt(sum(a*a for p in ref for a in p)/(N*N*3))
         print(f"{name} Cycles linear RGB RMSE {rmse:.6f} of RMS {rms:.4f}")
+        if name == "arc":
+            def flux(image):
+                return sum(p[0] - image[0][0] for p in image)
+            assert abs(flux(pixels)/flux(ref) - 1) < .005, (flux(pixels), flux(ref))
         assert rmse <= .006 + .015*rms, (name, rmse, rms)
-    # Unsupported inputs keep the fallback and say why.
-    for name, reason in (("huang", "Huang model"), ("linked", "requires constant Color")):
-        scene = folder / (name + ".br")
-        code, log, warnings = export(args.blender, exporter, scene.with_suffix(".blend"), scene)
-        scene.with_suffix(".log").write_text(log)
-        assert not code and any(reason in w for w in warnings), (name, warnings or log[-600:])
-        assert "closure_hair_" not in scene.read_text(), name
 
 
 def main():

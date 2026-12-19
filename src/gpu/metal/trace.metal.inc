@@ -81,13 +81,13 @@ float3 triNormal(device const float4 *t) {
 }
 
 float3 hitNormal(device const float4 *t,float3 d) {
-    return t[1].w==2.f ? -d : triNormal(t);
+    return t[1].w>=2.f ? -d : triNormal(t);
 }
 
 float intersectTri(device const float4 *tri,float3 o,float3 d,thread float2 &uv) {
     float3 a=tri[0].xyz,b=tri[1].xyz,c=tri[2].xyz;
-    if(tri[1].w==2.f) {
-        float3 hit=ribbonHit(a,b,c,o,d);
+    if(tri[1].w>=2.f) {
+        float3 hit=ribbonHit(a,b,c,o,d,tri[1].w);
         uv=hit.xy;
         return hit.z;
     }
@@ -127,7 +127,11 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #include "normal.inc"
 #include "spot.inc"
 #include "hair.inc"
+// On Apple M4, copying PrincipledMs into principledEval loses the appended
+// Hair lobe. tests/hair.py seed 5309 renders a black reflection with a copy.
+#define BR_MS_PARAM thread const PrincipledMs&
 #include "principled.inc"
+#undef BR_MS_PARAM
 #define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
 BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio);)
@@ -1614,7 +1618,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 glassNormal=0;
             if(camera.w>=4 && (special<0 || lobe.ior>0) &&
                !(filmPass==FILM_NORMAL && special<0 && corners[3*(-special-1)].w==3)) {
-                float3 gn=tris[4*i+1].w==2.f ? ribbonNormal(tris[4*i+1].xyz-tris[4*i].xyz,d,uv.y) : triNormal(tris+4*i);
+                float3 gn=tris[4*i+1].w>=2.f ? ribbonNormal(curveAxis(tris[4*i+1].xyz-tris[4*i].xyz,tris[4*i+1].w,tris[4*i+2].z,uv.x),d,uv.x,uv.y) : triNormal(tris+4*i);
                 guide=camera.w==4 ? (composed ? lobe.base : tris[4*i+3].xyz) :
                     (dot(lobe.normal,lobe.normal)>0 ? lobe.normal : (dot(gn,d)<0 ? gn : -gn));
                 break;
@@ -1634,7 +1638,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     bool mirror=false;
                     // b.w: one-based smooth corner triplet, aligned with the oriented geometric facing.
                     float3 n=ng;
-                    if(tri[1].w==2.f) n=ribbonNormal(tri[1].xyz-tri[0].xyz,d,uv.y);
+                    if(tri[1].w>=2.f) n=ribbonNormal(curveAxis(tri[1].xyz-tri[0].xyz,tri[1].w,tri[2].z,uv.x),d,uv.x,uv.y);
                     else if(int sm=composed ? special : as_type<int>(tri[1].w)) {
                         device const float4 *sn=corners+3*(sm-1);
                         float3 q=sn[0].xyz*(1-uv.x-uv.y)+sn[1].xyz*uv.x+sn[2].xyz*uv.y;
@@ -1858,8 +1862,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 q=ns[0].xyz*(1-uv.x-uv.y)+ns[1].xyz*uv.x+ns[2].xyz*uv.y;
                 if(dot(q,q)>1e-12f) n=normalize(dot(q,ng)<0 ? -q : q);
             }
-            bool strand=tri[1].w==2.f;
-            if(strand && index>=0) n=ribbonNormal(tri[1].xyz-tri[0].xyz,d,uv.y);
+            bool strand=tri[1].w>=2.f;
+            if(strand && index>=0) n=ribbonNormal(curveAxis(tri[1].xyz-tri[0].xyz,tri[1].w,tri[2].z,uv.x),d,uv.x,uv.y);
             int normalMap=special<0 || strand ? 0 : as_type<int>(tri[1].w);
             float3 ns=n;
             if(normalMap) {
@@ -1887,7 +1891,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 int k=object>=0 ? LOCAL(o+ng*(c[0].y-1e-4f),ng*c[0].z,reach,false,-1,huv) : -1;
                 if(k>=0) {
                     device const float4 *ht=tris+4*k;
-                    float3 hn=ht[1].w==2.f ? ribbonNormal(ht[1].xyz-ht[0].xyz,ng*c[0].z,huv.y) : triNormal(ht);
+                    float3 hn=ht[1].w>=2.f ? ribbonNormal(curveAxis(ht[1].xyz-ht[0].xyz,ht[1].w,ht[2].z,huv.x),ng*c[0].z,huv.x,huv.y) : triNormal(ht);
                     int hi=as_type<int>(ht[3].w);
                     if(hi>0) {  // Negative indices identify special materials without smooth normals.
                         device const float4 *hs=corners+3*(hi-1);
@@ -1923,8 +1927,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float metallic=-1,a2=0;
             bool mirror=false;  // Cycles-singular roughness: Suns see a perfect mirror (principledSingular)
             PrincipledMs ms={};
-            Hair hairLobe={};
-#define BR_SURFACE_EVAL(dir) (hairLobe.kind ? hairPrincipled(hairLobe,wo,dir) : principledEval(albedo,metallic,a2,n,wo,dir,ms))
+#define BR_SURFACE_EVAL(dir) principledEval(albedo,metallic,a2,n,wo,dir,ms)
             if(int po=as_type<int>(data[0].w)) {
                 float4 pr=data[po+i];
                 if(composed) {
@@ -1998,11 +2001,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             alpha=rough*rough;
                         }
                         if(ms.sheen>0) { mirror=false; alpha=1; }
-                        if(lobe.glassFlags>>8) {
-                            hairLobe=hairSetup(lobe.glassFlags>>8,albedo,lobe.tangent,lobe.sheetTint.x,lobe.sheetTint.y,
-                                               lobe.sheetTint.z,lobe.walkG,lobe.walkIor,n,ng,-d,tri[1].xyz-tri[0].xyz,
-                                               tri[2].xyz-tri[0].xyz,tri[1].w==2.f,uv.y,alphaFloor);
-                            if(!hairLobe.kind) break;
+                        if(lobe.hairKind) {
+                            float tube=index>0 ? corners[3*(index-1)].w : 0.f;
+                            float3 axis=tube>0 ? decodeAxis(int(tube)-1) : curveAxis(tri[1].xyz-tri[0].xyz,tri[1].w,tri[2].z,uv.x);
+                            float across=tube>0 ? dot(n,normalize(cross(d,axis))) : uv.y;
+                            float radius=tri[2].x*(1-uv.x)+tri[2].y*uv.x;
+                            float coverage=strand && path.depth==0 && radius>0 ? .5f*rayDP/radius : 1.f;
+                            ms.hair=surfaceHair(lobe,albedo,n,ng,-d,axis,tri[2].xyz-tri[0].xyz,
+                                                strand || tube>0,across,alphaFloor,coverage);
+                            if(!ms.hair.kind) break;
                             // Lights hidden from one ray type treat hair as glossy.
                             ms.graphIor=1;
                         }
@@ -2150,7 +2157,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float r=length(l);
                     if(r<=1e-5f) continue;
                     l/=r;
-                    float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
+                    float cosine=(ms.hair.kind ? 1.f : dot(n,l))*target.projection;
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAttenuation(light,-l);
@@ -2280,7 +2287,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float r=length(l);
                 if(r<=1e-5f) continue;
                 l/=r;
-                float cosine=(hairLobe.kind ? 1.f : dot(n,l))*target.projection;
+                float cosine=(ms.hair.kind ? 1.f : dot(n,l))*target.projection;
                 if(pair) cosine/=pointP[k];
                 if(ratio>0) {
                     // The estimate is f L cos_n omega: only the emitter's facing test, no 1/r^2 or emitter cosine.
@@ -2349,7 +2356,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 strata(key,mask,uint(s),0x70000000u+(uint(k)<<16)+uint(bounce),su,sv);
                 float3 l=sunDirection(sun[0].xyz,sun[0].w,su,sv);
                 if(int(sun[1].w)&excluded) continue;
-                float cosine=(hairLobe.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                float cosine=(ms.hair.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0)) {
                     float limit=3.4e38f;
                     if(sun[2].z || HIT(o,l,limit,true)<0) {
@@ -2380,7 +2387,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 l/=r;
                 float3 e=li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
-                    float facing=abs(dot(triNormal(lt),l)),cosine=hairLobe.kind ? 1.f : dot(n,l);
+                    float facing=abs(dot(triNormal(lt),l)),cosine=ms.hair.kind ? 1.f : dot(n,l);
                     float shadow=mapped && cosine>0 ? bumpShadowing(ns,n,l) : 1.f;
                     // Visible when the closest hit up to just past the sample is the sampled triangle itself,
                     // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
@@ -2425,11 +2432,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             PrincipledPick pick=principledPick(metallic,a2,ms,az);
             bool diffuseLobe=!principled || pick.diffuse;
             bool hairReflect=true;
-            if(hairLobe.kind) {
+            if(ms.hair.kind) {
                 // Hair draws its lobe from a third number and may leave through the strand.
                 float third,unusedHair;
                 strata(key,mask,uint(s),0x5b000000u+uint(bounce+crossings),third,unusedHair);
-                HairSample hs=hairSample(hairLobe,wo,az,u,third);
+                HairSample hs=hairSample(ms.hair,wo,az,u,third);
                 if(!(hs.pdf>0)) break;
                 d=hs.wo;
                 weight*=hs.weight;

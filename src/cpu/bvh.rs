@@ -38,8 +38,8 @@ impl Bounds {
     }
 }
 fn bounds(t: &Triangle) -> Bounds {
-    if t.is_ribbon() {
-        let [x, y] = t.ribbon.map(|r| V::splat(f64::from(r)));
+    if t.has_radii() {
+        let [x, y] = t.radii.map(|r| V::splat(f64::from(r)));
         return Bounds {
             lo: (t.a - x).min(t.b - y),
             hi: (t.a + x).max(t.b + y),
@@ -51,7 +51,7 @@ fn bounds(t: &Triangle) -> Bounds {
     }
 }
 fn center(t: &Triangle) -> V {
-    if t.is_ribbon() {
+    if t.has_radii() {
         return (t.a + t.b) * 0.5;
     }
     t.a + (t.e1 + t.e2) * (1. / 3.)
@@ -304,23 +304,11 @@ impl Bvh {
                 if !keep(index) {
                     continue;
                 }
-                if tri.is_ribbon() {
-                    // Project the segment perpendicular to the viewing ray. Its
-                    // closest projected point supplies the intercept and depth.
-                    let side = d.cross(tri.e1);
-                    let len2 = side.dot(side);
-                    if len2 == 0. {
-                        continue;
-                    }
-                    let ao = o - tri.a;
-                    let u = ao.dot(side.cross(d)) / len2;
-                    if !(0. ..=1.).contains(&u) {
-                        continue;
-                    }
-                    let radius = tri.ribbon_radius(u);
-                    let v = ao.dot(side) / (len2.sqrt() * radius);
-                    let t = (tri.e1 * u - ao).dot(d) / d.dot(d);
-                    if v.abs() <= 1. && t > 2. * radius && t < limit {
+                if tri.has_radii() {
+                    if let Some((t, u, v)) = tri.curve_hit(o, d)
+                        && t > 1e-9
+                        && t < limit
+                    {
                         limit = t;
                         hit = Some(Hit { index, t, u, v });
                         if any {

@@ -362,10 +362,15 @@ mix = mat_b.node_tree.nodes.new("ShaderNodeMixShader")
 mix.name = "RetainedMix"
 mix.inputs["Fac"].default_value = 0.35
 mat_b.node_tree.links.new(bsdf.outputs[0], mix.inputs[1])
-# Retain the supported Hair branch, and a separate unsupported model to
-# check that --strict still refuses the loss when plain Hair can render.
+# Keep a genuinely unsupported tint in the second hair branch so --strict
+# continues to diagnose lost shading as hair models gain support.
 huang = mat_b.node_tree.nodes.new("ShaderNodeBsdfHairPrincipled")
-huang.model = "HUANG"
+huang.model, huang.parametrization = "HUANG", "COLOR"
+tint = mat_b.node_tree.nodes.new("ShaderNodeMath")
+tint.operation = "SINH"
+path = mat_b.node_tree.nodes.new("ShaderNodeLightPath")
+mat_b.node_tree.links.new(path.outputs["Is Singular Ray"], tint.inputs[0])
+mat_b.node_tree.links.new(tint.outputs[0], huang.inputs["Color"])
 huang.name = "RetainedHuang"
 pair = mat_b.node_tree.nodes.new("ShaderNodeAddShader")
 pair.name = "RetainedPair"

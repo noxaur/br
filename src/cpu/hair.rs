@@ -8,12 +8,15 @@
 //! the integrator must not apply its own or cull the lower hemisphere.
 //! `wi` is the direction back along the incoming ray and `wo` the sampled or
 //! light direction, as in Cycles.
+#[path = "huang.rs"]
+mod huang;
 use br::Vec3 as V;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 #[derive(Clone, Copy)]
 pub struct Hair {
     kind: u8,
+    weights: V,
     /// Reflectance of the legacy lobes, absorption coefficient for Chiang.
     color: V,
     tangent: V,
@@ -140,6 +143,7 @@ impl Hair {
         axis: [V; 2],
         across: Option<f64>,
         blur: f64,
+        coverage: f64,
     ) -> Option<Self> {
         let p = lobe.params.map(f64::from);
         let linked = lobe.tangent.dot(lobe.tangent) > 1e-24;
@@ -159,6 +163,7 @@ impl Hair {
             };
             return (tangent.dot(tangent) > 0.).then(|| Self {
                 kind: lobe.kind,
+                weights: V::ZERO,
                 color,
                 tangent: tangent.unit(),
                 normal,
@@ -177,6 +182,22 @@ impl Hair {
         let x = x.unit();
         let y = x.cross(view).unit();
         let z = x.cross(y).unit();
+        if lobe.kind == 3 {
+            let b = p[1].clamp(0.001, 1000.);
+            return Some(Self {
+                kind: 3,
+                weights: lobe.tangent.max(V::ZERO),
+                color,
+                tangent: x,
+                normal: y,
+                a: p[0].max(blur).clamp(0.001, 1.),
+                b: b.min(b.recip()),
+                offset: -p[4],
+                eta: p[3].max(0.001),
+                m0: coverage.max(1e-6),
+                h: across.map_or_else(|| -normal.dot(y), |v| -v).clamp(-1., 1.),
+            });
+        }
         let pow = |v: f64, n: i32| v.powi(n);
         let v = p[0].clamp(0.001, 1.);
         let s = p[1].clamp(0.001, 1.);
@@ -184,6 +205,7 @@ impl Hair {
         let variance = |v: f64| pow(0.726 * v + 0.812 * v * v + 3.7 * pow(v, 20), 2);
         Some(Self {
             kind: 2,
+            weights: V::ZERO,
             color,
             tangent: x,
             normal: y,
@@ -281,6 +303,9 @@ impl Hair {
                 (V::ZERO, 0.)
             }
         };
+        if self.kind == 3 {
+            return finite(self.huang_eval(wi, wo));
+        }
         if self.kind == 2 {
             let l = self.lobes(wi);
             let [x, y, z] = l.frame;
@@ -315,6 +340,9 @@ impl Hair {
 
     /// Returns the direction, value over PDF, the PDF and whether it reflects.
     pub fn sample(&self, wi: V, u: [f64; 3]) -> Option<(V, V, f64, bool)> {
+        if self.kind == 3 {
+            return self.huang_sample(wi, u);
+        }
         if self.kind == 2 {
             let l = self.lobes(wi);
             let mut pick = u[2];

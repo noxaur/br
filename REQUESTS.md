@@ -12,7 +12,6 @@
 
 ## Corpus
 
-- Preserve curved dense particle paths and ray-facing ribbons through secondary bounces.
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Distinguish optional simulation caches from missing dependencies.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
@@ -81,18 +80,13 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Media and geometry
 
-- Add a curve primitive so 800,000-segment hair (hair/hair_reflection) fits in memory. Tessellation needs 6.4 million triangles.
-- Export Hair and Principled Hair closures on Curves objects. `hair_geometry` passes no shader graph, so they keep the fallback material.
-- Follow the strand axis for hair closures on tessellated tubes. Thick curves use triangle edges today and the exporter warns.
-- Export the Huang Principled Hair model, and linked Color, Melanin or Tint, which need a logarithm in value graphs.
-- Find why Metal reads zero from members appended to `PrincipledMs` or `ShaderSurface` once the struct is passed by value. Hair borrows existing fields to avoid it.
-- Intersect ribbons facing each ray. Camera-facing strips are wrong for shadow and bounce rays.
+- Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
+- Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
 - Export Diffuse BSDF Roughness as Oren-Nayar. Both texture/sky_single scenes use 0.5 and their meshes differ from Cycles by up to 2x under the low Sun.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds with a mapped Vector or a linked Background Strength.
 - Export Clip End and stop camera rays there.
 - Validate the CUDA sphere light, ray visibility and volume proposal on a CUDA worker. They were written without a device.
-- Match curved, tapered ribbons and round strands with Hair BSDF.
 
 ## Camera and input
 
@@ -122,10 +116,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Warn in the exporter when it skips a Grease Pencil or light probe object.
 - Export the Cycles pixel filter. Blackman-Harris edges leave RMSE 0.015 on light_linking/shadow_link_emissive_curves_points, 0.004 with Box.
-- Close the gaps where bent ribbon segments join. An emissive Curves arc rendered as ribbons is about 1% darker than Cycles.
-- Read named attributes on Curves objects in shader graphs. The exporter warns and drops the link.
-- Export deforming Curves and point clouds for motion blur. Only the object transform moves.
-- Render point clouds above 838,860 points. Their spheres exceed the triangle limit and the exporter omits the object.
 
 ## Deferred until performance work resumes
 

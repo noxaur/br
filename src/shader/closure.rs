@@ -30,6 +30,7 @@ pub(super) enum Closure {
     // Kind (0 reflection, 1 transmission, 2 Chiang), color or absorption,
     // parameters and optional tangent. Legacy: offset, roughness U, roughness V.
     // Chiang: roughness, radial roughness, coat, IOR, offset.
+    // Huang (3): roughness, aspect, unused, IOR, offset and R/TT/TRT weights.
     Hair(u8, [u8; 3], [u8; 5], Normal),
     Add(u8, u8),
     Mix(u8, u8, u8),
@@ -176,6 +177,13 @@ impl Closure {
                     super::pack_normal(tangent),
                     kind.into(),
                 ];
+                if kind == 3 {
+                    return [
+                        [15, c[0], c[1], c[2]].map(f32::from),
+                        [p[0].into(), p[1].into(), glass_offset, 0.],
+                        extra,
+                    ];
+                }
                 (15, c, p[0], p[1], p[2])
             }
             Subsurface(c, scale, radius, _, walk) => {
@@ -502,7 +510,7 @@ pub(super) fn interpret(
                 }
                 Hair(kind, c, p, tangent) => {
                     // The absorption coefficient is unbounded, unlike a color.
-                    selected.color = if kind == 2 {
+                    selected.color = if kind >= 2 {
                         c.map(|id| read(id).max(0.)).into()
                     } else {
                         c.map(unit).into()

@@ -122,12 +122,113 @@ fn vertices(t: &mut Triangle, [a, b, c]: [V; 3], gpu: bool) -> Result<()> {
     Ok(())
 }
 
+fn sphere_axis(d: V) -> V {
+    d.cross(if d.0.abs() > 0.8 {
+        V(0., 1., 0.)
+    } else {
+        V(1., 0., 0.)
+    })
+    .unit()
+}
+
 impl Triangle {
-    pub fn is_ribbon(&self) -> bool {
-        self.ribbon != [0.; 2]
+    pub fn curve_axis(&self, u: f64) -> V {
+        self.curve_tangents
+            .as_ref()
+            .map_or(self.e1, |t| t[0] * (1. - u) + t[1] * u)
+    }
+
+    pub fn curve_hit(&self, o: V, d: V) -> Option<(f64, f64, f64)> {
+        let ao = o - self.a;
+        let dd = d.dot(d);
+        let [r0, r1] = self.radii.map(f64::from);
+        if self.curve_flags == 4 {
+            let t = -ao.dot(d) / dd;
+            let q = ao + d * t;
+            let h = r0 * r0 - q.dot(q);
+            if h < 0. {
+                return None;
+            }
+            let x = sphere_axis(d);
+            return Some((t - (h / dd).sqrt(), q.dot(x) / r0, q.dot(d.cross(x)) / r0));
+        }
+        if self.curve_flags < 2
+            && let Some(tangents) = &self.curve_tangents
+        {
+            // Split the ray-facing quad at the same diagonal as Cycles.
+            // Adjacent spans construct exactly the same two seam vertices.
+            let [wa, wb] = tangents.map(|axis| d.cross(axis).unit());
+            let [a, b] = [self.a - o, self.b - o];
+            let [p, q, s, w] = [a - wa * r0, b - wb * r1, a + wa * r0, b + wb * r1];
+            for (origin, x, y, flip) in [(p, q, s, false), (w, s, q, true)] {
+                let e = x - origin;
+                let f = y - origin;
+                let det = e.cross(f).dot(d);
+                if det.abs() < 1e-25 {
+                    continue;
+                }
+                let mut u = f.cross(origin).dot(d) / det;
+                let mut v = origin.cross(e).dot(d) / det;
+                if u < -1e-10 || v < -1e-10 || u + v > 1. + 1e-10 {
+                    continue;
+                }
+                if flip {
+                    u = 1. - u;
+                    v = 1. - v;
+                }
+                let t = origin.dot(e.cross(f)) / det;
+                if t > 2. * self.curve_radius(u) {
+                    return Some((t, u.clamp(0., 1.), (2. * v - 1.).clamp(-1., 1.)));
+                }
+            }
+            return None;
+        }
+        let axis = self.e1;
+        let side = d.cross(axis);
+        let den = side.dot(side);
+        if den == 0. {
+            return None;
+        }
+        let u = ao.dot(side.cross(d)) / den;
+        let t = (axis * u - ao).dot(d) / dd;
+        let across = ao.dot(side) / den.sqrt();
+        let r = self.curve_radius(u);
+        if self.curve_flags & 2 != 0 {
+            // Solve the cone in coordinates relative to closest approach.
+            // This avoids subtracting squared camera distances for thin hair.
+            let aa = axis.dot(axis);
+            let du = axis.dot(d) / aa;
+            let dr = (r1 - r0) * du;
+            let a = den / aa - dr * dr;
+            let disc = r * r * den / aa - a * across * across;
+            if disc >= 0. && a != 0. {
+                let dt = (r * dr - disc.sqrt()) / a;
+                let v = u + du * dt;
+                if (0. ..=1.).contains(&v) && self.curve_radius(v) > 0. {
+                    return Some((t + dt, v, (across / self.curve_radius(v)).clamp(-1., 1.)));
+                }
+            }
+            if self.curve_flags & 1 == 0 || r1 <= 0. {
+                return None;
+            }
+            // Round join at the far end. The near end belongs to the previous span.
+            let center = (axis - ao).dot(d) / dd;
+            let q = ao + d * center - axis;
+            let h = r1 * r1 - q.dot(q);
+            return (h >= 0.).then(|| (center - (h / dd).sqrt(), 1., (across / r1).clamp(-1., 1.)));
+        }
+        ((0. ..=1.).contains(&u) && r > 0. && across.abs() <= r && t > 2. * r).then_some((
+            t,
+            u,
+            across / r,
+        ))
+    }
+
+    pub fn has_radii(&self) -> bool {
+        self.radii != [0.; 2]
     }
     pub fn geometric(&self, direction: V) -> V {
-        if self.is_ribbon() {
+        if self.has_radii() {
             -direction
         } else {
             self.normal
@@ -136,12 +237,18 @@ impl Triangle {
     pub fn ribbon_side(&self, direction: V) -> V {
         direction.cross(self.e1).unit()
     }
-    pub fn ribbon_normal(&self, direction: V, across: f64) -> V {
-        let side = self.ribbon_side(direction);
-        side * across + side.cross(self.e1).unit() * (1. - across * across).max(0.).sqrt()
+    pub fn curve_normal(&self, direction: V, u: f64, across: f64) -> V {
+        if self.curve_flags == 4 {
+            let x = sphere_axis(direction);
+            return x * u + direction.cross(x) * across
+                - direction * (1. - u * u - across * across).max(0.).sqrt();
+        }
+        let axis = self.curve_axis(u);
+        let side = direction.cross(axis).unit();
+        side * across + side.cross(axis).unit() * (1. - across * across).max(0.).sqrt()
     }
-    pub fn ribbon_radius(&self, u: f64) -> f64 {
-        let [r0, r1] = self.ribbon.map(f64::from);
+    pub fn curve_radius(&self, u: f64) -> f64 {
+        let [r0, r1] = self.radii.map(f64::from);
         r0 * (1. - u) + r1 * u
     }
 }
@@ -155,10 +262,16 @@ impl Instance {
         let normal = |n: V| (x * n.0 + y * n.1 + z * n.2).unit();
         for (src, dst) in self.asset.iter().zip(&mut triangles[self.start..]) {
             let mut points = [src.a, src.b, src.c].map(|p| m.point(p));
-            if src.is_ribbon() {
+            if let Some(tangents) = &src.curve_tangents {
+                let [a, b, c] = m.axes();
+                dst.curve_tangents = Some(Box::new(
+                    tangents.map(|v| (a * v.0 + b * v.1 + c * v.2).unit()),
+                ));
+            }
+            if src.has_radii() {
                 let [a, b, c] = m.axes();
                 let scale = ((a.dot(a) + b.dot(b) + c.dot(c)) / 3.).sqrt();
-                dst.ribbon = src.ribbon.map(|r| (f64::from(r) * scale) as f32);
+                dst.radii = src.radii.map(|r| (f64::from(r) * scale) as f32);
             } else if m.det() < 0. {
                 points.swap(1, 2);
             }
@@ -279,7 +392,7 @@ impl Parser {
                         s.normals.push([V::ZERO; 3]);
                     }
                     // Keep authored facing and corner interpolation under reflection.
-                    if open.det() < 0. && !t.is_ribbon() {
+                    if open.det() < 0. && !t.has_radii() {
                         for attr in &mut t.graph_attrs {
                             attr.swap(1, 2);
                         }
@@ -324,7 +437,7 @@ impl Parser {
                 instance.apply(&mut s.triangles, &mut s.normals, 0.)?;
                 s.geometry.instances.push(instance);
             }
-            "strand" | "patch" => {
+            "strand" | "sphere" | "patch" => {
                 let name = f.word();
                 let material = *self
                     .materials
@@ -338,18 +451,37 @@ impl Parser {
                 }
                 let mut emit = |corners: [Corner; 3],
                                 attrs: Vec<[super::Frame; 3]>,
-                                ribbon: [f32; 2]|
+                                radii: [f32; 2],
+                                curve_flags: u8|
                  -> Result<()> {
                     let mut t = Triangle {
                         material,
-                        ribbon,
+                        radii,
+                        curve_flags,
                         object: self.object,
                         ..Default::default()
                     };
                     vertices(&mut t, corners.map(|c| c.0), self.gpu)?;
-                    if !t.is_ribbon() {
+                    if t.has_radii() && corners[0].1 != V::ZERO {
+                        let axes = [corners[0].1, corners[1].1];
+                        if axes.iter().any(|axis| axis.dot(t.e1.unit()) < 1. - 1e-9) {
+                            t.curve_tangents = Some(Box::new(axes));
+                        }
+                    }
+                    if !t.has_radii() {
                         if t.normal == V::ZERO {
                             return Ok(());
+                        }
+                        if kind == "strand" {
+                            // The two corners on the same ring carry consecutive
+                            // radial normals. Their cross product points root to tip.
+                            let other = if corners[0].2[1] == corners[1].2[1] {
+                                1
+                            } else {
+                                2
+                            };
+                            let axis = corners[0].1.cross(corners[other].1).unit();
+                            t.curve_tangents = Some(Box::new([axis; 2]));
                         }
                         t.smooth = Some(s.normals.len());
                         s.normals
@@ -362,8 +494,23 @@ impl Parser {
                 };
                 if kind == "strand" {
                     strand(f, &mut emit)?;
+                } else if kind == "sphere" {
+                    let center = f.vec();
+                    let radius = f.bounded(1e9, "invalid sphere radius")?;
+                    if radius <= 0. {
+                        return Err("invalid sphere radius".into());
+                    }
+                    let mut attrs = Vec::new();
+                    while attrs.len() < 8 && f.flag("point_attr") {
+                        let mut value = [0.; 4];
+                        for channel in &mut value {
+                            *channel = f.bounded(1e30, "invalid point attribute")?;
+                        }
+                        attrs.push([value; 3]);
+                    }
+                    emit([(center, V::ZERO, [0.; 2]); 3], attrs, [radius; 2], 4)?;
                 } else {
-                    patch(f, &mut |c| emit(c, Vec::new(), [0.; 2]))?;
+                    patch(f, &mut |c| emit(c, Vec::new(), [0.; 2], 0))?;
                 }
             }
             _ => unreachable!(),
@@ -377,7 +524,7 @@ type Corner = (V, V, [f32; 2]);
 // Sweep tapered rings with a projected frame so adjacent spans share exact endpoints.
 fn strand(
     f: &mut Fields,
-    emit: &mut impl FnMut([Corner; 3], Vec<[super::Frame; 3]>, [f32; 2]) -> Result<()>,
+    emit: &mut impl FnMut([Corner; 3], Vec<[super::Frame; 3]>, [f32; 2], u8) -> Result<()>,
 ) -> Result<()> {
     let [sides, count] = f.numbers();
     if !integer(sides, 3., 32.) || !integer(count, 2., 65536.) {
@@ -393,6 +540,7 @@ fn strand(
         points.push((p, r));
     }
     let ribbon = f.flag("ribbon");
+    let round = !ribbon && f.flag("round");
     let strand_u = if f.flag("strand_u") {
         let value = f.number();
         if f.bad || !(0. ..=1.).contains(&value) {
@@ -410,11 +558,11 @@ fn strand(
         }
         channels.push(values);
     }
-    if ribbon {
+    if ribbon || round {
         let corner = |i: usize| {
             (
                 points[i].0,
-                V::ZERO,
+                (points[(i + 1).min(points.len() - 1)].0 - points[i.saturating_sub(1)].0).unit(),
                 [strand_u.unwrap_or(0.), i as f32 / (points.len() - 1) as f32],
             )
         };
@@ -427,7 +575,20 @@ fn strand(
                 .iter()
                 .map(|a| [a[i - 1], a[i], a[i - 1]])
                 .collect();
-            emit([corner(i - 1), corner(i), corner(i - 1)], attrs, widths)?;
+            // Straight spans already share a cross section. A cap there can
+            // obscure the next span's interpolated attributes or a taper.
+            let join = round
+                && i + 1 < points.len()
+                && (points[i].0 - points[i - 1].0)
+                    .unit()
+                    .dot((points[i + 1].0 - points[i].0).unit())
+                    < 1. - 1e-9;
+            emit(
+                [corner(i - 1), corner(i), corner(i - 1)],
+                attrs,
+                widths,
+                2 * u8::from(round) + u8::from(join),
+            )?;
         }
         return Ok(());
     }
@@ -469,9 +630,9 @@ fn strand(
                     .iter()
                     .map(|a| [a[i - 1], a[i - 1], a[i]])
                     .collect();
-                emit([prev[j], prev[j + 1], ring[j]], attrs, [0.; 2])?;
+                emit([prev[j], prev[j + 1], ring[j]], attrs, [0.; 2], 0)?;
                 let other = channels.iter().map(|a| [a[i], a[i - 1], a[i]]).collect();
-                emit([ring[j], prev[j + 1], ring[j + 1]], other, [0.; 2])?;
+                emit([ring[j], prev[j + 1], ring[j + 1]], other, [0.; 2], 0)?;
             }
         }
         prev = ring;
