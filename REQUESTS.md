@@ -60,12 +60,11 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Confirm B6 with a live Cycles render of `tests/cycles_correctness/glossy-normal-55deg.br` and tighten its tolerance.
 - Add Blender-side cases for the exporter findings (B8, B10, B11, B14, B15, B19, B20).
 - Fix the 16-bit and 8-bit `image_texture_limit_byte*` rows: br is 19% and 16% brighter than Cycles on CPU and CUDA (docs/cycles-correctness.md#corpus-mismatches).
-- Reduce each corpus failure labelled `bias-above-limit` in docs/cycles-correctness.md to a controlled scene, starting with `points_volume`, the multires bakes and the shadow catcher rows.
-- Investigate the passing rows with a detected difference: `metallic_beckmann_physical` (−12%), `camera_equirectangular` (+11%) and `openvdb_interpolation` and `openvdb_slice` (−87%).
-- Render 2048 spp references for `sky_single_default` and `image_mipmap_world_sun` to settle whether their +87% and +24% brightness is bias.
-- Decide whether dark corpus images need a relative term in the score: the 0.02 absolute term passes rows that are 87% too dark.
+- Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.
+- Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
+- Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
 - Fix ingestion of the eight `shader/texture_coordinate_*` inputs, which stop on an inexact Background Plate replay.
-- Confirm the two-seed corpus screen with at least eight seed pairs or 2048 spp references before closing or dismissing any row.
+- Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 - Render a set of corpus inputs on two workers to test worker agreement.
 
 ## Glass and portals
