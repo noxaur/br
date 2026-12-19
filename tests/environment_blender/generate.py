@@ -111,7 +111,16 @@ def generate(name, direction):
 
     bpy.ops.wm.save_as_mainfile(filepath=str(root / f"{name}.blend"))
     if name in ("linked", "wrong-input", "mirror", "varying-strength"):
-        return
+        # Keep the fallback controls with an unavailable mesh attribute,
+        # and render the original graph independently against live Cycles.
+        attr = tree.nodes.new("ShaderNodeAttribute")
+        target = background.inputs["Strength"] if name == "varying-strength" else env.inputs["Vector"]
+        original = target.links[0].from_socket if target.is_linked else None
+        link = tree.links.new(attr.outputs["Vector"], target)
+        bpy.ops.wm.save_as_mainfile(filepath=str(root / f"unsupported-{name}.blend"))
+        tree.links.remove(link)
+        if original:
+            tree.links.new(original, target)
     scene.render.image_settings.file_format = "OPEN_EXR"
     scene.render.image_settings.color_depth = "32"
     scene.render.filepath = str(root / f"{name}.exr")

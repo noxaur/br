@@ -1,3 +1,4 @@
+use crate::domains;
 #[path = "transport.rs"]
 mod transport;
 use crate::{
@@ -525,6 +526,13 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool, cycles: bool)
         }
         Shape::Point | Shape::Spot => {}
         _ => {
+            if let Some((w, projection)) = domains::proposal(l, o, u, v) {
+                return LampTarget {
+                    w,
+                    projection,
+                    solid: None,
+                };
+            }
             let rect = solid_angle && l.shape == Shape::Rectangle;
             if let Some((offset, ratio)) = rect.then(|| rect_solid_angle(l, o, u, v)).flatten() {
                 w = offset;
@@ -996,7 +1004,7 @@ impl World<'_> {
                 .wrapping_mul(0x9e37_79b9) as u64;
             let mut sum = V::ZERO;
             let mut dim = 129 + bounce as u64;
-            for l in &s.lights {
+            for (li, l) in s.lights.iter().enumerate() {
                 let (u, v) = if finite_light(l) {
                     let pair = st.light(si, (0x0800_0000 + dim + offset) & 0xffff_ffff);
                     dim += 128;
@@ -1009,7 +1017,7 @@ impl World<'_> {
                     l.area_power(w.dot(w)) * PI.recip()
                 } else {
                     l.power
-                };
+                } * domains::lamp(s, li, x, w, path);
                 if receiver.map_or(!l.volume, |_| !l.diffuse || l.link & excluded != 0) {
                     continue;
                 }
@@ -1018,7 +1026,7 @@ impl World<'_> {
                 let geometry = match l.shape {
                     Shape::Point => projection,
                     Shape::Spot => projection * l.spot(-w),
-                    _ => (l.back.dot(w) / r).max(0.),
+                    _ => projection * (l.back.dot(w) / r).max(0.),
                 };
                 if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
                     continue;
@@ -1067,7 +1075,7 @@ impl World<'_> {
                     let trans = medium::transmittance(self.media(0), x, dir, f64::INFINITY) * pass;
                     sum = sum
                         + sun.irradiance
-                            * sun.tint(dir)
+                            * domains::sun(s, k, dir, path)
                             * trans
                             * (2. / (1. + c) * angular(d.dot(dir)));
                 }
@@ -1120,7 +1128,15 @@ impl World<'_> {
                     sum = sum
                         + pass
                             * medium::transmittance(self.media(0), x, wi, f64::INFINITY)
-                            * texture::environment(s, wi);
+                            * domains::world(
+                                s,
+                                wi,
+                                PathState {
+                                    depth: path.depth + 1,
+                                    from_diffuse: true,
+                                    ..path
+                                },
+                            );
                 }
             }
             sum
@@ -1233,7 +1249,15 @@ impl World<'_> {
                 // The phase ray has scattered at least once. Its escape term
                 // is separate from the unscattered world seen by the camera.
                 if world && let Some(tr) = escape {
-                    incoming = incoming + tr * texture::environment(s, dir);
+                    incoming = incoming
+                        + tr * domains::world(
+                            s,
+                            dir,
+                            PathState {
+                                volume: true,
+                                ..path
+                            },
+                        );
                 }
                 // The continuous phase proposal can also land on a diffuse
                 // receiver. Connect it to lights once, excluding hit emission
@@ -1355,7 +1379,12 @@ impl World<'_> {
                 let attenuation = medium::transmittance(self.media(0), x, dir, r)
                     * pass
                     * medium::transmittance_active(media, inside, o, d, t);
-                total = total + l.power * attenuation * scattering * (geometry / r2);
+                total = total
+                    + l.power
+                        * domains::lamp(s, k, x, w, path)
+                        * attenuation
+                        * scattering
+                        * (geometry / r2);
             }
         }
         total
@@ -1370,6 +1399,7 @@ impl World<'_> {
         &self,
         seg: Segment,
         ray: LightRay,
+        path: PathState,
         throughput: V,
         limit: f64,
     ) -> V {
@@ -1388,7 +1418,7 @@ impl World<'_> {
                 value
             }
         };
-        for l in &s.lights {
+        for (li, l) in s.lights.iter().enumerate() {
             if l.no_mis
                 || ray.excluded & l.link != 0
                 || !ray.visible(l.diffuse, l.glossy, l.transmission)
@@ -1433,6 +1463,7 @@ impl World<'_> {
                         sum = sum
                             + attenuate(
                                 l.power
+                                    * domains::lamp(s, li, o, d * t, path)
                                     * (PI * r2).recip()
                                     * ray.weight(solid)
                                     * if l.shape == Shape::Spot {
@@ -1460,6 +1491,7 @@ impl World<'_> {
                     sum = sum
                         + attenuate(
                             l.power
+                                * domains::lamp(s, li, o, d * t, path)
                                 * area.recip()
                                 * ray.weight(area * facing / (t * t))
                                 * if l.shape == Shape::Spot {
@@ -1475,29 +1507,13 @@ impl World<'_> {
             if l.shape != Shape::Rectangle && l.shape != Shape::Ellipse {
                 continue;
             }
-            let facing = d.dot(l.back);
-            if facing <= 0. {
+            let Some((t, area)) = domains::area_hit(l, o, d, tend) else {
                 continue;
-            }
-            let t = l.back.dot(l.position - o) / facing;
-            if !(t > 0. && t < tend) {
-                continue;
-            }
-            // Skewed full-width axes: solve q = x u + y v in the light plane.
-            let n = l.u.cross(l.v);
-            let nn = n.dot(n);
-            let q = o + d * t - l.position;
-            let (x, y) = (q.cross(l.v).dot(n) / nn, l.u.cross(q).dot(n) / nn);
-            let area = nn.sqrt();
-            let (inside, area) = if l.shape == Shape::Ellipse {
-                (x * x + y * y <= 0.25, area * PI * 0.25)
-            } else {
-                (x.abs() <= 0.5 && y.abs() <= 0.5, area)
             };
-            if !inside {
-                continue;
-            }
-            let inv_pdf = if !ray.local_mis && ray.pdf > 0. && l.shape == Shape::Rectangle {
+            let facing = d.dot(l.back);
+            let inv_pdf = if let Some((_, _, ratio)) = domains::spread_disk(l, o) {
+                area * ratio * facing / (t * t)
+            } else if !ray.local_mis && ray.pdf > 0. && l.shape == Shape::Rectangle {
                 rect_solid_angle(l, o, 0.5, 0.5)
                     .map_or(area * facing / (t * t), |(_, ratio)| area * ratio)
             } else {
@@ -1505,7 +1521,10 @@ impl World<'_> {
             };
             sum = sum
                 + attenuate(
-                    l.area_power(t * t) * (PI * area).recip() * ray.weight(inv_pdf),
+                    l.area_power(t * t)
+                        * domains::lamp(s, li, o, d * t, path)
+                        * (PI * area).recip()
+                        * ray.weight(inv_pdf),
                     t,
                 );
         }
@@ -1520,13 +1539,14 @@ impl World<'_> {
         &self,
         seg: Segment,
         ray: LightRay,
+        path: PathState,
         throughput: V,
         limit: f64,
     ) -> V {
         let Segment { o, d, inside, .. } = seg;
         let s = self.scene;
         let mut sum = V::ZERO;
-        for sun in &s.suns {
+        for (k, sun) in s.suns.iter().enumerate() {
             let half = 0.5 * sun.angle;
             let visible = ray.excluded & sun.link == 0
                 && ray.visible(sun.diffuse, sun.glossy, sun.transmission);
@@ -1534,7 +1554,7 @@ impl World<'_> {
                 continue;
             }
             let mut le = sun.irradiance
-                * sun.tint(d)
+                * domains::sun(s, k, d, path)
                 * (PI * half.sin().powi(2)).recip()
                 * ray.weight(TAU * (1. - half.cos()));
             if MEDIA {
@@ -1930,7 +1950,24 @@ impl World<'_> {
                 _ => {}
             }
             if bounce == 0 && matches!(s.pass, br::Pass::Combined) {
-                for lamp in &s.lights {
+                for (li, lamp) in s.lights.iter().enumerate() {
+                    if lamp.camera_area {
+                        let Some((t, area)) =
+                            domains::area_hit(lamp, o, d, hit.map_or(f64::INFINITY, |h| h.t))
+                        else {
+                            continue;
+                        };
+                        let mut le = throughput
+                            * lamp.area_power(t * t)
+                            * domains::lamp(s, li, o, d * t, state.path)
+                            * (PI * area).recip();
+                        if MEDIA {
+                            le = le
+                                * medium::transmittance_active(self.media(inside), inside, o, d, t);
+                        }
+                        light = light + if limit > 0. { cap_hit(le, limit) } else { le };
+                        continue;
+                    }
                     if lamp.camera_power.largest() <= 0. {
                         continue;
                     }
@@ -1946,7 +1983,10 @@ impl World<'_> {
                     if t <= 0. || hit.is_some_and(|h| h.t <= t) {
                         continue;
                     }
-                    let mut le = throughput * lamp.camera_power * (1. / (PI * r2));
+                    let mut le = throughput
+                        * lamp.camera_power
+                        * domains::lamp(s, li, o, d * t, state.path)
+                        * (1. / (PI * r2));
                     if MEDIA {
                         le = le * medium::transmittance_active(self.media(inside), inside, o, d, t);
                     }
@@ -1996,9 +2036,9 @@ impl World<'_> {
                     tend: hit.map_or(f64::INFINITY, |h| h.t),
                     inside,
                 };
-                let mut sum = self.lights_seen::<MEDIA>(seg, ray, throughput, limit);
+                let mut sum = self.lights_seen::<MEDIA>(seg, ray, state.path, throughput, limit);
                 if hit.is_none() && !ray.local_mis {
-                    sum = sum + self.suns_seen::<MEDIA>(seg, ray, throughput, limit);
+                    sum = sum + self.suns_seen::<MEDIA>(seg, ray, state.path, throughput, limit);
                 }
                 light = light + if limit > 0. { sum } else { throughput * sum };
             }
@@ -2024,13 +2064,15 @@ impl World<'_> {
                 if bounce == 0 && s.transparent_film {
                     return light;
                 }
-                let mut sky = texture::environment(s, d) * state.world;
+                let mut sky = domains::world(s, d, state.path) * state.world;
                 if bounce == 0 {
-                    for sun in &s.suns {
+                    for (k, sun) in s.suns.iter().enumerate() {
                         let half = 0.5 * sun.angle;
                         if sun.camera && half > 0. && d.dot(sun.direction) >= half.cos() {
                             sky = sky
-                                + sun.irradiance * sun.tint(d) * (PI * half.sin().powi(2)).recip();
+                                + sun.irradiance
+                                    * domains::sun(s, k, d, state.path)
+                                    * (PI * half.sin().powi(2)).recip();
                         }
                     }
                 }
@@ -2370,7 +2412,8 @@ impl World<'_> {
                                 projection,
                                 solid,
                             } = lamp_target(lamp, p, a, b, true, s.cycles_box);
-                            let mut power = lamp.area_power(w.dot(w));
+                            let mut power =
+                                lamp.area_power(w.dot(w)) * domains::lamp(s, k, p, w, path);
                             let mut inv_pdf = 0.;
                             match lamp.shape {
                                 Shape::Rectangle | Shape::Ellipse => {
@@ -2384,9 +2427,13 @@ impl World<'_> {
                                         } else {
                                             1.
                                         };
-                                    let ratio = solid.unwrap_or(cos / w.dot(w));
+                                    let ratio = solid.unwrap_or(projection * cos / w.dot(w));
                                     power = power * (ratio * w.dot(w) * FRAC_1_PI);
-                                    inv_pdf = area * ratio;
+                                    inv_pdf = if lamp.spread == [0., 1.] {
+                                        0.
+                                    } else {
+                                        area * ratio
+                                    };
                                 }
                                 Shape::Spot => {
                                     power = power * (projection * lamp.spot(-w));
@@ -2430,7 +2477,9 @@ impl World<'_> {
                                     * direct(
                                         toward,
                                         f64::INFINITY,
-                                        sun.irradiance * sun.tint(toward) * (2. / (1. + cos)),
+                                        sun.irradiance
+                                            * domains::sun(s, k, toward, path)
+                                            * (2. / (1. + cos)),
                                         sun.diffuse,
                                         sun.glossy,
                                         sun.transmission,
@@ -2886,14 +2935,14 @@ impl World<'_> {
                     l.area_power(w.dot(w)) * PI.recip()
                 } else {
                     l.power
-                };
+                } * domains::lamp(s, li, o, w, path);
                 let r2 = w.dot(w);
                 let r = r2.sqrt();
                 let mut cosine = if spherical { 1. } else { n.dot(w) / r };
                 match l.shape {
                     Shape::Point => cosine *= projection,
                     Shape::Spot => cosine *= projection * l.spot(-w),
-                    _ => cosine *= (l.back.dot(w) / r).max(0.),
+                    _ => cosine *= projection * (l.back.dot(w) / r).max(0.),
                 }
                 if r2 <= 0. || cosine <= 0. || smooth && ng.dot(w) <= 0. {
                     continue;
@@ -2947,7 +2996,8 @@ impl World<'_> {
                             let projected = match l.shape {
                                 Shape::Point | Shape::Spot => PI * l.radius * l.radius * projection,
                                 _ => {
-                                    l.u.cross(l.v).length()
+                                    (if l.spread == [0., 1.] { 0. } else { projection })
+                                        * l.u.cross(l.v).length()
                                         * l.back.dot(dir)
                                         * if l.shape == Shape::Ellipse {
                                             PI * 0.25
@@ -3022,7 +3072,7 @@ impl World<'_> {
                 if let Some(pass) = pass {
                     let c = (0.5 * sun.angle).cos();
                     // Uniform solid angle sampling of the solar disk: L/pdf = 2E/(1+cos r).
-                    let le = sun.irradiance * sun.tint(l) * (2. / (1. + c));
+                    let le = sun.irradiance * domains::sun(s, k, l, path) * (2. / (1. + c));
                     let f = match &bsdf {
                         Some(b) => b.sun(n, view, l),
                         None => V(1. / PI, 1. / PI, 1. / PI),

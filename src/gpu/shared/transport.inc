@@ -40,7 +40,9 @@ BR_FN float localLightWeight(BR_FRAME light, float projection, BR_VEC wi, float 
         projected=3.14159265359f*diskRadius(light)*diskRadius(light)*projection;
     } else {
         BR_VEC normal=cross(BR_GET(light[2]),BR_GET(light[3]));
-        projected=sqrt(dot(normal,normal))*dot(BR_GET(light[4]),wi)*(light[0].w==2 ? .785398163397f : 1.f);
+        float area=sqrt(dot(normal,normal))*(light[0].w==2 ? .785398163397f : 1.f);
+        float facing=dot(BR_GET(light[4]),wi);
+        projected=area*facing*spreadRatio(light,dist*facing,area);
     }
     float r=pdf*projected/(dist*dist);
     return 1.f/(1.f+r*r);

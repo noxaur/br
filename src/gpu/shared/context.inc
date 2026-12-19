@@ -21,7 +21,7 @@ struct ShaderPath {
 struct ShaderContext {
     BR_VEC normal, geometric, incoming, tangent, bitangent, dpdx, dpdy;
     float2 duvdx, duvdy, bary, dbdx, dbdy;
-    bool backfacing;
+    bool backfacing, background;
     ShaderPath path;
 };
 BR_FN ShaderContext shaderContext(BR_FRAME tri, BR_FRAME corners, int index, float2 hit, BR_VEC d,
@@ -79,12 +79,12 @@ BR_FN float shaderContextValue(ShaderContext ctx, int field, int lane, BR_FRAME 
         case 4: value = ctx.bitangent; break;
         case 5: value = ctx.normal * (2*dot(ctx.normal, ctx.incoming)) - ctx.incoming; break;
         case 6: return path.distance;
-        case 7: return path.depth;
+        case 7: return path.depth + int(ctx.background);
         case 8: return path.diffuse;
         case 9: return path.glossy;
         case 10: return path.transmission;
         case 11: return path.transparent;
-        case 12: return path.depth == 0 && !path.shadow;
+        case 12: return path.depth == 0 && !path.shadow && !path.sampled && !path.volume;
         case 13: return path.shadow;
         case 14: return ctx.backfacing;
         case 15: return surface && path.fromDiffuse;

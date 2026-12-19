@@ -6,7 +6,9 @@
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Compile spatial volume inputs for the public gradient and denoise_volume scenes and compare their scattering and emission against Cycles.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
-- Compile spatially varying world and lamp inputs beyond uniform folding and the direct environment map.
+- Match Cycles mip filtering for projected image textures on finite area emitters.
+- Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
+- Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
 - Validate propagated rest coordinates through shape keys combined with topology changes.
 
 ## Corpus
