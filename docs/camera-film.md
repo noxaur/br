@@ -82,7 +82,7 @@ The RGB limits do not measure coverage. On the same 32-sample CPU renders, alpha
 
 `BR_FILM_PYTHON` selects the bridge interpreter (default `python3`).
 
-- `--view agx` requires NumPy, PyOpenColorIO and an `OCIO` config with scene_linear and AgX on sRGB. Blender looks and view gamma require separate checks.
+- `--view agx` requires NumPy, PyOpenColorIO and an `OCIO` config with scene_linear and an AgX view. `--look NAME` and `--display NAME` select Blender's Look and Display Device for it (default sRGB). `--gamma G` is Blender's view Gamma, a power of 1/G on display values after `--view srgb` or `agx`, and `--exposure` is its Exposure. `tests/production_film.py --external` compares them with Blender's own display output.
 - `--oidn` requires Open Image Denoise 2 and its CPU plugin. Set `BR_OIDN_LIBRARY` if needed. `--denoise` uses a separate bilateral filter.
 
 Without `OCIO` or a system library, the bridge uses the config and OIDN library of the Blender 5.3 on `PATH`, a system install under `share/blender`, or the macOS app bundle. Verify with `python3 tests/production_film.py build/br --external`, which also checks that guided OIDN lowers the error across a glossy and a transparent edge without moving it.

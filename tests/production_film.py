@@ -57,6 +57,24 @@ tri veil -4 -4 .5 0 -4 .5 0 4 .5
 tri veil -4 -4 .5 0 4 .5 -4 4 .5
 """
 
+COLORS = ((.5, 1., 4.), (.2, .5, .9), (.03, .02, .01), (8., 2., .5))
+# Blender view settings and the br film flags that should reproduce them: view, look, display, gamma, exposure.
+VIEWS = {"punchy": ("AgX", "AgX - Punchy", "sRGB", 1., 0.), "p3": ("AgX", None, "Display P3", 1., 0.),
+         "gamma": ("AgX", None, "sRGB", 1.8, .5), "standard-gamma": ("Standard", None, "sRGB", 1.6, 0.)}
+
+
+def view_flags(view, look, display, gamma, exposure):
+    flags = ["--view", "agx" if view == "AgX" else "srgb"]
+    if look:
+        flags += ["--look", look]
+    if display != "sRGB":
+        flags += ["--display", display]
+    if gamma != 1:
+        flags += ["--gamma", repr(gamma)]
+    if exposure:
+        flags += ["--exposure", repr(exposure)]
+    return flags
+
 
 def generate(folder, seed):
     import bpy
@@ -121,6 +139,21 @@ def generate(folder, seed):
     data = bpy.data.images.load(str(folder / "agx.png"))
     data.colorspace_settings.name = "Non-Color"
     (folder / "agx.json").write_text(json.dumps(data.pixels[:3]))
+    # Looks, displays, view Gamma and Exposure as Blender's own display processor applies them.
+    views = {}
+    for name, (view, look, display, gamma, exposure) in VIEWS.items():
+        image = bpy.data.images.new(name, width=len(COLORS), height=1, float_buffer=True)
+        image.pixels[:] = [v for rgb in COLORS for v in (*rgb, 1.)]
+        s.display_settings.display_device = display
+        s.view_settings.view_transform = view
+        s.view_settings.look = look or "None"
+        s.view_settings.gamma, s.view_settings.exposure = gamma, exposure
+        path = folder / ("view-%s.png" % name)
+        image.save_render(str(path), scene=s)
+        data = bpy.data.images.load(str(path))
+        data.colorspace_settings.name = "Non-Color"
+        views[name] = [data.pixels[4 * i:4 * i + 3] for i in range(len(COLORS))]
+    (folder / "views.json").write_text(json.dumps(views))
 
 
 def check(args, folder):
@@ -167,7 +200,11 @@ tri near -4 -4 1.5 4 -4 1.5 0 4 1.5
     assert render(clipped, "--pass", "samples", "--adaptive", ".001") == counts
     assert rmse(render(clipped, "--adaptive", ".001"), render(EDGE)) < 1e-5
     for flags in (("--adaptive", "nan"), ("--adaptive","0"), ("--denoise","--oidn"),
-                  ("--sample-range","0","64","--adaptive",".01"), ("--view","agx","--pass","depth")):
+                  ("--sample-range","0","64","--adaptive",".01"), ("--view","agx","--pass","depth"),
+                  ("--look", "AgX - Punchy"), ("--view", "srgb", "--display", "Display P3"), ("--gamma", "2"),
+                  ("--view", "srgb", "--gamma", "0"), ("--view", "srgb", "--gamma", "6"),
+                  ("--view", "agx", "--look", ""), ("--view", "agx", "--display", "P3\n"),
+                  ("--view", "srgb", "--gamma", "2", "--pass", "depth")):
         render(GUIDE, *flags, reject=True)
     for flag, mode in ((("--oidn",),"oidn"), (("--view","agx"),"agx")):
         assert mode in render(GUIDE, *flag, env=dict(os.environ, BR_FILM_PYTHON=str(folder/"missing")), reject=True)
@@ -193,6 +230,16 @@ tri near -4 -4 1.5 4 -4 1.5 0 4 1.5
         for i, alpha in enumerate(rgba["ViewLayer.Combined.A"]):
             for channel, expected in zip("RGB", display):
                 assert abs(rgba["ViewLayer.Combined."+channel][i]-expected*alpha) < .001
+        views = json.loads((folder / "views.json").read_text())
+        for name, settings in VIEWS.items():
+            for color, want in zip(COLORS, views[name]):
+                flat = CAM + "world 0 0 0\nmat e 0 0 0 emission %g %g %g\n" % color + \
+                    "tri e -9 -9 0 9 -9 0 9 9 0\ntri e -9 -9 0 9 9 0 -9 9 0\n"
+                got = render(flat, *view_flags(*settings), spp=1)[0]
+                # PNG stores display values clipped to [0, 1] in 16 bits.
+                error = max(abs(min(max(g, 0.), 1.) - w) for g, w in zip(got, want))
+                assert error < 2e-4, (name, color, got, want)
+        print("Blender looks, displays, view gamma and exposure matched")
         noisy = (ROOT / "tests/mixed_parity/ring.br").read_text()
         ref = render(noisy, spp=256)
         raw, clean = rmse(render(noisy, spp=2),ref), rmse(render(noisy,"--oidn",spp=2),ref)

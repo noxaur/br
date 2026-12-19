@@ -74,7 +74,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Camera and input
 
-- Match OCIO looks, displays and Blender gamma.
 - Check adaptive stopping on rare bright paths and low coverage.
 
 ## Workers

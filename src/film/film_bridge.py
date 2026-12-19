@@ -70,7 +70,7 @@ def oidn(width, height, planes):
         bind("ReleaseDevice", None, ptr)(device)
 
 
-def agx(pixels):
+def agx(pixels, display="sRGB", look="", gamma=1.0):
     import PyOpenColorIO as ocio
     import numpy as np
     path = os.environ.get("OCIO")
@@ -78,8 +78,18 @@ def agx(pixels):
         found = blender_files("5.3/datafiles/colormanagement/config.ocio")
         path = found[0] if found else MAC / "5.3/datafiles/colormanagement/config.ocio"
     config = ocio.Config.CreateFromFile(str(path))
-    processor = config.getProcessor("scene_linear", "sRGB", "AgX", ocio.TRANSFORM_DIR_FORWARD)
-    processor.getDefaultCPUProcessor().applyRGB(np.frombuffer(pixels, dtype=np.float32).reshape(-1, 3))
+    # Blender's display processor: the AgX view of the Display Device with the Look applied first.
+    pipeline = ocio.LegacyViewingPipeline()
+    pipeline.setDisplayViewTransform(ocio.DisplayViewTransform(src="scene_linear", display=display, view="AgX"))
+    if look:
+        pipeline.setLooksOverrideEnabled(True)
+        pipeline.setLooksOverride(look)
+    processor = pipeline.getProcessor(config)
+    rgb = np.frombuffer(pixels, dtype=np.float32).reshape(-1, 3)
+    processor.getDefaultCPUProcessor().applyRGB(rgb)
+    if gamma != 1:
+        # Blender's view Gamma raises display values to 1 / gamma.
+        np.power(np.maximum(rgb, 0), 1 / gamma, out=rgb)
     return pixels
 
 
@@ -90,5 +100,5 @@ if __name__ == "__main__":
         plane = array.array("f")
         plane.fromfile(sys.stdin.buffer, 3 * w * h)
         inputs.append(plane)
-    result = oidn(w, h, inputs) if mode == "oidn" else agx(inputs[0])
+    result = oidn(w, h, inputs) if mode == "oidn" else agx(inputs[0], sys.argv[4], sys.argv[5], float(sys.argv[6]))
     result.tofile(sys.stdout.buffer)
