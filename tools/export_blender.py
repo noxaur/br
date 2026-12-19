@@ -7,8 +7,9 @@ Usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clam
 
 Format (whitespace separated, one record per line, '#' comments):
   shutter count  (optional first line, see docs/geometry.md for stratum, copy and emit records)
-  camera ex ey ez tx ty tz ux uy uz vfov_deg [shift x y] [pixel_jitter [guided]]  (shift: Blender lens shift as the image center offset in
-      fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6)
+  camera ex ey ez tx ty tz ux uy uz vfov_deg [shift x y] [pixel_jitter [guided] [offset x y]]  (shift: Blender lens shift as the image center offset in
+      fractions of the full frame width and height, positive toward camera right and up; |x|, |y| <= 1e6.
+      offset: Cycles' override_pixel_jitter_sample, one jitter in pixels for every sample; |x|, |y| <= 1000)
   orthographic vertical_height | panorama left_deg right_deg bottom_deg top_deg
   clip_start distance  (camera rays begin on the near plane, or that far along a panoramic ray)
   pixel_filter box|gaussian|blackman_harris width  (Cycles Film pixel filter in pixels, 0.01 to 10: each sample's
@@ -4353,10 +4354,22 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         if any(shift):
             line += " shift " + f(*shift)
     if getattr(scene.cycles, "use_pixel_jitter", False):
-        if scene.get("override_pixel_jitter_sample") is not None:
-            warn("custom Pixel Jitter override is unsupported, using the standard sequence")
+        # blender/sync.cpp: a two-float override_pixel_jitter_sample replaces the Halton jitter.
+        custom = scene.get("override_pixel_jitter_sample")
+        try:
+            custom = [float(v) for v in custom] if custom is not None else None
+        except (TypeError, ValueError):
+            custom = None
+        if custom is not None and len(custom) == 0:
+            custom = None
+        if custom is not None and (len(custom) != 2 or not all(math.isfinite(v) and abs(v) <= 1000 for v in custom)):
+            warn("Pixel Jitter override is not two finite values within 1000 pixels, using the standard sequence")
+            custom = None
         line += " pixel_jitter"
-        if scene.cycles.use_guiding and scene.cycles.use_deterministic_guiding:
+        if custom is not None:
+            # A fixed jitter makes the update schedule irrelevant.
+            line += " offset " + f(*custom)
+        elif scene.cycles.use_guiding and scene.cycles.use_deterministic_guiding:
             line += " guided"
         else:
             warn("Pixel Jitter update timing approximated by a single batch after the first sample")

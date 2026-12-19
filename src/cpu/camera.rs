@@ -104,7 +104,7 @@ impl<'a> Camera<'a> {
                 (filtered(u), 1. - filtered(v))
             }
         } else if let Some(guided) = s.pixel_jitter {
-            let [u, v] = br::pixel_offset(si, guided);
+            let [u, v] = br::pixel_offset(si, guided, s.pixel_jitter_offset);
             // CPU rows count down from the top, raster offsets count up.
             (u as f64, 1. - v as f64)
         } else if !s.filter_table.is_empty() {

@@ -441,6 +441,9 @@ pub struct Scene {
     pub shift: [f64; 2],
     /// Cycles Pixel Jitter, with the deterministic guiding update cadence when true.
     pub pixel_jitter: Option<bool>,
+    /// `pixel_jitter ... offset X Y`: Cycles' override_pixel_jitter_sample, one subpixel jitter for
+    /// every sample in place of the Halton sequence.
+    pub pixel_jitter_offset: Option<[f32; 2]>,
     /// `pixel_filter box|gaussian|blackman_harris WIDTH`: Cycles' importance-sampled pixel filter.
     pub pixel_filter: Option<(PixelFilter, f32)>,
     /// [`filter_table`] of `pixel_filter`, empty without one.
@@ -1244,6 +1247,13 @@ impl Parser {
                 }
                 if f.rest.starts_with(space) && f.flag("pixel_jitter") {
                     s.pixel_jitter = Some(f.flag("guided"));
+                    if f.rest.starts_with(space) && f.flag("offset") {
+                        let offset: [f64; 2] = f.numbers();
+                        if f.bad || offset.iter().any(|v| !(v.abs() <= 1000.)) {
+                            return Err(error("invalid pixel jitter offset"));
+                        }
+                        s.pixel_jitter_offset = Some(offset.map(|v| (v + 0.) as f32));
+                    }
                 }
                 self.camera = true;
             }
@@ -2424,7 +2434,12 @@ pub fn filter_offset(table: &[f32], u: f32) -> f32 {
 /// The first render update starts at Halton index 2. With deterministic path
 /// guiding, the next update covers samples 1..=4, then 5..=8, etc. Without
 /// guiding, approximate a single batch after the initial sample.
-pub fn pixel_offset(sample: u32, guided: bool) -> [f32; 2] {
+/// The raster offset of a Pixel Jitter sample: minus Cycles' jitter (scene/integrator.cpp), either
+/// the fixed custom jitter or the Halton sequence on its update schedule.
+pub fn pixel_offset(sample: u32, guided: bool, custom: Option<[f32; 2]>) -> [f32; 2] {
+    if let Some([x, y]) = custom {
+        return [-x + 0., -y + 0.];
+    }
     fn radical_inverse(mut n: u32, base: u32) -> f32 {
         let (mut a, mut b) = (0, 1);
         while n > 0 {

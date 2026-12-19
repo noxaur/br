@@ -941,7 +941,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
     } else if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
         for s in job.sample_start..job.sample_start + job.spp {
-            let [x, y] = br::pixel_offset(s as u32, guided);
+            let [x, y] = br::pixel_offset(s as u32, guided, scene.pixel_jitter_offset);
             data.push([x, y, 0., 0.]);
         }
     }

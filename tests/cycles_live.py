@@ -776,6 +776,24 @@ def oren_nayar():
     link(tree, bsdf, out)
 
 
+@case(samples=16, size=16, abs_tol=.002, rel_tol=.002, step=1, records=("camera ",))
+def pixel_jitter_offset():
+    """blender/sync.cpp override_pixel_jitter_sample: a two-float scene property replaces the Halton Pixel
+    Jitter, so every sample of a pixel lands at the same subpixel position. The edges of an emissive panel
+    seen by an orthographic camera fall where the custom jitter puts them (#61)."""
+    import bpy
+    world(0, 0, 0)
+    scene = bpy.context.scene
+    scene.cycles.use_pixel_jitter = True
+    scene["override_pixel_jitter_sample"] = (.3, -.2)
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 2.
+    ob = plane(1.1, (.137, -.093, 0), (0, 0, .4))
+    tree, out = graph(ob)
+    emit = node(tree, "Emission", Color=(1, .6, .3), Strength=1.)
+    link(tree, emit, out)
+
+
 def build(root, name, seed):
     import bpy
     spec = CASES[name]
