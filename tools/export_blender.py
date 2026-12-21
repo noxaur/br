@@ -3728,7 +3728,12 @@ def material_params(mat, images, graph=None):
             # A Diffuse BSDF with Roughness is Oren-Nayar, which only a surface program carries.
             rough_diffuse = shader.type == "BSDF_DIFFUSE" and (
                 shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0)
-            if graph and (layered or rough_diffuse or shader.type in graph.eevee_only or
+            # A Bevel output can wrap a full procedural bump chain. Compile
+            # its input even when the bevel query itself is unavailable.
+            bevel = (shader.type in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED"}
+                     and shader.inputs["Normal"].is_linked
+                     and shader.inputs["Normal"].links[0].from_node.type == "BEVEL")
+            if graph and (layered or rough_diffuse or bevel or shader.type in graph.eevee_only or
                     (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and
                      shader.inputs["Color"].links[0].from_node.type == "VECT_MATH") or
                     (graph.displaced_normal and shader.type in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED"}) or shader.type in {
