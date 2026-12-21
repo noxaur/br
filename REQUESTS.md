@@ -11,6 +11,9 @@
 
 ## Corpus
 
+- Add named linear AOV and Cryptomatte comparisons for each authored view layer and eye.
+- Trace UV bake margins through adjacent mesh faces and compare discontinuous tangent frames across seams.
+- Add camera-free AO and Combined bake jobs with independent surface and visibility queries.
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
 
@@ -36,7 +39,7 @@
 Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
 
 - Give Glossy BSDF a Fresnel-free lobe and its own anisotropy mapping (B8).
-- Render lights with Cast Shadow off or a light Max Bounces on CUDA and Metal. Both GPU renderers refuse them today and name the CPU renderer.
+- Implement per-light Max Bounces on CUDA and Metal and check paths immediately below and above the limit.
 - Match Specular Tint at grazing angles and the metallic edge tint (B19).
 - Match unnormalized legacy tangent frames (B20). Map Range with equal From values, the 256-entry Constant Ramp table and the Bump strength clamp now match live Cycles.
 - Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.

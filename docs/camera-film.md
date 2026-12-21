@@ -11,7 +11,7 @@ Use the saved aspect ratio and [sensor shift](camera-shift.md). Camera and objec
 The orthographic corpus scene failed only on the floor edge that Clip Start cuts. `clip_end N` ends camera rays at Clip End, measured as Cycles does along the view axis for perspective cameras.
 
 Use `lens radius focus_distance` with `panorama`, `fisheye`, `equiangular` or `cylindrical` to focus at a constant radial distance from the camera. The aperture lies perpendicular to each viewing direction.
-The Blender exporter supports equidistant fisheye for the render camera.
+The Blender exporter supports equidistant and equisolid fisheye, a radial polynomial, mirror ball and stereo eyes. See [render jobs](render-jobs.md) for the camera records and limits.
 
 Transparent RGB is premultiplied. PFM rows start at the bottom. Compare linear HDR before exposure, denoising or display transforms.
 Use fixed samples for parity. Adaptive stopping can miss rare bright paths.

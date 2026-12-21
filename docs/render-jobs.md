@@ -1,0 +1,95 @@
+# Blender render jobs
+
+The offline comparison runner expands an authored job into enabled view layers
+and stereo views. The first output keeps the existing filenames. Additional
+outputs have numbered directories, independent of layer names. Each has its
+own scene, linear reference and candidate. The report records the layer and
+eye of every output and its image error. The job uses the largest ratio of
+Combined RMSE to its own limit. Any exporter omission still prevents a pass.
+
+For example, with the pinned sources in the local cache, run
+
+```sh
+python3 tools/corpus.py run blender/camera/camera_stereo_perspective --backend cpu --aux --size 64 --spp 32 --depth 9 --seed 237
+```
+
+The Blender bridge exports one evaluated layer at a time and restores the
+enabled layers before invoking Cycles. For stereo it requests a single
+interleaved EXR and reads named view channels. A layer with Combined
+disabled retains that fact in `authored_combined`. As in the earlier runner,
+the reference enables Combined for comparison. The optional Alpha, Depth
+and Normal diagnostics are per output. Alpha in br measures surface coverage,
+which can differ from an opaque film's Combined alpha. The RGB score says
+nothing about arbitrary AOVs, Cryptomatte, compositing or denoising.
+
+The standalone Blender exporter accepts `--eye left` or `--eye right`.
+The following records extend the existing camera grammar.
+
+| Record | Meaning |
+| --- | --- |
+| `mirrorball` | Reflect a parallel ray about the visible hemisphere |
+| `equisolid FOV W H F` | Field of view in degrees, sensor dimensions and focal length in mm |
+| `fisheye_polynomial FOV W H K0 K1 K2 K3 K4` | Blender radial polynomial with a constant term and four coefficients |
+| `stereo OFFSET DISTANCE START END` | Signed eye offset, convergence distance (zero for parallel), pole merge angles in radians |
+
+For ordinary stereo use -1 for both angles. Spherical stereo without a
+pole merge uses 2 for both angles, outside the latitude range. Orthographic
+stereo, toe-in and arbitrary multi-camera rigs remain unsupported.
+
+The comparison keeps Blender's built-in scene-linear Rec.709, ACEScg or
+Rec.2020 space. Blackbody and Wavelength graph values transform into that
+basis. This does not implement arbitrary OCIO configurations or spectral
+transport.
+
+## Static OSL subset
+
+The bridge opens files offline with automatic script execution disabled.
+It matches internal single-closure shader adapters by tokens and socket
+signature. Supported closures include diffuse, Oren–Nayar, reflection,
+refraction, transparency, translucency and isotropic volume scattering.
+Custom camera support reduces bounded straight-line affine raster arithmetic
+to a centred perspective camera with a fixed axial offset. It rejects
+general calls, external source, traces and programmable depth of field.
+
+The candidate uses br graph operations and camera records. For these cases
+the reference uses Cycles with trusted OSL templates generated from the
+recognized model. It does not load supplied OSO or compile arbitrary
+authored text. These comparisons check the reduced semantics and cannot
+independently validate the source reduction or reproduce behavior that
+exists only in opaque bytecode. Blender's dependency audit is not a sandbox.
+
+## Camera-free images
+
+A camera-free job needs one selected UV mesh, a single bake material and
+a unique write-only image. The bridge uses the target's stored generated
+dimensions for aspect, including a cleared file target whose output file
+does not yet exist. It allocates a fresh float target for Cycles at the
+comparison resolution. It does not read a saved bake as a reference.
+
+For supported Roughness and Normal jobs br interpolates mesh attributes
+over the UV triangles, with a second conservative footprint behind the
+interior. A separate coverage render distinguishes untouched texels from
+black. The unextended candidate is retained before margin processing.
+Boundary interpolation, weighted shader mixes and adjacent-face margins
+are approximate. The eight-neighbour margin extension does not follow
+seams through mesh adjacency. One covered texel at low resolution is weak
+evidence even if the whole image passes. Procedural bevel normals, AO,
+Combined, selected-to-active and jobs without a unique target remain gaps.
+
+## Replays
+
+```sh
+python3 tests/render_jobs.py build/br --seed 595210
+python3 tests/render_jobs.py build/br --seed 646415
+python3 tests/cycles_passes.py build/br --seed 595210 --keep build/veil-replay
+python3 tests/cycles_correctness.py build/br --only ggx-peak
+python3 tests/camera_film.py build/br --seed 595210
+```
+
+The generated test combines a transparent stereo film, an offset emissive
+cube, a second layer without solids and a disabled Combined switch. It also
+checks a separate roughness bake, a restricted camera and refusal of an
+extra include. Failures retain Blender inputs, renderer files, diagnostics
+and the replay command. The veil seed exposed a missing sample on a smooth
+surface behind a transparent edge. The film pass now applies the opacity
+threshold separately from sampling the shader's closure weights.
