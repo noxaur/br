@@ -26,6 +26,7 @@ first, and asserts closed forms or independent quadrature derived from the docum
   emissive-enclosure   A camera inside a closed emissive Lambertian box: E x sum_{k=0..depth} rho^k, and the world
                        never leaks in.
   closure-composition  Add and Mix must reproduce the weighted sum of separately rendered scattering lobes.
+  wave-divide          Divide through Wave minima with known float cosine rounding.
   bevel                Coplanar triangles have the same normal at every query radius.
   raycast              Check distance, self hits, visibility, normals and target attributes.
   portal-graph         A nested path-dependent portal uses the same medium oracle as portal-jump.
@@ -882,6 +883,31 @@ def portal_check(case, render, graph=False):
                 f"({inside:.3g} units of medium after the jump)")
 
 
+def wave_divide_check(case, render):
+    # The correctly rounded float cosine is 1 - k * 2^-24. Choose the
+    # center of a rounding interval so that phase conversion is harmless.
+    k = _get(case, "step", 64)
+    phase = 2*math.pi*_get(case, "period", 3) + 2*math.asin(math.sqrt(k*2**-25))
+    scene = f"""camera 0 0 3 0 0 0 0 1 0 25
+world 0 0 0
+mat wave 0 0 0
+node wave p color -0.000001 0 0
+node wave one value 1
+node wave zero value 0
+node wave phase value {phase}
+node wave w wave 0 p one zero one one zero phase
+node wave numerator value {2**-25}
+node wave ratio div numerator w
+node wave rgb combine ratio ratio ratio
+node wave output closure_radiance rgb
+bind wave surface output
+tri wave -8 -8 0 8 -8 0 0 8 0
+"""
+    want = 1/k if k else 0
+    for channel in render(scene, width=2, height=2, spp=1, depth=2, seed=595210):
+        assert abs(channel-want) < 1e-6, (case, channel, want)
+
+
 def bevel_check(case, render):
     radius = .125*_get(case, "radius", 8)
     samples = 1+_get(case, "samples", 15)
@@ -976,6 +1002,7 @@ PROPERTIES = {
     "emissive-enclosure": (_ranged(ENCLOSURE_SPEC), enclosure_check),
     "portal-jump": (_ranged(PORTAL_SPEC), portal_check),
     "closure-composition": (_ranged(MIXED_SPEC), mixed_closure_check),
+    "wave-divide": (_ranged(dict(step=64, period=3)), wave_divide_check),
     "bevel": (_ranged(dict(radius=8, samples=15, seed=999)), bevel_check),
     "raycast": (_ranged(dict(same=1, hidden=1, local=1, distance=6, reach=6, field=4, seed=999)), raycast_check),
     "portal-graph": (_ranged(PORTAL_SPEC), lambda case, render: portal_check(case, render, graph=True)),

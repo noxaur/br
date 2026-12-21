@@ -107,3 +107,15 @@ normal across the triangle seam. The rejection cases exercise malformed
 flags, fields, argument types and sample counts. The live domain suite also
 feeds fractional radial coordinates and Unicode string length into an
 asymmetric packed IES profile and compares all linear pixels to Cycles.
+
+### Wave minima
+
+```sh
+python3 tests/blackbox.py build/br-metal --only wave-divide --extended --seed 595211
+python3 tests/blackbox.py build/br-metal --replay tests/wave_divide_replay.json
+```
+
+At the first nonzero step of a sinusoidal Wave, dividing 2⁻²⁵ by the
+texture should give one. The reduced Metal failure produced 1.233497.
+The property varies the period and the distance from a minimum, including
+exact zero where Divide must return zero.

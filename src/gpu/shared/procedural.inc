@@ -122,6 +122,22 @@ BR_FN BR_VEC procNoise(BR_VEC p,bool rgb,int mode,BR_LOCAL const float *a) {
     return {r,fractalNoise(procOffset(q,float(n),n),mode,a[4],a[5],a[6],a[7],a[8]),
               fractalNoise(procOffset(q,float(n+1),n),mode,a[4],a[5],a[6],a[7],a[8])};
 }
+)
+#ifdef __CUDACC__
+#define BR_WAVE_SINE(n) (0.5f-0.5f*cos(n))
+#else
+BR_SHADER(
+BR_FN float waveSine(float n) {
+    // Near a minimum, even a one-ulp cosine error changes Divide by a
+    // large factor. Evaluate the half angle, then reproduce the rounding
+    // of (1 - float(cos(n))) / 2 for cosine in [0.5, 1].
+    float s=precise::sin(0.5f*n);
+    return fabs(s)<0.5f ? rint(33554432.f*s*s)*0x1p-25f : 0.5f-0.5f*precise::cos(n);
+}
+)
+#define BR_WAVE_SINE(n) waveSine(n)
+#endif
+BR_SHADER(
 BR_FN float procWave(BR_VEC p,int mode,BR_LOCAL const float *a) {
     BR_VEC eps={1e-6f,1e-6f,1e-6f};
     p=(p+eps)*0.999999f;
@@ -134,7 +150,7 @@ BR_FN float procWave(BR_VEC p,int mode,BR_LOCAL const float *a) {
     n+=a[8];
     if (a[4]!=0) n+=a[4]*(fractalNoise({p*a[6],0},8,a[5],a[7],2,0,0)*2-1);
     float t=n/6.283185307179586f;
-    return (mode>>3)==1 ? t-floor(t) : (mode>>3)==2 ? 2*fabs(t-floor(t+0.5f)) : 0.5f-0.5f*cos(n);
+    return (mode>>3)==1 ? t-floor(t) : (mode>>3)==2 ? 2*fabs(t-floor(t+0.5f)) : BR_WAVE_SINE(n);
 }
 BR_FN float gaborSeed(BR_VEC cell,float seed,bool volume) {
     return volume ? patternHash(cell.x,cell.y,cell.z,seed,4) : patternHash(cell.x,cell.y,seed,0,3);
@@ -335,3 +351,4 @@ BR_FN BR_VEC shaderTexture(int kind,int mode,BR_LOCAL const float *a) {
     return procVoronoi(p,kind,mode,a);
 }
 )
+#undef BR_WAVE_SINE
