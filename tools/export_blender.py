@@ -2151,6 +2151,39 @@ class ShaderGraph:
             return self.constant((*self.instance_uv, 0))
         if kind == "UVMAP" and (not node.from_instancer or self.particle_path):
             return self.uv(node.uv_map)
+        if kind == "ShaderNodeRadialTiling":
+            vector = node.inputs["Vector"]
+            position = read(vector) if vector.is_linked else self.local_position(True)
+            x, y = (self.emit(k, position) for k in "xy")
+            angle = self.emit("div", self.emit("atan2", y, x), self.constant(math.tau))
+            if socket.name == "Segment ID":
+                turns = self.emit("sub", angle, self.emit("floor", angle))
+                sides = self.emit("max", read(node.inputs["Sides"]), self.constant(2))
+                return self.emit("floor", self.emit("mul", sides, turns))
+            if node.inputs["Sides"].is_linked or node.inputs["Roundness"].is_linked:
+                raise ValueError("Radial Tiling requires uniform Sides and Roundness")
+            key = ("radial", node.inputs["Sides"].default_value, node.inputs["Roundness"].default_value,
+                   node.normalize, socket.name)
+            if key not in self.images:
+                self.images[key] = ("t%d" % len(self.images), *radial_pixels(*key[1:]))
+            name, (_, pixels), lo, scale = self.images[key]
+            u = self.emit("add", angle, self.constant(.5))
+            radius = self.emit("sqrt", self.emit("add", self.emit("mul", x, x), self.emit("mul", y, y)))
+            denom = self.emit("add", radius, self.constant(1))
+            offset = .5 / pixels.shape[0]
+            v = self.emit("min", self.emit("add", self.emit("div", radius, denom), self.constant(offset)),
+                          self.constant(1-offset))
+            uv = self.emit("combine", u, v, self.constant(0))
+            sample = self.emit("image", name, "linear", uv)
+            field = self.emit("add", self.emit("mul", sample, self.constant(scale)), self.constant(lo))
+            along = self.emit("x", field)
+            if socket.name != "Segment Coordinates":
+                return along
+            distance = self.emit("mul", radius, self.emit("y", field))
+            if not node.normalize:
+                along = self.emit("mul", along, denom)
+                distance = self.emit("sub", distance, self.constant(1))
+            return self.emit("combine", along, distance, self.constant(0))
         if kind == "TEX_IES" or (kind == "TEX_SKY" and node.sky_type in {"PREETHAM", "HOSEK_WILKIE"}):
             # Only the directional response is tabulated. Position, direction
             # and strength remain live, including on sampled mesh emitters.
@@ -4070,6 +4103,62 @@ def sky_render(world, size, longitude, latitude):
     if not np.isfinite(rgb).all():
         raise ValueError("non-finite sky")
     return rgb
+
+
+def radial_pixels(sides, rounded, normalize, output):
+    import numpy as np
+    from contextlib import ExitStack
+
+    # Sample in polar coordinates so angular resolution stays independent of radius.
+    width, height = 2048, 32 if output == "Segment Coordinates" else 1
+    angle = ((np.arange(width)+.5)/width - .5)*math.tau
+    t = np.arange(height)[:, None] / height
+    t[0] = 1e-6
+    radius = t / (1-t) if height > 1 else np.ones_like(t)
+    positions = np.zeros((height, width, 3), dtype=np.float32)
+    positions[:, :, 0] = radius * np.cos(angle)
+    positions[:, :, 1] = radius * np.sin(angle)
+    with ExitStack() as cleanup:
+        scene = bpy.data.scenes.new("br radial field")
+        cleanup.callback(bpy.data.scenes.remove, scene)
+        mesh = bpy.data.meshes.new("br radial samples")
+        cleanup.callback(bpy.data.meshes.remove, mesh)
+        mesh.vertices.add(width*height)
+        mesh.vertices.foreach_set("co", positions.ravel())
+        mesh.update()
+        group = bpy.data.node_groups.new("br radial field", "GeometryNodeTree")
+        cleanup.callback(bpy.data.node_groups.remove, group)
+        ob = bpy.data.objects.new("br radial samples", mesh)
+        cleanup.callback(bpy.data.objects.remove, ob, do_unlink=True)
+        scene.collection.objects.link(ob)
+        for io in ("INPUT", "OUTPUT"):
+            group.interface.new_socket(name="Geometry", in_out=io, socket_type="NodeSocketGeometry")
+        node = group.nodes.new("ShaderNodeRadialTiling")
+        node.normalize = normalize
+        node.inputs["Sides"].default_value = sides
+        node.inputs["Roundness"].default_value = rounded
+        group.links.new(group.nodes.new("GeometryNodeInputPosition").outputs[0], node.inputs["Vector"])
+        store = group.nodes.new("GeometryNodeStoreNamedAttribute")
+        store.data_type = "FLOAT_VECTOR"
+        store.inputs["Name"].default_value = "field"
+        group.links.new(group.nodes.new("NodeGroupInput").outputs[0], store.inputs["Geometry"])
+        group.links.new(node.outputs[output], store.inputs["Value"])
+        group.links.new(store.outputs[0], group.nodes.new("NodeGroupOutput").inputs[0])
+        ob.modifiers.new("br radial field", "NODES").node_group = group
+        with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+            evaluated = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            evaluated.data.attributes["field"].data.foreach_get("vector", positions.ravel())
+    if height > 1:
+        # Radial distance is homogeneous. An unnormalized tangential
+        # coordinate is affine in radius, so tabulate it divided by (1+r).
+        positions[:, :, 1] = (positions[:, :, 1] + (not normalize)) / radius
+        if not normalize:
+            positions[:, :, 0] *= (1 - t)
+    if not np.isfinite(positions).all():
+        raise ValueError("non-finite Radial Tiling field")
+    lo = min(0., float(positions.min()))
+    scale = max(1., float(positions.max()) - lo)
+    return ("linear", ((positions-lo)/scale).clip(0, 1).astype(">f4")), lo, scale
 
 
 def ies_texture(text):
