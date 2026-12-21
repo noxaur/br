@@ -32,7 +32,19 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         x+=dot(center-axis,right)/dot(right,right);
         y+=dot(center-axis,up)/dot(up,up);
         BR_VEC a=BR_NORM(right), b=BR_NORM(up);
-        if(projection==3 || projection==4) {
+        if(projection>=6) {
+            x*=lens[1].y*.5f;
+            y*=lens[1].z*.5f;
+            float r=sqrt(x*x+y*y), k=lens[1].w, angle;
+            if(projection==8) {
+                angle=-(k+r*(lens[6].x+r*(lens[6].y+r*(lens[6].z+r*lens[6].w))));
+            } else {
+                if(r>2*k) {result.dd=-1;result.direction=axis;return result;}
+                angle=2.f*asin(r/(2*k));
+            }
+            if(!(fabs(angle)<=lens[1].x*.5f)) {result.dd=-1;result.direction=axis;return result;}
+            ray=axis*cos(angle)+(r==0 ? b : (a*x+b*y)*(1.f/r))*sin(angle);
+        } else if(projection==3 || projection==4) {
             if(projection==3) {
                 float r=sqrt(x*x+y*y), theta=r*lens[1].x*.5f;
                 if(r>1) {result.dd=-1;result.direction=axis;return result;}
@@ -79,6 +91,22 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         BR_VEC disk=(apertureU*(dx/ratio)+apertureV*dy)*(radius*sqrt(v));
         result.origin=result.origin+disk;
         ray=ray-disk*(1.f/focus);
+    }
+    if(lens[7].x!=0) {
+        float offset=lens[7].x, distance=lens[7].y, start=lens[7].z, end=lens[7].w;
+        BR_VEC displacement=BR_NORM(right)*offset;
+        if(start>=0) {
+            ray=BR_NORM(ray);
+            BR_VEC vertical={0.f,0.f,1.f};
+            float yabs=fabs(ray.z);
+            float latitude=asin(yabs>1 ? 1.f : yabs);
+            float factor=latitude<=start ? 1.f : latitude>=end ? 0.f :
+                cos(1.57079632679f*(latitude-start)/(end-start));
+            BR_VEC side=cross(ray,vertical);
+            displacement=dot(side,side)>0 ? BR_NORM(side)*(offset*factor) : side;
+        }
+        result.origin=result.origin+displacement;
+        if(distance>0) ray=ray-displacement*(1.f/distance);
     }
     result.direction=BR_NORM(ray);
     BR_VEC ex=BR_NORM(ray+right*(2.f/width))-result.direction;

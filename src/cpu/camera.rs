@@ -145,6 +145,26 @@ impl<'a> Camera<'a> {
                 }
                 4 => fw + right * ((u - 0.5) * PI / 2.).tan() + up * ((v - 0.5) * PI / 2.).tan(),
                 5 => horizontal + up * pitch,
+                6..=8 => {
+                    let (x, y) = ((u - 0.5) * r, (v - 0.5) * b);
+                    let radius = x.hypot(y);
+                    let angle = if s.projection == 8 {
+                        let [k1, k2, k3, k4] = s.radial;
+                        -(t + radius * (k1 + radius * (k2 + radius * (k3 + radius * k4))))
+                    } else {
+                        2. * (radius / (2. * t)).asin()
+                    };
+                    if !angle.is_finite() || angle.abs() > l * 0.5 {
+                        V::ZERO
+                    } else {
+                        let tangent = if radius == 0. {
+                            up
+                        } else {
+                            (right * x + up * y) * (1. / radius)
+                        };
+                        fw * angle.cos() + tangent * angle.sin()
+                    }
+                }
                 _ => horizontal * pitch.cos() + up * pitch.sin(),
             }
         } else if s.ortho_height.is_some() {
@@ -198,6 +218,29 @@ impl<'a> Camera<'a> {
             let disk = (right * (dx / ratio) + up * dy) * (radius * v.sqrt());
             eye = eye + disk;
             dir = dir - disk * focus.recip();
+        }
+        if let Some([offset, distance, start, end]) = s.stereo
+            && dir != V::ZERO
+        {
+            let displacement = if start < 0. {
+                right * offset
+            } else {
+                dir = dir.unit();
+                let vertical = V(0., 0., 1.);
+                let latitude = dir.dot(vertical).abs().min(1.).asin();
+                let factor = if latitude <= start {
+                    1.
+                } else if latitude >= end {
+                    0.
+                } else {
+                    (PI * 0.5 * (latitude - start) / (end - start)).cos()
+                };
+                dir.cross(vertical).unit() * (offset * factor)
+            };
+            eye = eye + displacement;
+            if distance > 0. {
+                dir = dir - displacement * distance.recip();
+            }
         }
         let n = dir.unit();
         let step = |e| ((dir + e).unit() - n).length();

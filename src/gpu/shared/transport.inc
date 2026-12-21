@@ -24,7 +24,7 @@ BR_FN int excludedLights(BR_FRAME data,int triangle) {
     return (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-triangle].x)<<4 : 0;
 }
 BR_FN int shadowGroup(BR_FRAME lamp) {
-    int n=(int(lamp[3].w)>>20)&7;
+    int n=(lampFlags(lamp)>>20)&7;
     return n ? 1<<(n-1) : 0;
 }
 BR_FN int unblocked(BR_FRAME data,int i) {
@@ -76,7 +76,7 @@ BR_FN float lampVisibility(int hidden, bool principled, BR_VEC base, float metal
 // Area proposal transformed to solid angle. A BSDF hit uses its
 // complementary power weight. Delta and visibility-masked lamps use NEE.
 BR_FN float localLightWeight(BR_FRAME light, float projection, BR_VEC wi, float dist, float pdf) {
-    if (!finiteLight(light) || (int(light[3].w)&5)) return 1;
+    if (!finiteLight(light) || (lampFlags(light)&5)) return 1;
     float projected;
     if (light[0].w==0 || light[0].w==3) {
         projected=3.14159265359f*diskRadius(light)*diskRadius(light)*projection;

@@ -170,6 +170,24 @@ def check(args, folder):
         frame = render(projection, "--pass", "alpha", spp=128)[::3]
         assert area[0] < sum(frame) < area[1], (projection, sum(frame))
         assert frame[0] == 0 and frame[12*SIZE+12] == 1
+    # Equivalent radial laws, including a saved near-edge aperture replay.
+    # The polynomial gives theta = pi*r/2 on a two-unit square sensor.
+    for lens, equivalent in (("mirrorball", "equisolid 360 2 2 .5"),
+                              ("fisheye 180", "fisheye_polynomial 180 2 2 0 -1.57079632679 0 0 0")):
+        for extra in ("", "\nlens .035 3\nstereo .04 3 .6 1.4"):
+            a, b = (render(l + extra, "--pass", "alpha", spp=64) for l in (lens, equivalent))
+            assert max(abs(x-y) for x, y in zip(a, b)) <= 1/64, (lens, extra)
+            assert max(a) > 0 and min(a) == 0
+    for invalid in ("equisolid 180 36 24 0", "stereo .1 -1 0 1", "stereo .1 2 1 .5",
+                    "mirrorball\nequisolid 90 36 24 12", "fisheye_polynomial 180 2 2 0 -1 0 0"):
+        render(invalid, invalid=True)
+    rng = random.Random(args.seed)
+    for _ in range(3):
+        separation = rng.uniform(.1, .5)
+        eyes = [render(f"stereo {sign*separation} 0 -1 -1", "--pass", "alpha")[::3]
+                for sign in (-1, 1)]
+        centers = [sum((i % SIZE)*x for i, x in enumerate(eye))/sum(eye) for eye in eyes]
+        assert abs(centers[0]-centers[1] - 2*separation*SIZE/5) < .25, centers
     for sign in (-1, 1):
         path = folder / f"mirror-{sign}.br"
         path.write_text(SCENE.replace("0 0 5 0 0 0", "1 0 5 1 0 0") + ortho

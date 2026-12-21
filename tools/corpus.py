@@ -299,6 +299,10 @@ def prepare(args, item, folder, mutation):
         if (folder / "compatibility.json").exists():
             report = json.loads((folder / "compatibility.json").read_text())
             row["issues"] = report["issues"]
+            for i in range(1, len(info.get("outputs", []))):
+                extra = folder / f"output-{i}" / "compatibility.json"
+                if extra.exists():
+                    row["issues"].extend(json.loads(extra.read_text())["issues"])
             row["omissions"] = omission_groups(row["issues"])
         if "NodeUndefined" in info["features"]:
             row.setdefault("omissions", []).append("undefined-node")
@@ -343,21 +347,31 @@ def render(args, folder, base, backend):
         row["renderer_sha256"] = digest(exe)
         meta = row["metadata"]
         channels = ["combined"] + (["alpha", "depth", "normal"] if args.aux else [])
+        outputs = meta.get("outputs", [{}])
+        row["outputs"] = []
         with (check.queued("gpu") if backend != "cpu" else nullcontext()):
-            for channel in channels:
-                suffix = "" if channel == "combined" else "-" + channel
-                output = folder / (backend + suffix + ".pfm")
-                cmd = [exe, "--pass", channel]
-                if meta.get("transparent"):
-                    cmd.append("--transparent")
-                cmd.extend(["scene.br", output.name, meta["width"], meta["height"], args.spp, args.depth, args.seed])
-                row["stage"] = "render/" + channel
-                status, detail = execute(cmd, folder, backend + suffix + ".log", args.timeout)
-                measured(row, backend + suffix)
-                if status != "ok":
-                    return dict(row, status=status, detail=detail)
-                row["stage"] = "compare/" + channel
-                row["metrics"][channel] = compare(folder / ("cycles" + suffix + ".pfm"), output, not suffix)
+            for i, target in enumerate(outputs):
+                directory = folder / f"output-{i}" if i else folder
+                metrics = {}
+                row["outputs"].append(dict(target, metrics=metrics, scene_sha256=digest(directory / "scene.br")))
+                for channel in channels:
+                    suffix = "" if channel == "combined" else "-" + channel
+                    output = directory / (backend + suffix + ".pfm")
+                    cmd = [exe, "--pass", channel]
+                    if meta.get("transparent"):
+                        cmd.append("--transparent")
+                    cmd.extend(["scene.br", output.name, meta["width"], meta["height"], args.spp, args.depth, args.seed])
+                    row["stage"] = "render/" + channel
+                    status, detail = execute(cmd, directory, backend + suffix + ".log", args.timeout)
+                    measured(row, backend + suffix)
+                    if status != "ok":
+                        return dict(row, status=status, detail=detail)
+                    row["stage"] = "compare/" + channel
+                    metrics[channel] = compare(directory / ("cycles" + suffix + ".pfm"), output, not suffix)
+        # Keep the original single-output interface. The least successful
+        # Combined comparison represents the job, with every result retained.
+        row["metrics"] = max((o["metrics"] for o in row["outputs"]),
+                             key=lambda m: m["combined"]["rmse"] / m["combined"]["limit"])
         row["stage"] = "compare"
         score(row)
     except ERRORS as exc:
@@ -604,6 +618,8 @@ def main():
             for index in {order[row["id"]] for row in rows}:
                 case = folder / f"{index:04}-{args.mutation}"
                 (case / "scene.br").unlink(missing_ok=True)
+                for extra in case.glob("output-*/scene.br"):
+                    extra.unlink()
                 if (case / "package").is_dir():
                     shutil.rmtree(case / "package")
         publish(folder, report)

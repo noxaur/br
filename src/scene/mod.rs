@@ -292,6 +292,7 @@ pub struct Light {
 /// rays and rays leaving glass see as Cycles does; a zero angle is a delta no ray sees.
 #[derive(Clone, Copy)]
 pub struct Sun {
+    pub shadow: bool,
     pub blocker: u32,
     pub link: u32,
     pub direction: V,
@@ -432,6 +433,8 @@ pub struct Scene {
     pub pixel_aspect: Option<f64>,
     pub mirror_x: bool,
     pub projection: u8,
+    pub radial: [f64; 4],
+    pub stereo: Option<[f64; 4]>,
     pub panorama: Option<[f64; 4]>,
     pub lens: Option<[f64; 2]>,
     pub aperture: Option<[f64; 3]>,
@@ -1326,8 +1329,16 @@ impl Parser {
                 }
                 s.clip_end = far;
             }
+            "stereo" if s.stereo.is_none() => {
+                let [offset, distance, start, end] = f.numbers();
+                if distance < 0. || start > end || (start < 0. && [start, end] != [-1., -1.]) {
+                    return Err(error("invalid stereo convergence or pole merge"));
+                }
+                s.stereo = Some([offset, distance, start, end]);
+            }
             "mirror_x" if !s.mirror_x => s.mirror_x = true,
-            mode @ ("fisheye" | "equiangular" | "cylindrical")
+            mode @ ("mirrorball" | "equisolid" | "fisheye_polynomial" | "fisheye"
+            | "equiangular" | "cylindrical")
                 if s.ortho_height.is_none() && s.panorama.is_none() =>
             {
                 let (kind, bounds) = match mode {
@@ -1337,6 +1348,23 @@ impl Parser {
                             return Err(error("invalid fisheye angle"));
                         }
                         (3, [fov.to_radians(), 0., 0., 0.])
+                    }
+                    "mirrorball" => (6, [std::f64::consts::PI * 2., 2., 2., 0.5]),
+                    "equisolid" | "fisheye_polynomial" => {
+                        let [angle, width, height, k] = f.numbers();
+                        if !(angle > 0. && angle <= 360. && width > 0. && height > 0.) {
+                            return Err(error("invalid fisheye sensor or angle"));
+                        }
+                        let kind = if mode == "equisolid" {
+                            if k <= 0. {
+                                return Err(error("invalid equisolid lens"));
+                            }
+                            7
+                        } else {
+                            s.radial = f.numbers();
+                            8
+                        };
+                        (kind, [angle.to_radians(), width, height, k])
                     }
                     "equiangular" => (4, [0.; 4]),
                     _ => {
@@ -1881,6 +1909,7 @@ impl Parser {
                 s.suns.push(Sun {
                     link: f.link(),
                     blocker: f.blocker(),
+                    shadow: !f.flag("noshadow"),
                     direction: direction * length.recip(),
                     angle,
                     irradiance,

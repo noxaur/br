@@ -122,10 +122,6 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     Ok(index)
 }
 fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
-    // The device light record has no room for these flags yet; refuse rather than ignore them.
-    if scene.lights.iter().any(|l| !l.shadow) {
-        return Err("lights with noshadow need the CPU renderer".into());
-    }
     if scene.lights.iter().any(|l| l.max_bounces != usize::MAX) {
         return Err("lights with max_bounces need the CPU renderer".into());
     }
@@ -564,6 +560,11 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             + (l.link << 4) as f32
             + ((32 - l.blocker.leading_zeros()) << 20) as f32
             + ((u32::from(l.no_mis)) << 23) as f32;
+        // All 24 magnitude bits are in use. Preserve negative zero for an
+        // otherwise unrestricted light with Cast Shadow disabled.
+        if !l.shadow {
+            v[3] = -v[3];
+        }
         if l.shape == Shape::Point {
             power[3] = l.radius as f32;
         }
@@ -903,7 +904,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             let flags = [
                 sun.volume as u8 as f32,
                 sun.camera as u8 as f32,
-                sun.blocker as f32,
+                if sun.shadow { sun.blocker as f32 } else { -1. },
                 0.,
             ];
             data.extend([direction, irradiance, flags]);
@@ -966,6 +967,8 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             0.,
             0.,
         ],
+        scene.radial.map(|x| x as f32),
+        scene.stereo.unwrap_or_default().map(|x| x as f32),
     ]);
     if !scene.filter_table.is_empty() {
         // The pixel filter table, four entries per frame; its offset sits in the camera frame 5 z.
@@ -1040,7 +1043,7 @@ fn run() -> Result<()> {
         };
         let grouped_lights = opts.grouped_lights
             && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
-            && !scene.lights.iter().any(|l| l.blocker != 0);
+            && !scene.lights.iter().any(|l| l.blocker != 0 || !l.shadow);
         let mut data = pack(scene, &mut job)?;
         if !opts.film.converged.is_empty() {
             data[job.camera_offset as usize + 4][0] = f32::from_bits(count(data.len())? as u32);

@@ -135,21 +135,32 @@ def inspect_scene(scene, root, meta, cached_particles):
         raise Unsupported("blocked executable content required by scene")
     color = bpy.data.colorspace
     meta.update(working_space=color.working_space, ocio_source=color.ocio_config_source)
-    if color.ocio_config_source != "BLENDER" or color.working_space_interop_id != "lin_rec709_scene":
-        raise Unsupported("expected built-in linear Rec.709 working space")
-    if "ShaderNodeScript" in nodes or scene.cycles.shading_system or any(
+    if color.ocio_config_source != "BLENDER" or color.working_space_interop_id not in {
+            "lin_rec709_scene", "lin_ap1_scene", "lin_rec2020_scene"}:
+        raise Unsupported("unsupported scene-linear working space")
+    meta["working_space_id"] = color.working_space_interop_id
+    # Built-in nodes can use the OSL backend without user-supplied code.
+    if "ShaderNodeScript" in nodes or any(
             camera.type == "CUSTOM" for camera in bpy.data.cameras):
         raise Unsupported("OSL disabled")
     if not scene.camera or scene.camera.type != "CAMERA":
         raise Unsupported("no active camera")
     camera = scene.camera.data
     if camera.type == "PANO" and camera.panorama_type not in {
-            "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}:
+            "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "MIRRORBALL", "FISHEYE_EQUISOLID",
+                "FISHEYE_LENS_POLYNOMIAL", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}:
         raise Unsupported(f"unsupported panorama projection {camera.panorama_type}")
-    if len(scene.view_layers) != 1 or not bpy.context.view_layer.use:
-        raise Unsupported("expected one active view layer")
+    layers = [layer for layer in scene.view_layers if layer.use]
+    if not layers or any(not layer.use_pass_combined for layer in layers):
+        raise Unsupported("expected enabled layers with Combined passes")
+    views = [None]
     if render.use_multiview:
-        raise Unsupported("multiple views")
+        views = [view.name for view in render.views if view.use]
+        if render.views_format != "STEREO_3D" or not views or set(views) - {"left", "right"}:
+            raise Unsupported("unsupported multiview camera rig")
+        if camera.stereo.convergence_mode == "TOE" or camera.type == "ORTHO":
+            raise Unsupported("unsupported stereo convergence")
+    meta["outputs"] = [dict(layer=layer.name, view=view) for layer in layers for view in views]
 
 
 def configure(scene, args, meta):
@@ -188,14 +199,39 @@ def configure(scene, args, meta):
                 pixel_filter=c.pixel_filter_type, view_layer=bpy.context.view_layer.name)
 
 
-def export(args):
+def export_job(scene, args, meta):
+    window = bpy.context.window
+    previous = window.view_layer
+    enabled = [(layer, layer.use) for layer in scene.view_layers]
+    multi = scene.render.use_multiview
+    try:
+        # The reference engine renders the complete job. The collection
+        # engine evaluates each layer separately, without stereo duplication.
+        scene.render.use_multiview = False
+        for i, output in enumerate(meta["outputs"]):
+            window.view_layer = scene.view_layers[output["layer"]]
+            for layer, _ in enabled:
+                layer.use = layer == window.view_layer
+            folder = args.out / f"output-{i}" if i else args.out
+            folder.mkdir(exist_ok=True)
+            export(folder, output["view"])
+    finally:
+        for layer, use in enabled:
+            layer.use = use
+        window.view_layer = previous
+        scene.render.use_multiview = multi
+
+
+def export(folder, view):
     script = Path(__file__).resolve().with_name("export_blender.py")
     if not script.is_file():
         script = script.parent.parent / script.name
     original = sys.argv
     try:
-        sys.argv = [str(script), "--", str(args.out / "scene.br"), "--report",
-                    str(args.out / "compatibility.json")]
+        sys.argv = [str(script), "--", str(folder / "scene.br"), "--report",
+                    str(folder / "compatibility.json")]
+        if view:
+            sys.argv.extend(["--eye", view])
         runpy.run_path(str(script), run_name="__main__")
     except SystemExit as exc:
         # The public exporter rejects some camera and shutter inputs via SystemExit.
@@ -220,12 +256,15 @@ def pfm(path, pixels, meta):
 def cycles(scene, args, meta):
     import OpenEXR
 
-    layer = bpy.context.view_layer
-    layer.use_pass_combined = layer.use_pass_z = layer.use_pass_normal = True
+    for layer in scene.view_layers:
+        if layer.use:
+            layer.use_pass_z = layer.use_pass_normal = True
     im = scene.render.image_settings
     im.media_type = "MULTI_LAYER_IMAGE"
     im.file_format, im.color_depth, im.color_mode = "OPEN_EXR_MULTILAYER", "32", "RGBA"
     im.color_management = "FOLLOW_SCENE"
+    if scene.render.use_multiview:
+        im.views_format = "MULTIVIEW"
     exr = args.out / "cycles.exr"
     try:
         if "FINISHED" not in bpy.ops.render.render(write_still=False):
@@ -234,16 +273,20 @@ def cycles(scene, args, meta):
         with OpenEXR.File(str(exr), separate_channels=True) as frame:
             channels = frame.channels()
 
-            def read(name):
-                return channels[layer.name + "." + name].pixels
+            for i, output in enumerate(meta["outputs"]):
+                folder = args.out / f"output-{i}" if i else args.out
 
-            pfm(args.out / "cycles.pfm", np.stack([read("Combined." + c) for c in "RGB"], -1), meta)
-            if not args.aux:
-                return
-            pfm(args.out / "cycles-alpha.pfm", read("Combined.A"), meta)
-            z = read("Depth.Z")
-            pfm(args.out / "cycles-depth.pfm", np.where(z >= 1e10, 0, z), meta)
-            pfm(args.out / "cycles-normal.pfm", np.stack([read("Normal." + c) for c in "XYZ"], -1), meta)
+                def read(name):
+                    group, component = name.split(".")
+                    key = [output["layer"], group, output["view"], component]
+                    return channels[".".join(part for part in key if part)].pixels
+
+                pfm(folder / "cycles.pfm", np.stack([read("Combined." + c) for c in "RGB"], -1), meta)
+                if args.aux:
+                    pfm(folder / "cycles-alpha.pfm", read("Combined.A"), meta)
+                    z = read("Depth.Z")
+                    pfm(folder / "cycles-depth.pfm", np.where(z >= 1e10, 0, z), meta)
+                    pfm(folder / "cycles-normal.pfm", np.stack([read("Normal." + c) for c in "XYZ"], -1), meta)
     finally:
         exr.unlink(missing_ok=True)
 
@@ -340,7 +383,7 @@ def main():
         if not args.preflight:
             meta["stage"] = "export"
             save()
-            export(args)
+            export_job(scene, args, meta)
             if not args.export_only:
                 meta["stage"] = "cycles"
                 save()

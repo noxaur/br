@@ -598,13 +598,14 @@ bool scatterTerm(device const float4 *light,device const float4 *m,float3 x,floa
     bool spot=light[0].w==3, area=light[0].w && !spot;
     float u=0,v=0;
     if(finiteLight(light)) strata(key,mask,uint(s),0x08000000u+dm,u,v);
-    LampTarget target=lampTarget(light,x,u,v,false);
+    LampTarget target=lampTarget(light,x,u,v,true);
     l=target.w;
-    if(int(light[3].w)&excluded) return false;
+    if(lampFlags(light)&excluded) return false;
     float r2=dot(l,l);
     r=sqrt(r2);
     l/=r;
     float g=area ? target.projection*max(0.f,dot(light[4].xyz,l))*areaFalloff(light,r2) : spot ? target.projection*spotAt(light,x,-l) : target.projection;
+    if (target.ratio>0 && g>0) g=target.ratio*r2*areaFalloff(light,r2);
     if(!(r2>0 && finiteBits(r2) && g>0)) return false;
     // Angular factor: 0 the phase of m, 1 a diffuse receiver, 2 none (the caller sums its media).
     q=g*(angular==2 ? 1.f : angular ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))/r2;
@@ -833,8 +834,8 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         if(!ok) continue;
         float3 tr=transmittance(media,nmOut,at,wl,r);
         float limit=r*(1-1e-4f);
-        if(sealed(tr) || (!shadowGroup(light) && HIT(at,wl,limit,true)>=0)) continue;
-        LINK_PASS(tr,at,wl,r*(1-1e-4f),shadowGroup(light));
+        if(sealed(tr) || (castsShadow(light) && !shadowGroup(light) && HIT(at,wl,limit,true)>=0)) continue;
+        if(castsShadow(light)) { LINK_PASS(tr,at,wl,r*(1-1e-4f),shadowGroup(light)); }
         float3 term=huge ? exactProduct(light[1].xyz,tr,q,1) : attenuate(f,tr);
         term*=lampFactor(data,light,li,at,wl,r,path);
         if(second) {
@@ -865,7 +866,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
             float limit=3.4e38f;
             if(sun[2].z || HIT(x,l,limit,true)<0) {
                 float3 tr=transmittance(media,nmOut,x,l,3.4e38f);
-                LINK_PASS(tr,x,l,3.4e38f,int(sun[2].z));
+                if(sun[2].z>=0) { LINK_PASS(tr,x,l,3.4e38f,int(sun[2].z)); }
                 sum+=volumeClamp(sun[1].xyz*sunTint(data+j.sun_offset,k,l)*skyFactor(data,l,path,1+j.nlight+k)*tr*(2.f/(1.f+cos(.5f*sun[0].w))*(receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))),pathWeight,cap);
             }
         }
@@ -1364,7 +1365,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // 2 notransmission.
                 for(int k=0;k<j.nlight;k++) {
                     device const float4 *light=lights+5*k;
-                    if(int(light[3].w)&(8388608|previousExcluded|(lightEvent==8 ? 5 : lightEvent))) continue;
+                    if(lampFlags(light)&(8388608|previousExcluded|(lightEvent==8 ? 5 : lightEvent))) continue;
                     float stop=i<0 ? INFINITY : dist;
                     if(unblocked(data,i)&shadowGroup(light)) {
                         float2 unused;
@@ -1437,7 +1438,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float ha=.5f*sun[0].w;
                     if((int(sun[1].w)&(lightEvent|previousExcluded)) || !(ha>0) || dot(d,sun[0].xyz)<cos(ha)) continue;
                     if(i>=0) {
-                        int group=int(sun[2].z);
+                        int group=max(0,int(sun[2].z));
                         float stop=INFINITY;
                         float2 unused;
                         if(!(unblocked(data,i)&group) || LINK_RAY(o,d,stop,group,unused)>=0) continue;
@@ -1737,7 +1738,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             device const float4 *lamp=sun ? data+j.sun_offset+1+3*idx : lights+5*k;
                             float a,b;
                             strata(key,mask,uint(s),(sun ? 0x70000000u+(uint(idx)<<16) : 129u+128u*uint(k))+uint(bounce),a,b);
-                            int hidden=int(lamp[sun ? 1 : 3].w);
+                            int hidden=(sun ? int(lamp[1].w) : lampFlags(lamp));
                             if(hidden&excluded) continue;
                             if((hidden&3)==3 && gf.transmission==1) continue;
                             if(cyclesBoxMode && !sun) {
@@ -1751,7 +1752,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             float3 origin=x+ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
                             float limit=src.dist*(1-1e-4f);
                             int group=sun ? int(lamp[2].z) : shadowGroup(lamp);
-                            if(group || HIT(origin,src.l,limit,true)<0) {
+                            if((!sun && !castsShadow(lamp)) || group || HIT(origin,src.l,limit,true)<0) {
                                 Principled e=glassEvalVisible(gf,src.l,hidden);
                                 float3 value=weight*src.power*e.f*misPower(1.f,e.pdf*src.invPdf);
 #ifdef BR_MEDIA
@@ -1760,7 +1761,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_WATER
                                 unsigned previous=inside;
                                 if(dot(ng,src.l)<0) inside=crossBoundary(inside,sp.z,enter);
-                                LINK_PASS(value,origin,src.l,src.dist*(1-1e-4f),group);
+                                if(sun ? group>=0 : castsShadow(lamp)) { LINK_PASS(value,origin,src.l,src.dist*(1-1e-4f),group); }
                                 inside=previous;
 #endif
                                 sum+=capHit(value,sampleCap);
@@ -2201,8 +2202,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAt(light,o,-l);
-                    if(int(light[3].w)&excluded) continue;
-                    if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                    if(lampFlags(light)&excluded) continue;
+                    if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(lampFlags(light),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
                         cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
                     if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
@@ -2336,8 +2337,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 } else if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(area) cosine*=areaFalloff(light,r*r);
                 if(spot && cosine>0) cosine*=spotAt(light,o,-l);
-                if(int(light[3].w)&excluded) continue;
-                if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                if(lampFlags(light)&excluded) continue;
+                if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(lampFlags(light),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))
                     cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
                 if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
@@ -2347,19 +2348,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 // the surface supplies f(wo,l) without the cosine.
                 float3 lampPower=light[1].xyz*lampFactor(data,light,k,o,l,r,path)*(principled ? float3(1) : orenWeight(lobe,n,wo,l));
                 if(pointCap>0) {
-                    if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (shadowGroup(light) || HIT(o,l,r,true)<0))) continue;
+                    if(!(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (!castsShadow(light) || shadowGroup(light) || HIT(o,l,r,true)<0))) continue;
                     // Point clamp: the Lambert contribution, capped at p*cap after the weight. The parser admits
                     // it only for diffuse, media-free scenes. A p*cap that underflows binds to zero rather than
                     // leaving the term unclamped.
                     float3 c=weight*lampPower*(cosine/(M_PI_F*r*r));
-                    LINK_PASS(c,o,l,r,shadowGroup(light));
+                    if(castsShadow(light)) { LINK_PASS(c,o,l,r,shadowGroup(light)); }
                     float pc=pointK*pointCap;
                     if(pc>0) sum+=capHit(c,pc);  // p 0, or p*cap underflowed: nothing
-                } else if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (shadowGroup(light) || HIT(o,l,r,true)<0)) {
+                } else if(cosine>0 && (!(index || mapped) || dot(ng,l)>0) && (!castsShadow(light) || shadowGroup(light) || HIT(o,l,r,true)<0)) {
 #ifdef BR_WATER
                     // Shadow glass tint and interior media scale this light's term through the weight.
                     float3 unpassed=weight;
-                    weight*=lightPass(j,tris,
+                    if(castsShadow(light)) weight*=lightPass(j,tris,
 #ifdef BR_BVH
                                       nodes,bvhTris,
 #endif
@@ -2409,7 +2410,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_MEDIA
                         if(nmOut) direct*=transmittance(media,nmOut,o,l,3.4e38f);
 #endif
-                        LINK_PASS(direct,o,l,3.4e38f,int(sun[2].z));
+                        if(sun[2].z>=0) { LINK_PASS(direct,o,l,3.4e38f,int(sun[2].z)); }
                         sum+=capHit(direct,sampleCap);
                     }
                 }

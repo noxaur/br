@@ -1330,7 +1330,14 @@ impl World<'_> {
                 } else {
                     (0., 0.)
                 };
-                let LampTarget { w, projection, .. } = lamp_target(l, x, u, v, false, false);
+                // A nearby rectangle can subtend almost a hemisphere inside a
+                // medium. Sample its solid angle to include the distance and
+                // emitter cosine in the proposal density.
+                let LampTarget {
+                    w,
+                    projection,
+                    solid,
+                } = lamp_target(l, x, u, v, true, false);
                 let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
                     l.area_power(w.dot(w)) * PI.recip()
                 } else {
@@ -1344,7 +1351,8 @@ impl World<'_> {
                 let geometry = match l.shape {
                     Shape::Point => projection,
                     Shape::Spot => projection * l.spot_at(x, -w),
-                    _ => projection * (l.back.dot(w) / r).max(0.),
+                    _ if l.back.dot(w) <= 0. => 0.,
+                    _ => solid.map_or_else(|| projection * (l.back.dot(w) / r), |ratio| ratio * r2),
                 };
                 if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
                     continue;
@@ -1384,7 +1392,7 @@ impl World<'_> {
                         path,
                         o: x,
                         d: dir,
-                        tmax: f64::INFINITY,
+                        tmax: if sun.shadow { f64::INFINITY } else { 0. },
                         inside,
                         crossings,
                     },
@@ -3362,7 +3370,7 @@ impl World<'_> {
                             light = light
                                 + direct(
                                     toward,
-                                    f64::INFINITY,
+                                    if sun.shadow { f64::INFINITY } else { 0. },
                                     sun.irradiance
                                         * domains::sun(s, k, toward, path)
                                         * (2. / (1. + cos)),
@@ -4035,7 +4043,7 @@ impl World<'_> {
                             path,
                             o,
                             d: l,
-                            tmax: f64::INFINITY,
+                            tmax: if sun.shadow { f64::INFINITY } else { 0. },
                             inside,
                             crossings,
                         },
