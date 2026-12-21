@@ -4095,9 +4095,14 @@ def material_params(mat, images, graph=None):
                             warn("material %s: %s, using default value" % (mat.name, e))
                         else:
                             try:
-                                # Cycles does not clamp a Diffuse BSDF's linked
-                                # color. Reflectance bounds still apply to metals.
-                                direct_graph.bind(s, "diffuse_weight" if n.type == "BSDF_DIFFUSE" else "base_color")
+                                direct_graph.bind(s, "base_color")
+                                # Preserve the public reflectance binding for color
+                                # graphs. Spectral and distance fields can exceed
+                                # one and need an unclipped Lambertian weight.
+                                if n.type == "BSDF_DIFFUSE" and any(
+                                        op[0] in {"blackbody", "ray_length"}
+                                        for op in direct_graph.nodes):
+                                    direct_graph.bindings["diffuse_weight"] = direct_graph.bindings.pop("base_color")
                             except ValueError as reason:
                                 warn("material %s: %s: %s, using default value (%s)" %
                                      (mat.name, s.name, e, reason))
