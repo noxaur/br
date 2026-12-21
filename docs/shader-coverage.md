@@ -1,16 +1,21 @@
 # Blender 5.3 shader node inventory
 
-**67 of 97 node types have image checks for a limited use.** A type counts once regardless of socket count, operation count or frequency in scenes. This measures breadth. No row claims full Cycles parity.
+**75 of 97 node types have image checks for a limited use.** A type counts once regardless of socket count, operation count or frequency in scenes. This measures breadth. No row claims full Cycles parity.
 
 | Family | Partial | Unsupported probe | Unverified | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Input | 16 | 5 | 1 | 22 |
-| Texture | 11 | 2 | 0 | 13 |
-| Value | 23 | 10 | 1 | 34 |
-| Closure | 15 | 7 | 1 | 23 |
+| Input | 16 | 1 | 5 | 22 |
+| Texture | 13 | 0 | 0 | 13 |
+| Value | 26 | 5 | 3 | 34 |
+| Closure | 18 | 0 | 5 | 23 |
 | Output | 2 | 0 | 3 | 5 |
-| **Total** | **67** | **24** | **6** | **97** |
+| **Total** | **75** | **6** | **16** | **97** |
 
+
+The [material comparisons](material-compiler-results.md) cover Metallic BSDF, Refraction, Toon,
+Vector Curves, Bevel, packed Type C IES, Radial Tiling and the Preetham and Hosek-Wilkie skies.
+The inventory still records diagnostics from the default IES and Sky probes in its JSON.
+Those default configurations differ from the image controls.
 
 ## Reproduce
 
