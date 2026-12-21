@@ -321,6 +321,46 @@ def prepare(args, item, folder, mutation):
     return row
 
 
+def bake_margin(output, coverage, bake):
+    """Extend rendered UV texels, preserving the normal-map clear value.
+
+    Coverage is rendered separately because black is a valid baked value.
+    The eight-neighbour frontier approximates adjacent-face margins at seams.
+    """
+    from corpus_images import read
+    from array import array
+    shape, rgb = read(output)
+    size, mask = read(coverage)
+    if shape != size:
+        raise ValueError("UV coverage dimensions differ")
+    w, h = shape
+    covered = {i for i, a in enumerate(mask[::3]) if a > 0}
+    frontier = covered.copy()
+    for _ in range(bake["margin"]):
+        pending = {}
+        for i in sorted(frontier):
+            x, y = i % w, i // w
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    j = i + dy*w + dx
+                    if 0 <= x+dx < w and 0 <= y+dy < h and j not in covered:
+                        pending.setdefault(j, []).append(i)
+        if not pending:
+            break
+        for j, sources in pending.items():
+            for c in range(3):
+                rgb[3*j+c] = sum(rgb[3*i+c] for i in sources)/len(sources)
+        frontier = set(pending)
+        covered.update(frontier)
+    if bake["kind"] == "NORMAL" and bake["normal_space"] == "TANGENT":
+        for i in range(w*h):
+            if i not in covered:
+                rgb[3*i:3*i+3] = array("f", [.5, .5, 1.])
+    if sys.byteorder != "little":
+        rgb.byteswap()
+    output.write_bytes(f"PF\n{w} {h}\n-1.0\n".encode() + rgb.tobytes())
+
+
 def render(args, folder, base, backend):
     row = dict(base, backend=backend)
     for key in ("provenance", "resources"):  # per backend, never shared between rows
@@ -366,6 +406,15 @@ def render(args, folder, base, backend):
                     measured(row, backend + suffix)
                     if status != "ok":
                         return dict(row, status=status, detail=detail)
+                    if "bake" in meta:
+                        coverage = directory / (backend + "-coverage.pfm")
+                        mask_cmd = [exe, "--pass", "alpha", "--transparent", "scene.br", coverage.name,
+                                    meta["width"], meta["height"], args.spp, args.depth, args.seed]
+                        status, detail = execute(mask_cmd, directory, backend + "-coverage.log", args.timeout)
+                        if status != "ok":
+                            return dict(row, status=status, detail=detail)
+                        shutil.copyfile(output, directory / (backend + "-unextended.pfm"))
+                        bake_margin(output, coverage, meta["bake"])
                     row["stage"] = "compare/" + channel
                     metrics[channel] = compare(directory / ("cycles" + suffix + ".pfm"), output, not suffix)
         # Keep the original single-output interface. The least successful
@@ -567,7 +616,7 @@ def main():
     print(folder, flush=True)
     report = dict(schema=1, planned=len(ids)*len(backends), results=[], settings=vars(args),
                   source_sha256={str(p.relative_to(ROOT)): digest(p) for p in
-                                 [ROOT / "corpus/sources.json", BRIDGE, exporter, ROOT / "tools/volume_export.py", Path(__file__).resolve(),
+                                 [ROOT / "corpus/sources.json", BRIDGE, exporter, ROOT / "tools/volume_export.py", ROOT / "tools/osl_subset.py", ROOT / "tools/blender/uv_bake.py", Path(__file__).resolve(),
                                   ROOT / "tools/corpus_images.py", ROOT / "tools/corpus_catalog.py"]},
                   reference="fresh Cycles / linear RGB", criterion="RMSE <= 0.02 + 0.20 * reference RMS",
                   limits=dict(memory_mib=GUARD["memory"] >> 10, memory=GUARD["how"],

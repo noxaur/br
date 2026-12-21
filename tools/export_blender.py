@@ -152,6 +152,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import volume_export
+    import osl_subset
 finally:
     sys.path.pop(0)
 from collections import Counter, namedtuple
@@ -694,6 +695,20 @@ class ShaderGraph:
                 normal = (read(inputs["Normal"]),)
             except ValueError as reason:
                 raise ValueError("unsupported Normal on %s (%s)" % (node.name, reason)) from reason
+        if node.type == "SCRIPT":
+            kind = osl_subset.recognize(node)
+            white = self.constant((1, 1, 1))
+            if kind == "transparent":
+                return leaf("transparent", white)
+            if kind in {"translucent", "diffuse"}:
+                return leaf(kind, white, *normal)
+            if kind == "oren_nayar":
+                return leaf(kind, white, read(inputs["Roughness"]), *normal)
+            if kind == "reflection":
+                return leaf("principled", white, self.constant(1), self.constant(0), *normal, "glossy", "ggx")
+            if kind == "refraction":
+                return leaf("refraction_ggx", white, read(inputs["IOR"]), self.constant(0), *normal)
+            raise ValueError("expected a surface OSL closure")
         if node.type == "BSDF_HAIR":
             # Cycles follows the curve, or dPdv of a triangle, without a Tangent link.
             tangent = (read(inputs["Tangent"]),) if inputs["Tangent"].is_linked else ()
@@ -1355,7 +1370,7 @@ class ShaderGraph:
             "lin_rec2020_scene": ((.627404, .069097, .016391), (.329283, .919540, .088013),
                                   (.043313, .011362, .895595)),
         }
-        columns = matrices.get(bpy.data.colorspace.working_space_interop_id)
+        columns = matrices.get(bpy.data.colorspace.working_space_interop_id) if bpy else None
         if not columns:
             return rgb
         x, y, z = (self.emit("mul", self.emit(axis, rgb), self.constant(column))
@@ -1377,7 +1392,12 @@ class ShaderGraph:
         uv = self.emit("combine", u, self.constant(.5), self.constant(0))
         sample = self.emit("image", self.images[key][0], "linear_extend", uv)
         rgb = self.working_rgb(self.emit("sub", self.emit("mul", sample, self.constant(3)), self.constant(1)))
-        return self.emit("max", rgb, self.constant(0))
+        # The upper endpoint is exclusive. Outside the visible range
+        # the color is black, regardless of the texture extension mode.
+        zero = self.constant(0)
+        inside = self.emit("ceil", self.saturate(self.emit("sub", self.constant(780), nm)))
+        below = self.emit("ceil", self.saturate(self.emit("sub", self.constant(380), nm)))
+        return self.emit("mul", self.emit("max", rgb, zero), self.emit("sub", inside, below))
 
     def color_ramp(self, node, socket, read):
         ramp = node.color_ramp
@@ -4005,7 +4025,7 @@ def material_params(mat, images, graph=None):
                     (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and
                      shader.inputs["Color"].links[0].from_node.type == "VECT_MATH") or
                     (graph.displaced_normal and shader.type in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED"}) or shader.type in {
-                    "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
+                    "SCRIPT", "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
                     "BSDF_GLASS", "BSDF_RAY_PORTAL", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
                 try:
                     boundary = graph.smooth_boundary(shader) if graph.render_mesh is not None else None
@@ -4075,7 +4095,9 @@ def material_params(mat, images, graph=None):
                             warn("material %s: %s, using default value" % (mat.name, e))
                         else:
                             try:
-                                direct_graph.bind(s, "base_color")
+                                # Cycles does not clamp a Diffuse BSDF's linked
+                                # color. Reflectance bounds still apply to metals.
+                                direct_graph.bind(s, "diffuse_weight" if n.type == "BSDF_DIFFUSE" else "base_color")
                             except ValueError as reason:
                                 warn("material %s: %s: %s, using default value (%s)" %
                                      (mat.name, s.name, e, reason))
@@ -4652,7 +4674,7 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     if ob is None:
         raise SystemExit("export_blender: scene has no active camera")
     cam = ob.data
-    if cam.type not in {"PERSP", "ORTHO", "PANO"} or (
+    if cam.type not in {"PERSP", "ORTHO", "PANO", "CUSTOM"} or (
             cam.type == "PANO" and cam.panorama_type not in {
                 "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "MIRRORBALL", "FISHEYE_EQUISOLID",
                 "FISHEYE_LENS_POLYNOMIAL", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}):
@@ -4663,6 +4685,15 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     eye = m.translation
     fwd = (m.to_3x3() @ Vector((0, 0, -1))).normalized()
     up = (m.to_3x3() @ Vector((0, 1, 0))).normalized()
+    if cam.type == "CUSTOM":
+        r = scene.render
+        aspect = r.resolution_x * r.pixel_aspect_x / (r.resolution_y * r.pixel_aspect_y)
+        try:
+            _, height, offset = osl_subset.perspective(cam, aspect)
+        except (ValueError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
+            raise SystemExit("export_blender: unsupported custom camera (%s)" % exc) from exc
+        tv = height / 2
+        eye = eye + fwd * offset
     line = "camera " + f(*eye, *(eye + fwd), *up, math.degrees(2 * math.atan(tv)))
     stereo_line = ""
     if STEREO_EYE:
@@ -7744,6 +7775,7 @@ class FieldGraph(volume_export.VolumeValues, ShaderGraph):
         return super().lower(node, socket, path)
 
     link = staticmethod(active_link)
+    script_kind = staticmethod(osl_subset.recognize)
     uniform = EvaluatedGraph
 
 
@@ -8125,16 +8157,17 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     lines = ["world " + f(*world) + world_flags]
     # Total path depth remains a br CLI setting. Export the independent Cycles lobe limits.
     cy = scene.cycles
-    # A camera sample can land arbitrarily close to a pole of a signed
-    # radiance expression. Use the Cycles raster draws for emission programs
-    # with only Lambertian surroundings, where the sampler covers every BSDF.
-    # General scattering, light trees and explicit jitter have their own draws.
     if (cy.pixel_filter_type == "BOX" and cy.sampling_pattern == "AUTOMATIC"
-            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur
-            and not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())):
+            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur):
         closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
-        if "closure_radiance" in closures and closures <= {
-                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}:
+        # The Cycles draws cover Lambertian emission programs and GGX
+        # transmission with a single spherical emitter (no tree selection).
+        emission_only = (not lights and "closure_radiance" in closures and closures <= {
+            "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}
+            and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values()))
+        glass = (closures == {"closure_glass"} and len(lights) == 1
+                 and lights[0].startswith("point ") and "sphere" in lights[0].split())
+        if emission_only or glass:
             lines.append("sampler cycles_5_3_box")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:

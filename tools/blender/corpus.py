@@ -140,19 +140,40 @@ def inspect_scene(scene, root, meta, cached_particles):
         raise Unsupported("unsupported scene-linear working space")
     meta["working_space_id"] = color.working_space_interop_id
     # Built-in nodes can use the OSL backend without user-supplied code.
-    if "ShaderNodeScript" in nodes or any(
-            camera.type == "CUSTOM" for camera in bpy.data.cameras):
-        raise Unsupported("OSL disabled")
+    scripts = []
+    custom = [camera for camera in bpy.data.cameras if camera.type == "CUSTOM"]
+    if "ShaderNodeScript" in nodes or custom:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        try:
+            import osl_subset
+            scripts = [n for tree in trees for n in tree.nodes if n.bl_idname == "ShaderNodeScript"]
+            if custom:
+                if not scene.camera or custom != [scene.camera.data] or render.use_multiview or render.use_motion_blur:
+                    raise Unsupported("unsupported custom camera rig")
+                aspect = render.resolution_x * render.pixel_aspect_x / (render.resolution_y * render.pixel_aspect_y)
+                meta["osl_camera"] = osl_subset.perspective(custom[0], aspect)
+            meta["osl_closures"] = [osl_subset.recognize(n) for n in scripts]
+        except (ValueError, ImportError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
+            raise Unsupported(str(exc)) from exc
+        finally:
+            sys.path.pop(0)
     if not scene.camera or scene.camera.type != "CAMERA":
-        raise Unsupported("no active camera")
+        import uv_bake
+        try:
+            meta["bake"] = uv_bake.describe(scene)
+        except ValueError as exc:
+            raise Unsupported(str(exc)) from exc
+        meta["outputs"] = [dict(layer=bpy.context.view_layer.name, view=None, bake=meta["bake"]["kind"])]
+        meta["transparent"] = False
+        return scripts
     camera = scene.camera.data
     if camera.type == "PANO" and camera.panorama_type not in {
             "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "MIRRORBALL", "FISHEYE_EQUISOLID",
                 "FISHEYE_LENS_POLYNOMIAL", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}:
         raise Unsupported(f"unsupported panorama projection {camera.panorama_type}")
     layers = [layer for layer in scene.view_layers if layer.use]
-    if not layers or any(not layer.use_pass_combined for layer in layers):
-        raise Unsupported("expected enabled layers with Combined passes")
+    if not layers:
+        raise Unsupported("no enabled view layers")
     views = [None]
     if render.use_multiview:
         views = [view.name for view in render.views if view.use]
@@ -160,13 +181,18 @@ def inspect_scene(scene, root, meta, cached_particles):
             raise Unsupported("unsupported multiview camera rig")
         if camera.stereo.convergence_mode == "TOE" or camera.type == "ORTHO":
             raise Unsupported("unsupported stereo convergence")
-    meta["outputs"] = [dict(layer=layer.name, view=view) for layer in layers for view in views]
+    meta["outputs"] = [dict(layer=layer.name, view=view, authored_combined=layer.use_pass_combined)
+                       for layer in layers for view in views]
+    return scripts
 
 
 def configure(scene, args, meta):
     r, c = scene.render, scene.cycles
-    scale = args.size / max(r.resolution_x, r.resolution_y)
-    width, height = round(r.resolution_x * scale), round(r.resolution_y * scale)
+    dimensions = meta["bake"]["size"] if "bake" in meta else (r.resolution_x, r.resolution_y)
+    scale = args.size / max(dimensions)
+    width, height = (round(value * scale) for value in dimensions)
+    if "bake" in meta and (args.aux or args.mutation != "none"):
+        raise Unsupported("unsupported auxiliary pass or mutation on UV bake")
     if min(width, height) < 4:
         raise Unsupported("short edge below Blender's four pixel minimum")
     r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage = "CYCLES", width, height, 100
@@ -200,6 +226,16 @@ def configure(scene, args, meta):
 
 
 def export_job(scene, args, meta):
+    if "bake" in meta:
+        import uv_bake
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        try:
+            uv_bake.export(scene, args.out / "scene.br")
+        except ValueError as exc:
+            raise Unsupported(str(exc)) from exc
+        finally:
+            sys.path.pop(0)
+        return
     window = bpy.context.window
     previous = window.view_layer
     enabled = [(layer, layer.use) for layer in scene.view_layers]
@@ -254,11 +290,16 @@ def pfm(path, pixels, meta):
 
 
 def cycles(scene, args, meta):
+    if "bake" in meta:
+        import uv_bake
+        pixels = uv_bake.reference(scene, meta["width"], meta["height"])
+        pfm(args.out / "cycles.pfm", pixels, meta)
+        return
     import OpenEXR
 
     for layer in scene.view_layers:
         if layer.use:
-            layer.use_pass_z = layer.use_pass_normal = True
+            layer.use_pass_combined = layer.use_pass_z = layer.use_pass_normal = True
     im = scene.render.image_settings
     im.media_type = "MULTI_LAYER_IMAGE"
     im.file_format, im.color_depth, im.color_mode = "OPEN_EXR_MULTILAYER", "32", "RGBA"
@@ -378,7 +419,7 @@ def main():
         if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False):
             raise RuntimeError("load cancelled")
         scene = bpy.context.scene
-        inspect_scene(scene, root, meta, cached_particles)
+        scripts = inspect_scene(scene, root, meta, cached_particles)
         configure(scene, args, meta)
         if not args.preflight:
             meta["stage"] = "export"
@@ -389,6 +430,12 @@ def main():
                 save()
                 # Keep the authored switch visible to the exporter and its omission report.
                 scene.render.use_freestyle = False
+                if scripts:
+                    from osl_subset import prepare_reference
+                    prepare_reference(scripts)
+                if "osl_camera" in meta:
+                    from osl_subset import reference_camera
+                    reference_camera(scene.camera.data, meta["osl_camera"])
                 cycles(scene, args, meta)
                 if args.baseline:
                     try:

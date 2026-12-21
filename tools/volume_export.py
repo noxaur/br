@@ -202,6 +202,8 @@ class VolumeValues:
                               (inputs[2], path, mul(factor, weight))))
             elif n.type == "EMISSION":
                 source = add(source, mul(mul(read("Color"), positive(read("Strength"))), weight))
+            elif n.type == "SCRIPT" and self.script_kind(n) == "isotropic":
+                phase(0., 0., mul(val((1., 1., 1.)), weight))
             elif n.type == "PRINCIPLED_VOLUME":
                 density = positive(read("Density"))
                 color = read("Color")
