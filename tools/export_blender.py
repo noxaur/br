@@ -1562,8 +1562,10 @@ class ShaderGraph:
             # at the central hit and would give a zero gradient on a sphere.
             n = self.unit_vector(self.emit("attribute", self.attribute_slot(OBJECT_NORMAL)))
             return self.emit("mix", self.emit("backfacing"), n, self.emit("mul", n, self.constant(-1)))
+        return self.to_object_normal(self.emit("normal"))
+
+    def to_object_normal(self, n):
         self.per_instance = True
-        n = self.emit("normal")
         x, y, z = (self.emit("mul", self.emit(k, n), self.constant(row))
                    for k, row in zip("xyz", self.world.to_3x3().row))
         return self.unit_vector(self.emit("add", self.emit("add", x, y), z))
@@ -2149,6 +2151,39 @@ class ShaderGraph:
             return self.constant((*self.instance_uv, 0))
         if kind == "UVMAP" and (not node.from_instancer or self.particle_path):
             return self.uv(node.uv_map)
+        if kind == "TEX_IES" or (kind == "TEX_SKY" and node.sky_type in {"PREETHAM", "HOSEK_WILKIE"}):
+            # Only the directional response is tabulated. Position, direction
+            # and strength remain live, including on sampled mesh emitters.
+            if kind == "TEX_IES":
+                if node.mode != "INTERNAL" or not node.ies:
+                    raise ValueError("expected a packed IES profile")
+                key = ("IES", node.ies.original)
+            else:
+                key = (node.sky_type, tuple(node.sun_direction), node.turbidity, node.ground_albedo)
+            if key not in self.images:
+                self.images[key] = ("t%d" % len(self.images), *directional_texture(*key))
+            name, _, lo, scale = self.images[key]
+            vector = node.inputs["Vector"]
+            if vector.is_linked:
+                direction = read(vector)
+            else:
+                direction = self.to_object_normal(self.emit("incoming")) if kind == "TEX_IES" else self.local_position(True)
+            d = direction if kind == "TEX_IES" else self.embedded_mapping(node, direction)
+            # Cycles Sky uses acos(z) directly even for a non-unit vector.
+            if kind == "TEX_IES":
+                d = self.unit_vector(d)
+            x, y, z = (self.emit(k, d) for k in "xyz")
+            u = self.emit("div", self.emit("atan2", y, x), self.constant(-math.tau))
+            v = self.emit("div", self.emit("asin", z), self.constant(math.pi))
+            pole = .5 - .5 / SKY_SIZE[1]
+            v = self.emit("clamp", v, self.constant(-pole), self.constant(pole))
+            uv = self.emit("add", self.emit("combine", u, v, self.constant(0)), self.constant(.5))
+            value = self.emit("mul", self.emit("image", name, "linear", uv), self.constant(scale))
+            if lo:
+                value = self.emit("add", value, self.constant(lo))
+            if kind == "TEX_IES":
+                return self.emit("mul", self.emit("x", value), read(node.inputs["Strength"]))
+            return value
         if kind == "TEX_ENVIRONMENT" and socket.identifier == "Color":
             if not node.image or node.projection not in {"EQUIRECTANGULAR", "MIRROR_BALL"} or node.interpolation != "Linear":
                 raise ValueError("expected a linear equirectangular map")
@@ -4035,6 +4070,74 @@ def sky_render(world, size, longitude, latitude):
     if not np.isfinite(rgb).all():
         raise ValueError("non-finite sky")
     return rgb
+
+
+def ies_texture(text):
+    """Resample packed Type C photometry onto the graph's angular texture."""
+    import numpy as np
+    payload = text.as_string().partition("TILT=NONE")[2]
+    data = np.array([float(token) for token in payload.replace(",", " ").split()])
+    if len(data) < 13 or not np.isfinite(data).all() or data[5] != 1:
+        raise ValueError("expected a finite Type C IES profile with TILT=NONE")
+    nv, nh = map(int, data[3:5])
+    if nv < 2 or nh < 1 or len(data) != 13 + nv + nh + nv*nh:
+        raise ValueError("invalid IES angle counts")
+    v, h = data[13:13+nv], data[13+nv:13+nv+nh]
+    samples = data[13+nv+nh:].reshape(nh, nv)
+    if h[0] == 90:
+        h = h - 90
+    if nh == 1:
+        h = np.array([0., 360.])
+        samples = np.repeat(samples, 2, axis=0)
+    for edge in (90, 180):
+        if h[-1] == edge:
+            h = np.r_[h, 2*edge - h[-2::-1]]
+            samples = np.vstack((samples, samples[-2::-1]))
+    if h[0] != 0 or h[-1] != 360 or np.any(np.diff(v) <= 0) or np.any(np.diff(h) <= 0):
+        raise ValueError("unsupported IES angular range")
+
+    def cubic(angles, values, query, wrap):
+        i = np.searchsorted(angles, query).clip(1, len(angles)-1) - 1
+        t = ((query - angles[i]) / (angles[i+1] - angles[i]))[:, None]
+        left = len(angles)-2 if wrap else int(angles[0] == 0)
+        right = 1 if wrap else len(angles)-1-int(angles[-1] == 180)
+        a, b = values[np.where(i == 0, left, i-1)], values[i]
+        c, d = values[i+1], values[np.where(i+2 == len(angles), right, i+2)]
+        return b + .5*t*((c-a) + t*((2*a-5*b+4*c-d) + t*(d+3*(b-c)-a)))
+
+    width, height = SKY_SIZE
+    # Equirectangular U measures clockwise from -X. IES measures from -Y.
+    azimuth = ((np.arange(width)+.5)*360/width + 90) % 360
+    polar = (np.arange(height)+.5)*180/height
+    rows = cubic(v, samples.T, polar.clip(v[0], v[-1]), False)
+    rows[(polar < v[0]) | (polar > v[-1])] = 0
+    watts = cubic(h, rows.T, azimuth, True).T.clip(min=0)
+    # Match Cycles' D65 luminous efficacy and isotropic lamp power convention.
+    watts *= data[2]*data[10]*data[11]*(4*math.pi/177.83)
+    if not np.isfinite(watts).all() or watts.min() < 0:
+        raise ValueError("invalid IES intensity")
+    scale = max(1., float(watts.max()))
+    return ("linear", np.repeat((watts/scale)[:, :, None], 3, axis=2).astype(">f4")), 0., scale
+
+
+def directional_texture(model, *parameters):
+    """Tabulate the directional response independently of material geometry."""
+    if model == "IES":
+        return ies_texture(parameters[0])
+    world = bpy.data.worlds.new("br directional sky")
+    try:
+        world.use_nodes = True
+        tree = world.node_tree
+        texture = tree.nodes.new("ShaderNodeTexSky")
+        texture.sky_type = model
+        texture.sun_direction, texture.turbidity, texture.ground_albedo = parameters
+        tree.links.new(texture.outputs[0], tree.get_output_node("CYCLES").inputs["Surface"])
+        rgb = sky_render(world, SKY_SIZE, (-math.pi, math.pi), (-math.pi / 2, math.pi / 2))
+    finally:
+        bpy.data.worlds.remove(world)
+    lo = min(0., float(rgb.min()))
+    scale = max(1., float(rgb.max()) - lo)
+    return ("linear", ((rgb-lo)/scale).clip(0, 1).astype(">f4")), lo, scale
 
 
 def sky_vector(node):
