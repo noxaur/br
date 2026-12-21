@@ -96,17 +96,35 @@ def export(scene, path):
     frames = {}
     if mode == "NORMAL" and scene.render.bake.normal_space == "TANGENT":
         frames[uv.name] = (True, [(loop.tangent, loop.bitangent_sign) for loop in mesh.loops])
-    from mathutils import Matrix
+    from mathutils import Matrix, Vector, geometry
+    from types import SimpleNamespace
     for tri in mesh.loop_triangles:
         coords = [uv.data[j].uv for j in tri.loops]
         a, b, c = coords
         if abs((b-a).cross(c-a)) < 1e-14:
             continue
-        line = "tri bake " + f(*(v for x, y in coords for v in ((x-.5)*aspect, y-.5, 0)))
-        line += "".join(graph.attribute_records(mesh, tri, frames, mesh.corner_normals, Matrix.Identity(3)))
-        if graph.uv_layer is not None:
-            line += " graph_uv " + f(*(v for xy in coords for v in xy))
-        lines.append(line)
+        def emit(points, indices, z):
+            line = "tri bake " + f(*(v for x, y in points for v in ((x-.5)*aspect, y-.5, z)))
+            face = SimpleNamespace(vertices=[tri.vertices[i] for i in indices],
+                                   loops=[tri.loops[i] for i in indices], normal=tri.normal,
+                                   use_smooth=tri.use_smooth, polygon_index=tri.polygon_index, index=tri.index)
+            line += "".join(graph.attribute_records(mesh, face, frames, mesh.corner_normals, Matrix.Identity(3)))
+            if graph.uv_layer is not None:
+                line += " graph_uv " + f(*(v for i in indices for v in coords[i]))
+            lines.append(line)
+
+        emit(coords, range(3), 0)
+        # Cycles also covers texels intersecting the UV boundary. Dilate
+        # each triangle by the pixel footprint, leaving the original at
+        # the front so its barycentrics win for all interior samples.
+        # On exact pixel boundaries the lower texel owns the edge.
+        offsets = [Vector((x/scene.render.resolution_x, y/scene.render.resolution_y))
+                   for x in (-.5001, .4999) for y in (-.5001, .4999)]
+        expanded = [point + delta for point in coords for delta in offsets]
+        hull = geometry.convex_hull_2d(expanded)
+        for i in range(2, len(hull)):
+            ids = (hull[0], hull[i-1], hull[i])
+            emit([expanded[j] for j in ids], [j//4 for j in ids], -.01)
     path.write_text("\n".join(lines) + "\n")
 
 

@@ -306,11 +306,14 @@ def cycles(scene, args, meta):
     im.color_management = "FOLLOW_SCENE"
     if scene.render.use_multiview:
         im.views_format = "MULTIVIEW"
+        # Multipart EXRs split views into separate files in Blender 5.3.
+        im.use_exr_interleave = True
     exr = args.out / "cycles.exr"
     try:
-        if "FINISHED" not in bpy.ops.render.render(write_still=False):
+        if "FINISHED" not in bpy.ops.render.render(write_still=scene.render.use_multiview):
             raise RuntimeError("Cycles render cancelled")
-        bpy.data.images["Render Result"].save_render(str(exr), scene=scene)
+        if not scene.render.use_multiview:
+            bpy.data.images["Render Result"].save_render(str(exr), scene=scene)
         with OpenEXR.File(str(exr), separate_channels=True) as frame:
             channels = frame.channels()
 

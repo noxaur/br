@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: MIT
+"""Generate small authored jobs and compare their public linear outputs with Cycles."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def create(folder, seed):
+    import bpy
+    rng = random.Random(seed)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    r = scene.render
+    r.engine = "CYCLES"
+    r.resolution_x = r.resolution_y = 32
+    scene.world = bpy.data.worlds.new("Black")
+    scene.world.color = (0, 0, 0)
+    bpy.ops.object.camera_add(location=(0, 0, 4))
+    scene.camera = bpy.context.object
+    camera = scene.camera.data
+    camera.stereo.interocular_distance = rng.uniform(.25, .45)
+    camera.stereo.convergence_distance = 10
+    camera.stereo.convergence_mode = "OFFAXIS"
+    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(rng.uniform(-.25, .25), .1, 0))
+    cube = bpy.context.object
+    mat = bpy.data.materials.new("Glowing")
+    mat.use_nodes = True
+    cube.data.materials.append(mat)
+    tree = mat.node_tree
+    tree.nodes.clear()
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    light = tree.nodes.new("ShaderNodeEmission")
+    light.inputs[0].default_value = (.85, rng.uniform(.15, .4), .12, 1)
+    tree.links.new(light.outputs[0], out.inputs[0])
+
+    def save(name):
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / (name + ".blend")))
+
+    r.use_multiview = True
+    r.film_transparent = True
+    other = scene.view_layers.new("No solids")
+    other.use_solid = False
+    other.use_pass_combined = False
+    save("layers")
+    scene.view_layers.remove(other)
+    r.use_multiview = False
+    r.film_transparent = False
+    camera.type = "CUSTOM"
+    camera.custom_mode = "INTERNAL"
+    program = bpy.data.texts.new("camera.osl")
+    program.write("""shader pinhole(output point position=0, output vector direction=0,
+                   output color throughput=1) {
+        point p = camera_shader_raster_position();
+        direction = normalize(vector(p.x-0.5,p.y-0.5,1.0));
+    }""")
+    camera.custom_shader = program
+    scene.cycles.shading_system = True
+    save("pinhole")
+    program.write("\n#include \"untrusted.h\"\n")
+    save("refused")
+    scene.cycles.shading_system = False
+    camera.type = "PERSP"
+    scene.camera = None
+    bpy.ops.object.select_all(action="DESELECT")
+    cube.select_set(True)
+    bpy.context.view_layer.objects.active = cube
+    bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Roughness"].default_value = rng.uniform(.25, .75)
+    tree.links.new(bsdf.outputs[0], out.inputs[0])
+    target = tree.nodes.new("ShaderNodeTexImage")
+    target.image = bpy.data.images.new("Map", width=32, height=32)
+    tree.nodes.active = target
+    r.bake.margin = 0
+    r.bake.margin_type = "EXTEND"
+    r.bake.use_clear = True
+    scene.cycles.bake_type = "ROUGHNESS"
+    save("bake")
+
+
+def read(path):
+    header, size, scale, rgb = path.read_bytes().split(b"\n", 3)
+    assert (header, size, scale) == (b"PF", b"32 32", b"-1.0")
+    values = struct.unpack("<3072f", rgb)
+    assert all(map(math.isfinite, values))
+    return values
+
+
+def check(folder, args):
+    def run(*cmd):
+        with (folder / "run.log").open("ab") as stream:
+            subprocess.run(cmd, check=True, stdout=stream, stderr=stream, timeout=300)
+
+    cmd = [args.blender, "-b", "--factory-startup", "-Y", "--offline-mode", "-t", "2",
+           "--python-exit-code", "1", "-P"]
+    run(*cmd, __file__, "--", folder, str(args.seed))
+    for name in ("refused", "layers", "bake", "pinhole"):
+        dest = folder / name
+        run(*cmd, ROOT / "tools/blender/corpus.py", "--", folder / (name + ".blend"), dest,
+            "--root", folder, "--size", "32", "--spp", "32", "--depth", "9", "--seed", str(args.seed),
+            *(["--aux"] if name == "layers" else []))
+        meta = json.loads((dest / "metadata.json").read_text())
+        if name == "refused":
+            assert meta["status"] == "unsupported" and not (dest / "cycles.pfm").exists(), meta
+            continue
+        assert meta["status"] == "ok", meta
+        assert len(meta["outputs"]) == (4 if name == "layers" else 1)
+        images = {}
+        for i, output in enumerate(meta["outputs"]):
+            case = dest / f"output-{i}" if i else dest
+            for channel in (("combined", "normal", "alpha") if name == "layers" else ("combined",)):
+                suffix = "" if channel == "combined" else "-" + channel
+                ref = read(case / ("cycles" + suffix + ".pfm"))
+                path = case / ("br" + suffix + ".pfm")
+                run(args.exe, "--pass", channel, case / "scene.br", path, "32", "32", "32", "9", str(args.seed))
+                got = read(path)
+                error = math.dist(got, ref) / math.sqrt(len(ref))
+                limit = .02 + .2 * math.hypot(*ref) / math.sqrt(len(ref))
+                print(name, i, channel, error, limit, flush=True)
+                assert error <= limit, (name, output, channel, error, limit)
+                if channel == "combined":
+                    images[output["layer"], output["view"]] = got
+        if name == "layers":
+            assert all(max(images["No solids", eye]) == 0 for eye in ("left", "right"))
+            visible = [img for (layer, _), img in images.items() if layer != "No solids"]
+            assert len(visible) == 2 and math.dist(*visible) > 1
+        else:
+            assert max(next(iter(images.values()))) > .2
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("exe")
+    parser.add_argument("--seed", type=int, default=595210)
+    parser.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            check(Path(tmp), args)
+        except Exception:
+            root = Path(os.environ.get("ARTIFACTS") or "build/blackbox-failures")
+            root.mkdir(parents=True, exist_ok=True)
+            dest = tempfile.mkdtemp(prefix=f"render-jobs-{args.seed}-", dir=root)
+            shutil.copytree(tmp, dest, dirs_exist_ok=True)
+            print("Replay", shlex.join([sys.executable, *sys.argv, "--seed", str(args.seed)]), "saved", dest)
+            raise
+
+
+if __name__ == "__main__":
+    if "--" in sys.argv:
+        create(Path(sys.argv[-2]), int(sys.argv[-1]))
+    else:
+        main()

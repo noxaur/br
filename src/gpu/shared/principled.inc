@@ -259,13 +259,9 @@ BR_FN float specProbability(float metallic, PrincipledMs ms) {
 }
 // Evaluate sin²(theta) via a cross product. For nearly smooth coats,
 // float precision can round n.h to one across an entire highlight.
-BR_FN float coatD(float a2, BR_VEC n, BR_VEC h, float nh) {
+BR_FN float isotropicGGX(float a2, BR_VEC n, BR_VEC h, float nh) {
     BR_VEC tangent = cross(n,h);
     float k = dot(tangent,tangent) + a2*nh*nh;
-    return a2/(3.14159265f*k*k);
-}
-BR_FN float principledD(float a2, float c) {
-    float k = c*c*(a2-1) + 1;
     return a2/(3.14159265f*k*k);
 }
 // As in Bsdf::diffuse_share, condition the Cycles closure choice on the
@@ -285,7 +281,7 @@ BR_FN float principledWorldVisibility(int flags, BR_VEC base, float metallic, fl
     BR_VEC h = wo+wi;
     float nh = dot(n,h)/sqrt(dot(h,h));
     nh = nh > 0 ? nh < 1 ? nh : 1.f : 0.f;
-    float ggx = a2 == 0 ? 0.f : principledD(a2,nh)/(2*(nv + sqrt(a2+(1-a2)*nv*nv)));
+    float ggx = a2 == 0 ? 0.f : isotropicGGX(a2,n,BR_NORM(h),nh)/(2*(nv + sqrt(a2+(1-a2)*nv*nv)));
     float pd = diffuse*dot(n,wi)*.318309886f;
     float pg = glossy*ggx;
     if (ms.coatScale > 0) {
@@ -293,7 +289,7 @@ BR_FN float principledWorldVisibility(int flags, BR_VEC base, float metallic, fl
         pd *= tr;
         pg *= tr;
         float a = ms.coatA2;
-        if (a > 0) pg += ms.coatAlbedo*coatD(a,n,BR_NORM(h),nh)/(2*(nv+sqrt(a+(1-a)*nv*nv)));
+        if (a > 0) pg += ms.coatAlbedo*isotropicGGX(a,n,BR_NORM(h),nh)/(2*(nv+sqrt(a+(1-a)*nv*nv)));
     }
     float share = pd > 0 ? pd/(pd+pg) : 0.f;
     return noGlossy ? share : 1-share;
@@ -344,7 +340,7 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     r.pdf = (1-ps)*ci*.318309886f;
     // a2=0 marks a delta lobe. Only the diffuse component has a solid-angle density.
     if (a2 > 0 && ch > 0 && voh > 0) {
-        float D = principledD(a2, ch);
+        float D = isotropicGGX(a2,n,h,ch);
         if (ms.aspect>0 && ms.aspect!=1) {
             float b=principledEllipse(n,h,ms.tangent,ms.aspect)+a2*ch*ch;
             D=a2/(3.14159265f*b*b);
@@ -385,7 +381,7 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
         r.pdf *= 1-ms.coatProb;
         float a = ms.coatA2;
         if (a > 0 && ch > 0 && voh > 0 && co > 0) {
-            float D = coatD(a,n,h,ch);
+            float D = isotropicGGX(a,n,h,ch);
             float k = ci*sqrt(a+(1-a)*co*co) + co*sqrt(a+(1-a)*ci*ci);
             r.f = r.f + BR_VEC{1.f,1.f,1.f}*(ms.coatScale*coatFresnel(voh,ms.coatIor)*.5f*D/k);
             r.pdf += ms.coatProb*D*ch/(4*voh);
@@ -443,15 +439,10 @@ BR_FN BR_VEC principledSample(PrincipledPick p, BR_VEC n, BR_VEC tu, BR_VEC tv, 
     u = spec ? u/ps : (u-ps)/(1-ps);
     float phi = 6.28318530718f*u, c = cos(phi), sn = sin(phi);
     if (spec) {
-        float ct2, st;
-        if (p.coat) {
-            float st2 = a2*v/((1-v)+a2*v);
-            st = sqrt(st2);
-            ct2 = 1-st2;
-        } else {
-            ct2 = (1-v)/(1 + (a2-1)*v);
-            st = sqrt(1-ct2 > 0 ? 1-ct2 : 0.f);
-        }
+        // Compute the smaller term directly to retain the slope of
+        // sharp base and coat lobes when cos² rounds to one.
+        float st2 = a2*v/((1-v)+a2*v);
+        float st = sqrt(st2), ct2 = 1-st2;
         BR_VEC h = BR_NORM(tu*(st*c) + tv*(st*sn) + n*sqrt(ct2));
         if (!p.coat && ms.aspect>0 && ms.aspect!=1)
             h=BR_NORM(ms.tangent*(st*c/ms.aspect)+cross(n,ms.tangent)*(st*sn*ms.aspect)+n*sqrt(ct2));
