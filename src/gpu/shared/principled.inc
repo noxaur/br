@@ -324,7 +324,7 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
     co = co > 0 ? co : 0.f;
     BR_VEC h = hv*(1/sqrt(l2));
     float voh = dot(wo,h), ch = dot(n,h);
-    float s = 1-(voh > 0 ? voh < 1 ? voh : 1.f : 0.f), s5 = s*s*s*s*s;
+    float s = 1-(voh > 0 ? voh < 1 ? voh : 1.f : 0.f);
     if (ms.sheen>0) {
         float a=sheenLookup(0,co,ms.sheen), b=sheenLookup(1,co,ms.sheen);
         BR_VEC tangent=wo-n*co;

@@ -26,6 +26,8 @@ first, and asserts closed forms or independent quadrature derived from the docum
   emissive-enclosure   A camera inside a closed emissive Lambertian box: E x sum_{k=0..depth} rho^k, and the world
                        never leaks in.
   closure-composition  Add and Mix must reproduce the weighted sum of separately rendered scattering lobes.
+  bevel                Coplanar triangles have the same normal at every query radius.
+  raycast              Check distance, self hits, visibility, normals and target attributes.
   portal-graph         A nested path-dependent portal uses the same medium oracle as portal-jump.
   texture-runs         The texture oracle with run-length encoded rows.
   portal-jump          A portal plane translates rays past, into or beyond an absorbing box and two emitters; the
@@ -880,6 +882,56 @@ def portal_check(case, render, graph=False):
                 f"({inside:.3g} units of medium after the jump)")
 
 
+def bevel_check(case, render):
+    radius = .125*_get(case, "radius", 8)
+    samples = 1+_get(case, "samples", 15)
+    scene = f"""camera 0 0 3 0 0 0 0 1 0 25
+world 0 0 0
+mat source 0 0 0
+node source radius value {radius}
+node source n bevel radius 4 {samples}
+node source output closure_radiance n
+bind source surface output
+object 4
+""" + _quad("source", (0, 0, 0), (12, 0, 0), (0, 12, 0), (0, 0, 1))
+    for p in _frame(render, scene, seed=37+_get(case, "seed", 999)):
+        assert max(abs(a-b) for a, b in zip(p, (0, 0, 1))) < 2e-5, (case, p)
+
+
+def raycast_check(case, render):
+    """A hidden target can still be reached by a local ray on the same object."""
+    same, hidden, local = (_get(case, k, 1) for k in ("same", "hidden", "local"))
+    distance = .5 + .25*_get(case, "distance", 6)
+    reach = .625 + .25*_get(case, "reach", 6)
+    field = _get(case, "field", 4)
+    hit = distance < reach and (same if local else not hidden)
+    tint = (.25, .5, .75, .625)
+    # Keep the camera receiver on a separate object record. The ray is
+    # launched by its shader toward a second, parallel triangle.
+    scene = f"""camera 0 0 3 0 0 0 0 1 0 25
+world 0 0 0
+mat source 0 0 0
+mat target 0 0 0
+node source p position
+node source d color 0 0 -1
+node source r value {reach}
+node source result raycast p d r 7 {2+local} {field}
+node source output closure_radiance result
+bind source surface output
+object 7
+tri source -8 -8 0 8 -8 0 0 8 0
+object {7 if same else 8}{' noraycast' if hidden else ''}
+tri target -8 -8 {-distance} 8 -8 {-distance} 0 8 {-distance} graph_attr {_f(*(tint*3))}
+"""
+    expected = [(1, same, distance), (None, None, -distance), (0, 0, 1), tint[:3], (tint[3], .5, .75)][field]
+    if not hit:
+        expected = (0, 0, reach if field == 0 else 0)
+    pixels = render(scene, width=5, height=3, spp=3, depth=2, seed=37+_get(case, "seed", 999))
+    for i, value in enumerate(pixels):
+        want = expected[i % 3]
+        assert math.isfinite(value) and (want is None or abs(value-want) < 2e-5), (case, i, value, want)
+
+
 def moving_asset_check(case, render):
     """Camera and instance translate in lockstep. Every primary sees the same absorbing filter."""
     delta = _get(case, "travel", 4) * .5
@@ -924,5 +976,7 @@ PROPERTIES = {
     "emissive-enclosure": (_ranged(ENCLOSURE_SPEC), enclosure_check),
     "portal-jump": (_ranged(PORTAL_SPEC), portal_check),
     "closure-composition": (_ranged(MIXED_SPEC), mixed_closure_check),
+    "bevel": (_ranged(dict(radius=8, samples=15, seed=999)), bevel_check),
+    "raycast": (_ranged(dict(same=1, hidden=1, local=1, distance=6, reach=6, field=4, seed=999)), raycast_check),
     "portal-graph": (_ranged(PORTAL_SPEC), lambda case, render: portal_check(case, render, graph=True)),
 }

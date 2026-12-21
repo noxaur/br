@@ -1503,6 +1503,7 @@ impl Parser {
                 // High bits are film roles, independent of ray visibility.
                 hidden |= u32::from(f.flag("shadow_catcher")) << 4;
                 hidden |= u32::from(f.flag("holdout")) << 5;
+                hidden |= u32::from(f.flag("noraycast")) << 7;
                 if [mask, emitter, hidden] != [0; 3] {
                     if id < 0.
                         || s.visibility
@@ -2645,6 +2646,7 @@ impl Scene {
                     return Err("expected emission-only shader for world or lamp".into());
                 }
             }
+            crate::shader::raycast::attach(&mut s)?;
             for t in &s.triangles {
                 let Some(shader) = &s.shaders[t.material] else {
                     continue;

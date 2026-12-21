@@ -90,3 +90,20 @@ order Blender stores pixels in. Texel x of row y covers u in [x, x + 1) / WIDTH 
 # A 1 x 2 texture, red at the bottom (v = 0) and green at the top (v = 1).
 python3 -c 'import struct; print("tex t 1 2 linear"); [print("row " + struct.pack(">3f", *c).hex()) for c in ((1, 0, 0), (0, 1, 0))]'
 ```
+
+### Mesh query replays
+
+```sh
+python3 tests/blackbox.py build/br --only raycast --extended --seed 595211
+python3 tests/blackbox.py build/br --only bevel --extended --seed 595211
+python3 tests/blackbox.py build/br --only shader-query --extended --seed 595211
+python3 tests/blackbox.py build/br --replay tests/raycast_replay.json
+```
+
+The ray oracle varies object identity, local visibility, maximum distance
+and the returned field. The saved replay reads alpha through a local ray
+on a globally hidden object. The planar bevel oracle preserves a constant
+normal across the triangle seam. The rejection cases exercise malformed
+flags, fields, argument types and sample counts. The live domain suite also
+feeds fractional radial coordinates and Unicode string length into an
+asymmetric packed IES profile and compares all linear pixels to Cycles.

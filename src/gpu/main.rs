@@ -622,6 +622,16 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
             let start = data.len();
             data.resize(start + shader_materials.len(), [0.; 4]);
             let mut offsets = vec![0; scene.materials.len()];
+            let query_table = data.len();
+            if let Some(tree) = scene
+                .shaders
+                .iter()
+                .flatten()
+                .map(|s| s.query_data())
+                .find(|t| !t.is_empty())
+            {
+                data.extend_from_slice(tree);
+            }
             let glass_table = data.len();
             if scene.shaders.iter().flatten().any(|s| s.uses_glass_table()) {
                 br::pack_glass_table(&mut data);
@@ -632,6 +642,7 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                     shader.pack(
                         &mut data,
                         glass_table,
+                        query_table,
                         *scene.boundaries.get(&i).unwrap_or(&1),
                         |out, m| mapping(out, m, false),
                     );

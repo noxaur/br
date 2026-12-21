@@ -111,6 +111,58 @@ its defining scope. A direct runtime path, occlusion or geometry iteration count
 Blender's constant-count diagnostic and forwards the initial values. Eevee-only outputs
 are disconnected in Cycles and the exporter reports the affected socket.
 
+## Mesh queries
+
+A surface program may use triangle queries from a normal chain, an emission
+branch or another value expression. The two records below cast a ray from
+the shading point and compute a beveled normal for object 7.
+
+```text
+node paint p position
+node paint dir color 0 0 -1
+node paint reach value 2
+node paint result raycast p dir reach 7 2 0
+node paint radius value 0.05
+node paint rounded bevel radius 7 8
+```
+
+`raycast` takes a position, direction, maximum ray parameter, source object
+number, flags and output field. Bit 0 restricts hits to that object. Bit 1
+applies a small minimum distance for a ray starting on the surface. Offset
+bump evaluations raise the minimum distance to 1.1 times the sample offset.
+An object with a trailing `noraycast` is invisible to global queries.
+
+| Field | Triple |
+| --- | --- |
+| 0 | Hit, same object, distance. A miss returns the requested maximum distance. |
+| 1 | Hit position |
+| 2 | Facing shading normal |
+| 3 + 2k | Interpolated RGB or vector in corner slot k, counted from the last graph attribute |
+| 4 + 2k | Alpha in X for the same slot |
+
+Missing hit data reads as zero. The exporter reserves space for named hit
+attributes together with local attributes within the eight corner slots.
+Queries currently require triangle geometry. They use the exported position
+sample and do not interpolate the hierarchy between shutter samples.
+
+`bevel` takes a scalar radius, object number and 1–128 samples. The interpreter
+projects cubic disk samples along three axes and weights the local intersections
+by their projected densities. The sampler uses hit barycentrics for its seed,
+accumulates all intersections and skips diffuse and shadow paths. Cycles uses
+path random numbers, a bounded hit reservoir and a minimum PDF test. A linked
+normal receives the difference between the rounded and initial shading normals.
+
+## Tabulated inputs
+
+Packed Type C IES with TILT=NONE uses cubic interpolation of the angular
+photometry and the Cycles D65 conversion. Preetham and Hosek-Wilkie sky
+responses use isolated directional textures from Blender. The material
+program evaluates the direction at each hit. These textures are filtered
+approximations. Radial Tiling computes segment IDs directly. For constant
+sides and roundness it samples Blender's field in polar coordinates for
+the remaining outputs. Sharp sector boundaries and very large radii can
+differ from direct evaluation.
+
 ## Shading decisions
 
 - Generated coordinates follow original points or Blender’s propagated rest positions. Recomputing from deformed bounds makes textures slide. Missing correspondence still warns.

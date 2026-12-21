@@ -430,7 +430,7 @@ class ShaderGraph:
     def check_capacity(self):
         # Match Builder's byte addresses before committing an export. Texture
         # instructions store three components even for a scalar result.
-        triples = {"color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
+        triples = {"bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
                    "window", "attribute", "image", "tangent_normal", "bump", "uv", "position", "combine",
                    "fractal_color", "fractal4_color", "gabor", "voronoi_color", "voronoi_position",
                    "voronoi1_color", "voronoi1_w", "voronoi4_color", "voronoi4_position",
@@ -1994,13 +1994,16 @@ class ShaderGraph:
             return self.vector_rotate(node, read)
         if kind == "VECT_TRANSFORM":
             return self.vector_transform(node, read)
-        if kind == "BEVEL" and self.whole_program and self.material:
-            # Retain the complete underlying closure and normal chain when
-            # the ray-traced bevel query is unavailable.
+        if kind == "BEVEL" and self.material:
+            if self.render_mesh is None or not hasattr(self, "query_object"):
+                raise ValueError("Bevel requires a mesh surface")
+            self.per_instance = True
             normal = node.inputs["Normal"]
-            value = read(normal) if normal.is_linked else (self.displaced_normal or self.emit("normal"))
-            warn("material %s: Bevel effect omitted, following its Normal input" % self.material.name)
-            return value
+            base = read(normal) if normal.is_linked else self.displaced_normal
+            bevel = self.emit("bevel", read(node.inputs["Radius"]), str(self.query_object), str(node.samples))
+            if base:
+                return self.unit_vector(self.emit("add", base, self.emit("sub", bevel, self.emit("normal"))))
+            return bevel
         if kind == "BUMP":
             return self.bump(node, read)
         if kind == "NORMAL_MAP":
@@ -2151,6 +2154,26 @@ class ShaderGraph:
             return self.constant((*self.instance_uv, 0))
         if kind == "UVMAP" and (not node.from_instancer or self.particle_path):
             return self.uv(node.uv_map)
+        if kind == "MATERIAL_RAYCAST":
+            if self.render_mesh is None or not hasattr(self, "query_object"):
+                raise ValueError("Raycast requires a mesh surface")
+            self.per_instance = True
+            position, direction, length = node.inputs[:3]
+            origin = read(position) if position.is_linked else self.emit("position")
+            ray = read(direction) if direction.is_linked else self.emit("normal")
+            flags = int(node.only_local) | (2 if not position.is_linked else 0)
+            field = {"Hit Position": 1, "Hit Normal": 2}.get(socket.identifier, 0)
+            lane = {"Is Hit": "x", "Self Hit": "y", "Hit Distance": "z"}.get(socket.identifier)
+            if socket.identifier.startswith("Attribute_"):
+                source = node.inputs[3 + int(socket.identifier.split("_")[1])]
+                if source.is_linked or source.default_value not in self.query_attributes:
+                    raise ValueError("unsupported Raycast attribute " + source.name)
+                slot = self.query_attributes.index(source.default_value)
+                field = 3 + 2*slot + int(socket.identifier.endswith("_Alpha"))
+                if socket.type == "VALUE":
+                    lane = "x"
+            value = self.emit("raycast", origin, ray, read(length), str(self.query_object), str(flags), str(field))
+            return self.emit(lane, value) if lane else value
         if kind == "ShaderNodeRadialTiling":
             vector = node.inputs["Vector"]
             position = read(vector) if vector.is_linked else self.local_position(True)
@@ -3860,8 +3883,7 @@ def material_params(mat, images, graph=None):
             # A Diffuse BSDF with Roughness is Oren-Nayar, which only a surface program carries.
             rough_diffuse = shader.type == "BSDF_DIFFUSE" and (
                 shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0)
-            # A Bevel output can wrap a full procedural bump chain. Compile
-            # its input even when the bevel query itself is unavailable.
+            # Bevel and its input normal chain need the surface program.
             bevel = (shader.type in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED"}
                      and shader.inputs["Normal"].is_linked
                      and shader.inputs["Normal"].links[0].from_node.type == "BEVEL")
@@ -6554,6 +6576,34 @@ def traced_instances(dg, tris, lights):
                 span["start"] -= len(tris)
 
 
+def raycast_attributes():
+    # Hits can land on a mesh exported before the calling material. Reserve
+    # named fields at the end of each corner record in reverse slot order.
+    trees = [m.node_tree for m in bpy.data.materials if m.node_tree]
+    trees.extend(t for t in bpy.data.node_groups if t.bl_idname == "ShaderNodeTree")
+    names = set()
+    for tree in trees:
+        for node in tree.nodes:
+            if node.type != "MATERIAL_RAYCAST":
+                continue
+            for output in node.outputs:
+                if output.is_linked and output.identifier.startswith("Attribute_"):
+                    source = node.inputs[3 + int(output.identifier.split("_")[1])]
+                    if not source.is_linked and source.default_value:
+                        names.add(source.default_value)
+    return sorted(names)
+
+
+def raycast_records(mesh, triangle, names):
+    for name in reversed(names):
+        attr = mesh.attributes.get(name)
+        indices = {"CORNER": triangle.loops, "POINT": triangle.vertices, "FACE": (triangle.polygon_index,)*3}
+        if not attr or attr.domain not in indices:
+            yield " graph_attr " + f(*([0]*12))
+        else:
+            yield " graph_attr " + f(*(x for i in indices[attr.domain] for x in attribute_value(attr, i)))
+
+
 def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
@@ -6562,6 +6612,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
     assets = {}
     # Alternate light records with finite radii and visibility for glass rays.
     objects = 0
+    query_attributes = raycast_attributes()[:8]
     material_ids, images, mappings, normals, bumps, packed, coats = {}, {}, {}, {}, {}, {}, {}
     graphs = {}
     # A render depsgraph already applies render visibility, including instances of sources that are
@@ -6891,6 +6942,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     if inst.particle_system:
                         graphs[n].particle_settings = inst.particle_system.settings
                         graphs[n].particle_index = inst.persistent_id[0]
+                graphs[n].query_object = objects
+                graphs[n].query_attributes = query_attributes
                 graphs[n].depsgraph = dg
                 color, mappings[n], normals[n], bumps[n], principled, emission = material_params(
                     mt, images, graph=graphs[n])
@@ -6991,7 +7044,10 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             op == "closure_subsurface" and any(mode in args for mode in ("walk", "skin", "legacy"))
             for n in names if n in graphs for op, *args in graphs[n].nodes)
         options = link_options(ob, groups, shadows, inst)
-        tagged = tagged or bool(options)
+        if not getattr(ob, "visible_raycast", True):
+            options += " noraycast"
+        tagged = tagged or bool(options) or any(
+            op in {"raycast", "bevel"} for n in names if n in graphs for op, *_ in graphs[n].nodes)
         if tagged:
             tris.append("object %d" % objects + options)
             objects += 1
@@ -7019,6 +7075,10 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
             if n in graphs and graphs[n].attributes:
                 line += "".join(graphs[n].attribute_records(me, t, frames, corners, graph_normal_matrix))
+            if query_attributes:
+                if n in graphs and len(graphs[n].attributes) + len(query_attributes) > 8:
+                    raise ValueError("Raycast and local attributes exceed eight corner fields")
+                line += "".join(raycast_records(me, t, query_attributes))
             if n in graph_layers:
                 data = me.uv_layers[graph_layers[n]].data
                 uv = [c for i in t.loops for c in data[i].uv]
