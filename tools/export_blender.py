@@ -422,6 +422,7 @@ class ShaderGraph:
         self.nodes = {}
         self.outputs = {}
         self.scope = (None, {})
+        self.call_depth = 0
         self.visiting = set()
         self.bindings = {}
         self.whole_program = False
@@ -902,10 +903,12 @@ class ShaderGraph:
             return socket.default_value
         source = self.source(socket)
         if socket.type == "CLOSURE":
-            if source is None or source.type != socket.type:
-                raise ValueError("missing closure definition")
+            if source is None:
+                return None
+            if source.type != socket.type:
+                raise ValueError("invalid closure definition")
             return self.output(source, path)
-        if socket.type in {"BUNDLE", "MENU"}:
+        if socket.type in {"BUNDLE", "MENU", "STRING"}:
             if source is None or source.type != socket.type:
                 return {} if socket.type == "BUNDLE" else socket.default_value
             return self.output(source, path)
@@ -945,7 +948,7 @@ class ShaderGraph:
             return self.outputs[key]
         if key in self.visiting:
             raise ValueError("cycle at %s" % socket.node.name)
-        if len(self.visiting) >= 128:
+        if len(self.visiting) - self.call_depth >= 128:
             raise ValueError("shader graph exceeds 128 nested links")
         # Nested groups can expand exponentially even when expressions coincide.
         if not self.remaining:
@@ -1007,10 +1010,11 @@ class ShaderGraph:
             print("export_blender: %s: Iterations input has to be a constant value. "
                   "Cycles uses zero iterations." % start.name, file=sys.stderr)
             return self.input(next(s for s in start.inputs if s.identifier == socket.identifier), path)
-        count = evaluator.input(iterations, path)
-        if count.size != 1 or not math.isfinite(count.item()):
-            raise ValueError("nonuniform Repeat count")
-        count = max(0, int(count.item()))
+        if source and source.node.type in {"NodeClosureInput", "REPEAT_INPUT"}:
+            count = self.static_integer(iterations, path)
+        else:
+            count = evaluator.static_integer(iterations, path)
+        count = max(0, count)
         if count > self.remaining:
             raise ValueError("Repeat exceeds shader expansion limit")
         items = [s for s in end.inputs if s.identifier != "__extend__"]
@@ -1027,21 +1031,59 @@ class ShaderGraph:
             values = {s.identifier: self.scoped_input(s, path, scope) for s in items}
         return values[socket.identifier]
 
+    def scalar_literal(self, value):
+        if isinstance(self, EvaluatedGraph):
+            return value.item() if value.size == 1 else None
+        return next((float(k[1]) for k, name in self.nodes.items() if name == value and k[0] == "value"), None)
+
+    def static_integer(self, socket, path):
+        value = self.scalar_literal(self.input(socket, path))
+        if value is None or not math.isfinite(value):
+            raise ValueError("nonuniform " + socket.name)
+        return int(value)
+
+    def empty_socket(self, socket):
+        if socket.type == "SHADER":
+            return Surface(self.emit("closure_empty"))
+        if socket.type == "BUNDLE":
+            return {}
+        if socket.type == "CLOSURE":
+            return None
+        if socket.type in {"MENU", "STRING"}:
+            return ""
+        return self.constant((0, 0, 0) if socket.type in {"VECTOR", "RGBA"} else 0)
+
     def call_closure(self, socket, path):
         call = socket.node
-        end, definition, captured = self.input(call.inputs["Closure"], path)
+        closure = self.input(call.inputs[0], path)
+        if closure is None:
+            # A null closure follows the muted node's internal links.
+            for link in call.internal_links:
+                if link.to_socket == socket:
+                    return self.input(link.from_socket, path)
+            return self.empty_socket(socket)
+        if self.call_depth + len(path) >= bpy.context.preferences.system.nodes_stack_limit:
+            print("export_blender: %s: Nodes stack limit reached (too many levels of nested nodes)" %
+                  call.name, file=sys.stderr)
+            return self.empty_socket(socket)
+        end, definition, captured = closure
         start = self.zone_input(end, "NodeClosureInput")
         bindings = captured[1].copy()
         for output in start.outputs:
             if output.is_linked:
-                argument = call.inputs.get(output.name)
+                # Input zero is the callee. A parameter can itself be named Closure.
+                argument = next((s for s in list(call.inputs)[1:] if s.name == output.name), None)
                 if argument is None or argument.type != output.type:
                     raise ValueError("unmatched closure argument " + output.name)
                 bindings[definition, output] = self.input(argument, path)
         result = end.inputs.get(socket.name)
         if result is None or result.type != socket.type:
             raise ValueError("unmatched closure result " + socket.name)
-        return self.scoped_input(result, definition, (object(), bindings))
+        self.call_depth += 1
+        try:
+            return self.scoped_input(result, definition, (object(), bindings))
+        finally:
+            self.call_depth -= 1
 
     def route(self, node, socket, path):
         """Inline typed routing nodes. Keep bundle fields lazy in their defining group."""
@@ -1052,13 +1094,7 @@ class ShaderGraph:
             return self.input(s, path)
 
         def empty():
-            if socket.type == "SHADER":
-                return Surface(self.emit("closure_empty"))
-            if socket.type == "BUNDLE":
-                return {}
-            if socket.type == "MENU":
-                return ""
-            return self.constant((0, 0, 0) if socket.type in {"VECTOR", "RGBA"} else 0)
+            return self.empty_socket(socket)
 
         def choose(factor, off, on):
             if socket.type == "SHADER":
@@ -1096,13 +1132,21 @@ class ShaderGraph:
         if kind in {"SWITCH", "NodeEnableOutput"}:
             if not control.is_linked:
                 return read(values[-1]) if control.default_value else (read(values[0]) if kind == "SWITCH" else empty())
-            return choose(read(control), read(values[0]) if kind == "SWITCH" else empty(), read(values[-1]))
+            factor = read(control)
+            literal = self.scalar_literal(factor)
+            if literal is not None:
+                return read(values[-1]) if literal else (read(values[0]) if kind == "SWITCH" else empty())
+            return choose(factor, read(values[0]) if kind == "SWITCH" else empty(), read(values[-1]))
         if not control.is_linked:
             i = control.default_value
             return read(values[i]) if 0 <= i < len(values) else empty()
         # Each comparison has a binary result after conversion to integer.
         # The unmatched branch is the socket type's default.
         index = read(control)
+        literal = self.scalar_literal(index)
+        if literal is not None:
+            i = int(literal)
+            return read(values[i]) if 0 <= i < len(values) else empty()
         result = empty()
         for i, value in enumerate(values):
             delta = self.emit("sub", index, self.constant(i))
@@ -1114,7 +1158,7 @@ class ShaderGraph:
         # Interface names need not be unique. Identifiers pair sockets across the boundary.
         for target in node.inputs:
             if target.identifier == socket.identifier and target.enabled and target.type == socket.type:
-                if target.type not in {"VALUE", "INT", "BOOLEAN", "VECTOR", "RGBA", "SHADER", "BUNDLE", "MENU"}:
+                if target.type not in {"VALUE", "INT", "BOOLEAN", "VECTOR", "RGBA", "SHADER", "BUNDLE", "MENU", "STRING", "CLOSURE"}:
                     raise ValueError("unsupported group socket %s (%s)" % (socket.name, socket.type))
                 return self.input(target, path)
         raise ValueError("missing group socket %s.%s" % (node.name, socket.name))
@@ -1850,6 +1894,25 @@ class ShaderGraph:
             return self.input(s, path)
 
         kind = node.type
+        if kind == "INPUT_STRING":
+            return node.string
+        if kind == "STRING_LENGTH":
+            return self.constant(len(read(node.inputs["String"])))
+        if kind == "SLICE_STRING":
+            text = read(node.inputs["String"])
+            start = max(0, self.static_integer(node.inputs["Position"], path))
+            length = max(0, self.static_integer(node.inputs["Length"], path))
+            return text[start:start + length]
+        if kind == "FunctionNodeMatchString":
+            text, key = read(node.inputs["String"]), read(node.inputs["Key"])
+            mode = read(node.inputs["Operation"])
+            if mode == "Starts With":
+                return self.constant(int(text.startswith(key)))
+            if mode == "Ends With":
+                return self.constant(int(text.endswith(key)))
+            if mode == "Contains":
+                return self.constant(int(key in text))
+            raise ValueError("unsupported string match " + mode)
         if kind == "FunctionNodeInputMenu":
             return node.value
         if kind == "INPUT_SCENE_TIME":
@@ -2454,7 +2517,8 @@ class EvaluatedGraph(ShaderGraph):
             return values[:, :3]
         if node.type == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER":
             return super().lower(node, socket, path)
-        if node.type not in {"INPUT_VECTOR", "INPUT_INT", "GROUP", "GROUP_INPUT", "REROUTE", "VALUE", "RGB", "MATH", "VECT_MATH",
+        if node.type not in {"INPUT_STRING", "STRING_LENGTH", "SLICE_STRING", "FunctionNodeMatchString",
+                             "INPUT_VECTOR", "INPUT_INT", "GROUP", "GROUP_INPUT", "REROUTE", "VALUE", "RGB", "MATH", "VECT_MATH",
                              "CLAMP", "MIX", "MIX_RGB", "MAP_RANGE", "COMBXYZ", "COMBRGB", "COMBINE_COLOR",
                              "SEPXYZ", "SEPRGB", "SEPARATE_COLOR", "RGBTOBW", "INVERT", "BRIGHTCONTRAST",
                              "MAPPING", "VALTORGB", "HUE_SAT", "TEX_GRADIENT", "TEX_CHECKER",
