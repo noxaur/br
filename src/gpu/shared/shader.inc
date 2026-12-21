@@ -265,7 +265,7 @@ struct ShaderSurface {
     int glassFlags;
     BR_VEC sheetTint;
     float boundary;
-    bool translucent, toon;
+    bool translucent, toon, glossyToon, ggxRefraction;
     float size, refraction;
     BR_VEC averageNormal;
     int hairKind;
@@ -273,7 +273,10 @@ struct ShaderSurface {
     float hairIor, hairOffset;
     BR_FRAME hairTable;
     BR_VEC etaMetal, kMetal;
-    bool physicalMetal, beckmann;
+    bool physicalMetal, beckmann, glossy, ashikhmin;
+    BR_VEC edgeLoss;
+    bool portal;
+    BR_VEC portalPosition, portalDirection;
 };
 // Keep hair parameters in the selected closure through the by-value
 // ShaderSurface and PrincipledMs calls, including nested Mix Shader graphs.
@@ -287,11 +290,13 @@ BR_FN Hair surfaceHair(ShaderSurface lobe, BR_VEC albedo, BR_VEC n, BR_VEC ng, B
     }
     return hair;
 }
-BR_FN float toonWeight(ShaderSurface lobe, float c) {
+BR_FN float toonWeight(ShaderSurface lobe, BR_VEC n, BR_VEC wo, BR_VEC wi) {
     // A negative size marks Oren-Nayar (closure 17), weighted by orenWeight instead.
     if (!lobe.toon || lobe.size<0) return 1;
     float limit=lower(1.f,lobe.size+lobe.roughness)*1.57079632679f;
-    float theta=acos(lower(1.f,higher(c,0.f)));
+    float c=dot(n,wi);
+    float axis=lobe.glossyToon ? 2*dot(n,wo)*c-dot(wo,wi) : c;
+    float theta=acos(lower(1.f,higher(axis,0.f)));
     if (theta>=limit || c<=0) return 0;
     float falloff=lobe.roughness>0 ? lower(1.f,(lobe.size+lobe.roughness-theta*0.63661977237f)/lobe.roughness) : 1.f;
     return falloff/(2*(1-cos(limit))*c);
@@ -348,11 +353,120 @@ BR_FN BR_VEC shaderNormal(float packed, BR_LOCAL const float *r) {
     BR_VEC n = shaderTriple(packed,r);
     return dot(n,n)>1e-30f ? BR_NORM(n) : BR_VEC{};
 }
+// Stackless triangle hierarchy shared with shader/raycast.rs. The escape
+// offset is measured in frames from this node, including its descendants.
+BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
+                                  int object, bool localOnly, int field, float minT,
+                                  BR_VEC center, BR_VEC normal, float radius, float radial, float prob) {
+    BR_VEC result = {0,0,field == 0 ? limit : 0.f};
+    int end = BR_BITS(tree[0].w);
+    for (int j=0; j<end;) {
+        auto lo=tree[j], hi=tree[j+1];
+        int next=j+BR_BITS(lo.w);
+        float nearT=minT, farT=limit;
+        for (int k=0; k<3; ++k) {
+            float a=k==0 ? lo.x : k==1 ? lo.y : lo.z;
+            float b=k==0 ? hi.x : k==1 ? hi.y : hi.z;
+            float x=k==0 ? o.x : k==1 ? o.y : o.z;
+            float v=k==0 ? d.x : k==1 ? d.y : d.z;
+            if (v==0) {
+                if (x<a || x>b) farT=-1;
+            } else {
+                float s=(a-x)/v, t=(b-x)/v;
+                nearT=higher(nearT,lower(s,t));
+                farT=lower(farT,higher(s,t));
+            }
+        }
+        if (nearT>farT) { j=next; continue; }
+        if (hi.w==0) { j+=2; continue; }
+        auto face=tree+j+2;
+        j=next;
+        bool same=BR_BITS(face[0].w)==object;
+        if (localOnly ? !same : face[1].w!=0) continue;
+        BR_VEC a=BR_GET(face[0]), b=BR_GET(face[1]), c=BR_GET(face[2]);
+        BR_VEC p=cross(d,c), s=o-a, q=cross(s,b);
+        float det=dot(b,p);
+        if (det==0) continue;
+        float u=dot(s,p)/det, v=dot(d,q)/det, t=dot(c,q)/det;
+        if (!(u>=0 && v>=0 && u+v<=1 && t>minT && t<limit)) continue;
+        if (field==19) {
+            BR_VEC g=BR_NORM(cross(b,c)), delta=o+d*t-center;
+            BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
+            if (dot(n,n)<1e-20f) n=g;
+            float pdf=prob*fabs(dot(g,d)), cosine=dot(g,normal);
+            float falloff=higher(0,safe_div(radius-sqrt(dot(delta,delta)),radius-radial));
+            result=result+BR_NORM(n)*(pdf*16/(1+3*cosine*cosine)*falloff*falloff*falloff);
+            continue;
+        }
+        limit=t;
+        if (field==0) result=BR_VEC{1.f,same ? 1.f : 0.f,t};
+        else if (field==1) result=o+d*t;
+        else if (field==2) {
+            BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
+            BR_VEC g=cross(b,c);
+            if (dot(n,n)<1e-20f) n=g;
+            result=BR_NORM(n)*((dot(g,d)>0)==(dot(n,g)>0) ? -1.f : 1.f);
+        } else {
+            int slot=(field-3)/2;
+            result=BR_VEC{};
+            if (slot<int(face[2].w)) {
+                auto attr=face+6+3*slot;
+                result=BR_GET(attr[0])*(1-u-v)+BR_GET(attr[1])*u+BR_GET(attr[2])*v;
+                if ((field-3)%2) result.x=attr[0].w*(1-u-v)+attr[1].w*u+attr[2].w*v;
+            }
+        }
+    }
+    return result;
+}
+// Cubic disk samples with the three projection axes of Cycles bevel.h.
+BR_NOINLINE BR_VEC shaderBevel(BR_FRAME tree, ShaderContext ctx, BR_VEC p, float radius,
+                                int object, int samples) {
+    if (radius<=0 || ctx.path.fromDiffuse || ctx.path.shadow || dot(ctx.geometric,ctx.geometric)==0)
+        return ctx.normal;
+    BR_VEC n=ctx.geometric, a=bumpAxis(n), b=cross(n,a), sum={};
+    unsigned y=unsigned(BR_BITS(ctx.bary.y));
+    unsigned state=unsigned(BR_BITS(ctx.bary.x)) ^ ((y<<16)|(y>>16));
+    for (int i=0; i<samples; ++i) {
+        state=1664525u*state+1013904223u;
+        float pick=(i+((state>>8)+.5f)/16777216.f)/samples;
+        BR_VEC axis=n, tangent=a, bitangent=b;
+        float angle=pick*2, prob=.5f;
+        if (pick>=.75f) { axis=b; bitangent=n; angle=pick*4-3; prob=.25f; }
+        else if (pick>=.5f) { axis=a; tangent=n; angle=pick*4-2; prob=.25f; }
+        state=1664525u*state+1013904223u;
+        float xi=((state>>8)+.5f)/16777216.f, x=.25f;
+        for (int step=0; step<10; ++step) {
+            float f=x*x*(10+x*(-20+x*(15-4*x)))-xi;
+            float slope=20*x*(1-x)*(1-x)*(1-x);
+            if (fabs(f)<1e-6f || slope==0) break;
+            x=lower(1,higher(0,x-f/slope));
+        }
+        float radial=radius*x, h=sqrt(higher(0,radius*radius-radial*radial));
+        angle*=6.28318530718f;
+        BR_VEC origin=p+axis*h+(tangent*cos(angle)+bitangent*sin(angle))*radial;
+        sum=sum+shaderRaycast(tree,origin,axis*(-1.f),2*h,object,true,19,0,p,n,radius,radial,prob);
+    }
+    return dot(sum,sum)<=1e-20f ? ctx.normal : BR_NORM(sum)*(ctx.backfacing ? -1.f : 1.f);
+}
 BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
                        ShaderContext ctx, BR_LOCAL float *r, int begin, int end, bool shifted) {
     const int first = 7;
     for (int i = begin; i < end; ++i) {
         auto inst = program[4 + i];
+        if (inst.x == -42) {
+            auto args = program[4+i+1];
+            BR_VEC o=shaderTriple(inst.y,r), d=shaderTriple(inst.z,r);
+            float minT = higher(ctx.queryMin, args.z>=2 ? 1e-5f : 0.f);
+            auto tree=program-BR_BITS(args.x);
+            BR_VEC result=args.w>18 ? shaderBevel(tree,ctx,o,r[int(inst.w)],BR_BITS(args.y),int(args.w)-18)
+                : shaderRaycast(tree,o,d,r[int(inst.w)],BR_BITS(args.y),int(args.z)%2!=0,int(args.w),
+                                minT,BR_VEC{},BR_VEC{},0,0,0);
+            r[first+i]=shaderFinite(result.x);
+            r[first+i+1]=shaderFinite(result.y);
+            r[first+i+2]=shaderFinite(result.z);
+            i+=2;
+            continue;
+        }
         if (inst.x == -20) {
             if (!shifted) return i;
             // Normal layers from earlier bumps were copied from the center.
@@ -458,12 +572,14 @@ BR_FN void shaderBumpOffset(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners,
         float height[2];
         for (int axis = 0; axis < 2; ++axis) {
             ShaderContext shifted = ctx;
+            BR_VEC dp = axis ? ctx.dpdy : ctx.dpdx;
+            shifted.queryMin = 1.1f*width*sqrt(dot(dp,dp));
             float2 db = axis ? ctx.dbdy : ctx.dbdx;
             shifted.bary.x += db.x*width;
             shifted.bary.y += db.y*width;
             float scratch[256];
             for (int k=0; k<first+i; ++k) scratch[k]=r[k];
-            BR_VEC p = position + (axis ? ctx.dpdy : ctx.dpdx)*width;
+            BR_VEC p = position + dp*width;
             scratch[1]=p.x; scratch[2]=p.y; scratch[3]=p.z;
             float2 duv = axis ? ctx.duvdy : ctx.duvdx;
             scratch[4]+=duv.x*width; scratch[5]+=duv.y*width;
@@ -511,12 +627,14 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         float height[2];
         for (int axis = 0; axis < 2; ++axis) {
             ShaderContext shifted = ctx;
+            BR_VEC dp = axis ? ctx.dpdy : ctx.dpdx;
+            shifted.queryMin = 1.1f*width*sqrt(dot(dp,dp));
             float2 db = axis ? ctx.dbdy : ctx.dbdx;
             shifted.bary.x += db.x*width;
             shifted.bary.y += db.y*width;
             float scratch[256];
             for (int k=0; k<first+i; ++k) scratch[k]=r[k];
-            BR_VEC p = position + (axis ? ctx.dpdy : ctx.dpdx)*width;
+            BR_VEC p = position + dp*width;
             scratch[1]=p.x; scratch[2]=p.y; scratch[3]=p.z;
             float2 duv = axis ? ctx.duvdy : ctx.duvdx;
             scratch[4]+=duv.x*width; scratch[5]+=duv.y*width;
@@ -598,7 +716,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                         tint=tint+w*sheetTerms(shaderUnit(dot(n,ctx.incoming)),color,spec,film).t;
                     }
                 }
-                if (scatter) total += magnitude;
+                if (kind==18 ? allowPass : scatter) total += magnitude;
             } else {
                 BR_VEC rgb = {higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 if (kind == 1 && scatter) {
@@ -613,7 +731,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
             }
             if(kind!=0 && kind!=3 && kind!=6 && kind!=7 && kind!=16) {
                 BR_VEC nw=weights[i];
-                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17)
+                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17 || kind==18)
                     nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 BR_VEC n=shaderNormal(arg.w,r);
                 avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
@@ -646,6 +764,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 BR_VEC w = weights[i];
                 float magnitude = higher(w.x,higher(w.y,w.z));
                 if (leaf.x==16 || magnitude==0 || (leaf.x!=4 && leaf.x!=5 && leaf.x<8 && !(leaf.x==1 && arg.w!=0))) continue;
+                if (leaf.x==18 ? !allowPass : !scatter) continue;
                 selected = i;
                 result.attenuation = w*(1/magnitude);
                 end += magnitude;
@@ -662,15 +781,21 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 int kind = int(leaf.x);
                 if (kind==1 && arg.x!=0)
                     result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
-                if (kind==12) result.translucent=true;
+                if (kind==18) {
+                    result.portal=true;
+                    result.portalPosition=shaderTriple(extra.x,r);
+                    result.portalDirection=shaderNormal(extra.y,r);
+                } else if (kind==12) result.translucent=true;
                 else if (kind==13) {
                     result.toon=true;
+                    result.glossyToon=arg.z!=0;
                     result.size=shaderUnit(r[int(arg.x)]);
                 } else if (kind==17) {
                     result.toon=true;
                     result.size=-1-shaderUnit(r[int(arg.x)]);
                     result.roughness=1;
                 } else if (kind==14) {
+                    result.ggxRefraction=arg.z!=0;
                     result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
                     float a=result.roughness*result.roughness;
                     if(a*a>2e-10f && fabs(result.refraction-1)>=1e-4f) result.ior=result.refraction;
@@ -714,7 +839,14 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     result.physicalMetal = (int(arg.z)&4)!=0;
                     result.beckmann = (int(arg.z)&2)!=0;
                     result.multi = int(arg.z)&1;
-                    result.metallic = result.physicalMetal ? 1.f : shaderUnit(r[int(arg.x)]);
+                    result.glossy=(int(arg.z)&8)!=0;
+                    result.ashikhmin=(int(arg.z)&16)!=0;
+                    bool f82=(int(arg.z)&32)!=0;
+                    result.metallic = (result.physicalMetal || f82) ? 1.f : shaderUnit(r[int(arg.x)]);
+                    if(f82) {
+                        BR_VEC tint=shaderTriple(arg.x,r);
+                        result.edgeLoss=BR_VEC{1-shaderUnit(tint.x),1-shaderUnit(tint.y),1-shaderUnit(tint.z)};
+                    }
                     if(result.physicalMetal) {
                         result.etaMetal=shaderTriple(extra.w,r);
                         result.kMetal=shaderTriple(arg.x,r);

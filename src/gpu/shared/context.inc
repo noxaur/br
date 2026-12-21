@@ -21,6 +21,7 @@ struct ShaderPath {
 struct ShaderContext {
     BR_VEC normal, geometric, incoming, tangent, bitangent, dpdx, dpdy;
     float2 duvdx, duvdy, bary, dbdx, dbdy;
+    float queryMin;
     bool backfacing, background;
     ShaderPath path;
 };

@@ -27,7 +27,7 @@ Multiply(Geometry Position, s), o) and whose Direction is Vector Math Multiply(G
    same kind of scene is built in Blender, rendered by Cycles with a box filter, exported and rendered by RENDERER.
    Mirror cases, one with swapped operand order, must export without warnings and match Cycles and the analytic
    model on every pixel that maps to a single emitter. Cycles must match the model too, so a wrong model fails.
-   Unsupported graphs must make the exporter warn about the Ray Portal and leave out `mirror`: Direction signs that
+   General portal programs must also handle independently transformed vectors without a legacy mirror record: Direction signs that
    are not the negated Position signs, a sign of 0.5, and a mirrored Direction with an unmirrored Position.
 """
 import argparse
@@ -409,7 +409,7 @@ CYCLES_SPP = 16
 # name: signs, operand order swapped
 LIVE = {"mirror_x": ((-1, 1, 1), False), "mirror_yz": ((1, -1, -1), True), "mirror_xyz": ((-1, -1, -1), False)}
 # name: (Position signs or None, Direction signs or None): graphs the exporter must refuse.
-UNSUPPORTED = {"direction_not_negated": ((-1, 1, 1), (-1, 1, 1)),
+INDEPENDENT = {"direction_not_negated": ((-1, 1, 1), (-1, 1, 1)),
                "half_sign": ((.5, 1, 1), (-.5, -1, -1)),
                "direction_only": (None, (1, -1, -1))}
 
@@ -469,11 +469,8 @@ def live_cycles(render, blender, exporter):
             if warnings:
                 failures.append(f"{name}: exporter warned: {'; '.join(warnings)}")
             text = scene.read_text()
-            portals = [l.split() for l in text.splitlines() if l.startswith("mat ") and " portal " in l]
-            got = [w[w.index("mirror") + 1:w.index("mirror") + 4] for w in portals if "mirror" in w]
-            if len(got) != 1 or [float(v) for v in got[0]] != list(signs):
-                failures.append(f"{name}: exported portal records {[' '.join(w) for w in portals]} do not carry "
-                                f"mirror {fmt(*signs)}")
+            if text.count(" closure_portal ") != 1 or " mirror " in text:
+                failures.append(f"{name}: expected a single portal closure in the exported program")
             # Reuse the exported camera: the model checks pixels in the frame br actually renders.
             cam = next((l.split() for l in text.splitlines() if l.startswith("camera ")), None)
             if cam is None:
@@ -496,7 +493,7 @@ def live_cycles(render, blender, exporter):
                     failures.append(f"{name}: pixel ({i % W},{i // W}) br {[round(c, 4) for c in ours[i]]} vs "
                                     f"Cycles {[round(c, 4) for c in cycles[i]]}")
                     break
-        for name, (psigns, dsigns) in UNSUPPORTED.items():
+        for name, (psigns, dsigns) in INDEPENDENT.items():
             case = make_case(2000)
             spec = dict(blend=str(tmp / f"{name}.blend"), out="", spp=1, w=W, h=H, fov=FOV, eye=case["eye"],
                         target=case["target"], up=case["up"], render=False, emitters=[],
@@ -510,14 +507,13 @@ def live_cycles(render, blender, exporter):
                 continue
             scene = tmp / f"{name}.br"
             code, log, warnings = export(blender, exporter, spec["blend"], scene)
-            if code or not scene.is_file():
-                failures.append(f"{name}: exporter failed on an unsupported graph instead of warning: {log[-800:]}")
+            if code or not scene.is_file() or warnings:
+                failures.append(f"{name}: portal graph did not compile cleanly: {warnings or log[-800:]}")
                 continue
-            if not any("gate" in w and "Ray Portal" in w for w in warnings):
-                failures.append(f"{name}: exporter did not warn about the unsupported Ray Portal graph "
-                                f"(warnings: {warnings})")
+            if scene.read_text().count(" closure_portal ") != 1:
+                failures.append(f"{name}: missing portal closure")
             if any(" mirror " in l for l in scene.read_text().splitlines()):
-                failures.append(f"{name}: exporter wrote a mirror record for an unsupported graph")
+                failures.append(f"{name}: exporter wrote a mirror record for independent vectors")
     return failures
 
 

@@ -1,0 +1,17 @@
+{
+  "family": "property",
+  "name": "raycast",
+  "seed": 595210,
+  "index": 1,
+  "replay": {
+    "case": {
+      "same": 1,
+      "hidden": 1,
+      "local": 1,
+      "distance": 6,
+      "reach": 6,
+      "field": 4,
+      "seed": 999
+    }
+  }
+}

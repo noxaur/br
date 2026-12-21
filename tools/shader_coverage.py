@@ -32,7 +32,8 @@ FAMILIES = {
 EXCLUDED = set("""CustomGroup EeveeSpecular ShaderToRGB LightAccumulation LightEvaluation
     LightIterInternalInput LightIterInternalOutput LightInfo ShadowRaycast""".split())
 # Curated image evidence only. See docs/shader-coverage.md for exact scopes and links.
-PARTIAL = set("""AmbientOcclusion LightPath NewGeometry Raycast TexCoord UVMap Value
+PARTIAL = set("""TexIES TexSky Bevel RadialTiling VectorCurve BsdfMetallic BsdfRefraction BsdfToon
+    AmbientOcclusion LightPath NewGeometry Raycast TexCoord UVMap Value
     Attribute CameraData Fresnel LayerWeight ObjectInfo RGB Tangent VertexColor Wireframe
     TexBrick TexChecker TexGabor TexGradient TexMagic TexVoronoi TexWave TexWhiteNoise
     Blackbody BrightContrast Clamp Gamma Invert Mix Normal RGBToBW SeparateColor VectorRotate VectorTransform

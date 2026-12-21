@@ -75,11 +75,47 @@ A scene record that may appear once (`camera`, `clip_start`, `clip_end`, `pixel_
 
 ## Texture rows
 
-A `tex NAME WIDTH HEIGHT linear|srgb` record is followed by HEIGHT `row` records of WIDTH texels, each texel three
-little-endian float32 values in hexadecimal. The first row is v = 0, the bottom of the image, which is also the
+A `row_rle` may replace any ordinary row up to 65535 texels wide. Each run consists of
+a four-digit hexadecimal count followed by one 24-digit RGB texel, with no separators.
+Counts must be positive and sum to the declared width. Both row forms use the same
+range and finite-value checks. For example, `row_rle 00023f8000000000000000000000`
+represents two red texels.
+
+A `tex NAME WIDTH HEIGHT linear|srgb` record is followed by HEIGHT rows of WIDTH texels.
+A `row` contains three float32 bit patterns per texel in RGB order, each written as eight hex digits,
+most significant digit first. The first row is v = 0, the bottom of the image, which is also the
 order Blender stores pixels in. Texel x of row y covers u in [x, x + 1) / WIDTH and v in [y, y + 1) / HEIGHT.
 
 ```sh
 # A 1 x 2 texture, red at the bottom (v = 0) and green at the top (v = 1).
-python3 -c 'import struct; print("tex t 1 2 linear"); [print("row " + struct.pack("<3f", *c).hex()) for c in ((1, 0, 0), (0, 1, 0))]'
+python3 -c 'import struct; print("tex t 1 2 linear"); [print("row " + struct.pack(">3f", *c).hex()) for c in ((1, 0, 0), (0, 1, 0))]'
 ```
+
+### Mesh query replays
+
+```sh
+python3 tests/blackbox.py build/br --only raycast --extended --seed 595211
+python3 tests/blackbox.py build/br --only bevel --extended --seed 595211
+python3 tests/blackbox.py build/br --only shader-query --extended --seed 595211
+python3 tests/blackbox.py build/br --replay tests/raycast_replay.json
+```
+
+The ray oracle varies object identity, local visibility, maximum distance
+and the returned field. The saved replay reads alpha through a local ray
+on a globally hidden object. The planar bevel oracle preserves a constant
+normal across the triangle seam. The rejection cases exercise malformed
+flags, fields, argument types and sample counts. The live domain suite also
+feeds fractional radial coordinates and Unicode string length into an
+asymmetric packed IES profile and compares all linear pixels to Cycles.
+
+### Wave minima
+
+```sh
+python3 tests/blackbox.py build/br-metal --only wave-divide --extended --seed 595211
+python3 tests/blackbox.py build/br-metal --replay tests/wave_divide_replay.json
+```
+
+At the first nonzero step of a sinusoidal Wave, dividing 2⁻²⁵ by the
+texture should give one. The reduced Metal failure produced 1.233497.
+The property varies the period and the distance from a minimum, including
+exact zero where Divide must return zero.

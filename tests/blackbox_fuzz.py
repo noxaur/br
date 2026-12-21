@@ -639,6 +639,13 @@ def _texture_cases():
         return scene(rng, t)
 
 
+    def bad_run(rng):
+        w, h = dims(rng)
+        t = _tex(rng, 't', w, h)
+        count = rng.choice(('0000', 'zzzz', f'{w+1:04x}', f'{w-1:04x}'))
+        t[rng.randint(1, h)] = 'row_rle ' + count + _hex(.5, .5, .5)
+        return scene(rng, t)
+
     def duplicate_id(rng):
         w, h = dims(rng)
         return scene(rng, _tex(rng, 't', w, h) + _tex(rng, 't', w, h))
@@ -653,7 +660,7 @@ def _texture_cases():
         return scene(rng, t)
 
     return [rows_short, rows_long, hex_length, hex_chars, texel_range, encoding,
-            bad_dims, mismatched_dims, duplicate_id, row_split]
+            bad_dims, mismatched_dims, duplicate_id, row_split, bad_run]
 
 
 # ---------------------------------------------------------------------------
@@ -997,7 +1004,24 @@ def _invalid_camera_geometry(rng, index):
     return _encode([_camera(rng), "mat a 1 1 1", invalid[index % len(invalid)]]), True
 
 
+def _invalid_shader_query(rng, index):
+    bad = rng.choice(["-1", "999999999999", "0.1", "nan", "missing"])
+    args = [f"raycast p d r 1 {bad} 0", f"raycast p d r 1 0 {bad}", "raycast r d r 1 0 0",
+            "raycast p d d 1 0 0", "raycast p d r 1 4 0", "raycast p d r 1 0 19",
+            "bevel r 1 0", "bevel r 1 129", "bevel d 1 2", f"bevel r 1 {bad}"]
+    return (f"""camera 0 0 4 0 0 0 0 1 0 45
+mat m 0 0 0
+node m p position
+node m d color 0 0 -1
+node m r value 2
+node m q {args[index % len(args)]}
+bind m base_color q
+tri m -1 -1 0 1 -1 0 0 1 0
+""".encode(), True)
+
+
 FUZZERS = {
+    "shader-query": _invalid_shader_query,
     'invalid-camera-geometry': _invalid_camera_geometry,
     'invalid-world-visibility': _invalid_world_visibility,
     'invalid-volume-bounces': _invalid_volume_bounces,

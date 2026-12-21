@@ -169,6 +169,44 @@ def generate(folder, seed):
             reference(kind)
             bpy.data.objects.remove(ob, do_unlink=True)
 
+        # With no scattering or lights the camera sample alone determines
+        # the radiance. A moving threshold exposes even subpixel differences.
+        t, output = tree(mat, "Material")
+        window = t.nodes.new("ShaderNodeTexCoord").outputs["Window"]
+        gate = node(t, "Math", node(t, "SeparateXYZ", window), rng.uniform(.3, .7))
+        gate.node.operation = "GREATER_THAN"
+        t.links.new(gate, output)
+        c.sampling_pattern = "AUTOMATIC"
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / "RASTER.blend"))
+        reference("RASTER")
+        c.pixel_filter_type = "GAUSSIAN"
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / "FILTER.blend"))
+        c.pixel_filter_type = "BOX"
+
+        # A non-integral tile count, an asymmetric packed photometric
+        # profile and a Unicode string exercise three domains in one graph.
+        t, output = tree(mat, "Material")
+        text = t.nodes.new("FunctionNodeInputString")
+        text.string = "aø木"
+        length = t.nodes.new("FunctionNodeStringLength")
+        t.links.new(text.outputs[0], length.inputs[0])
+        tile = t.nodes.new("ShaderNodeRadialTiling")
+        tile.normalize = True
+        tile.inputs["Sides"].default_value = rng.uniform(4.25, 5.75)
+        tile.inputs["Roundness"].default_value = rng.uniform(.25, .75)
+        position = t.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+        t.links.new(position, tile.inputs["Vector"])
+        ies = t.nodes.new("ShaderNodeTexIES")
+        ies.mode = "INTERNAL"
+        ies.ies = bpy.data.texts.new("test.ies")
+        ies.ies.write("IESNA:LM-63-1995\nTILT=NONE\n1 100 1 3 3 1 1 0 0 0\n1 1 10\n"
+                      "0 90 180\n0 90 180\n1 2 1\n1 4 1\n1 3 1\n")
+        t.links.new(length.outputs[0], ies.inputs["Strength"])
+        t.links.new(tile.outputs["Segment Coordinates"], ies.inputs["Vector"])
+        t.links.new(ies.outputs[0], output)
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / "PROFILE.blend"))
+        reference("PROFILE")
+
         for ob in list(scene.objects):
             if ob != scene.camera:
                 bpy.data.objects.remove(ob, do_unlink=True)
@@ -246,11 +284,17 @@ def verify(exe, blender, folder, seed):
     assert lit[0][0] > dark[0][0]+.12 and lit[0][0] > lit[1][0]+.05, lit
     assert dark[2][1] > dark[2][0]*2 and dark[4][2] > dark[4][1]*3 and dark[6][0] > .9, dark
     if seed == SEEDS[-1]:
-        for kind in ("POINT", "SPOT", "SUN", "WINDOW"):
+        filtered = folder / "FILTER.br"
+        code, log, warnings = export(blender, ROOT / "tools/export_blender.py",
+                                     filtered.with_suffix(".blend"), filtered)
+        assert not code and not warnings and "sampler " not in filtered.read_text(), (warnings, log[-500:])
+        for kind in ("POINT", "SPOT", "SUN", "WINDOW", "RASTER", "PROFILE"):
             path = folder / (kind + ".br")
             code, log, warnings = export(blender, ROOT / "tools/export_blender.py", path.with_suffix(".blend"), path)
             (folder / (kind + ".log")).write_text(log)
             assert not code and not warnings, (kind, warnings, log[-500:])
+            if kind == "RASTER":
+                assert "sampler cycles_5_3_box" in path.read_text()
             result = render(kind, path.read_text())
             reference = json.loads(path.with_suffix(".json").read_text())
             errors = [(a-b)**2 for p, q in zip(result, reference, strict=True) for a, b in zip(p, q)]

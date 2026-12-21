@@ -36,6 +36,15 @@ pub fn fresnel(c: f64, eta: f64) -> f64 {
 // Belcour and Barla's Fourier-domain Airy summation. For Principled
 // metallic F0, recover the complex index from F0 and F82 as in Cycles.
 pub fn metal_film(c: f64, film: Vec3, base: Vec3, physical: Option<[Vec3; 2]>) -> Vec3 {
+    metal_film_tinted(c, film, base, physical, Vec3::splat(1.))
+}
+pub fn metal_film_tinted(
+    c: f64,
+    film: Vec3,
+    base: Vec3,
+    physical: Option<[Vec3; 2]>,
+    edge: Vec3,
+) -> Vec3 {
     #[expect(
         clippy::excessive_precision,
         reason = "preserve the converted Cycles table verbatim"
@@ -51,7 +60,7 @@ pub fn metal_film(c: f64, film: Vec3, base: Vec3, physical: Option<[Vec3; 2]>) -
     let channel = |id: usize, f0: f64| {
         let r = f0.min(0.999);
         let f = 6_f64 / 7.;
-        let g = f0 + (1. - f0) * f.powi(5);
+        let g = (f0 + (1. - f0) * f.powi(5)) * edge.array()[id];
         let n = (1. - g) * (1. + r.sqrt()) / (1. - r.sqrt()) + g * (1. - r) / (1. + r);
         let k2 = ((r * (n + 1.).powi(2) - (n - 1.).powi(2)) / (1. - r)).max(0.);
         let (n, k2) = physical.map_or((n, k2), |[eta, k]| (eta.array()[id], k.array()[id].powi(2)));

@@ -16,6 +16,12 @@
 
 ## Shading and lights
 
+- Implement wavelength-dependent transmission and verify the Principled dispersion spectrum against Cycles.
+- Match Cycles bump differentials for glass and displaced tangent-space normal maps.
+- Isolate the spot-light contributions after glossy bounces in the Light Path Ray Depth scene with paired Filter Glossy controls.
+- Support volume boundaries on open water surfaces and degenerate volume-only sediment geometry where Cycles defines them.
+- Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
+
 - Preserve mesh Emission Sampling None so the mesh_nomis clamp replay distinguishes it from mesh_mis.
 - Regenerate the roulette_on clamp replay with the Cycles roulette setting and check the survivor weights against both seeds.
 - Check grazing Charlie sheen and tint against microfiber.
@@ -66,6 +72,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Ingestion
 
+- Reproduce and eliminate nondeterministic UV replay drift on subdivision surfaces under multithreaded dependency graph evaluation.
 
 ## Deferred until performance work resumes
 

@@ -57,7 +57,7 @@ def samples_for_glass(name):
 
 
 GRAPH_CASES = {"rough", "metal", "coat", "linked", "subsurface", "ggx-linked"}
-WARNINGS = {"open": "closed", "ggx-beckmann": "BECKMANN"}
+WARNINGS = {"unsupported": "SINH"}
 
 
 # Exercise each budget independently. Leave unrelated limits high enough
@@ -122,6 +122,7 @@ def cases():
         yield kind, .4375, 25, 1.4, 2
     for kind in ("point-short", "point-short-filtered"):
         yield kind, .625, 55, 1.5, 1
+    yield "unsupported", .375, 0, 1.5, 2
     for name in PRINCIPLED_WARNINGS:
         yield name, .375, 0, 1.5, 2
     for kind in ("sharp", "area", "disk", "sphere", "delta", "spot", "sun", "reflect",
@@ -286,6 +287,10 @@ def generate(root, seed):
                     value = tree.nodes.new("ShaderNodeValue")
                     tree.links.new(value.outputs[0], glass.inputs["Roughness"])
             tree.links.new(glass.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+        elif name == "unsupported":
+            bad = tree.nodes.new("ShaderNodeMath")
+            bad.operation = "SINH"
+            tree.links.new(bad.outputs[0], inputs["Transmission Weight"])
         elif name == "linked":
             value = tree.nodes.new("ShaderNodeValue")
             value.outputs[0].default_value = .8
@@ -330,35 +335,46 @@ def compare(args, root):
         lines = scene.read_text().splitlines()
         used = {line.split()[1] for line in lines if line.startswith("tri ")}
         room = name.startswith("lamp-")
+        optical = {line.split()[1] for line in lines if line.startswith("node ") and
+                   line.split()[3].startswith(("closure_glass", "closure_transmission"))}
         mat, = [line.split() for line in lines if line.startswith("mat ") and line.split()[1] in used
-                and (not room or "glass" in line.split())]
+                and (not room or line.split()[1] in optical or "glass" in line.split())]
         warnings = [line for line in log.splitlines() if "export_blender: warning:" in line]
         if name in WARNINGS:
-            if not any(WARNINGS[name] in line for line in warnings) or "glass" in mat:
+            if not any(WARNINGS[name] in line for line in warnings) or "glass" in mat or mat[1] in optical:
                 failures.append(f"{name}: expected fallback warning for {WARNINGS[name]}, got {warnings}, {mat}")
             continue
         ggx = name.startswith("ggx-")
-        if name in GRAPH_CASES:
-            records = [line.split()[3] for line in lines if line.startswith(f"node {mat[1]} ")]
-            required = {"closure_glass" if ggx else "closure_transmission"}
-            if name in {"coat", "subsurface"}:
-                required.add("closure_" + name)
-            valid = required.issubset(records) and any(line.startswith(f"bind {mat[1]} surface ") for line in lines)
-        elif ggx:
-            roughness = GGX[name[4:]][0]
-            tail = mat[7:]
-            suffix = ["multiscatter"] if name.startswith("ggx-multi") else []
-            valid = (mat[5:6] == ["glass"] and abs(float(mat[6])-ior) < 1e-6 and
-                     (not tail if not roughness else len(tail) == 2 + len(suffix) and tail[0] == "roughness" and
-                      abs(float(tail[1])-roughness) < 1e-6 and tail[2:] == suffix))
-        elif name in ("lamp-glass", "lamp-glass-off"):
-            valid = mat[5:] == ["glass", "1.5"]
-        elif not weight:
-            valid = mat[5:] == ["principled", "0", "0", "multiscatter"]
-        else:
+        if weight and not ggx and name not in GRAPH_CASES and name not in ("lamp-glass", "lamp-glass-off"):
             tail = [] if weight == 1 else ["transmission", str(weight)]
             valid = (mat[5:6] == ["glass"] and mat[7:] == ["principled", *tail]
                      and abs(float(mat[6])-ior) < 1e-6)
+        elif not weight and name not in GRAPH_CASES:
+            valid = mat[5:] == ["principled", "0", "0", "multiscatter"]
+        else:
+            nodes = {parts[2]: parts[3:] for line in lines if line.startswith(f"node {mat[1]} ")
+                     for parts in [line.split()]}
+            roots = [line.split()[3] for line in lines if line.startswith(f"bind {mat[1]} surface ")]
+            kind = "closure_transmission"
+            if ggx or name in ("lamp-glass", "lamp-glass-off"):
+                kind = "closure_glass"
+                if name == "ggx-beckmann":
+                    kind += "_beckmann"
+                elif name.startswith("ggx-multi") or not ggx:
+                    kind += "_multi"
+            leaves = [v for v in nodes.values() if v[0] == kind]
+            valid = len(roots) == 1 and len(leaves) == 1
+            if valid:
+                leaf = leaves[0]
+                valid = abs(float(nodes[leaf[2]][1])-ior) < 1e-6
+                if ggx and name != "ggx-linked":
+                    valid &= abs(float(nodes[leaf[3]][1])-GGX[name[4:]][0]) < 1e-6
+                if kind == "closure_transmission":
+                    expected = .8 if name == "linked" else weight
+                    valid &= any(v[0] == "closure_mix" and nodes[v[3]] == leaf and
+                                 abs(float(nodes[v[1]][1])-expected) < 1e-6 for v in nodes.values())
+                if name in {"coat", "subsurface"}:
+                    valid &= any(v[0] == "closure_" + name for v in nodes.values())
         if warnings or not valid:
             failures.append(f"{name}: unexpected export {mat}, {warnings}")
             continue

@@ -214,7 +214,7 @@ def create(folder):
         if kind == "BsdfHairPrincipled":
             shader.model, shader.parametrization = "HUANG", "COLOR"
         if kind in {"BsdfTransparent", "BsdfAnisotropic", "BsdfSheen", "SubsurfaceScattering",
-                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair", "BsdfHairPrincipled"}:
+                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair", "BsdfHairPrincipled", "BsdfRayPortal"}:
             # Unsupported live tint must still fall back once per shared material.
             ray = tree.nodes.new("ShaderNodeLightPath")
             unsupported = tree.nodes.new("ShaderNodeMath")
@@ -327,10 +327,10 @@ def check(args, folder):
             continue
         assert len(warnings) == 1, (kind, warnings)
         if kind in {"BsdfTransparent", "BsdfAnisotropic", "BsdfSheen", "SubsurfaceScattering",
-                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair", "BsdfHairPrincipled"}:
+                    "BsdfToon", "BsdfTranslucent", "BsdfMetallic", "BsdfRefraction", "BsdfHair", "BsdfHairPrincipled", "BsdfRayPortal"}:
             assert "SINH" in warnings[0], warnings
         if kind == "BsdfRayPortal":
-            # The specialized exporter already explains this fallback.
+            # Portal errors retain both closure context and the failed instruction.
             assert "unsupported Ray Portal graph" in warnings[0], warnings
         else:
             assert "Custom surface" in warnings[0] and "ShaderNode" + kind in warnings[0], warnings

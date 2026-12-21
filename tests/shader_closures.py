@@ -141,8 +141,14 @@ def create(folder, seed):
         new, link = tree.nodes.new, tree.links.new
         diffuse = node("BsdfDiffuse", (.125, .25, .375, 1), .5 if name == "Rough" else 0)
         if name == "Normal":
-            link(new("ShaderNodeBevel").outputs["Normal"], diffuse.node.inputs["Normal"])
+            bevel = new("ShaderNodeBevel")
+            link(op("SINH", new("ShaderNodeLightPath").outputs["Ray Depth"], 0), bevel.inputs["Normal"])
+            link(bevel.outputs["Normal"], diffuse.node.inputs["Normal"])
         unsupported = op("SINH", new("ShaderNodeLightPath").outputs["Is Singular Ray"], 0)
+        if name == "Rough":
+            # Constant roughness now exports as Oren-Nayar. Keep this failure
+            # atomicity probe live with the same unsupported link as Factor.
+            link(unsupported, diffuse.node.inputs["Roughness"])
         if name == "Transparent":
             diffuse = add(diffuse, node("BsdfTransparent", unsupported))
         factor = unsupported if name == "Factor" else .25

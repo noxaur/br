@@ -32,6 +32,13 @@ def collect(scene):
     return tris, err.getvalue()
 
 
+def unsupported_radius(tree, bevel):
+    unsupported = tree.nodes.new("ShaderNodeMath")
+    unsupported.operation = "SINH"
+    tree.links.new(tree.nodes.new("ShaderNodeLightPath").outputs["Ray Depth"], unsupported.inputs[0])
+    tree.links.new(unsupported.outputs[0], bevel.inputs["Radius"])
+
+
 def bump_values(line):
     """Return the numbers after ' bump ', checking that it ends the record."""
     values = line[line.index(" bump ") + 6:].split()
@@ -186,6 +193,19 @@ def synthetic():
     # A second instance shares the material and keeps object-space coordinates.
     twin = plane("twin", cases["standalone"][0], (5, 6, 2), rotation=(-.4, .9, 0), scale=(-2, 1, .5))
 
+    # Exercise the original chains first, then require the older partial
+    # export behavior when the Bevel itself has an unsupported live radius.
+    records, diagnostics = collect(scene)
+    for name, count in (("layered", 1), ("inner", 2), ("fractional", 1)):
+        nodes = [line.split() for line in records if line.startswith("node ") and
+                 line.split()[1].endswith("_" + name)]
+        assert sum(row[3] == "bevel" for row in nodes) == 1, (name, diagnostics)
+        assert sum(row[3] == "bump" for row in nodes) == count, (name, diagnostics)
+        assert not any(f"material {name}:" in line for line in diagnostics.splitlines()), diagnostics
+    for mat, nodes in cases.values():
+        if "bevel" in nodes:
+            unsupported_radius(mat.node_tree, nodes["bevel"])
+
     tris, err = collect(scene)
     print(err, end="")
     lines = {name: owned(tris, name) for name in cases}
@@ -254,6 +274,17 @@ def liberty():
     import bpy
 
     scene = bpy.context.scene
+    records, diagnostics = collect(scene)
+    ops = {w[3] for line in records if line.startswith("node ") and
+           "Weathered_steel" in (w := line.split())[1]}
+    assert {"bevel", "bump"} <= ops, diagnostics
+    assert "Weathered steel: Bevel effect omitted" not in diagnostics
+    # Retain the property-record checks for an explicitly unsupported radius.
+    for mat in bpy.data.materials:
+        if mat.name.startswith("Weathered steel") and mat.node_tree:
+            for bevel in list(mat.node_tree.nodes):
+                if bevel.type == "BEVEL":
+                    unsupported_radius(mat.node_tree, bevel)
     tris, err = collect(scene)
     steel = [line for line in tris if "Weathered_steel" in line.split()[1]]
     assert steel, "no Weathered steel triangles"

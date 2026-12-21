@@ -48,8 +48,8 @@ SCATTER = (0.024, 0.061, 0.07)
 PHASE = (0.45, 0.68)
 RMSE_LIMIT = 0.08
 # Supported graphs must export as records, whatever else the exporter prints, so a warning cannot hide a
-# regression: shadow mix -> "glass IOR shadow r g b", supported volume -> "medium ... interior" with the
-# Cycles coefficients, supported glass Bumps -> world_bump layers in inner-to-outer order.
+# regression: shadow mix -> graph glass and transparent branches, supported volume -> "medium ... interior" with the
+# Cycles coefficients, supported glass Bumps -> program layers in inner-to-outer order.
 SHADOW_TINT = {c: (1, 1, 1) for c in ("mixed", "lit_shadow", "lit_volume", "lit_scatter", "lit_coeffs",
                                      "lit_bump0", "lit_bump", "lit_wavy", "lit_caustics")}
 SHADOW_TINT["lit_tint"] = TINT
@@ -126,39 +126,37 @@ def check_export(case, text, log, failures):
         failures.append(f"{case}: expected one water material record, got {len(mats)}")
         return
     m = mats[0]
-    # Generated Bump coordinates make lit_bump a surface program, whose shadow rays take the Transparent
-    # half of the Light Path mix there; its program, not a glass record, carries the shadow tint.
-    program = case == "lit_bump" and m[2:5] == ["0", "0", "0"] and any(
-        l.startswith("bind " + m[1] + " surface") for l in text.splitlines())
-    if case in SHADOW_TINT and not program:
-        if "glass" not in m or "shadow" not in m:
-            failures.append(f"{case}: shadow-mix water did not export as 'glass ... shadow': {' '.join(m)}")
-        else:
-            i = m.index("shadow")
-            got = [float(v) for v in m[i + 1:i + 4]]
-            if any(abs(a - b) > 1e-4 for a, b in zip(got, SHADOW_TINT[case])):
-                failures.append(f"{case}: shadow tint {fmt(got)}, expected {fmt(SHADOW_TINT[case])}")
-    if case == "lit_reversed":
-        if "shadow" in m:
-            failures.append(f"{case}: glass selected for shadow rays exported as shadow glass: {' '.join(m)}")
-        if "unsupported glass graph" not in log:
-            failures.append(f"{case}: no 'unsupported glass graph' warning for glass on shadow rays")
-    # Generated coordinates use a surface program instead of world_bump layers. Zero strength is an exact no-op.
-    if case in RIPPLES or case == "lit_bump0" or case == "lit_bump" and not program:
-        layers = [float(m[i + 1]) for i, word in enumerate(m) if word == "world_bump"]
-        expected = {"ripples_fine": [.195], "ripples_coarse": [.201], "ripples_both": [.195, .201]}.get(case, [])
-        if len(layers) != len(expected) or not close(layers, expected, 0, 1e-6):
+    nodes = {w[2]: w[3:] for line in text.splitlines() if (w := line.split()) and w[:2] == ["node", m[1]]}
+    roots = [w[3] for line in text.splitlines() if (w := line.split()) and w[:3] == ["bind", m[1], "surface"]]
+    if case in SHADOW_TINT or case == "lit_reversed":
+        if len(roots) != 1 or nodes[roots[0]][0] != "closure_mix":
+            failures.append(f"{case}: missing water surface mix")
+            return
+        _, factor, a, b = nodes[roots[0]]
+        glass, transparent = (b, a) if case == "lit_reversed" else (a, b)
+        if (nodes[factor] != ["shadow_ray"] or not nodes[glass][0].startswith("closure_glass")
+                or nodes[transparent][0] != "closure_transparent"):
+            failures.append(f"{case}: invalid water shadow routing {nodes[roots[0]]}")
+            return
+        if case in SHADOW_TINT:
+            got = nodes[nodes[transparent][1]]
+            if got[0] != "color" or not close(list(map(float, got[1:])), SHADOW_TINT[case], 0, 1e-4):
+                failures.append(f"{case}: shadow tint {got}, expected {SHADOW_TINT[case]}")
+    if case in RIPPLES or case in {"lit_bump0", "lit_bump"}:
+        layers = [float(nodes[v[2]][1]) for v in nodes.values() if v[0] == "bump"]
+        expected = {"ripples_fine": [.195], "ripples_coarse": [.201], "ripples_both": [.195, .201],
+                    "lit_bump0": [0]}.get(case, [])
+        if case == "lit_bump":
+            if not layers or not any(layers):
+                failures.append(f"{case}: missing active generated bump")
+        elif len(layers) != len(expected) or not close(layers, expected, 0, 1e-6):
             failures.append(f"{case}: exported Bump strengths {layers}, expected {expected}")
-        if case != "lit_bump" and "glass Normal link" in log:
+        if "glass Normal link" in log or "legacy" in log:
             failures.append(f"{case}: exporter warned about a supported or inert Bump")
-    if case == "lit_bump" and not program and "glass Normal link (Bump) is ignored" not in log:
-        failures.append(f"{case}: no explicit warning that the glass Bump normal is ignored")
-    if case == "lit_bump" and program and "glass Normal link" in log:
-        failures.append(f"{case}: warned that a rendered glass Bump is ignored")
     if case in INTERIOR:
         sigma_s, sigma_a, phase = INTERIOR[case]
         media = [l.split() for l in text.splitlines() if l.startswith("medium ")]
-        if "medium" not in m or len(media) != 1 or media[0][-1] != "interior":
+        if not any(v[0].endswith("_medium") for v in nodes.values()) or len(media) != 1 or media[0][-1] != "interior":
             failures.append(f"{case}: glass Volume did not export one interior medium "
                             f"(water record {' '.join(m)!r}, {len(media)} medium records)")
         else:

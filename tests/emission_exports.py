@@ -155,7 +155,7 @@ CASES = {
     "hyperbolic": (("emission", dict(link="sinh")), (0, 0, 0), False, None, None,
                    "Emission Strength: unsupported link (MATH), ignoring emission"),
     "textured": (("emission", dict(link="color")), (0, 0, 0), False, (1, 1, 1), None, None),
-    "alpha": (("emission", dict(link="alpha")), (0, 0, 0), False, None, None, "Emission Color is linked"),
+    "alpha": (("emission", dict(link="alpha")), (0, 0, 0), False, (1, 1, 1), None, None),
     "marrow": (("principled",), (.98, .412, .079), None, M, None, None),
     "plain": (("principled", dict(strength=0)), (.98, .412, .079), None, None, None, None),
     "steel": (("principled", dict(link="blue")), (.98, .412, .079), True, B, (.195, .957, 0, 7.2, 1), None),
@@ -175,7 +175,7 @@ CASES = {
     "no_uv": (("principled", dict(link="blue", layer="Missing")), (.98, .412, .079), True, B,
               (.195, .957, 0, 7.2, 1), "blue-channel Emission Strength is lost"),
     "mix": (("mix",), (0, 0, 0), False, (1, 1, 1), None, None),
-    "rough_mix": (("rough_mix",), None, False, None, None, "emission from Emission is not exported"),
+    "rough_mix": (("rough_mix",), (0, 0, 0), False, (1, 1, 1), None, None),
     "group": (("group",), (0, 0, 0), False, (1, 1, 1), None, None),
     "dangling": (("dangling",), None, None, None, None, None),
 }
@@ -226,15 +226,16 @@ def synthetic():
             ok = ok and (tail == [] if blue is None else tail[0] == "blue" and close(tail[1:], blue))
         if name == "light_path":
             ok = ok and any(l.startswith(f"node {mid} ") and l.endswith(" singular_ray") for l in lines)
-        if name in {"mix", "group"}:
+        if name in {"mix", "rough_mix", "group"}:
             ops = [l.split()[3] for l in lines if l.startswith(f"node {mid} ")]
             ok = ok and any(l.startswith(f"bind {mid} surface ") for l in lines)
             ok = ok and ops.count("closure_emission") == 1
-            if name == "mix":
-                ok = ok and "closure_diffuse" in ops and "closure_mix" in ops
+            if name in {"mix", "rough_mix"}:
+                expected = "closure_oren_nayar" if name == "rough_mix" else "closure_diffuse"
+                ok = ok and expected in ops and "closure_mix" in ops
             else:
                 ok = ok and any(l.startswith(f"node {mid} ") and l.split()[3:] == ["value", "5"] for l in lines)
-        if name in {"textured", "green", "unclamped", "other"}:
+        if name in {"textured", "alpha", "green", "unclamped", "other"}:
             ok = ok and any(l.startswith(f"bind {mid} emission_color ") for l in lines)
             ok = ok and any(l.startswith(f"bind {mid} emission_strength ") for l in lines)
         if blue:

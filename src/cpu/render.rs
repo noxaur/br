@@ -95,7 +95,8 @@ fn direction_about(axis: V, z: f64, v: f64) -> V {
 /// GGX glass with an optional Filter Glossy lower bound on alpha. The opaque
 /// Principled layer still uses the original Fresnel to attenuate diffuse.
 struct GlassFilter {
-    beckmann_refraction: bool,
+    refraction_only: bool,
+    beckmann: bool,
     sheet_reflection: Option<bool>,
     tangent: V,
     aspect: f64,
@@ -209,12 +210,12 @@ impl GlassFilter {
         if nv <= 0. || nl == 0. {
             return (V::ZERO, 0.);
         }
-        if self.beckmann_refraction {
+        if self.refraction_only {
             if nl >= 0. || !self.refract || !transmission {
                 return (V::ZERO, 0.);
             }
             // Walter et al. transmission half-vector and change of measure.
-            // The sampling proposal is the projected Beckmann NDF.
+            // Sample the projected normal distribution without a reflection branch.
             let h = self.view + l * self.eta;
             let h2 = h.dot(h);
             if h2 < 1e-20 {
@@ -226,7 +227,11 @@ impl GlassFilter {
                 return (V::ZERO, 0.);
             }
             let a2 = self.alpha.powi(2);
-            let d = ((1. - nh.powi(-2)) / a2).exp() / (PI * a2 * nh.powi(4));
+            let d = if self.beckmann {
+                ((1. - nh.powi(-2)) / a2).exp() / (PI * a2 * nh.powi(4))
+            } else {
+                a2 / (PI * (1. - nh * nh + a2 * nh * nh).powi(2))
+            };
             let jac = -self.eta.powi(2) * lh / h2;
             let lambda = |c: f64| {
                 let a = c / (self.alpha * (1. - c * c).max(0.).sqrt()).max(1e-12);
@@ -236,7 +241,11 @@ impl GlassFilter {
                     (1. - 1.259 * a + 0.396 * a * a) / (3.535 * a + 2.181 * a * a)
                 }
             };
-            let g = (1. + lambda(nv) + lambda(-nl)).recip();
+            let g = if self.beckmann {
+                (1. + lambda(nv) + lambda(-nl)).recip()
+            } else {
+                (1. + self.lambda(nv, self.view) + self.lambda(nl, l)).recip()
+            };
             return (self.tint * (d * jac * vh * g / nv), d * nh * jac);
         }
         if let Some(reflect) = self.sheet_reflection {
@@ -342,10 +351,27 @@ impl GlassFilter {
         };
         let common = jac * a2 / (PI * nv * den.powi(2));
         let mask = 1. + self.lambda(nv, self.view);
-        (
-            lambert + weight * (common / (mask + self.lambda(nl, l))),
-            diffuse + prob * common / mask,
-        )
+        // Retain the visible GGX proposal and its density for both glass distributions.
+        let response = if self.beckmann && nh > 0. {
+            let lambda = |c: f64, w: V| {
+                let a = (4. * self.lambda(c, w) * (1. + self.lambda(c, w)))
+                    .sqrt()
+                    .max(1e-12)
+                    .recip();
+                if a >= 1.6 {
+                    0.
+                } else {
+                    (1. - 1.259 * a + 0.396 * a * a) / (3.535 * a + 2.181 * a * a)
+                }
+            };
+            let c2 = nh * nh;
+            let slope = (den - a2 * c2).max(0.) / (a2 * c2);
+            jac * (-slope).exp()
+                / (PI * nv * a2 * c2 * c2 * (1. + lambda(nv, self.view) + lambda(nl, l)))
+        } else {
+            common / (mask + self.lambda(nl, l))
+        };
+        (lambert + weight * response, diffuse + prob * common / mask)
     }
 
     /// GGX visible normals by spherical caps or projected disks. A sample below the
@@ -365,10 +391,10 @@ impl GlassFilter {
         if nv <= 0. {
             return None;
         }
-        if self.beckmann_refraction {
-            let z = (1. - self.alpha.powi(2) * (1. - u).max(1e-12).ln())
-                .sqrt()
-                .recip();
+        if self.refraction_only {
+            let rem = (1. - u).max(1e-12);
+            let slope = if self.beckmann { -rem.ln() } else { u / rem };
+            let z = (1. + self.alpha.powi(2) * slope).sqrt().recip();
             let h = direction_about(n, z, v);
             let vh = self.view.dot(h);
             let k = self.eta.powi(2) + vh * vh - 1.;
@@ -475,12 +501,18 @@ struct Surface {
 }
 // Relative to cosine-weighted Lambert sampling. The Toon response is
 // constant inside the cone and falls linearly in angle at its rim.
-fn toon_weight(params: Option<[f64; 2]>, cosine: f64) -> f64 {
-    let Some([size, smooth]) = params else {
+fn toon_weight(params: Option<(f64, f64, bool)>, n: V, view: V, l: V) -> f64 {
+    let Some((size, smooth, glossy)) = params else {
         return 1.;
     };
     let limit = (size + smooth).min(1.) * PI * 0.5;
-    let theta = cosine.clamp(0., 1.).acos();
+    let cosine = n.dot(l);
+    let axis = if glossy {
+        2. * n.dot(view) * cosine - view.dot(l)
+    } else {
+        cosine
+    };
+    let theta = axis.clamp(0., 1.).acos();
     if theta >= limit || cosine <= 0. {
         return 0.;
     }
@@ -537,7 +569,7 @@ fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
 /// A shaded path vertex: lifted origin, geometric, unmapped and final shading
 /// normals, and whether directions below ng are cut off and bump shadowing applies.
 struct Vertex {
-    toon: Option<[f64; 2]>,
+    toon: Option<(f64, f64, bool)>,
     oren: Option<(f64, V)>,
     path: PathState,
     index: usize,
@@ -1122,7 +1154,7 @@ impl World<'_> {
         };
         let (f, bsdf_pdf) = match bsdf {
             None => (
-                V::splat(FRAC_1_PI * toon_weight(at.toon, cosine))
+                V::splat(FRAC_1_PI * toon_weight(at.toon, at.n, at.view, dir))
                     * oren_weight(at.oren, at.n, at.view, dir),
                 cosine * FRAC_1_PI,
             ),
@@ -2965,6 +2997,19 @@ impl World<'_> {
                 throughput = throughput * f64::from(lobe.weight) * lobe.attenuation;
                 graph_lobe = Some(lobe);
                 color = lobe.color;
+                if let Some((position, direction)) = lobe.portal.filter(|_| !lobe.pass) {
+                    throughput = throughput * color;
+                    state.path.transparent += 1;
+                    state.portals += 1;
+                    state.path.portals = state.portals;
+                    state.mesh_pdf = None;
+                    dp += h.t * spread;
+                    o = position;
+                    if direction.dot(direction) > 1e-30 {
+                        d = direction.unit();
+                    }
+                    continue;
+                }
                 if lobe.pass {
                     let ng = if geometric.dot(d) < 0. {
                         geometric
@@ -3153,7 +3198,10 @@ impl World<'_> {
                             table.compensate(tint, n.dot(-d), geometric.dot(d) < 0., refract)
                         });
                     let filter = GlassFilter {
-                        beckmann_refraction: graph_lobe.is_some_and(|g| g.refraction.is_some()),
+                        refraction_only: graph_lobe.is_some_and(|g| g.refraction.is_some()),
+                        beckmann: graph_lobe.is_some_and(|g| {
+                            g.beckmann || (g.refraction.is_some() && !g.ggx_refraction)
+                        }),
                         sheet_reflection,
                         film,
                         tangent: graph_lobe.map_or(V::ZERO, |g| g.tangent),
@@ -3626,13 +3674,19 @@ impl World<'_> {
                 } else {
                     (1., ed / e.max(1e-6))
                 };
-                let base = Bsdf::new(albedo, m, r)
+                let mut base = Bsdf::new(albedo, m, r);
+                if let Some(g) = graph_lobe {
+                    base.glossy = g.glossy;
+                    base.edge = g.edge;
+                }
+                let base = base
                     .multiscatter(e, eavg, ed)
                     .with_sun_disk(self.sun_disk || graph_lobe.is_some());
                 let base = if let Some(g) = graph_lobe {
                     let mut base = base;
                     base.conductor = g.conductor;
                     base.beckmann = g.beckmann;
+                    base.ashikhmin = g.ashikhmin;
                     base.graph_lobe(g.tangent, g.aspect, g.coat_ior, g.sheen, r)
                         .with_film(g.film)
                 } else {
@@ -3868,7 +3922,7 @@ impl World<'_> {
                     continue;
                 }
                 let dir = w * r.recip();
-                cosine *= visibility(dir, l.diffuse, l.glossy) * toon_weight(toon, n.dot(dir));
+                cosine *= visibility(dir, l.diffuse, l.glossy) * toon_weight(toon, n, view, dir);
                 if cosine <= 0. {
                     continue;
                 }
@@ -3901,7 +3955,7 @@ impl World<'_> {
                                 * shadow
                                 * ratio
                                 * FRAC_1_PI
-                                * toon_weight(toon, n.dot(dir)))
+                                * toon_weight(toon, n, view, dir))
                             * oren_weight(oren, n, view, dir)
                     }
                     None => {
@@ -3974,7 +4028,7 @@ impl World<'_> {
                 let l = sun_direction(sun.direction, sun.angle, u, v);
                 let cosine = if spherical { 1. } else { n.dot(l).max(0.) }
                     * visibility(l, sun.diffuse, sun.glossy)
-                    * toon_weight(toon, n.dot(l));
+                    * toon_weight(toon, n, view, l);
                 let pass = if cosine > 0. && (!smooth || ng.dot(l) > 0.) {
                     self.shadow(
                         ShadowRay {
@@ -4126,7 +4180,7 @@ impl World<'_> {
                     hemisphere(n, phi * TAU, r2)
                 };
                 throughput =
-                    throughput * toon_weight(toon, n.dot(d)) * oren_weight(oren, n, view, d);
+                    throughput * toon_weight(toon, n, view, d) * oren_weight(oren, n, view, d);
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
                 if sphere_mis {

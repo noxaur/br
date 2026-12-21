@@ -14,6 +14,7 @@ pub use context::{Context, PathState};
 use context::{Field, shader_facing, shader_fresnel};
 mod pattern;
 mod procedural;
+pub(crate) mod raycast;
 
 const LIMIT: usize = 64;
 const FIRST: usize = 7; // zero, world-space position xyz, UV xyz
@@ -213,6 +214,14 @@ impl<const N: usize> ValueProgram<N> {
 // addresses or padding frames enter the reference interpreter.
 #[derive(Clone, Copy)]
 enum Instruction {
+    Raycast {
+        origin: [u8; 3],
+        direction: [u8; 3],
+        distance: u8,
+        object: i32,
+        flags: u8,
+        field: u8,
+    },
     Bump {
         center_normals: bool,
         normal: [u8; 3],
@@ -239,16 +248,40 @@ enum Instruction {
 impl Instruction {
     fn width(self) -> usize {
         match self {
-            Self::Image { .. } | Self::Texture(_) | Self::Bump { .. } | Self::TangentNormal(..) => {
-                3
-            }
+            Self::Raycast { .. }
+            | Self::Image { .. }
+            | Self::Texture(_)
+            | Self::Bump { .. }
+            | Self::TangentNormal(..) => 3,
             Self::Noise { .. } => 2,
             _ => 1,
         }
     }
 
-    fn pack(self, data: &mut Vec<Frame>) {
+    fn pack(self, data: &mut Vec<Frame>, query_offset: usize) {
         match self {
+            Self::Raycast {
+                origin,
+                direction,
+                distance,
+                object,
+                flags,
+                field,
+            } => data.extend([
+                [
+                    -42.,
+                    pack_normal(Some(origin)),
+                    pack_normal(Some(direction)),
+                    distance.into(),
+                ],
+                [
+                    f32::from_bits(query_offset as u32),
+                    f32::from_bits(object as u32),
+                    flags.into(),
+                    field.into(),
+                ],
+                [0.; 4],
+            ]),
             Self::Texture(t) => t.pack(data),
             Self::Context(field, lane) => data.push([-21., field as u8 as f32, lane.into(), 0.]),
             Self::Bump {
@@ -291,6 +324,7 @@ impl Instruction {
 
 #[derive(Default, Clone)]
 pub struct Program {
+    queries: std::sync::Arc<[Frame]>,
     code: Vec<Instruction>,
     registers: usize,
     surface: Vec<Closure>,
@@ -364,7 +398,10 @@ impl Builder {
         if self.volume {
             if self.nodes.len() >= 3 * LIMIT
                 || FIRST + self.program.registers > 253
-                || matches!(op, "uv" | "attribute_alpha" | "bump" | "tangent_normal")
+                || matches!(
+                    op,
+                    "raycast" | "uv" | "attribute_alpha" | "bump" | "tangent_normal"
+                )
                 || op.starts_with("closure_")
             {
                 return Err("invalid or oversized volume program".into());
@@ -384,6 +421,9 @@ impl Builder {
             let mut film = None;
             let mut conductor = None;
             let mut beckmann = false;
+            let mut glossy = false;
+            let mut ashikhmin = false;
+            let mut edge = None;
             let args = match (kind, args) {
                 (
                     "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
@@ -395,6 +435,32 @@ impl Builder {
                 _ => args,
             };
             let args = match (kind, args) {
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [
+                        core @ ..,
+                        "glossy",
+                        dist @ ("beckmann" | "ashikhmin_shirley" | "ggx" | "multi_ggx"),
+                    ],
+                ) => {
+                    glossy = true;
+                    beckmann = *dist == "beckmann";
+                    ashikhmin = *dist == "ashikhmin_shirley";
+                    core
+                }
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [
+                        core @ ..,
+                        "f82",
+                        dist @ ("beckmann" | "ggx" | "multi_ggx"),
+                        tint,
+                    ],
+                ) => {
+                    edge = Some(color(tint)?);
+                    beckmann = *dist == "beckmann";
+                    core
+                }
                 ("principled" | "anisotropic", [core @ .., "beckmann"]) => {
                     beckmann = true;
                     core
@@ -415,6 +481,8 @@ impl Builder {
                 }
                 (
                     "glass"
+                    | "glass_beckmann"
+                    | "glass_beckmann_medium"
                     | "glass_multi"
                     | "glass_medium"
                     | "glass_multi_medium"
@@ -434,6 +502,9 @@ impl Builder {
             };
             let opaque = closure::OpaqueFlags {
                 conductor,
+                edge,
+                glossy,
+                ashikhmin,
                 beckmann,
                 multi: kind.ends_with("_multi"),
                 film,
@@ -442,10 +513,15 @@ impl Builder {
                 ("subsurface", [_, _, _, "walk" | "skin" | "legacy", _, _, _, n])
                 | ("subsurface", [_, _, _, "walk", _, n])
                 | ("diffuse" | "diffuse_weight" | "translucent", [_, n])
-                | ("toon" | "refraction_beckmann", [_, _, _, n])
+                | (
+                    "toon" | "toon_glossy" | "refraction_ggx" | "refraction_beckmann",
+                    [_, _, _, n],
+                )
                 | ("oren_nayar", [_, _, n])
                 | (
                     "glass"
+                    | "glass_beckmann"
+                    | "glass_beckmann_medium"
                     | "glass_multi"
                     | "glass_medium"
                     | "glass_multi_medium"
@@ -470,11 +546,22 @@ impl Builder {
                     Closure::Diffuse(color(c)?, normal, kind == "diffuse_weight")
                 }
                 ("translucent", [c]) => Closure::Translucent(color(c)?, normal),
-                ("toon", [c, a, b]) => Closure::Toon(color(c)?, scalar(a)?, scalar(b)?, normal),
+                ("toon" | "toon_glossy", [c, a, b]) => Closure::Toon(
+                    color(c)?,
+                    scalar(a)?,
+                    scalar(b)?,
+                    normal,
+                    kind == "toon_glossy",
+                ),
                 ("oren_nayar", [c, a]) => Closure::OrenNayar(color(c)?, scalar(a)?, normal),
-                ("refraction_beckmann", [c, a, b]) => {
-                    Closure::Refraction(color(c)?, scalar(a)?, scalar(b)?, normal)
-                }
+                ("refraction_beckmann" | "refraction_ggx", [c, a, b]) => Closure::Refraction(
+                    color(c)?,
+                    scalar(a)?,
+                    scalar(b)?,
+                    normal,
+                    kind == "refraction_ggx",
+                ),
+                ("portal", [c, p, d]) => Closure::Portal(color(c)?, color(p)?, color(d)?),
                 ("transparent", [c]) => Closure::Transparent(color(c)?),
                 ("emission", [c, s]) => Closure::Emission(color(c)?, Some(scalar(s)?)),
                 ("radiance", [c]) => Closure::Emission(color(c)?, None),
@@ -483,6 +570,8 @@ impl Builder {
                 }
                 (
                     "glass"
+                    | "glass_beckmann"
+                    | "glass_beckmann_medium"
                     | "glass_multi"
                     | "glass_medium"
                     | "glass_multi_medium"
@@ -495,6 +584,7 @@ impl Builder {
                     scalar(r)?,
                     normal,
                     closure::GlassFlags {
+                        beckmann: kind.starts_with("glass_beckmann"),
                         optics,
                         multi: kind.contains("_multi"),
                         medium: kind.ends_with("_medium"),
@@ -508,6 +598,7 @@ impl Builder {
                     scalar(r)?,
                     normal,
                     closure::GlassFlags {
+                        beckmann: kind.starts_with("glass_beckmann"),
                         optics: None,
                         multi: false,
                         medium: false,
@@ -640,6 +731,41 @@ impl Builder {
                     distance: self.get(d)?.scalar()?,
                     width: self.get(w)?.scalar()?,
                     normal: self.get(n)?.triple()?,
+                });
+                Triple([first, first + 1, first + 2])
+            }
+            ("bevel", [radius, object, count]) if !self.volume => {
+                let samples = count
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| (1..=128).contains(v))
+                    .ok_or("invalid bevel samples")?;
+                let first = self.emit(Instruction::Raycast {
+                    origin: [1, 2, 3],
+                    direction: [0; 3],
+                    distance: self.get(radius)?.scalar()?,
+                    object: object.parse().map_err(|_| "invalid bevel object")?,
+                    flags: 1,
+                    field: 18 + samples,
+                });
+                Triple([first, first + 1, first + 2])
+            }
+            ("raycast", [p, d, length, object, flags, field]) => {
+                let first = self.emit(Instruction::Raycast {
+                    origin: self.get(p)?.triple()?,
+                    direction: self.get(d)?.triple()?,
+                    distance: self.get(length)?.scalar()?,
+                    object: object.parse().map_err(|_| "invalid raycast object")?,
+                    flags: flags
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&v| v < 4)
+                        .ok_or("invalid raycast flags")?,
+                    field: field
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&v| v <= 18)
+                        .ok_or("invalid raycast field")?,
                 });
                 Triple([first, first + 1, first + 2])
             }
@@ -939,9 +1065,9 @@ impl Program {
                     c,
                     Closure::Diffuse(_, Some(_), _)
                         | Closure::Translucent(_, Some(_))
-                        | Closure::Toon(_, _, _, Some(_))
+                        | Closure::Toon(_, _, _, Some(_), _)
                         | Closure::OrenNayar(_, _, Some(_))
-                        | Closure::Refraction(_, _, _, Some(_))
+                        | Closure::Refraction(_, _, _, Some(_), _)
                         | Closure::Glass(_, _, _, Some(_), _)
                         | Closure::Anisotropic(_, _, _, _, Some(_), ..)
                         | Closure::Layer(_, _, _, _, _, Some(_), _)
@@ -963,7 +1089,7 @@ impl Program {
     pub fn binds_transparent(&self) -> bool {
         self.transparent.is_some()
             || self.surface.iter().any(|c| {
-                matches!(c, Closure::Transparent(_))
+                matches!(c, Closure::Transparent(_) | Closure::Portal(..))
                     || matches!(c, Closure::Glass(_,_,_,_,f) if f.sheet.is_some())
             })
     }
@@ -990,15 +1116,21 @@ impl Program {
             matches!(c, Closure::Glass(_,_,_,_,f) if f.multi) || matches!(c, Closure::Hair(3, ..))
         })
     }
+    pub fn query_data(&self) -> &[Frame] {
+        &self.queries
+    }
+
     /// GPU header has a count and output register indices. Zero means
     /// retain the existing material value, including any texture mapping.
     pub fn pack(
         &self,
         data: &mut Vec<Frame>,
         glass_table: usize,
+        query_table: usize,
         boundary: u8,
         mut mapping: impl FnMut(&mut Vec<Frame>, &Mapping),
     ) {
+        let query_offset = data.len() - query_table;
         let [x, y, z] = self.base.unwrap_or_default().map(f32::from);
         data.push([self.registers as f32, x, y, z]);
         data.push([
@@ -1012,7 +1144,7 @@ impl Program {
         let [x, y, z] = self.transparent.unwrap_or_default().map(f32::from);
         data.push([x, y, z, self.surface.len() as f32]);
         for instruction in &self.code {
-            instruction.pack(data);
+            instruction.pack(data, query_offset);
         }
         for node in &self.surface {
             data.extend(node.pack(f32::from_bits((data.len() - glass_table) as u32), boundary));
@@ -1092,6 +1224,7 @@ impl Program {
             let width = load(width).max(0.);
             let offset = |dp: Vec3, duv: [f32; 2], db: [f32; 2]| {
                 let mut shifted = ctx;
+                shifted.query_min = 1.1 * dp.length() * f64::from(width);
                 let mut scratch = *r;
                 let p = Vec3::from([r[1], r[2], r[3]]) + dp * width as f64;
                 scratch[1..4].copy_from_slice(&p.array().map(|v| v as f32));
@@ -1176,6 +1309,36 @@ impl Program {
             match instruction {
                 // A differential pass keeps previously computed normal layers.
                 Instruction::Bump { .. } => {}
+                Instruction::Raycast {
+                    origin,
+                    direction,
+                    distance,
+                    object,
+                    flags,
+                    field,
+                } => {
+                    let value = if field > 18 {
+                        raycast::bevel(
+                            &self.queries,
+                            ctx,
+                            origin.map(load).into(),
+                            load(distance) as f64,
+                            object,
+                            field - 18,
+                        )
+                    } else {
+                        raycast::trace(
+                            &self.queries,
+                            origin.map(load).into(),
+                            direction.map(load).into(),
+                            load(distance) as f64,
+                            object,
+                            (flags, field),
+                            ctx.query_min,
+                        )
+                    };
+                    r[dst..dst + 3].copy_from_slice(&value.array().map(|x| finite(x as f32)));
+                }
                 Instruction::TangentNormal(rgb, strength, basis) => {
                     let [x, y, z] = rgb.map(|id| 2. * load(id) - 1.);
                     let s = load(strength).max(0.);

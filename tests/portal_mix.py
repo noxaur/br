@@ -159,10 +159,12 @@ json.dump([px[i:i+3] for i in range(0, len(px), ch)], open(g["out"], "w"))
 if g.get("invalid"):
     odd.node.inputs[1].default_value = 3
     bpy.ops.wm.save_as_mainfile(filepath=g["invalid"])
+    odd.node.operation = "SINH"
+    bpy.ops.wm.save_as_mainfile(filepath=g["unsupported"])
 '''
 
 
-def expected(g):
+def expected(g, modulo=2):
     """Bound a whole pixel's footprint by a disk. Skip disks touching a mask or light edge."""
     distance = 3 - .1*g["depth"]
     half = math.tan(math.radians(FOV) / 2) / SIZE
@@ -186,7 +188,7 @@ def expected(g):
                 angle = math.atan2(y, x) % math.tau
                 if math.hypot(x, y)*abs(math.sin(math.remainder(angle, step))) <= radius:
                     continue
-                if math.floor(angle / step) % 2:
+                if math.floor(angle / step) % modulo:
                     hit = 6 - dx*(distance+1)
                     if abs(hit - LIGHTS[1][1]) <= half*(distance+1):
                         continue
@@ -209,23 +211,31 @@ def live(render, blender, exporter, g, points, seed, tmp):
     script.write_text(BLENDER)
     spec = dict(g, blend=str(tmp / "scene.blend"), out=str(tmp / "cycles.json"))
     if not g["depth"]:
-        spec["invalid"] = str(tmp / "unsupported.blend")
+        spec["invalid"] = str(tmp / "modulo3.blend")
+        spec["unsupported"] = str(tmp / "unsupported.blend")
     blender_run(blender, script, spec, tmp, "spec")
     check(json.loads(Path(spec["out"]).read_text()), points, "Cycles")
     path = tmp / "export.br"
     code, log, warnings = export(blender, exporter, spec["blend"], path)
     if code or not path.is_file() or warnings:
         raise AssertionError(f"export failed or warned: {warnings or log[-800:]}")
-    if path.read_text().count(" radial_mix ") != 1:
-        raise AssertionError("expected one radial_mix material in export")
+    if path.read_text().count(" closure_portal ") != g["depth"] + 2 or " closure_mix " not in path.read_text():
+        raise AssertionError("expected every portal and the shader mix in the exported graph")
     check(render.file(path, SIZE, SIZE, 4, DEPTH, seed), points, "renderer on export")
     if "invalid" in spec:
-        path = tmp / "unsupported.br"
+        path = tmp / "modulo3.br"
         code, log, warnings = export(blender, exporter, spec["invalid"], path)
-        if code or not path.is_file() or not any("gate" in w and "Ray Portal" in w for w in warnings):
-            raise AssertionError(f"expected warning for nonbinary portal mix: {log[-800:]}")
+        if code or not path.is_file() or warnings or " closure_mix " not in path.read_text():
+            raise AssertionError(f"expected a compiled nonbinary portal mix: {log[-800:]}")
         if " radial_mix " in path.read_text():
             raise AssertionError("exporter treated nonbinary modulo as an alternating mask")
+        check(render.file(path, SIZE, SIZE, 4, DEPTH, seed), expected(g, 3), "clamped modulo 3")
+        path = tmp / "unsupported.br"
+        code, log, warnings = export(blender, exporter, spec["unsupported"], path)
+        if code or not path.is_file() or not any("gate" in w and "SINH" in w for w in warnings):
+            raise AssertionError(f"expected a diagnostic for an unsupported portal factor: {log[-800:]}")
+        if " closure_portal " in path.read_text():
+            raise AssertionError("a failed mix retained a partial portal program")
 
 
 def malformed(render, g, seed):

@@ -25,6 +25,12 @@ first, and asserts closed forms or independent quadrature derived from the docum
                        of decode(filter(uv)) x W for closest/linear, repeat/extend and linear/srgb textures.
   emissive-enclosure   A camera inside a closed emissive Lambertian box: E x sum_{k=0..depth} rho^k, and the world
                        never leaks in.
+  closure-composition  Add and Mix must reproduce the weighted sum of separately rendered scattering lobes.
+  wave-divide          Divide through Wave minima with known float cosine rounding.
+  bevel                Coplanar triangles have the same normal at every query radius.
+  raycast              Check distance, self hits, visibility, normals and target attributes.
+  portal-graph         A nested path-dependent portal uses the same medium oracle as portal-jump.
+  texture-runs         The texture oracle with run-length encoded rows.
   portal-jump          A portal plane translates rays past, into or beyond an absorbing box and two emitters; the
                        jump itself skips the medium: tint x exp(-sigma x traversed length) x the radiance it reaches.
 """
@@ -717,7 +723,7 @@ def _lookup(tex, tw, th, u, v, linear, extend):
     return out
 
 
-def texture_check(case, render):
+def texture_check(case, render, runs=False):
     tw, th = 1 + _get(case, "tw", 3), 1 + _get(case, "th", 3)
     linear, extend, srgb = (_get(case, k, 1) == 1 for k in ("linear", "extend", "srgb"))
     u0, v0 = 0.25 * (_get(case, "u0", 4) - 2), 0.25 * (_get(case, "v0", 4) - 2)
@@ -736,6 +742,10 @@ def texture_check(case, render):
     cuv = [uv(*p) for p in corners]
     filt = ("linear" if linear else "closest") + ("_extend" if extend else "")
     rows = "".join("row " + "".join(_hex(tex[j][i]) for i in range(tw)) + "\n" for j in range(th))
+    if runs:
+        from itertools import groupby
+        rows = "".join("row_rle " + "".join(f"{len(list(group)):04x}" + _hex(value)
+                                            for value, group in groupby(row)) + "\n" for row in tex)
     tri = lambda a, b, c: (f"tri plate {_f(*corners[a], 0, *corners[b], 0, *corners[c], 0)} "
                            f"uv img {filt} {_f(*cuv[a], *cuv[b], *cuv[c])}\n")
     scene = (_camera((0, 0, dist), (0, 0, 0), (0, 1, 0), fov) + f"world {_f(world, world, world)}\n"
@@ -792,13 +802,47 @@ def enclosure_check(case, render):
         assert max(max(p) for p in pixels) == 0.0, f"{label}: a closed dark box shows light (world leak)"
 
 
+MIXED_SPEC = dict(pair=3, weight=4, roughness=3, angle=2, seed=999)
+
+
+def mixed_closure_check(case, render):
+    """A single hit in a white furnace is linear in the closure weights."""
+    pairs = (
+        ("glass_beckmann red eta r", "principled green one r glossy ashikhmin_shirley"),
+        ("refraction_ggx red eta r", "toon_glossy green size r"),
+        ("principled red one r f82 ggx edge", "refraction_beckmann green eta r"),
+        ("principled red one r glossy beckmann", "glass_multi green eta r"),
+    )
+    a, b = pairs[_get(case, "pair", 3)]
+    weight = (_get(case, "weight", 4) + 1) / 6
+    roughness = .25 + .1 * _get(case, "roughness", 3)
+    x = .5 * _get(case, "angle", 2)
+    prefix = (_camera((x, 0, 2), (0, 0, 0), (0, 1, 0), 3) + "world 1 1 1\nmat m 0 0 0\n"
+              "node m red color .7 0 0\nnode m green color 0 .5 0\nnode m blue color 0 0 .125\n"
+              "node m edge color .25 .75 .5\nnode m one value 1\nnode m eta value 1.4\n"
+              f"node m r value {roughness}\nnode m size value .6\nnode m w value {weight}\n"
+              f"node m a closure_{a}\nnode m b closure_{b}\n"
+              "node m light closure_emission blue one\nnode m choice closure_mix w a b\n"
+              "node m sum closure_add light choice\n")
+    plane = _quad("m", (0, 0, 0), (5, 0, 0), (0, 5, 0), (0, 0, 1))
+
+    def image(root):
+        return _frame(render, prefix + f"bind m surface {root}\n" + plane, spp=512,
+                      seed=37 + _get(case, "seed", 999), label=root)
+
+    red, green = _stats(image("a"), 0)[0], _stats(image("b"), 1)[0]
+    assert min(red, green) > .01, f"inactive closure: {a} {red}, {b} {green}"
+    expected = ((1-weight)*red, weight*green, .125)
+    _expect_mean(image("sum"), expected, expected, .015, f"{a} mixed with {b} at {weight}")
+
+
 # ---------------------------------------------------------------- portal-jump
 
 PORTAL_SPEC = dict(jump=4, dx=3, dy=3, tint_r=4, tint_g=4, tint_b=4, sigma=4, near=3, far=3, world=3)
 JUMPS = (0.0, -0.5, -3.0, -8.0, -1.6)
 
 
-def portal_check(case, render):
+def portal_check(case, render, graph=False):
     dz = JUMPS[_get(case, "jump", 4)]
     shift = (0.7 * _get(case, "dx", 3), -0.7 * _get(case, "dy", 3), dz)
     tint = [1.0 - 0.2 * _get(case, k, 4) for k in ("tint_r", "tint_g", "tint_b")]
@@ -813,6 +857,18 @@ def portal_check(case, render):
              + _quad("near", (0, 0, -1), (2 * big, 0, 0), (0, 2 * big, 0), (0, 0, 1))
              + _quad("far", (0, 0, -6), (2 * big, 0, 0), (0, 2 * big, 0), (0, 0, 1))
              + f"medium {_f(-2 * big, -2 * big, -0.9, 2 * big, 2 * big, -0.1, 0, 0, 0, *sigma, 0, 0)}\n")
+    if graph:
+        # Same analytic oracle, now with a shared portal nested under two
+        # path-dependent branches. Camera rays must skip the opaque branch.
+        program = (f"mat gate 0 0 0\nnode gate tint color {_f(*tint)}\n"
+                   f"node gate offset color {_f(*shift)}\nnode gate p position\n"
+                   "node gate dest add p offset\nnode gate zero color 0 0 0\n"
+                   "node gate exit closure_portal tint dest zero\n"
+                   "node gate opaque closure_diffuse zero\nnode gate cam camera_ray\n"
+                   "node gate inner closure_mix cam opaque exit\n"
+                   "node gate depth portal_depth\nnode gate outer closure_mix depth inner exit\n"
+                   "bind gate surface outer")
+        scene = scene.replace(f"mat gate {_f(*tint)} portal {_f(*shift)}", program)
     # Rays cross the portal at z = 0 heading down and continue from z = dz.
     inside = max(0.0, min(dz, -0.1) - (-0.9)) if dz > -0.9 else 0.0
     radiance = e1 if dz > -1 else e2 if dz > -6 else world
@@ -825,6 +881,81 @@ def portal_check(case, render):
             assert abs(p[c] - want) <= 1e-3 * want + 1e-5, (
                 f"{label}: pixel {i} channel {'RGB'[c]} is {p[c]:.7g}, expected {want:.7g} "
                 f"({inside:.3g} units of medium after the jump)")
+
+
+def wave_divide_check(case, render):
+    # The correctly rounded float cosine is 1 - k * 2^-24. Choose the
+    # center of a rounding interval so that phase conversion is harmless.
+    k = _get(case, "step", 64)
+    phase = 2*math.pi*_get(case, "period", 3) + 2*math.asin(math.sqrt(k*2**-25))
+    scene = f"""camera 0 0 3 0 0 0 0 1 0 25
+world 0 0 0
+mat wave 0 0 0
+node wave p color -0.000001 0 0
+node wave one value 1
+node wave zero value 0
+node wave phase value {phase}
+node wave w wave 0 p one zero one one zero phase
+node wave numerator value {2**-25}
+node wave ratio div numerator w
+node wave rgb combine ratio ratio ratio
+node wave output closure_radiance rgb
+bind wave surface output
+tri wave -8 -8 0 8 -8 0 0 8 0
+"""
+    want = 1/k if k else 0
+    for channel in render(scene, width=2, height=2, spp=1, depth=2, seed=595210):
+        assert abs(channel-want) < 1e-6, (case, channel, want)
+
+
+def bevel_check(case, render):
+    radius = .125*_get(case, "radius", 8)
+    samples = 1+_get(case, "samples", 15)
+    scene = f"""camera 0 0 3 0 0 0 0 1 0 25
+world 0 0 0
+mat source 0 0 0
+node source radius value {radius}
+node source n bevel radius 4 {samples}
+node source output closure_radiance n
+bind source surface output
+object 4
+""" + _quad("source", (0, 0, 0), (12, 0, 0), (0, 12, 0), (0, 0, 1))
+    for p in _frame(render, scene, seed=37+_get(case, "seed", 999)):
+        assert max(abs(a-b) for a, b in zip(p, (0, 0, 1))) < 2e-5, (case, p)
+
+
+def raycast_check(case, render):
+    """A hidden target can still be reached by a local ray on the same object."""
+    same, hidden, local = (_get(case, k, 1) for k in ("same", "hidden", "local"))
+    distance = .5 + .25*_get(case, "distance", 6)
+    reach = .625 + .25*_get(case, "reach", 6)
+    field = _get(case, "field", 4)
+    hit = distance < reach and (same if local else not hidden)
+    tint = (.25, .5, .75, .625)
+    # Keep the camera receiver on a separate object record. The ray is
+    # launched by its shader toward a second, parallel triangle.
+    scene = f"""camera 0 0 3 0 0 0 0 1 0 25
+world 0 0 0
+mat source 0 0 0
+mat target 0 0 0
+node source p position
+node source d color 0 0 -1
+node source r value {reach}
+node source result raycast p d r 7 {2+local} {field}
+node source output closure_radiance result
+bind source surface output
+object 7
+tri source -8 -8 0 8 -8 0 0 8 0
+object {7 if same else 8}{' noraycast' if hidden else ''}
+tri target -8 -8 {-distance} 8 -8 {-distance} 0 8 {-distance} graph_attr {_f(*(tint*3))}
+"""
+    expected = [(1, same, distance), (None, None, -distance), (0, 0, 1), tint[:3], (tint[3], .5, .75)][field]
+    if not hit:
+        expected = (0, 0, reach if field == 0 else 0)
+    pixels = render(scene, width=5, height=3, spp=3, depth=2, seed=37+_get(case, "seed", 999))
+    for i, value in enumerate(pixels):
+        want = expected[i % 3]
+        assert math.isfinite(value) and (want is None or abs(value-want) < 2e-5), (case, i, value, want)
 
 
 def moving_asset_check(case, render):
@@ -866,7 +997,13 @@ PROPERTIES = {
     "medium-mesh-scatter": (_ranged(dict(seed=999, phase=2)), mesh_scatter_check),
     "medium-emission-scatter": (_ranged(GLOW_SPEC), glow_check),
     "medium-shadow": (_ranged(SHADOW_SPEC), shadow_check),
+    "texture-runs": (_ranged(TEXTURE_SPEC), lambda case, render: texture_check(case, render, runs=True)),
     "texture-lookup": (_ranged(TEXTURE_SPEC), texture_check),
     "emissive-enclosure": (_ranged(ENCLOSURE_SPEC), enclosure_check),
     "portal-jump": (_ranged(PORTAL_SPEC), portal_check),
+    "closure-composition": (_ranged(MIXED_SPEC), mixed_closure_check),
+    "wave-divide": (_ranged(dict(step=64, period=3)), wave_divide_check),
+    "bevel": (_ranged(dict(radius=8, samples=15, seed=999)), bevel_check),
+    "raycast": (_ranged(dict(same=1, hidden=1, local=1, distance=6, reach=6, field=4, seed=999)), raycast_check),
+    "portal-graph": (_ranged(PORTAL_SPEC), lambda case, render: portal_check(case, render, graph=True)),
 }

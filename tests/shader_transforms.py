@@ -15,11 +15,11 @@ SEED = 8461
 VALUES = (-.5, 0, .125, .25, .5, .625, 1, 1.5)
 STOPS = ((.125, (1, 0, 0, .25)), (.5, (0, 1, 0, .75)), (1., (0, 0, 1, 1)))
 BAD = {"Normal": "Mapping type NORMAL", "Linked": "linked Mapping Rotation",
-       "Steps": "Map Range interpolation STEPPED", "Repeated": "coincident Color Ramp stops",
+       "Repeated": "coincident Color Ramp stops",
        "Spline": "Color Ramp RGB B_SPLINE"}
 
 
-PROMOTED = ("Hue", "Noise4D", "NoiseColor", "NoiseMode", "NoiseRaw", "NoiseLac", "NoiseLink")
+PROMOTED = ("Steps", "Hue", "Noise4D", "NoiseColor", "NoiseMode", "NoiseRaw", "NoiseLac", "NoiseLink")
 
 
 def create(folder):

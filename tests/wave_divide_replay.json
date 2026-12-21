@@ -1,0 +1,12 @@
+{
+  "family": "property",
+  "name": "wave-divide",
+  "seed": 595211,
+  "index": 1,
+  "replay": {
+    "case": {
+      "period": 0,
+      "step": 1
+    }
+  }
+}
