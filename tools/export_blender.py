@@ -54,7 +54,7 @@ Format (whitespace separated, one record per line, '#' comments):
   mat name 0 0 0 image_emission scale bias floor [portal_gain threshold low high]... [noshadow]
       Squared filtered linear RGB times max(floor, bias + scale * Diffuse Depth), then times up to two gains.
       Each gain is high when Portal Depth > threshold and low otherwise. Requires uv. Hit only, no light sampling.
-  tex name width height encoding (follow with height rows of hex RGB32F)
+  tex name width height encoding (follow with height rows of hex RGB32F, row or row_rle)
   asset name                     (start reusable local geometry, end with an endasset record)
   instance name (m00 m01 m02 tx m10 m11 m12 ty m20 m21 m22 tz) [motion (closing transform)] [instance_attr r g b a]...
   strand mat sides point_count (x y z radius)*point_count [ribbon|round]
@@ -126,34 +126,23 @@ Specular IOR Level scales normal-incidence reflectance and Specular Tint colors 
 Unsupported Metallic/Roughness links warn and use the socket values. An
 Emission Surface exports base 0 0 0 and Color x Strength. A Principled Surface adds Emission Color x Emission
 Strength, or a Map Range of the blue channel of its Metallic/Roughness texture as the strength. Both emission
-inputs accept value graphs. Mix and Add Shader can compose Diffuse, Translucent, diffuse Toon, Beckmann Refraction, Hair, Chiang Principled Hair, Emission, Transparent, Glossy,
-Sheen, Subsurface Scattering, Glass and layered Principled nodes, including nested groups with linked factors. Add Shader preserves diffuse weights above one.
+inputs accept value graphs. Mix and Add Shader can compose Diffuse, Translucent, diffuse and glossy Toon, Beckmann and GGX Refraction, Hair, Chiang Principled Hair, Emission, Transparent, Glossy,
+Sheen, Subsurface Scattering, Glass, Metallic, Ray Portal and layered Principled nodes, including nested groups with linked factors. Add Shader preserves diffuse weights above one.
 Unsupported emission links warn and drop the emission. Units: Blender units, linear RGB.
 Closed volume-only meshes export medium boundaries without opaque triangles. A simultaneous Surface keeps
 its triangles. Closed glass uses the interior mask below. World volumes support constant coefficients.
 Volume graphs use volume_node values for scatter, absorption and emission. The field suffix contains the
 lattice shape, three output IDs, attribute count, active count and sorted X-fastest index/RGB rows.
 A hidden mask selects camera, diffuse, glossy, transmission, phase and shadow visibility. See docs/medium-fields.md.
-A Glass BSDF Surface, or a Principled BSDF Surface with positive Transmission Weight, Metallic 0 and white default
-specular, exports as "mat name r g b glass ior [roughness R [multiscatter] | principled [transmission weight]] [shadow tr tg tb] [medium] [world_bump ...] [world_bump ...] [noshadow]": a
-dielectric boundary with constant Color or Base Color in [0, 1] and IOR in [0.1, 10] (inside over outside).
-Partial transmission splits the non-reflected light between refraction and Lambertian diffuse.
-Glass BSDF supports isotropic GGX and Multiscatter GGX with constant Roughness in [0, 1].
-Other distributions and Principled transmission approximate Roughness up to 0.03 as smooth
-with a warning. Rougher Principled transmission and linked GGX inputs use closure programs. Thin film, dispersion and anisotropic GGX glass
-also use closure programs with RGB optical approximations. Unsupported Normal links can warn and fall back. Up to two chained Bump nodes export in evaluation order, each as
-"world_bump strength signed_distance filter_width sx sy sz detail roughness distortion". The height is a
-normalized 3D fBM Noise Fac with lacunarity 2, detail 0..8 and roughness 0..1. Geometry Position supplies
-the coordinates, with an optional constant Vector Math Multiply folded into Noise Scale (sx, sy, sz). A Mix Shader with Fac from Light Path Is Shadow Ray, the Glass BSDF in
-its first Shader input and a Transparent BSDF in its second exports the glass with "shadow" and the constant
-Transparent Color: shadow rays pass through its faces with that tint up to Transparent Max Bounces, other rays see
-the glass. Ordinary glass mixes use closure programs. "medium" marks glass whose
+Glass, including Beckmann, and shadow-ray mixes compile to surface closures. Ray Portal
+takes color, position and direction expressions. Linked Principled transmission uses the same closure program.
+A constant smooth Principled boundary uses the joint glass instruction. Thin film, dispersion and anisotropic glass use RGB optical
+approximations. The medium suffix marks glass whose
 material has a Volume: when the object holds only that closed glass and the Volume is supported, its Volume
 exports as "medium ... interior [emission Er Eg Eb]" over the object's world bounds. Only path segments
 inside its named boundary see that volume. The optional camera flag initializes a submerged camera.
 Unsupported volumes warn and are dropped.
-Glass needs the object's glass faces to form a closed, consistently wound mesh; mirrored instances keep their
-outward winding. Unsupported glass warns and keeps the legacy export; glass tris carry only optional n normals.
+An interior medium requires a closed, consistently wound mesh. Open boundaries retain their surface shading.
 """
 import math
 import io
@@ -205,13 +194,6 @@ BOX_AREA_TOL = 1e-4
 MEDIA_MAX = 16
 INTERIOR_MEDIA_MAX = 32
 ALPHA_MAX = 1e6
-
-# Glass: the loader's IOR range, and the largest roughness exported as a smooth approximation.
-GLASS_IOR = (0.1, 10.0)
-GLASS_ROUGHNESS_MAX = 0.03
-
-# The loader accepts portal offsets and image emission scale, bias and floor up to this magnitude.
-SPECIAL_MAX = 1e9
 
 # Ray visibility a medium box must keep for br's volume model to match Cycles.
 BOX_VISIBILITY = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
@@ -300,6 +282,35 @@ def texture_limited(image, rgba):
     return out.astype(np.float32)
 
 
+def sequence_path(node):
+    """Resolve ImageUser time without changing the scene frame or the source image."""
+    import re
+    image, user = node.image, node.image_user
+    if user.frame_duration < 1:
+        raise ValueError("empty image sequence")
+    index = bpy.context.scene.frame_current - user.frame_start
+    index = index % user.frame_duration if user.use_cyclic else min(max(index, 0), user.frame_duration - 1)
+    path = bpy.path.abspath(image.filepath, library=image.library)
+    match = re.search(r"(\d+)(?=\.[^.]+$)", path)
+    if not match:
+        raise ValueError("image sequence has no frame number")
+    frame = index + user.frame_offset + 1
+    return path[:match.start()] + str(frame).zfill(len(match[0])) + path[match.end():]
+
+
+def external_pixels(source, path, channel):
+    try:
+        frame = bpy.data.images.load(path, check_existing=False)
+    except RuntimeError as exc:
+        raise ValueError("unreadable image frame " + path) from exc
+    try:
+        frame.colorspace_settings.name = source.colorspace_settings.name
+        frame.alpha_mode = source.alpha_mode
+        return image_pixels(frame, channel=channel)
+    finally:
+        bpy.data.images.remove(frame)
+
+
 def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
@@ -329,6 +340,11 @@ def image_pixels(image, *, environment=False, channel=None):
         encoding = "linear"
     elif channel in {"Color", "Encoded"} and not image.is_float and image.alpha_mode == "STRAIGHT" and not space.is_data:
         rgb *= rgba[:, :, 3:]
+    if image.is_float and image.use_half_precision and np.isinf(rgb).any():
+        # OCIO can overflow when interpreting HDR pixels as logarithmic data.
+        # Bound this texture to half range without rounding ordinary float images.
+        print("export_blender: clamping overflowing texture %s to half range" % image.name, file=sys.stderr)
+        rgb = np.clip(rgb, -65504., 65504.)
     if not np.isfinite(rgb).all():
         raise ValueError("non-finite image")
     if channel:
@@ -363,13 +379,19 @@ def active_link(socket):
 Surface = namedtuple("Surface", "id emission", defaults=(False,))
 
 
-GENERATED_POSITION = object()
+GENERATED_POSITION, OBJECT_NORMAL = object(), object()
 # Point Info on a point cloud: the world center with the world radius as alpha, and the per-point random number.
 POINT_CENTER, POINT_RANDOM = object(), object()
 
 
 class ShaderGraph:
     """Compile Blender values and surface closures into one ordered program per material."""
+
+    # Cycles blender/shader.cpp::add_nodes_inlined leaves the receiving
+    # socket at its authored default when no output was registered for an
+    # Eevee-only node. A disconnected Surface has no scattering or emission.
+    eevee_only = {"EEVEE_SPECULAR", "SHADERTORGB", "LIGHT_ACCUMULATION", "LIGHT_EVALUATION",
+                  "LIGHT_INFO", "SHADOW_RAYCAST"}
 
     arithmetic = {"ADD": "add", "SUBTRACT": "sub", "MULTIPLY": "mul", "DIVIDE": "div",
                   "MINIMUM": "min", "MAXIMUM": "max", "MODULO": "mod",
@@ -387,6 +409,7 @@ class ShaderGraph:
         self.particle_path = False
         self.particle_index = 0
         self.instancer = None
+        self.instance_uv = None
         self.particle_settings = None
         self.strand_random = False
         self.strand_channels = []
@@ -398,6 +421,7 @@ class ShaderGraph:
         self.attributes = []
         self.nodes = {}
         self.outputs = {}
+        self.scope = (None, {})
         self.visiting = set()
         self.bindings = {}
         self.whole_program = False
@@ -432,6 +456,35 @@ class ShaderGraph:
             widths[name] = width
             if op not in {"position", "uv", "combine", "x", "y", "z"}:
                 lanes += 3 if op in scalar_textures else 2 if op == "noise" else width
+
+    def smooth_boundary(self, node):
+        """Encode a single constant smooth dielectric as one scattering event.
+
+        Drawing an independent closure for the opaque fraction loses the joint
+        filter-glossy PDF and the shared Fresnel decision on the back face.
+        The compact boundary instruction already implements that joint event.
+        """
+        if (node.type != "BSDF_PRINCIPLED" or self.displaced_normal or cycles_volume(self.material)
+                or any(s.is_linked for s in node.inputs)):
+            return None
+        inputs = node.inputs
+        def value(key):
+            return inputs[key].default_value
+        weight = value("Transmission Weight")
+        if (not 0 < weight <= 1 or value("Roughness") != 0 or value("Metallic") != 0
+                or value("Specular IOR Level") != .5 or tuple(value("Specular Tint")[:3]) != (1., 1., 1.)
+                or value("Coat Weight") or emits(node) or not .1 <= value("IOR") <= 10
+                or any(k != "Transmission Weight" and k in inputs and value(k) != off
+                       for k, off in UNMODELLED_LAYERS)
+                or any(k in inputs and value(k) for k in ("Transmission Dispersion Scale", "Thin Wall"))):
+            return None
+        color = tuple(value("Base Color")[:3])
+        if not all(0 <= c <= 1 for c in color):
+            return None
+        suffix = " glass " + f(value("IOR")) + " principled"
+        if weight < 1:
+            suffix += " transmission " + f(weight)
+        return color, suffix
 
     def records(self, name):
         for expression, index in self.nodes.items():
@@ -490,7 +543,19 @@ class ShaderGraph:
 
     def uv(self, layer):
         if self.particle_path:
-            raise ValueError("particle emitter UVs unavailable")
+            if self.curve_keys:
+                raise ValueError("particle emitter UVs unavailable on Curves")
+            layers = self.ob.data.uv_layers
+            uv = layers.get(layer) if layer else next((v for v in layers if v.active_render), layers.active)
+            if not uv:
+                # Cycles reads zero for an absent standard UV attribute.
+                if not layer and not layers:
+                    return self.constant((0., 0., 0.))
+                raise ValueError("missing particle emitter UV layer " + layer)
+            return self.emit("attribute", self.strand_slot(("uv", layers.find(uv.name))))
+        if not layer and self.render_mesh is not None and not self.render_mesh.uv_layers:
+            # An unassigned standard UV attribute reads as zero in Cycles.
+            return self.constant((0., 0., 0.))
         if self.uv_layer is not None and self.uv_layer != layer:
             raise ValueError("multiple graph UV layers")
         self.uv_layer = layer
@@ -577,6 +642,12 @@ class ShaderGraph:
             return read(inputs[0])
         if node.type == "HOLDOUT":
             return leaf("holdout")
+        if node.type == "BSDF_RAY_PORTAL":
+            try:
+                position = read(inputs["Position"]) if inputs["Position"].is_linked else self.emit("position")
+                return leaf("portal", read(inputs["Color"]), position, read(inputs["Direction"]))
+            except ValueError as reason:
+                raise ValueError("unsupported Ray Portal graph (%s)" % reason) from reason
         if node.type == "BSDF_TRANSPARENT":
             color = read(inputs["Color"])
             if self.material and not self.material.use_transparent_shadow:
@@ -601,14 +672,18 @@ class ShaderGraph:
             return leaf("hair_" + node.model.lower(), *params)
         if node.type == "BSDF_TRANSLUCENT":
             return leaf("translucent", read(inputs["Color"]), *normal)
-        if node.type == "BSDF_TOON" and node.component == "DIFFUSE":
-            return leaf("toon", read(inputs["Color"]), read(inputs["Size"]), read(inputs["Smooth"]), *normal)
-        if node.type == "BSDF_REFRACTION" and node.distribution == "BECKMANN":
-            return leaf("refraction_beckmann", read(inputs["Color"]), read(inputs["IOR"]), read(inputs["Roughness"]), *normal)
+        if node.type == "BSDF_TOON":
+            return leaf("toon_glossy" if node.component == "GLOSSY" else "toon", read(inputs["Color"]), read(inputs["Size"]), read(inputs["Smooth"]), *normal)
+        if node.type == "BSDF_REFRACTION" and node.distribution in {"BECKMANN", "GGX"}:
+            return leaf("refraction_" + node.distribution.lower(), read(inputs["Color"]), read(inputs["IOR"]), read(inputs["Roughness"]), *normal)
         if node.type == "BSDF_DIFFUSE":
             if inputs["Roughness"].is_linked or inputs["Roughness"].default_value != 0:
                 # kernel/svm/closure.h: a nonzero Roughness selects the Oren-Nayar closure.
-                return leaf("oren_nayar", read(inputs["Color"]), read(inputs["Roughness"]), *normal)
+                try:
+                    roughness = read(inputs["Roughness"])
+                except ValueError as reason:
+                    raise ValueError("unsupported Diffuse Roughness (%s)" % reason) from reason
+                return leaf("oren_nayar", read(inputs["Color"]), roughness, *normal)
             return leaf("diffuse", read(inputs["Color"]), *normal)
         def active(name, default=0):
             return name in inputs and (inputs[name].is_linked or inputs[name].default_value != default)
@@ -647,9 +722,10 @@ class ShaderGraph:
             self.per_instance = True
         if node.type == "BSDF_GLASS":
             rough = inputs["Roughness"]
-            if node.distribution not in {"GGX", "MULTI_GGX"} and active("Roughness"):
+            if node.distribution not in {"GGX", "MULTI_GGX", "BECKMANN"}:
                 raise ValueError("%s requires GGX for rough mixed glass" % node.name)
-            return leaf("glass" + multi + medium, read(inputs["Color"]), read(inputs["IOR"]), read(rough), *normal,
+            distribution = "_beckmann" if node.distribution == "BECKMANN" else multi
+            return leaf("glass" + distribution + medium, read(inputs["Color"]), read(inputs["IOR"]), read(rough), *normal,
                         *optics("Anisotropy", "Rotation"))
         if node.type == "BSDF_METALLIC":
             physical = node.fresnel_type != "F82"
@@ -661,12 +737,13 @@ class ShaderGraph:
                     return self.emit("add", self.emit("mul", v, v), kk)
                 base = self.emit("div", power("sub"), power("add"))
             else:
-                if inputs["Edge Tint"].is_linked or min(inputs["Edge Tint"].default_value[:3]) < .999999:
-                    raise ValueError("colored conductor edge tint")
+                edge = inputs["Edge Tint"]
                 base = read(inputs["Base Color"])
             rough = read(inputs["Roughness"])
             optics = ("conductor", node.distribution.lower(), eta, k) if physical else (
                 ("beckmann",) if node.distribution == "BECKMANN" else ())
+            if not physical and (edge.is_linked or min(edge.default_value[:3]) < 1):
+                optics = ("f82", node.distribution.lower(), read(edge))
             if active("Thin Film Thickness"):
                 optics += ("film", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), self.constant(1))
             if active("Anisotropy"):
@@ -674,12 +751,15 @@ class ShaderGraph:
                             read(inputs["Anisotropy"]), read(inputs["Rotation"]), tangent_axis(), *normal, *optics)
             return leaf("principled" + multi, base, self.constant(1), rough, *normal, *optics)
         if node.type == "BSDF_GLOSSY":
-            if node.distribution not in {"GGX", "MULTI_GGX"}:
+            if node.distribution not in {"GGX", "MULTI_GGX", "BECKMANN", "ASHIKHMIN_SHIRLEY"}:
                 raise ValueError("unsupported Glossy distribution " + node.distribution)
-            base, rough = read(inputs["Color"]), read(inputs["Roughness"])
+            # Glossy has constant reflectance, independent of the half angle.
+            params = (read(inputs["Color"]), self.constant(1), read(inputs["Roughness"]))
+            flags = ("glossy", node.distribution.lower())
             if active("Anisotropy"):
-                return anisotropic(base, self.constant(1), rough, "Anisotropy", "Rotation")
-            return leaf("principled" + multi, base, self.constant(1), rough, *normal)
+                return leaf("anisotropic" + multi, *params, read(inputs["Anisotropy"]),
+                            read(inputs["Rotation"]), tangent_axis(), *normal, *flags)
+            return leaf("principled" + multi, *params, *normal, *flags)
         if node.type == "BSDF_SHEEN":
             return leaf("sheen", leaf("empty").id, read(inputs["Color"]), self.constant(1),
                         read(inputs["Roughness"]), *normal)
@@ -799,7 +879,7 @@ class ShaderGraph:
             link = socket.links[0]
             if link.is_muted:
                 return None
-            if not link.is_valid:
+            if not link.is_valid and link.from_node.type not in self.eevee_only:
                 raise ValueError("inactive shader link")
             source = link.from_socket
             node = source.node
@@ -807,6 +887,10 @@ class ShaderGraph:
                 socket = node.inputs[0]
             elif node.mute:
                 socket = next((l.from_socket for l in node.internal_links if l.to_socket == source), None)
+            elif node.type in self.eevee_only:
+                print("export_blender: Cycles leaves %s.%s disconnected (%s is Eevee-only)" %
+                      (socket.node.name, socket.name, node.bl_idname), file=sys.stderr)
+                return None
             else:
                 return source
         return None
@@ -817,6 +901,10 @@ class ShaderGraph:
         if socket.type == "MENU" and socket.is_linked and not socket.links[0].is_valid:
             return socket.default_value
         source = self.source(socket)
+        if socket.type == "CLOSURE":
+            if source is None or source.type != socket.type:
+                raise ValueError("missing closure definition")
+            return self.output(source, path)
         if socket.type in {"BUNDLE", "MENU"}:
             if source is None or source.type != socket.type:
                 return {} if socket.type == "BUNDLE" else socket.default_value
@@ -852,7 +940,7 @@ class ShaderGraph:
 
     def output(self, socket, path):
         # A socket in a shared tree can depend on every enclosing group's inputs.
-        key = (path, socket)
+        key = (self.scope[0], path, socket)
         if key in self.outputs:
             return self.outputs[key]
         if key in self.visiting:
@@ -867,7 +955,18 @@ class ShaderGraph:
             raise ValueError("inactive output %s.%s" % (socket.node.name, socket.name))
         self.visiting.add(key)
         try:
-            if socket.node.type in {"INDEX_SWITCH", "MENU_SWITCH", "SWITCH", "NodeEnableOutput",
+            if socket.node.type in {"REPEAT_INPUT", "NodeClosureInput"}:
+                try:
+                    result = self.scope[1][path, socket]
+                except KeyError:
+                    raise ValueError("unbound zone input " + socket.name)
+            elif socket.node.type == "REPEAT_OUTPUT":
+                result = self.repeat(socket, path)
+            elif socket.node.type == "NodeClosureOutput":
+                result = (socket.node, path, self.scope)
+            elif socket.node.type == "NodeEvaluateClosure":
+                result = self.call_closure(socket, path)
+            elif socket.node.type in {"INDEX_SWITCH", "MENU_SWITCH", "SWITCH", "NodeEnableOutput",
                                     "NodeCombineBundle", "NodeJoinBundle", "NodeSeparateBundle"}:
                 result = self.route(socket.node, socket, path)
             elif socket.type == "SHADER" and socket.node.type not in {"GROUP", "GROUP_INPUT"}:
@@ -878,6 +977,71 @@ class ShaderGraph:
             return result
         finally:
             self.visiting.remove(key)
+
+    def scoped_input(self, socket, path, scope):
+        previous = self.scope
+        self.scope = scope
+        try:
+            return self.input(socket, path)
+        finally:
+            self.scope = previous
+
+    @staticmethod
+    def zone_input(end, kind):
+        start = next((n for n in end.id_data.nodes if n.type == kind and n.paired_output == end), None)
+        if start is None:
+            raise ValueError("missing paired input for " + end.name)
+        return start
+
+    def repeat(self, socket, path):
+        end = socket.node
+        start = self.zone_input(end, "REPEAT_INPUT")
+        # Cycles requires a compile-time iteration count. Keep the carried
+        # values in the target domain (including closures and lazy bundles).
+        evaluator = self if isinstance(self, EvaluatedGraph) else EvaluatedGraph()
+        iterations = start.inputs["Iterations"]
+        source = self.source(iterations)
+        if source and source.node.type in {"AMBIENT_OCCLUSION", "LIGHT_PATH", "NEW_GEOMETRY"}:
+            # Blender shader_nodes_inline.cc reports a dynamic count and
+            # forwards the initial values, even for a forced unroll.
+            print("export_blender: %s: Iterations input has to be a constant value. "
+                  "Cycles uses zero iterations." % start.name, file=sys.stderr)
+            return self.input(next(s for s in start.inputs if s.identifier == socket.identifier), path)
+        count = evaluator.input(iterations, path)
+        if count.size != 1 or not math.isfinite(count.item()):
+            raise ValueError("nonuniform Repeat count")
+        count = max(0, int(count.item()))
+        if count > self.remaining:
+            raise ValueError("Repeat exceeds shader expansion limit")
+        items = [s for s in end.inputs if s.identifier != "__extend__"]
+        initial = {s.identifier: s for s in start.inputs}
+        values = {s.identifier: self.input(initial[s.identifier], path) for s in items}
+        for index in range(count):
+            bindings = self.scope[1].copy()
+            for output in start.outputs:
+                if output.identifier == "Iteration":
+                    bindings[path, output] = self.constant(index)
+                elif output.identifier in values:
+                    bindings[path, output] = values[output.identifier]
+            scope = (object(), bindings)
+            values = {s.identifier: self.scoped_input(s, path, scope) for s in items}
+        return values[socket.identifier]
+
+    def call_closure(self, socket, path):
+        call = socket.node
+        end, definition, captured = self.input(call.inputs["Closure"], path)
+        start = self.zone_input(end, "NodeClosureInput")
+        bindings = captured[1].copy()
+        for output in start.outputs:
+            if output.is_linked:
+                argument = call.inputs.get(output.name)
+                if argument is None or argument.type != output.type:
+                    raise ValueError("unmatched closure argument " + output.name)
+                bindings[definition, output] = self.input(argument, path)
+        result = end.inputs.get(socket.name)
+        if result is None or result.type != socket.type:
+            raise ValueError("unmatched closure result " + socket.name)
+        return self.scoped_input(result, definition, (object(), bindings))
 
     def route(self, node, socket, path):
         """Inline typed routing nodes. Keep bundle fields lazy in their defining group."""
@@ -904,7 +1068,7 @@ class ShaderGraph:
             return self.emit("mix", factor, off, on)
 
         if kind == "NodeCombineBundle":
-            return {s.name: (s, path) for s in inputs}
+            return {s.name: (s, path, self.scope) for s in inputs}
         if kind == "NodeJoinBundle":
             result = {}
             for link in sorted(inputs[0].links, key=lambda l: l.multi_input_sort_id):
@@ -915,10 +1079,10 @@ class ShaderGraph:
             field = read(inputs[0]).get(socket.name)
             if not field:
                 return empty()
-            source, defining_path = field
+            source, defining_path, scope = field
             if source.type != socket.type:
                 raise ValueError("bundle field type mismatch " + socket.name)
-            return self.input(source, defining_path)
+            return self.scoped_input(source, defining_path, scope)
 
         control, *values = inputs
         if kind == "MENU_SWITCH":
@@ -1023,15 +1187,84 @@ class ShaderGraph:
             return mul(mul(square, t), self.emit("add", mul(t, k), self.constant(10)))
         return mul(square, self.emit("sub", self.constant(3), mul(t, self.constant(2))))
 
+    def blend_color(self, mode, t, a, b):
+        """Lower Cycles Mix Color to ordinary scalar and RGB instructions."""
+        emit, const = self.emit, self.constant
+        zero, one, two = const(0), const(1), const(2)
+
+        def inv(x):
+            return emit("sub", one, x)
+
+        def positive(x):
+            return emit("ceil", self.saturate(x))
+
+        def select(mask, off, on):
+            return emit("add", emit("mul", inv(mask), off), emit("mul", mask, on))
+
+        def absolute(x):
+            return emit("max", x, emit("sub", zero, x))
+
+        if mode in {"ADD", "SUBTRACT", "MULTIPLY"}:
+            target = emit(self.arithmetic[mode], a, b)
+        elif mode == "DIVIDE":
+            target = select(positive(absolute(b)), a, emit("div", a, b))
+        elif mode in {"LIGHTEN", "DARKEN"}:
+            target = emit("max" if mode == "LIGHTEN" else "min", a, b)
+        elif mode == "DIFFERENCE":
+            target = absolute(emit("sub", a, b))
+        elif mode == "EXCLUSION":
+            target = emit("sub", emit("add", a, b), emit("mul", two, emit("mul", a, b)))
+            return emit("max", zero, emit("mix", t, a, target))
+        elif mode == "LINEAR_LIGHT":
+            target = emit("add", a, emit("sub", emit("mul", two, b), one))
+        elif mode == "OVERLAY":
+            low = emit("mul", two, emit("mul", a, b))
+            high = inv(emit("mul", two, emit("mul", inv(a), inv(b))))
+            target = select(positive(emit("sub", const(.5), a)), high, low)
+        elif mode in {"SCREEN", "SOFT_LIGHT"}:
+            target = inv(emit("mul", inv(a), inv(b)))
+            if mode == "SOFT_LIGHT":
+                target = emit("mul", a, emit("add", emit("mul", inv(a), b), target))
+        elif mode == "BURN":
+            den = emit("add", inv(t), emit("mul", t, b))
+            return emit("mul", positive(den), self.saturate(inv(emit("div", inv(a), den))))
+        elif mode == "DODGE":
+            den = inv(emit("mul", t, b))
+            result = select(positive(den), one, emit("min", one, emit("div", a, den)))
+            return emit("mul", positive(absolute(a)), result)
+        elif mode in {"HUE", "COLOR", "SATURATION", "VALUE"}:
+            def hsv(rgb):
+                v = emit("rgb_to_hsv", "0", rgb)
+                return [emit(k, v) for k in "xyz"]
+
+            h, s, v = hsv(a)
+            h2, s2, v2 = hsv(b)
+            if mode in {"HUE", "COLOR"}:
+                t = emit("mul", t, positive(absolute(s2)))
+                target = emit("hsv_to_rgb", "0", emit("combine", h2, s if mode == "HUE" else s2, v))
+            else:
+                if mode == "SATURATION":
+                    s = emit("mix", emit("mul", t, positive(absolute(s))), s, s2)
+                else:
+                    v = emit("mix", t, v, v2)
+                return emit("hsv_to_rgb", "0", emit("combine", h, s, v))
+        else:
+            raise ValueError("unsupported Mix blend mode %s" % mode)
+        return emit("mix", t, a, target)
+
     def map_range(self, node, inputs, read):
         mode = node.interpolation_type
-        if mode not in {"LINEAR", "SMOOTHSTEP", "SMOOTHERSTEP"}:
+        if mode not in {"LINEAR", "STEPPED", "SMOOTHSTEP", "SMOOTHERSTEP"}:
             raise ValueError("unsupported Map Range interpolation %s" % mode)
         x, a, b, lo, hi = map(read, inputs[:5])
         t = self.emit("div", self.emit("sub", x, a), self.emit("sub", b, a))
-        if node.clamp or mode != "LINEAR":
+        if mode == "STEPPED":
+            steps = read(inputs[5])
+            scaled = self.emit("mul", t, self.emit("add", steps, self.constant(1)))
+            t = self.emit("div", self.emit("floor", scaled), self.emit("max", steps, self.constant(0)))
+        if node.clamp or mode in {"SMOOTHSTEP", "SMOOTHERSTEP"}:
             t = self.saturate(t)
-        if mode != "LINEAR":
+        if mode in {"SMOOTHSTEP", "SMOOTHERSTEP"}:
             t = self.smooth(t, mode == "SMOOTHERSTEP")
         return self.emit("add", lo, self.emit("mul", t, self.emit("sub", hi, lo)))
 
@@ -1116,6 +1349,15 @@ class ShaderGraph:
                     self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
                                             for x, o, d in zip(v.vector, origin, size)) + (1.,)
                                       for v in rest.data]
+                    return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
+                if (not source.texco_mesh and ob.original in _rest_sources and rest is None
+                        and any(m.type == "NODES" for m in ob.modifiers)):
+                    # If Geometry Nodes discarded the requested rest attribute,
+                    # use evaluated positions as Cycles does without CD_ORCO.
+                    origin, size = evaluated.texspace_location, evaluated.texspace_size
+                    self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
+                                            for x, o, d in zip(v.co, origin, size)) + (1.,)
+                                      for v in evaluated.vertices]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 raise ValueError("Generated coordinates require matching mesh topology")
         try:
@@ -1238,9 +1480,11 @@ class ShaderGraph:
         import numpy as np
         m = node.mapping
         m.initialize()
+        vector = node.type == "CURVE_VEC"
+        start, span = (-1., 2.) if vector else (0., 1.)
         key = (node, "curves")
         if key not in self.images:
-            values = np.array([[m.evaluate(m.curves[i], m.evaluate(m.curves[3], j/256))
+            values = np.array([[m.evaluate(m.curves[i], start + span*j/256 if vector else m.evaluate(m.curves[3], j/256))
                                 for i in range(3)] for j in range(257)])
             if not np.isfinite(values).all():
                 raise ValueError("non-finite RGB curve")
@@ -1252,21 +1496,28 @@ class ShaderGraph:
             self.images[key] = ("t%d" % len(self.images), ("linear", pixels), lo, scale, slopes)
         name, _, lo, scale, slopes = self.images[key]
         channels = []
+        coords = self.emit("div", self.emit("sub", color, self.constant(start)), self.constant(span)) if vector else color
         for axis in "xyz":
-            x = self.emit(axis, color)
+            x = self.emit(axis, coords)
             u = self.emit("add", self.emit("mul", x, self.constant(256/257)), self.constant(.5/257))
             uv = self.emit("combine", u, self.constant(.5), self.constant(0))
             channels.append(self.emit(axis, self.emit("image", name, "linear_extend", uv)))
         adjusted = self.emit("mul", self.emit("combine", *channels), self.constant(scale))
         adjusted = self.emit("add", adjusted, self.constant(lo))
         if m.extend == "EXTRAPOLATED":
-            low = self.emit("min", color, self.constant(0))
-            high = self.emit("max", self.emit("sub", color, self.constant(1)), self.constant(0))
+            low = self.emit("min", coords, self.constant(0))
+            high = self.emit("max", self.emit("sub", coords, self.constant(1)), self.constant(0))
             for distance, slope in zip((low, high), slopes):
                 adjusted = self.emit("add", adjusted, self.emit("mul", distance, self.constant(slope)))
         return self.emit("mix", factor, color, adjusted)
 
     def object_normal(self):
+        if self.render_mesh is not None and not self.particle_path:
+            # Use a corner attribute so the two offset Bump evaluations see
+            # the normal at their own barycentrics. A context normal is fixed
+            # at the central hit and would give a zero gradient on a sphere.
+            n = self.unit_vector(self.emit("attribute", self.attribute_slot(OBJECT_NORMAL)))
+            return self.emit("mix", self.emit("backfacing"), n, self.emit("mul", n, self.constant(-1)))
         self.per_instance = True
         n = self.emit("normal")
         x, y, z = (self.emit("mul", self.emit(k, n), self.constant(row))
@@ -1337,7 +1588,7 @@ class ShaderGraph:
 
     def bump(self, node, read):
         inputs = node.inputs
-        n = read(inputs["Normal"]) if inputs["Normal"].is_linked else self.emit("normal")
+        n = read(inputs["Normal"]) if inputs["Normal"].is_linked else (self.displaced_normal or self.emit("normal"))
         if not inputs["Height"].is_linked:
             return n
         height = read(inputs["Height"])
@@ -1365,6 +1616,11 @@ class ShaderGraph:
             if not layer:
                 raise ValueError("missing tangent UV layer")
             basis = [self.emit("attribute", self.attribute_slot((layer.name, k))) for k in range(3)]
+            if self.displaced_normal and getattr(node, "base", "DISPLACED") == "ORIGINAL":
+                # Original tangent space blends in world space after reconstruction.
+                mapped = self.emit("tangent_normal", rgb, self.constant(1), *basis)
+                return self.unit_vector(self.emit("mix", self.emit("max", strength, self.constant(0)),
+                                                  self.displaced_normal, mapped))
             return self.emit("tangent_normal", rgb, strength, *basis)
         if node.space not in {"OBJECT", "WORLD"}:
             raise ValueError("unsupported Normal Map space %s" % node.space)
@@ -1376,7 +1632,7 @@ class ShaderGraph:
             v = self.emit("add", self.emit("add", x, y), z)
         v = self.emit("mix", self.emit("backfacing"), v, self.emit("mul", v, self.constant(-1)))
         strength = self.emit("max", strength, self.constant(0))
-        return self.unit_vector(self.emit("mix", strength, self.emit("normal"), self.unit_vector(v)))
+        return self.unit_vector(self.emit("mix", strength, self.displaced_normal or self.emit("normal"), self.unit_vector(v)))
 
     def attribute(self, node, socket):
         self.per_instance = True
@@ -1467,6 +1723,11 @@ class ShaderGraph:
         for name in self.attributes:
             if isinstance(name, bpy.types.ShaderNodeAmbientOcclusion):
                 yield " graph_attr " + f(*(x for i in triangle.vertices for x in ((self.occlusion[name][i],)*3 + (1,))))
+                continue
+            if name is OBJECT_NORMAL:
+                normals = [(corners[i].vector if corners else mesh.loops[i].normal)
+                           if triangle.use_smooth else triangle.normal for i in triangle.loops]
+                yield " graph_attr " + f(*(x for normal in normals for x in (*normal, 1.)))
                 continue
             if name is GENERATED_POSITION:
                 yield " graph_attr " + f(*(x for i in triangle.vertices for x in self.generated[i]))
@@ -1589,6 +1850,13 @@ class ShaderGraph:
             return self.input(s, path)
 
         kind = node.type
+        if kind == "FunctionNodeInputMenu":
+            return node.value
+        if kind == "INPUT_SCENE_TIME":
+            scene = bpy.context.scene
+            frame = scene.frame_current_final
+            return self.constant(frame if socket.identifier == "Frame" else
+                                 frame * scene.render.fps_base / scene.render.fps)
         if kind == "AMBIENT_OCCLUSION":
             if self.render_mesh is None or node.inputs["Normal"].is_linked or node.inputs["Distance"].is_linked:
                 raise ValueError("ambient occlusion requires mesh normals and constant distance")
@@ -1650,10 +1918,24 @@ class ShaderGraph:
             return read(inputs[0])
         if kind in {"TEX_CHECKER", "TEX_GRADIENT", "TEX_MAGIC", "TEX_BRICK", "TEX_WHITE_NOISE"}:
             return self.pattern(node, socket, read)
+        if kind == "ShaderNodeRadialTiling" and socket.name == "Segment ID":
+            point = read(node.inputs["Vector"])
+            sides = self.emit("max", self.constant(2), read(node.inputs["Sides"]))
+            x, y = (self.emit(k, point) for k in "xy")
+            angle = self.emit("div", self.emit("atan2", y, x), self.constant(math.tau))
+            turn = self.emit("sub", angle, self.emit("floor", angle))
+            return self.emit("floor", self.emit("mul", sides, turn))
         if kind == "VECTOR_ROTATE":
             return self.vector_rotate(node, read)
         if kind == "VECT_TRANSFORM":
             return self.vector_transform(node, read)
+        if kind == "BEVEL" and self.whole_program and self.material:
+            # Retain the complete underlying closure and normal chain when
+            # the ray-traced bevel query is unavailable.
+            normal = node.inputs["Normal"]
+            value = read(normal) if normal.is_linked else (self.displaced_normal or self.emit("normal"))
+            warn("material %s: Bevel effect omitted, following its Normal input" % self.material.name)
+            return value
         if kind == "BUMP":
             return self.bump(node, read)
         if kind == "NORMAL_MAP":
@@ -1799,7 +2081,10 @@ class ShaderGraph:
             if socket.identifier == "Tangent Normal":
                 return self.constant((0, 0, 0))
             return self.constant(0)
-        if kind == "UVMAP" and not node.from_instancer:
+        if kind in {"UVMAP", "TEX_COORD"} and node.from_instancer and socket.identifier == "UV" and self.instance_uv is not None:
+            self.per_instance = True
+            return self.constant((*self.instance_uv, 0))
+        if kind == "UVMAP" and (not node.from_instancer or self.particle_path):
             return self.uv(node.uv_map)
         if kind == "TEX_ENVIRONMENT" and socket.identifier == "Color":
             if not node.image or node.projection not in {"EQUIRECTANGULAR", "MIRROR_BALL"} or node.interpolation != "Linear":
@@ -1835,10 +2120,20 @@ class ShaderGraph:
                 square = self.emit("sub", self.emit("mul", coord, self.constant(2)), self.constant(1))
                 coord = self.emit("project_uv", "1" if node.projection == "TUBE" else "0", square)
             image = node.image.original
-            def sample(channel):
-                key = (image, channel)
+            def tile_sample(channel, coord, tile=None):
+                frame = sequence_path(node) if image.source == "SEQUENCE" else None
+                key = (image, channel, frame, tile.tile_number if tile else None)
                 if key not in self.images:
-                    lo, scale, pixels = image_pixels(image, channel=channel)
+                    if tile:
+                        import tempfile
+                        with tempfile.NamedTemporaryFile(suffix=os.path.splitext(tile.filepath)[1]) as file:
+                            file.write(tile.packed_file.data)
+                            file.flush()
+                            lo, scale, pixels = external_pixels(image, file.name, channel)
+                    elif frame:
+                        lo, scale, pixels = external_pixels(image, frame, channel)
+                    else:
+                        lo, scale, pixels = image_pixels(image, channel=channel)
                     self.images[key] = ("t%d" % len(self.images), pixels, lo, scale)
                 _, _, lo, scale = self.images[key]
                 if lo and node.extension == "CLIP":
@@ -1851,6 +2146,25 @@ class ShaderGraph:
                 if scale != 1:
                     rgb = self.emit("mul", rgb, self.constant(scale))
                 return self.emit("add", rgb, self.constant(lo)) if lo else rgb
+
+            def sample(channel):
+                if image.source != "TILED":
+                    return tile_sample(channel, coord)
+                tiles = {p.tile_number: p for p in image.packed_files}
+                if node.projection != "FLAT" or set(tiles) != {t.number for t in image.tiles}:
+                    raise ValueError("UDIM requires flat projection and all tiles packed")
+                # Select the image before filtering, and keep its own resolution.
+                result = self.constant((1, 1, 1) if channel == "Alpha" else (1, 0, 1))
+                cell = self.emit("floor", coord)
+                for number, tile in tiles.items():
+                    y, x = divmod(number - 1001, 10)
+                    origin = self.constant((x, y, 0))
+                    diff = self.emit("sub", cell, origin)
+                    square = self.emit("mul", diff, diff)
+                    outside = self.saturate(self.emit("add", self.emit("x", square), self.emit("y", square)))
+                    value = tile_sample(channel, self.emit("sub", coord, origin), tile)
+                    result = self.emit("mix", outside, value, result)
+                return result
 
             if socket.identifier == "Alpha":
                 return self.emit("x", sample("Alpha"))
@@ -1870,7 +2184,7 @@ class ShaderGraph:
             try:
                 color = uniform.input(inputs[1], path)
             except ValueError:
-                if isinstance(self, EvaluatedGraph) or kind != "CURVE_RGB" or mapping.tone != "STANDARD":
+                if isinstance(self, EvaluatedGraph) or (kind == "CURVE_RGB" and mapping.tone != "STANDARD"):
                     raise
                 return self.spatial_curves(node, read(inputs[0]), read(inputs[1]))
             if color.ndim != 1 or (kind == "CURVE_RGB" and mapping.tone != "STANDARD"):
@@ -2017,10 +2331,9 @@ class ShaderGraph:
                 factor = self.saturate(factor)
             color = legacy or node.data_type == "RGBA"
             if color and node.blend_type != "MIX":
-                if node.blend_type not in {"ADD", "SUBTRACT", "MULTIPLY"}:
-                    raise ValueError("unsupported Mix blend mode %s" % node.blend_type)
-                b = self.emit(self.arithmetic[node.blend_type], a, b)
-            value = self.emit("mix", factor, a, b)
+                value = self.blend_color(node.blend_type, factor, a, b)
+            else:
+                value = self.emit("mix", factor, a, b)
             clamp = node.use_clamp if legacy else color and node.clamp_result
             return self.saturate(value) if clamp else value
         raise ValueError("unsupported shader node %s (%s.%s)" % (node.bl_label, node.name, socket.name))
@@ -2340,7 +2653,7 @@ def image_link(socket, images, role="base color"):
 
 def image_filter(node, role, *, graph=False):
     if ((not graph and not default_mapping(node)) or
-            not node.image or node.image.source not in {"FILE", "GENERATED"} or
+            not node.image or node.image.source not in ({"FILE", "GENERATED", "TILED", "SEQUENCE"} if graph else {"FILE", "GENERATED"}) or
             node.projection not in ({"FLAT", "BOX", "SPHERE", "TUBE"} if graph else {"FLAT"}) or
             node.extension not in ({"REPEAT", "EXTEND", "CLIP", "MIRROR"} if graph else {"REPEAT", "EXTEND"}) or
             node.interpolation not in ({"Linear", "Closest", "Cubic"} if graph else {"Linear", "Closest"})):
@@ -2563,24 +2876,6 @@ def bump_link(node, *, world=False):
     noise = noise_link(active_link(height), "Bump height", world=world)
     distance = max(min(distance, BUMP_MAX), -BUMP_MAX)
     return min(strength, BUMP_MAX), -distance if node.invert else distance, width, *noise
-
-
-def glass_bumps(socket):
-    """Preserve the complete linked chain or warn and keep the original smooth boundary."""
-    layers = []
-    seen = set()
-    while socket.is_linked:
-        link = active_link(socket)
-        node = link.from_node
-        if (node.type != "BUMP" or link.from_socket.name != "Normal" or node in seen or
-                len(layers) == 2):
-            raise ValueError("unsupported glass Normal chain")
-        seen.add(node)
-        layer = bump_link(node, world=True)
-        if layer:
-            layers.append(layer)
-        socket = node.inputs["Normal"]
-    return layers[::-1]
 
 
 def normal_link(shader, surface, images):
@@ -3388,233 +3683,6 @@ def medium_box(corners):
     return lo, hi
 
 
-def constant_operand(node, linked):
-    """Return (link of the one linked operand, constant value of the other) of a two-operand Math or Vector Math
-    node whose operands commute; raise ValueError unless exactly one operand matches linked(link)."""
-    a, b = node.inputs[0], node.inputs[1]
-    for x, y in ((a, b), (b, a)):
-        if x.is_linked and not y.is_linked and linked(active_link(x)):
-            v = y.default_value
-            return active_link(x), (tuple(v[:3]) if hasattr(v, "__len__") else float(v))
-    raise ValueError("unsupported %s operands" % node.name)
-
-
-def math_node(link, operation):
-    node = link.from_node
-    return (node.type == "MATH" and node.operation == operation and not node.use_clamp and
-            link.from_socket.identifier == "Value")
-
-
-def geometry_output(link, socket):
-    return link.from_node.type == "NEW_GEOMETRY" and link.from_socket.identifier == socket
-
-
-def vector_math(link, operation):
-    node = link.from_node
-    return node.type == "VECT_MATH" and node.operation == operation and link.from_socket.identifier == "Vector"
-
-
-def axis_signs(link, socket, what):
-    """Return the constant of Vector Math Multiply(Geometry socket, constant), operands in either order, whose
-    components must each be exactly +1 or -1; raise ValueError for any other graph."""
-    _, signs = constant_operand(link.from_node, lambda l: geometry_output(l, socket))
-    if not all(c in (1.0, -1.0) for c in signs):
-        raise ValueError("%s multiplies Geometry %s by %s; each component must be +1 or -1"
-                         % (what, socket, f(*signs)))
-    return tuple(float(c) for c in signs)
-
-
-def portal_params(shader, tint=None):
-    """Return (tint, offset, mirror) of a Ray Portal BSDF that moves the ray to mirror * hit position + offset
-    with direction mirror * ray direction, per axis, mirror components +1 or -1:
-    Position <- Vector Math Add(Geometry Position or Vector Math Multiply(Geometry Position, mirror), constant)
-    and Direction unlinked (mirror all +1) or Vector Math Multiply(Geometry Incoming, -mirror); Math operands in
-    either order (an explicit zero constant keeps the hit position). Geometry Incoming points back along the
-    ray, so Incoming * -mirror is the mirrored ray direction.
-    Raise ValueError(reason) for any other portal graph."""
-    color = shader.inputs["Color"]
-    if tint is None:
-        if color.is_linked:
-            raise ValueError("Color (tint) is linked")
-        tint = tuple(color.default_value[:3])
-    if not all(math.isfinite(c) and 0 <= c <= 1 for c in tint):
-        raise ValueError("tint %s is outside [0, 1]" % f(*tint))
-    position = shader.inputs["Position"]
-    if not position.is_linked:
-        raise ValueError("Position is unlinked, so the portal does not translate the ray")
-    link = active_link(position)
-    if not vector_math(link, "ADD"):
-        raise ValueError("Position must be Vector Math Add of Geometry Position (optionally Vector Math Multiply "
-                         "by axis signs) and a constant")
-    hit, offset = constant_operand(link.from_node, lambda l: geometry_output(l, "Position") or
-                                   vector_math(l, "MULTIPLY"))
-    mirror = (1.0, 1.0, 1.0)
-    if not geometry_output(hit, "Position"):
-        mirror = axis_signs(hit, "Position", "Position")
-    direction = shader.inputs["Direction"]
-    if direction.is_linked:
-        link = active_link(direction)
-        if not vector_math(link, "MULTIPLY"):
-            raise ValueError("Direction must be unlinked or Vector Math Multiply of Geometry Incoming and the "
-                             "negated Position axis signs")
-        signs = tuple(-c + 0.0 for c in axis_signs(link, "Incoming", "Direction"))
-        if signs != mirror:
-            raise ValueError("Direction axis signs %s do not mirror the Position axis signs %s (Incoming must "
-                             "be multiplied by their negation)" % (f(*signs), f(*mirror)))
-    elif mirror != (1.0, 1.0, 1.0):
-        raise ValueError("Position is mirrored by %s but Direction is unlinked; link Geometry Incoming times %s"
-                         % (f(*mirror), f(*(-c + 0.0 for c in mirror))))
-    if not all(math.isfinite(c) and abs(c) <= SPECIAL_MAX for c in offset):
-        raise ValueError("offset %s is not finite or exceeds %g" % (f(*offset), SPECIAL_MAX))
-    return tint, tuple(c + 0.0 for c in offset), mirror
-
-
-def portal_depth(socket):
-    link = active_link(socket)
-    if link.from_node.type != "LIGHT_PATH" or link.from_socket.identifier != "Portal Depth":
-        raise ValueError("expected Light Path Portal Depth")
-
-
-def portal_center(socket):
-    link = active_link(socket)
-    if not vector_math(link, "SUBTRACT") or not geometry_output(active_link(link.from_node.inputs[0]), "Position"):
-        raise ValueError("expected Geometry Position minus a constant center")
-    return constant_input(link.from_node, 1)
-
-
-def radial_portal_params(shader, first, second):
-    """Mix two portals using three binary masks. Their product selects a branch without sampling."""
-    factors = scalar_factors(shader.inputs[0])
-    if len(factors) != 3 or not all(any(math_node(l, op) for l in factors)
-                                    for op in ("FLOORED_MODULO", "GREATER_THAN", "LESS_THAN")):
-        raise ValueError("expected odd Segment ID times a distance mask times a portal depth mask")
-    terms = {l.from_node.operation: l.from_node for l in factors}
-    depth = terms["LESS_THAN"]
-    portal_depth(depth.inputs[0])
-    limit, = constant_input(depth, 1)
-
-    modulo = terms["FLOORED_MODULO"]
-    segment = active_link(modulo.inputs[0])
-    radial = segment.from_node
-    if (constant_input(modulo, 1) != (2.,) or radial.bl_idname != "ShaderNodeRadialTiling"
-            or segment.from_socket.identifier != "Segment ID"):
-        raise ValueError("expected Radial Tiling Segment ID modulo 2")
-    sides, = constant_input(radial, "Sides")
-    if not (3 <= sides <= 1024 and sides.is_integer()):
-        raise ValueError("Sides must be an integer from 3 to 1024")
-    rotate = active_link(radial.inputs["Vector"]).from_node
-    if (rotate.type != "VECTOR_ROTATE" or rotate.rotation_type != "X_AXIS"
-            or any(constant_input(rotate, "Center"))):
-        raise ValueError("expected Vector Rotate about X at the origin")
-    angle, = constant_input(rotate, "Angle")
-    if rotate.invert:
-        angle = -angle
-    center = portal_center(rotate.inputs["Vector"])
-
-    outside = terms["GREATER_THAN"]
-    radius, = constant_input(outside, 1)
-    distance = active_link(outside.inputs[0])
-    if (distance.from_node.type != "VECT_MATH" or distance.from_node.operation != "DISTANCE"
-            or distance.from_socket.identifier != "Value"):
-        raise ValueError("expected Vector Math Distance")
-    scaled, origin = constant_operand(distance.from_node, lambda l: vector_math(l, "MULTIPLY"))
-    relative, scale = constant_operand(scaled.from_node, lambda l: vector_math(l, "SUBTRACT"))
-    if any(origin) or portal_center(relative.to_socket) != center:
-        raise ValueError("expected distance to zero after scaling around the same center")
-    mask = (*center, *scale, radius, sides, angle, limit)
-    if radius < 0 or limit < 0 or not all(abs(v) <= SPECIAL_MAX for v in mask):
-        raise ValueError("radial mask parameters outside supported range")
-
-    color = first.inputs["Color"]
-    repeat = None
-    if color.is_linked:
-        link = active_link(color)
-        ramp = link.from_node
-        if ramp.type != "VALTORGB" or link.from_socket.identifier != "Color":
-            raise ValueError("expected Color Ramp of Portal Depth")
-        portal_depth(ramp.inputs[0])
-        # Portal Depth is integral. Cycles clamps the ramp factor to [0,1].
-        repeat = tuple(ramp.color_ramp.evaluate(1.)[:3])
-        if not all(0 <= v <= 1 for v in repeat):
-            raise ValueError("repeat tint outside [0, 1]")
-        tint = tuple(ramp.color_ramp.evaluate(0.)[:3])
-    else:
-        tint = tuple(color.default_value[:3])
-    base = portal_params(first, tint)
-    alt, offset, signs = portal_params(second)
-    return (*base, (*mask, *(repeat or tint), *alt, *offset, *signs))
-
-
-def portal_gain(link):
-    """Linear Map Range of a binary Greater Than test on the number of prior portal crossings."""
-    node = link.from_node
-    if (node.type != "MAP_RANGE" or link.from_socket.identifier != "Result" or node.data_type != "FLOAT" or
-            node.interpolation_type != "LINEAR" or constant_input(node, "From Min") != (0.0,) or
-            constant_input(node, "From Max") != (1.0,)):
-        raise ValueError("expected linear Map Range from 0 to 1")
-    test = active_link(node.inputs["Value"])
-    if not math_node(test, "GREATER_THAN"):
-        raise ValueError("expected Greater Than on Portal Depth")
-    portal_depth(test.from_node.inputs[0])
-    threshold, = constant_input(test.from_node, 1)
-    low, = constant_input(node, "To Min")
-    high, = constant_input(node, "To Max")
-    if abs(threshold) > SPECIAL_MAX or not 0 <= low <= SPECIAL_MAX or not 0 <= high <= SPECIAL_MAX:
-        raise ValueError("portal gain outside the supported range")
-    return threshold, low, high
-
-
-def image_strength(socket):
-    """Factor an unclamped product into constants, one optional diffuse term and up to two portal gains."""
-    pending = [socket]
-    diffuse = None
-    gains = []
-    multiplier = 1.0
-    # Bound traversal even for a shared subgraph that expands exponentially into a product.
-    for _ in range(64):
-        if not pending:
-            break
-        term = pending.pop()
-        link = active_link(term) if term.is_linked else None
-        if not link or link.from_node.type == "VALUE":
-            value = link.from_socket.default_value if link else term.default_value
-            if not 0 <= value <= SPECIAL_MAX:
-                raise ValueError("strength multiplier outside the supported range")
-            multiplier *= value
-        elif math_node(link, "MULTIPLY"):
-            pending.extend(reversed(link.from_node.inputs[:2]))
-        elif math_node(link, "MAXIMUM") and diffuse is None:
-            add, floor = constant_operand(link.from_node, lambda l: math_node(l, "ADD"))
-            mul, bias = constant_operand(add.from_node, lambda l: math_node(l, "MULTIPLY"))
-            _, scale = constant_operand(mul.from_node, lambda l: l.from_node.type == "LIGHT_PATH" and
-                                        l.from_socket.identifier == "Diffuse Depth")
-            diffuse = scale, bias, floor
-        elif len(gains) < 2:
-            gains.append(portal_gain(link))
-        else:
-            raise ValueError("unsupported strength product or more than two portal gains")
-    else:
-        raise ValueError("strength product too complex")
-    scale, bias, floor = (x * multiplier for x in (diffuse or (0., 1., 0.)))
-    if not (abs(scale) <= SPECIAL_MAX and 0 <= bias <= SPECIAL_MAX and 0 <= floor <= SPECIAL_MAX):
-        raise ValueError("strength scale %g, bias %g, floor %g outside the supported range" % (scale, bias, floor))
-    return (scale + 0.0, bias + 0.0, floor + 0.0), gains
-
-
-def image_emission_params(shader, images):
-    """Squared UV image times a diffuse and portal depth dependent strength."""
-    color = active_link(shader.inputs["Color"])
-    square = color.from_node
-    if square.type != "VECT_MATH" or square.operation != "MULTIPLY" or color.from_socket.identifier != "Vector":
-        raise ValueError("Color must be Vector Math Multiply of an Image Texture Color with itself")
-    a, b = square.inputs[0], square.inputs[1]
-    if not (a.is_linked and b.is_linked) or active_link(a).from_node != active_link(b).from_node or \
-            active_link(a).from_socket != active_link(b).from_socket:
-        raise ValueError("Color must be Vector Math Multiply of an Image Texture Color with itself")
-    strength, gains = image_strength(shader.inputs["Strength"])
-    return strength, image_link(a, images, "emission image"), gains
-
-
 def selected_branch(shader):
     """Skip unused branches for constant Mix factors, including a linked Value."""
     factor = shader.inputs[0]
@@ -3630,200 +3698,16 @@ def selected_branch(shader):
     return None
 
 
-def glass_constant(node, name):
-    """The constant value of an input that affects glass shading, or raise ValueError when it is linked."""
-    socket = node.inputs[name]
-    if socket.is_linked:
-        raise ValueError("%s is linked" % name)
-    v = socket.default_value
-    v = tuple(v[:3]) if hasattr(v, "__len__") else float(v)
-    if not all(math.isfinite(x) for x in (v if isinstance(v, tuple) else (v,))):
-        raise ValueError("%s is not finite" % name)
-    return v
-
-
-def glass_params(shader):
-    """Return (color, ior, transmission, bumps, roughness, notes) of a supported glass Surface shader, None when a Principled
-    BSDF does not transmit (Transmission Weight 0, which keeps the existing Principled export), or raise
-    ValueError(reason).
-
-    Glass BSDF: constant Color, IOR, Roughness, Anisotropy and Thin Film Thickness. Principled
-    BSDF: constant positive Transmission Weight, Metallic 0, Specular IOR Level 0.5, white Specular Tint, Alpha 1, no Coat,
-    Sheen, emission or Thin Wall, constant Base Color, IOR, Roughness and Anisotropic. Both accept glass_bumps. Inputs that
-    have no effect at these values (subsurface, coat and sheen details, Weight) are not checked. notes lists
-    approximations: distribution, roughness and an ignored Normal link."""
-    transmission = None  # Glass BSDF tints both reflection and transmission.
-    notes = []
-    if shader.type == "BSDF_PRINCIPLED":
-        transmission = glass_constant(shader, "Transmission Weight")
-        if transmission == 0:
-            return None
-        if not 0 < transmission <= 1:
-            raise ValueError("Transmission Weight is outside [0, 1]")
-        if transmission < 1:
-            for name in ("Subsurface Weight", "Diffuse Roughness", "Anisotropic"):
-                if name in shader.inputs and glass_constant(shader, name) != 0:
-                    raise ValueError("%s is not 0" % name)
-        for name, want in (("Metallic", 0.0), ("Specular IOR Level", 0.5), ("Alpha", 1.0), ("Coat Weight", 0.0),
-                           ("Sheen Weight", 0.0)):
-            if glass_constant(shader, name) != want:
-                raise ValueError("%s is not %g" % (name, want))
-        if glass_constant(shader, "Specular Tint") != (1.0, 1.0, 1.0):
-            raise ValueError("Specular Tint is not white")
-        if getattr(shader.inputs.get("Thin Wall"), "default_value", False) or \
-                getattr(shader.inputs.get("Thin Wall"), "is_linked", False):
-            raise ValueError("Thin Wall is enabled")
-        if emits(shader):
-            raise ValueError("glass emits")
-        if "Transmission Dispersion Scale" in shader.inputs and \
-                glass_constant(shader, "Transmission Dispersion Scale") > 0:
-            raise ValueError("dispersion requires a surface program")
-        color = glass_constant(shader, "Base Color")
-        anisotropy = "Anisotropic"
-    else:
-        color = glass_constant(shader, "Color")
-        anisotropy = "Anisotropy"
-    bumps = []
-    if shader.inputs["Normal"].is_linked:
-        kind = active_link(shader.inputs["Normal"]).from_node.type
-        try:
-            bumps = glass_bumps(shader.inputs["Normal"])
-        except ValueError as e:
-            if "coordinates" in str(e):
-                # Other noise coordinates, such as Generated, need the general Bump of a surface program.
-                raise ValueError("Bump coordinates require a surface program") from None
-            notes.append("Normal link (%s) is ignored, so its bump or normal map ripples are not rendered (%s)"
-                         % ({"BUMP": "Bump", "NORMAL_MAP": "Normal Map"}.get(kind, kind.title()), e))
-    if not all(0 <= c <= 1 for c in color):
-        raise ValueError("color %s is outside [0, 1]" % f(*color))
-    ior = glass_constant(shader, "IOR")
-    if not GLASS_IOR[0] <= ior <= GLASS_IOR[1]:
-        raise ValueError("IOR %g is outside [%g, %g]" % (ior, *GLASS_IOR))
-    # Cycles clamps negative roughness to zero.
-    roughness = max(glass_constant(shader, "Roughness"), 0.0)
-    if anisotropy in shader.inputs and glass_constant(shader, anisotropy) != 0:
-        raise ValueError("%s is not 0" % anisotropy)
-    if roughness > 0:
-        if transmission is None and shader.distribution in {"GGX", "MULTI_GGX"}:
-            if roughness > 1:
-                raise ValueError("Roughness %g is outside [0, 1]" % roughness)
-        else:
-            kind = "Principled" if transmission is not None else shader.distribution
-            if roughness > GLASS_ROUGHNESS_MAX:
-                raise ValueError("%s Roughness %g is above %g; only smooth glass is supported for this shader"
-                                 % (kind, roughness, GLASS_ROUGHNESS_MAX))
-            notes.append("%s Roughness %g is approximated as smooth" % (kind, roughness))
-            roughness = 0.0
-    if "Thin Film Thickness" in shader.inputs and glass_constant(shader, "Thin Film Thickness") > 0:
-        raise ValueError("thin film requires a surface program")
-    return tuple(c + 0.0 for c in color), ior, transmission, bumps, roughness, notes
-
-
-def shadow_transparent_glass(shader):
-    """Resolve the Cycles Light Path shadow mix Mix(Fac = Is Shadow Ray, A = Glass BSDF, B = Transparent BSDF):
-    glass for every other ray, Transparent for shadow rays. Return (shader, tint): the glass node and the
-    constant Transparent Color, or (shader, None) for a shader that is not a Mix. Raise ValueError for a Mix
-    that holds a Glass BSDF in any other form; return (None, None) for a Mix without one (not glass)."""
-    if shader.type != "MIX_SHADER":
-        return shader, None
-    fac, a, b = shader.inputs[0], shader.inputs[1], shader.inputs[2]
-    x = active_link(a).from_node if a.is_linked else None
-    y = active_link(b).from_node if b.is_linked else None
-    if not any(n is not None and n.type == "BSDF_GLASS" for n in (x, y)):
-        return None, None
-    if not fac.is_linked:
-        raise ValueError("Mix Shader factor is not Light Path Is Shadow Ray")
-    fl = active_link(fac)
-    if fl.from_node.type != "LIGHT_PATH" or fl.from_socket.name != "Is Shadow Ray":
-        raise ValueError("Mix Shader factor is not Light Path Is Shadow Ray")
-    if x is not None and x.type == "BSDF_GLASS" and y is not None and y.type == "BSDF_TRANSPARENT":
-        tint = glass_constant(y, "Color")
-        if not all(0 <= c <= 1 for c in tint):
-            raise ValueError("Transparent BSDF color %s is outside [0, 1]" % f(*tint))
-        return x, tuple(c + 0.0 for c in tint)
-    if y is not None and y.type == "BSDF_GLASS" and x is not None and x.type == "BSDF_TRANSPARENT":
-        raise ValueError("the Glass BSDF is selected for shadow rays (Is Shadow Ray is 1 on them)")
-    raise ValueError("Mix Shader is not a Glass/Transparent shadow mix")
-
-
-def special_params(mat, images):
-    """Return ("portal", tint, offset, mirror[, radial mix]), ("image_emission", strength, mapping, gains),
-    ("glass", color, ior, transmission or None, shadow tint or None, bumps, roughness, multiscatter), None or False.
-
-    None and False mean the material keeps its legacy export; False means an unsupported Ray Portal graph or
-    Emission Color link was warned about with the reason."""
-    if not (mat and mat.use_nodes and mat.node_tree):
-        return None
-    output = mat.node_tree.get_output_node("CYCLES")
-    surface = output.inputs["Surface"] if output else None
-    if not surface or not surface.is_linked:
-        return None
-    try:
-        shader = active_link(surface).from_node
-    except ValueError:
-        return None
-    portal_mix = shader.type == "MIX_SHADER" and all(
-        s.is_linked and s.links[0].from_node.type == "BSDF_RAY_PORTAL" for s in shader.inputs[1:3])
-    try:
-        if shader.type == "BSDF_RAY_PORTAL":
-            return ("portal", *portal_params(shader))
-        if portal_mix:
-            first, second = (active_link(s).from_node for s in shader.inputs[1:3])
-            return ("portal", *radial_portal_params(shader, first, second))
-        if shader.type == "MIX_SHADER":
-            branch = selected_branch(shader)
-            if branch is not None:
-                if not branch.is_linked or active_link(branch).from_node.type != "EMISSION":
-                    return None
-                shader = active_link(branch).from_node
-        if (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and emits(shader)
-                and shader.inputs["Color"].links[0].from_node.type == "VECT_MATH"):
-            return ("image_emission", *image_emission_params(shader, images))
-        if shader.type == "MIX_SHADER":
-            fac = shader.inputs[0]
-            if not fac.is_linked or active_link(fac).from_node.type != "LIGHT_PATH":
-                return None  # ordinary mixes belong to the closure compiler
-        if shader.type in {"BSDF_GLASS", "BSDF_PRINCIPLED", "MIX_SHADER"}:
-            shader, tint = shadow_transparent_glass(shader)
-            if shader is None:
-                return None
-            glass = glass_params(shader)
-            if glass is None:
-                return None
-            color, ior, transmission, bumps, roughness, notes = glass
-            for note in notes:
-                warn("material %s: glass %s" % (mat.name, note))
-            return "glass", color, ior, transmission, tint, bumps, roughness, shader.distribution == "MULTI_GGX"
-    except ValueError as e:
-        if shader.type in {"BSDF_GLASS", "BSDF_PRINCIPLED"} and (
-                shader.type == "BSDF_PRINCIPLED" or shader.distribution in {"GGX", "MULTI_GGX"}):
-            # A varying or layered dielectric is a surface program. Keep
-            # diagnostics in one place if compiling that program fails too.
-            return None
-        if shader.type == "EMISSION":
-            # Vector Math color can use the ordinary material graph.
-            return None
-        if shader.type == "MIX_SHADER" and not portal_mix and not any(
-                s.is_linked and s.links[0].from_node.type == "BSDF_GLASS" for s in shader.inputs[1:3]):
-            # Report ordinary Mix failures through the surface compiler.
-            return None
-        kind = "Ray Portal" if portal_mix or shader.type == "BSDF_RAY_PORTAL" else "glass"
-        warn("material %s: unsupported %s graph (%s), using the legacy export" % (mat.name, kind, e))
-        return False
-    return None
-
-
 def material(mat, images):
     """Return (color, base mapping, normal map, bump); see material_params for Metallic and Roughness."""
     return material_params(mat, images)[:4]
 
 
-def material_params(mat, images, special_warned=False, graph=None):
+def material_params(mat, images, graph=None):
     """Return (color, base mapping, normal map, bump, principled, emission) where principled is None for the legacy
     diffuse export or ((metallic, roughness), (texture, mode, layer) or None, multiscatter, (coat suffix, bindings)); see
     principled_params. multiscatter is True only for an authored Multiscatter GGX distribution. Emission is the
-    material record's emission suffix or ""; see emission_params. special_warned suppresses fallback diagnostics
-    already reported for special materials."""
+    material record's emission suffix or ""; see emission_params."""
     if mat and mat.use_nodes and mat.node_tree:
         nodes = mat.node_tree.nodes
         output = mat.node_tree.get_output_node("CYCLES")
@@ -3836,7 +3720,7 @@ def material_params(mat, images, special_warned=False, graph=None):
             return (0., 0., 0.), None, None, None, None, ""
         if surface and surface.is_linked:
             shader = surface.links[0].from_node
-            layered = shader.type == "BSDF_PRINCIPLED" and (custom_specular(shader) or
+            layered = shader.type == "BSDF_PRINCIPLED" and (custom_specular(shader) or shader.inputs["Coat Weight"].is_linked or
                 any(shader.inputs.get(k) and (shader.inputs[k].is_linked or shader.inputs[k].default_value != off)
                     for k, off in UNMODELLED_LAYERS) or
                 ((shader.inputs["Coat Weight"].default_value or shader.inputs["Coat Weight"].is_linked) and
@@ -3844,10 +3728,17 @@ def material_params(mat, images, special_warned=False, graph=None):
             # A Diffuse BSDF with Roughness is Oren-Nayar, which only a surface program carries.
             rough_diffuse = shader.type == "BSDF_DIFFUSE" and (
                 shader.inputs["Roughness"].is_linked or shader.inputs["Roughness"].default_value != 0)
-            if graph and not special_warned and (layered or rough_diffuse or shader.type in {
+            if graph and (layered or rough_diffuse or shader.type in graph.eevee_only or
+                    (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and
+                     shader.inputs["Color"].links[0].from_node.type == "VECT_MATH") or
+                    (graph.displaced_normal and shader.type in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED"}) or shader.type in {
                     "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
-                    "BSDF_GLASS", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
+                    "BSDF_GLASS", "BSDF_RAY_PORTAL", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
                 try:
+                    boundary = graph.smooth_boundary(shader) if graph.render_mesh is not None else None
+                    if boundary:
+                        color, suffix = boundary
+                        return color, None, None, None, None, suffix
                     composed = graph.bind(surface, "surface")
                 except ValueError as reason:
                     composition_error = "%s: %s" % (shader.bl_idname, reason)
@@ -3863,13 +3754,12 @@ def material_params(mat, images, special_warned=False, graph=None):
                 # A pure Emission surface reflects nothing.
                 emission, notes = emission_params(shader, surface, None, graph)
                 for note in notes:
-                    if special_warned and note.startswith("Emission Color is linked"):
-                        continue
                     warn("material %s: %s" % (mat.name, note))
                 return (0.0, 0.0, 0.0), None, None, None, None, emission
-            elif graph and not special_warned and (surface.links[0].from_socket.type != "SHADER" or
+            elif graph and (surface.links[0].from_socket.type != "SHADER" or
                     shader.type in {"MIX_SHADER", "ADD_SHADER", "REROUTE", "BSDF_TRANSPARENT", "HOLDOUT", "GROUP",
-                                    "INDEX_SWITCH", "MENU_SWITCH", "SWITCH", "NodeEnableOutput", "NodeSeparateBundle"}):
+                                    "INDEX_SWITCH", "MENU_SWITCH", "SWITCH", "NodeEnableOutput", "NodeSeparateBundle",
+                                    "REPEAT_OUTPUT", "NodeEvaluateClosure"}):
                 try:
                     composed = graph.bind(surface, "surface")
                 except ValueError as reason:
@@ -3879,7 +3769,7 @@ def material_params(mat, images, special_warned=False, graph=None):
                     return (0.0, 0.0, 0.0), None, None, None, None, emission
         dropped = unexported_emission(surface, mat.name) if shader else []
         issues = []
-        if shader and not special_warned and shader.type not in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED", "EMISSION"}:
+        if shader and shader.type not in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED", "EMISSION"}:
             link = surface.links[0]
             if composition_error or (link.is_valid and not link.is_muted and not shader.mute and link.from_socket.type == "SHADER"):
                 issues.append("unsupported Surface shader %s (%s), using the legacy material fallback"
@@ -5841,10 +5731,20 @@ def apply_displacement(ob, mesh, matrix, frozen, inst):
                 warn("material %s: displacement omitted (%s)" % (mat.name, e))
         if cache_key is not None:
             frozen[cache_key] = changes
+    # Cycles starts BOTH from the undisplaced smooth normals and applies
+    # the entire height derivative in the shader (mesh_displace.cpp).
+    keep_normals = changes and not diced and all(
+        face.use_smooth and face.material_index < len(ob.material_slots)
+        and (mat := ob.material_slots[face.material_index].material)
+        and mat.displacement_method == "BOTH" for face in mesh.polygons)
+    if keep_normals:
+        original = [corner.vector.copy() for corner in mesh.corner_normals]
     for i, offsets in changes.items():
         mesh.vertices[i].co += sum(offsets, Vector()) / len(offsets)
     if changes:
         mesh.update()
+        if keep_normals:
+            mesh.normals_split_custom_set(original)
         if diced and any(face.use_smooth for face in mesh.polygons):
             # Cycles sums unit triangle normals without Blender's corner-angle weighting.
             normals = [Vector() for _ in mesh.vertices]
@@ -5858,6 +5758,7 @@ def apply_displacement(ob, mesh, matrix, frozen, inst):
             limit = mesh.attributes[DICING_NORMAL]
             mesh.normals_split_custom_set_from_vertices([
                 n.normalized() if n.length_squared else limit.data[i].vector for i, n in enumerate(normals)])
+    return bool(keep_normals)
 
 
 def displacement_bump(graph, mat):
@@ -5872,7 +5773,7 @@ def displacement_bump(graph, mat):
     graph.remaining = 4096
     height = graph.input(node.inputs["Height"], ())
     distance = graph.input(node.inputs["Scale"], ())
-    if mat.displacement_method == "BOTH":
+    if mat.displacement_method == "BOTH" and not graph.undisplaced_normals:
         # Subtract the linearly interpolated vertex height. The displaced
         # triangle already accounts for that part of the slope.
         attr = _displacement_fields.get(graph.ob.original, {}).get(mat.original)
@@ -5985,7 +5886,13 @@ def particle_hair(inst, dg, mw, mats, tris, images, graphs):
                 points, radii = subdivide_hair(points, radii, divisions)
             channels = []
             for field in graph.strand_channels:
-                if field == "dimensions":
+                if isinstance(field, tuple) and field[0] == "uv":
+                    # Blender resolves child interpolation from the strand index.
+                    # Parent particles also require the corresponding RNA pointer.
+                    parent = ps.particles[i if i < parents else 0]
+                    uv = ps.uv_on_emitter(mod, parent, particle_no=i, uv_no=field[1])
+                    channels.append([(*uv, 0, 1)] * len(points))
+                elif field == "dimensions":
                     scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
                     channels.append([(lengths[-1], 2 * r * scale, 0, 1) for r in radii])
                 else:
@@ -6395,9 +6302,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
     # Alternate light records with finite radii and visibility for glass rays.
     objects = 0
     material_ids, images, mappings, normals, bumps, packed, coats = {}, {}, {}, {}, {}, {}, {}
-    # Ray Portal and image emission materials by Blender material, and their legacy fallback record names.
-    specials, fallbacks, graphs = {}, {}, {}
-    invalid_uv = set()
+    graphs = {}
     # A render depsgraph already applies render visibility, including instances of sources that are
     # hidden in renders. Only the viewport fallback needs the explicit flag test.
     trust_depsgraph = dg.mode == "RENDER"
@@ -6683,13 +6588,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     me.update()
         if ob.type == "MESH" and ob.original in _displacement_fields:
             coarsen_patches(dg.scene_eval, ob, me, mw)
-        apply_displacement(ob, me, mw, frozen, inst)
+        undisplaced_normals = apply_displacement(ob, me, mw, frozen, inst)
         me.calc_loop_triangles()
         names = []
         layers, normal_layers, frames, mr_layers, coat_layers = {}, {}, {}, {}, {}
         # Record name -> None for a portal or (texture, mode, uv layer) for image emission on this mesh, and record
         # name -> fallback record name for faces that cannot use the special record.
-        special_layers, special_fallback = {}, {}
         graph_layers, invalid_graph, local_names = {}, set(), {}
         active = next((uv for uv in me.uv_layers if uv.active_render), me.uv_layers.active)
         for slot in ob.material_slots or []:
@@ -6701,19 +6605,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                 if mt not in material_ids:
                     material_ids[mt] = "m%d_%s" % (len(material_ids), safe(mt.name))
                 n = material_ids[mt]
-                if mt not in specials:
-                    specials[mt] = special_params(mt, images)
-                spec = specials[mt]
             else:
-                n, spec = "default", None
-            if spec:
-                n = special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, special_fallback,
-                                 fallbacks)
-                CLAMP_FACTS["surfaces"][n] = (
-                    "material %s has image emission" % mt.name if spec[0] not in {"glass", "portal"}
-                    else "material %s has a Volume" % mt.name if cycles_volume(mt) else None)
-                names.append(n)
-                continue
+                n = "default"
             if n in graphs and graphs[n].per_instance:
                 n = local_names.setdefault(n, "%s_instance%d" % (n, len(graphs)))
             if n not in CLAMP_FACTS["surfaces"]:
@@ -6723,6 +6616,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                 graphs[n] = ShaderGraph(images, ob, mw, mt, motion_keys.camera() if motion_keys else None)
                 graphs[n].random = object_random(inst)
                 graphs[n].render_mesh = me
+                graphs[n].undisplaced_normals = undisplaced_normals
                 try:
                     displacement_bump(graphs[n], mt)
                 except ValueError as exc:
@@ -6732,12 +6626,13 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     graphs[n].render_mesh = me
                 if inst.is_instance:
                     graphs[n].instancer = inst.parent
+                    graphs[n].instance_uv = tuple(inst.uv)
                     if inst.particle_system:
                         graphs[n].particle_settings = inst.particle_system.settings
                         graphs[n].particle_index = inst.persistent_id[0]
                 graphs[n].depsgraph = dg
                 color, mappings[n], normals[n], bumps[n], principled, emission = material_params(
-                    mt, images, special_warned=mt is not None and specials.get(mt) is False, graph=graphs[n])
+                    mt, images, graph=graphs[n])
                 graph = graphs[n]
                 if graph.displaced_normal and "surface" not in graph.bindings:
                     if normals[n] or bumps[n] or "normal" in graph.bindings:
@@ -6815,10 +6710,9 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         invalid_noise, invalid_frames, invalid_bumps, invalid_mr = set(), set(), set(), set()
         invalid_coat = set()
         omitted = Counter()
-        glass_mesh(ob, me, mw, names, special_layers)
         boundaries = {n: "glass" for n in names if n in graphs and any(
             op.endswith("_medium") for op, *_ in graphs[n].nodes)}
-        glass = set(boundaries) | {n for n in special_layers if special_layers[n] == "glass"}
+        glass = set(boundaries)
         volume_start = len(lights)
         reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass,
                                  placements if inst.is_instance else None)
@@ -6830,8 +6724,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     if src in table:
                         table[dst] = table[src]
         else:
-            alias = interior_medium(ob, me, mw, names, lights, special_layers, mats, tris, images, object_random(inst))
-        mirrored = mw.to_3x3().determinant() < 0
+            alias = None
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers) or any(
             op == "closure_subsurface" and any(mode in args for mode in ("walk", "skin", "legacy"))
@@ -6855,17 +6748,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if use_asset:
             co = [v.co for v in me.vertices]
             normal_matrix = Matrix.Identity(3)
-            mirrored = False
         for t in me.loop_triangles:
             slot = min(t.material_index, len(names) - 1)
             n = names[slot]
             if n is None:
                 omitted[ob.material_slots[slot].material.name] += 1
                 CLAMP_FACTS["omitted"] = True
-                continue
-            if n in special_layers:
-                tris.append(special_tri(me, t, n, special_layers[n], special_fallback, co, corners,
-                                         normal_matrix, invalid_uv, mirrored))
                 continue
             line = "tri %s %s" % (n, f(*[c for i in t.vertices for c in co[i]]))
             if n in graphs and graphs[n].attributes:
@@ -7091,7 +6979,7 @@ def light_clamp_issue(ob):
 def surface_clamp_issue(mt):
     """Why the point selection model excludes this material, or None for a Lambertian surface: no material,
     no nodes, or a Diffuse BSDF of roughness 0 connected directly to Surface with Normal and Displacement unlinked
-    and no Volume. Glass and Ray Portal records are checked in special_slot."""
+    and no Volume."""
     if mt is None:
         return None
     if cycles_volume(mt):
@@ -7188,111 +7076,13 @@ def visibility_record(n, mats, per_name, flag):
     return name
 
 
-def special_slot(ob, me, mt, n, spec, active, images, mats, special_layers, special_fallback, fallbacks):
-    """Add the special record (one per material and object shadow visibility) and return its name.
-
-    A portal or image emission object hidden from shadow rays gets a separate noshadow record, so a material
-    shared by objects with different shadow visibility exports both. Image emission binds this mesh's UV layer;
-    when it is missing, the faces use the material's legacy record (no emission) with a warning."""
-    noshadow = not getattr(ob, "visible_shadow", True)
-    name = n + ("_noshadow" if noshadow else "")
-    if name not in mats:
-        if spec[0] == "portal":
-            mats[name] = f(*spec[1]) + " portal " + f(*spec[2])
-            if spec[3] != (1.0, 1.0, 1.0):
-                mats[name] += " mirror " + f(*spec[3])
-            if len(spec) > 4:
-                mats[name] += " radial_mix " + f(*spec[4])
-        elif spec[0] == "glass":
-            mats[name] = f(*spec[1]) + " glass " + f(spec[2])
-            if spec[3] is not None:
-                mats[name] += " principled"
-                if spec[3] < 1:
-                    mats[name] += " transmission " + f(spec[3])
-            elif spec[6] > 0:
-                mats[name] += " roughness " + f(spec[6])
-                if spec[7]:
-                    mats[name] += " multiscatter"
-            if spec[4] is not None:
-                mats[name] += " shadow " + f(*spec[4])
-            if cycles_volume(mt):
-                # Its faces bound the interior medium that interior_medium exports per object.
-                mats[name] += " medium"
-            for layer in spec[5]:
-                mats[name] += " world_bump " + f(*layer)
-        else:
-            mats[name] = f(0, 0, 0) + " image_emission " + f(*spec[1])
-            for gain in spec[3]:
-                mats[name] += " portal_gain " + f(*gain)
-        mats[name] += " noshadow" if noshadow else ""
-    if spec[0] == "portal":
-        special_layers[name] = None
-        return name
-    if spec[0] == "glass":
-        # Checked per object instance in glass_mesh; faces of an unsupported mesh use the legacy record.
-        special_layers[name] = "glass"
-        special_fallback[name] = lambda: fallbacks.get(mt) or legacy_record(mt, n, images, mats, fallbacks)
-        return name
-    texture, mode, layer = spec[2]
-    uv = me.uv_layers.get(layer) if layer else active
-    special_layers[name] = (texture, mode, uv.name) if uv else None
-    # The legacy record is added only once a face needs it.
-    special_fallback[name] = lambda: fallbacks.get(mt) or legacy_record(mt, n, images, mats, fallbacks)
-    if not uv:
-        warn("mesh %s: missing UV layer for image emission material %s, exporting its faces without emission"
-             % (me.name, mt.name))
-    return name
-
-
-def legacy_record(mt, n, images, mats, fallbacks):
-    """Add the legacy record of a special material (the export used before portal and image emission records)."""
-    name = fallbacks[mt] = n + "_legacy"
-    color, _, _, _, _, emission = material_params(mt, images, special_warned=True)
-    mats[name] = f(*color) + emission
-    return name
-
-
-def special_tri(me, t, n, layer, fallback, co, corners, normal_matrix, invalid_uv, mirrored=False):
-    """Return the tri record of a portal, image emission or glass face: positions, optional smooth normals and, for
-    image emission, the regular uv block. Image emission faces without usable UVs, and glass faces of an
-    unsupported mesh (layer None), use the legacy record instead. Glass faces of a mirrored instance swap two
-    corners so the world winding stays outward, as Cycles keeps the authored facing under negative scale."""
-    order = (0, 2, 1) if layer == "glass" and mirrored else (0, 1, 2)
-    vertices, loops = [t.vertices[k] for k in order], [t.loops[k] for k in order]
-    suffix = ""
-    if t.use_smooth and normal_matrix is not None:
-        local = [corners[i].vector if corners else me.loops[i].normal for i in loops]
-        ns = [(normal_matrix @ v).normalized() for v in local]
-        if all(v.length_squared > 0 for v in ns):
-            suffix += " n " + f(*(c for v in ns for c in v))
-    if layer == "glass":
-        pass
-    elif n in fallback:
-        uv = None
-        if layer:
-            texture, mode, uv_layer = layer
-            data = me.uv_layers[uv_layer].data
-            uv = [c for i in t.loops for c in data[i].uv]
-            if not all(math.isfinite(c) and abs(c) <= COORD_MAX for c in uv):
-                if (me.name, n) not in invalid_uv:
-                    warn("mesh %s: invalid UVs for image emission material %s, exporting affected faces without "
-                         "emission" % (me.name, n))
-                    invalid_uv.add((me.name, n))
-                uv = None
-        if uv is None:
-            n = fallback[n]()
-        else:
-            suffix += " uv %s %s " % (texture, mode) + f(*uv)
-    return "tri %s %s" % (n, f(*[c for i in vertices for c in co[i]])) + suffix
-
-
 def glass_mesh(ob, me, mw, names, special_layers):
     """Check the glass faces of this object instance and return True when they can export as glass.
 
     Faces of all glass slots together must form a closed mesh in which every edge (vertices welded by exact
     position) is shared by exactly one oppositely wound face, so each face's winding tells inside from outside.
     A closed mesh wound inward is exported as authored with a warning. Otherwise the glass slots of this
-    instance fall back to their legacy records with a warning."""
+    instance retain surface shading without an interior medium."""
     glass = {n for n in names if special_layers.get(n) == "glass"}
     if not glass:
         return True
@@ -7317,7 +7107,7 @@ def glass_mesh(ob, me, mw, names, special_layers):
     elif not math.isfinite(volume) or volume == 0 or not math.isfinite(mw.determinant()) or not mw.determinant():
         reason = "the glass mesh or its transform is degenerate"
     if reason:
-        warn("object %s: %s, exporting its glass faces with the legacy material" % (ob.name, reason))
+        warn("object %s: %s, retaining surface shading without an interior medium" % (ob.name, reason))
         for n in glass:
             special_layers[n] = None
         return False
@@ -7780,6 +7570,16 @@ def write_textures(fh, images):
         h, w, _ = rgb.shape
         fh.write("tex %s %d %d %s\n" % (name, w, h, encoding))
         for row in rgb:
+            if 1024 <= w <= 65535:
+                # Preserve full resolution and exact float bits in large flat tiles.
+                import numpy as np
+                bits = row.view("V12").reshape(-1)
+                starts = np.flatnonzero(bits[1:] != bits[:-1]) + 1
+                if 28 * (len(starts) + 1) < 24 * w:
+                    bounds = [0, *starts, w]
+                    runs = (f"{b-a:04x}" + row[a].tobytes().hex() for a, b in zip(bounds, bounds[1:]))
+                    fh.write("row_rle " + "".join(runs) + "\n")
+                    continue
             fh.write("row " + row.tobytes().hex() + "\n")
 
 

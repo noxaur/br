@@ -1150,12 +1150,33 @@ impl Parser {
         );
         Ok(())
     }
-    fn row(&mut self, f: &mut Fields) -> Result<()> {
+    fn row(&mut self, f: &mut Fields, runs: bool) -> Result<()> {
         let hex = f.word().as_bytes();
-        if self.remaining == 0 || hex.len() != self.width * 24 {
+        // A run is a nonzero 16-bit count and one ordinary RGB texel.
+        // Bound expansion before appending any pixels from each run.
+        let stride = if runs { 28 } else { 24 };
+        if self.remaining == 0
+            || !hex.len().is_multiple_of(stride)
+            || hex.len() / stride > self.width
+            || (runs && self.width > 65535)
+        {
             return Err("invalid texture row".into());
         }
-        for pixel in hex.as_chunks::<24>().0 {
+        let mut left = self.width;
+        for entry in hex.chunks_exact(stride) {
+            let (count, pixel) = if runs {
+                let mut n = 0usize;
+                for &b in &entry[..4] {
+                    n = n * 16 + (b as char).to_digit(16).ok_or("invalid texture run")? as usize;
+                }
+                (n, &entry[4..])
+            } else {
+                (1, entry)
+            };
+            if count == 0 || count > left {
+                return Err("invalid texture run length".into());
+            }
+            left -= count;
             let mut rgb = [0.; 3];
             for (c, bytes) in rgb.iter_mut().zip(pixel.as_chunks::<8>().0) {
                 let mut bits = 0;
@@ -1167,7 +1188,10 @@ impl Parser {
                     return Err("invalid texture color".into());
                 }
             }
-            self.scene.pixels.push(rgb);
+            self.scene.pixels.extend(std::iter::repeat_n(rgb, count));
+        }
+        if left != 0 {
+            return Err("invalid texture row".into());
         }
         self.remaining -= 1;
         Ok(())
@@ -1491,7 +1515,8 @@ impl Parser {
                 }
             }
             "tex" => self.header(&mut f)?,
-            "row" => self.row(&mut f)?,
+            "row" => self.row(&mut f, false)?,
+            "row_rle" => self.row(&mut f, true)?,
             "volume_node" => {
                 let (id, op) = (f.word(), f.word());
                 let args: Vec<_> = f.rest.split_ascii_whitespace().take(20).collect();

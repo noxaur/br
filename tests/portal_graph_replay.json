@@ -1,0 +1,20 @@
+{
+  "family": "property",
+  "name": "portal-graph",
+  "seed": 595210,
+  "index": 2,
+  "replay": {
+    "case": {
+      "jump": 1,
+      "dx": 2,
+      "dy": 2,
+      "tint_r": 4,
+      "tint_g": 0,
+      "tint_b": 4,
+      "sigma": 4,
+      "near": 2,
+      "far": 3,
+      "world": 0
+    }
+  }
+}

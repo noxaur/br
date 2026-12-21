@@ -1609,6 +1609,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         lobe.ior=dispersedIndex(lobe.ior,lobe.invAbbe,spectralChannel);
                     }
                     weight*=lobe.weight*lobe.attenuation;
+                    if(lobe.portal && !lobe.crossing) {
+                        weight*=lobe.base;
+                        o=lobe.portalPosition;
+                        if(dot(lobe.portalDirection,lobe.portalDirection)>0) d=lobe.portalDirection;
+                        rayDP+=dist*rayDD;
+                        path.portals=++portals;
+                        ++crossings;
+                        --bounce;
+                        noMis=true;
+                        continue;
+                    }
                     if(lobe.crossing) {
                         float3 gn=hitNormal(tris+4*i,d);
                         weight*=lobe.base;
@@ -1715,7 +1726,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     gf={n,-d,composed ? lobe.base : tri[3].xyz,ior==1 ? 0.f : max(alpha,alphaFloor),ior,enter ? ior : 1/ior,
                         sp.y<0 ? 1.f : sp.y,sp.y>=0,
                         !path.fromDiffuse || !(worldFlags&256),!path.fromDiffuse || !(worldFlags&512),
-                        lobe.tangent,film,lobe.aspect,lobe.refraction>0,sheet ? (mirror ? 1 : -1) : 0};
+                        lobe.tangent,film,lobe.aspect,lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),sheet ? (mirror ? 1 : -1) : 0};
                     if(sheet) { gf.tint=tint; gf.alpha=max(alpha,alphaFloor); }
                     if(!composed) gf.tint=glassCompensate(gf,corners+3*(-special-1),enter);
                     if(gf.alpha>0) {
@@ -2000,12 +2011,13 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     int ci=as_type<int>(pr.w);
                     device const float4 *coat=ci<0 ? corners+3*(-ci-1) : nullptr;
                     bool multi=coat ? coat[1].w!=0 : pr.w!=0;
-                    ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d),multi);
+                    ms=principledEnergy(data+po-289,albedo,rough,dot(n,-d),multi,lobe.glossy,lobe.edgeLoss);
                     if(composed) {
                         ms.film=lobe.film;
                         ms.graphIor=lobe.coatIor;
                         ms.sheen=lobe.sheen;
                         ms.physicalMetal=lobe.physicalMetal; ms.beckmann=lobe.beckmann;
+                        ms.glossy=lobe.glossy; ms.ashikhmin=lobe.ashikhmin; ms.edgeLoss=lobe.edgeLoss;
                         ms.etaMetal=lobe.etaMetal; ms.kMetal=lobe.kMetal;
                         ms.tangent=lobe.tangent;
                         ms.aspect=lobe.aspect;
@@ -2190,7 +2202,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAt(light,o,-l);
                     if(int(light[3].w)&excluded) continue;
-                    if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                    if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
                         cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
                     if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
@@ -2325,7 +2337,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(area) cosine*=areaFalloff(light,r*r);
                 if(spot && cosine>0) cosine*=spotAt(light,o,-l);
                 if(int(light[3].w)&excluded) continue;
-                if(cosine>0) cosine*=toonWeight(lobe,dot(n,l))*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(int(light[3].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))
                     cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
                 if(mapped && cosine>0) cosine*=glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l);
@@ -2385,7 +2397,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 strata(key,mask,uint(s),0x70000000u+(uint(k)<<16)+uint(bounce),su,sv);
                 float3 l=sunDirection(sun[0].xyz,sun[0].w,su,sv);
                 if(int(sun[1].w)&excluded) continue;
-                float cosine=(ms.hair.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,dot(n,l))*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
+                float cosine=(ms.hair.kind ? 1.f : max(0.f,dot(n,l)))*toonWeight(lobe,n,wo,l)*lampVisibility(int(sun[1].w),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && (!(index || mapped) || dot(ng,l)>0)) {
                     float limit=3.4e38f;
                     if(sun[2].z || HIT(o,l,limit,true)<0) {
@@ -2435,7 +2447,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             f=pe.f;
                             bp=pe.pdf;
                         } else {
-                            f=M_1_PI_F*toonWeight(lobe,cosine)*orenWeight(lobe,n,wo,l);
+                            f=M_1_PI_F*toonWeight(lobe,n,wo,l)*orenWeight(lobe,n,wo,l);
                             bp=cosine*M_1_PI_F;
                         }
 #ifdef BR_MEDIA
@@ -2504,7 +2516,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if((index || mapped) && dot(ng,d)<=0) break;
                 worldMask=worldVisibility(worldFlags,lobe.translucent ? 32|128 : 32);  // translucent: diffuse and transmitted
                 bsdfPdf=dot(n,d)*M_1_PI_F;
-                weight*=orenWeight(lobe,n,wo,d)*toonWeight(lobe,dot(n,d));
+                weight*=orenWeight(lobe,n,wo,d)*toonWeight(lobe,n,wo,d);
             }
             // A sampled glossy lobe takes no bump shadowing term (B18).
             if(mapped && diffuseLobe) {

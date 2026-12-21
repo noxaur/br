@@ -639,6 +639,13 @@ def _texture_cases():
         return scene(rng, t)
 
 
+    def bad_run(rng):
+        w, h = dims(rng)
+        t = _tex(rng, 't', w, h)
+        count = rng.choice(('0000', 'zzzz', f'{w+1:04x}', f'{w-1:04x}'))
+        t[rng.randint(1, h)] = 'row_rle ' + count + _hex(.5, .5, .5)
+        return scene(rng, t)
+
     def duplicate_id(rng):
         w, h = dims(rng)
         return scene(rng, _tex(rng, 't', w, h) + _tex(rng, 't', w, h))
@@ -653,7 +660,7 @@ def _texture_cases():
         return scene(rng, t)
 
     return [rows_short, rows_long, hex_length, hex_chars, texel_range, encoding,
-            bad_dims, mismatched_dims, duplicate_id, row_split]
+            bad_dims, mismatched_dims, duplicate_id, row_split, bad_run]
 
 
 # ---------------------------------------------------------------------------

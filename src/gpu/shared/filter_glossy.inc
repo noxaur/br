@@ -7,7 +7,7 @@ struct GlassFilter {
     bool principled, allowReflect, allowRefract;
     BR_VEC tangent, film;
     float aspect;
-    bool beckmannRefraction;
+    bool refractionOnly, beckmann;
     int sheet; // +1 reflection, -1 transmission, zero ordinary glass
 };
 BR_FN float dispersedIndex(float ior,float inverseAbbe,int channel) {
@@ -136,7 +136,7 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
     Principled e = {};
     float nv = dot(g.n,g.view), nl = dot(g.n,l);
     if (nv <= 0 || nl == 0) return e;
-    if(g.beckmannRefraction) {
+    if(g.refractionOnly) {
         if(nl>=0 || (hidden&2) || !g.allowRefract) return e;
         BR_VEC h=g.view+l*g.eta;
         float h2=dot(h,h);
@@ -145,9 +145,10 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
         float nh=dot(g.n,h),vh=dot(g.view,h),lh=dot(l,h);
         if(nh<=0 || vh<=0 || lh>=0) return e;
         float a2=g.alpha*g.alpha, c2=nh*nh;
-        float D=exp((1-1/c2)/a2)*.318309886f/(a2*c2*c2);
+        float D=g.beckmann ? exp((1-1/c2)/a2)*.318309886f/(a2*c2*c2) : coatD(a2,g.n,h,nh);
         float jac=-g.eta*g.eta*lh/h2;
-        float G=1/(1+beckmannLambda(nv,g.alpha)+beckmannLambda(-nl,g.alpha));
+        float G=g.beckmann ? 1/(1+beckmannLambda(nv,g.alpha)+beckmannLambda(-nl,g.alpha))
+                           : 1/(1+glassLambda(g,nv,g.view)+glassLambda(g,nl,l));
         e.f=g.tint*(D*jac*vh*G/nv);
         e.pdf=D*nh*jac;
         return e;
@@ -195,7 +196,17 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
         common=jac*g.alpha*g.alpha/(3.14159265f*nv*den*den);
     }
     float mask = 1+glassLambda(g,nv,g.view);
-    e.f = e.f + value*(common/(mask+glassLambda(g,nl,l)));
+    if(g.beckmann && nh>0) {
+        float a2=g.alpha*g.alpha, c2=nh*nh;
+        float s2=dot(cross(g.n,h),cross(g.n,h)), av=g.alpha, al=g.alpha;
+        if(g.aspect>0 && g.aspect!=1) {
+            s2=principledEllipse(g.n,h,g.tangent,g.aspect);
+            av=sqrt(a2*principledEllipse(g.n,g.view,g.tangent,1/g.aspect)/(1-nv*nv+1e-7f));
+            al=sqrt(a2*principledEllipse(g.n,l,g.tangent,1/g.aspect)/(1-nl*nl+1e-7f));
+        }
+        float D=exp(-s2/(a2*c2))*.318309886f/(a2*c2*c2);
+        e.f=e.f+value*(jac*D/(nv*(1+beckmannLambda(nv,av)+beckmannLambda(fabs(nl),al))));
+    } else e.f = e.f + value*(common/(mask+glassLambda(g,nl,l)));
     e.pdf += prob*common/mask;
     return e;
 }
@@ -207,8 +218,9 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     GlassSample s = {};
     float nv = dot(g.n,g.view);
     if (!(nv > 0)) return s;
-    if(g.beckmannRefraction) {
-        float z=1/sqrt(1-g.alpha*g.alpha*log(1-u>1e-12f ? 1-u : 1e-12f));
+    if(g.refractionOnly) {
+        float rem=1-u>1e-12f ? 1-u : 1e-12f;
+        float z=1/sqrt(1+g.alpha*g.alpha*(g.beckmann ? -log(rem) : u/rem));
         BR_VEC h=directionAbout(g.n,z,v);
         float vh=dot(g.view,h), k=g.eta*g.eta+vh*vh-1;
         if(k<=0 || vh<=0) return s;

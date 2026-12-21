@@ -38,6 +38,9 @@ pub struct Bsdf {
     sheen: Option<f64>,
     pub conductor: Option<[V; 2]>,
     pub beckmann: bool,
+    pub ashikhmin: bool,
+    pub glossy: bool,
+    pub edge: Option<V>,
     coat: Option<CoatLobe>,
     pub base: V,
     pub metallic: f64,
@@ -81,6 +84,9 @@ impl Bsdf {
             sheen: None,
             conductor: None,
             beckmann: false,
+            ashikhmin: false,
+            glossy: false,
+            edge: None,
             coat: None,
             base,
             metallic,
@@ -144,7 +150,13 @@ impl Bsdf {
         if self.metallic == 0. {
             return fd * cd;
         }
-        let fm = br::coat::metal_film(c, self.film, self.base, self.conductor);
+        let fm = br::coat::metal_film_tinted(
+            c,
+            self.film,
+            self.base,
+            self.conductor,
+            self.edge.unwrap_or(V::splat(1.)),
+        );
         fm * cm * self.metallic + fd * ((1. - self.metallic) * cd)
     }
     fn film_diffuse(&self, c: f64, rest: f64) -> V {
@@ -153,9 +165,28 @@ impl Bsdf {
         }
         V::splat(1.) - br::coat::iridescence(c, self.film, None)
     }
+    fn f82_coefficient(&self) -> V {
+        let one = V::splat(1.);
+        let x = 6_f64 / 7.;
+        (self.base + (one - self.base) * x.powi(5))
+            * (one - self.edge.unwrap_or(one))
+            * (7. / x.powi(6))
+    }
     fn metal(&self, c: f64) -> V {
         let Some([eta, k]) = self.conductor else {
-            return self.base + (V::splat(1.) - self.base) * schlick(c);
+            if self.glossy {
+                return self.base;
+            }
+            let one = V::splat(1.);
+            let f = self.base + (one - self.base) * schlick(c);
+            if self.edge.is_some() {
+                let b = self.f82_coefficient();
+                let [x, y, z] = (f - b * (c * (1. - c).powi(6)))
+                    .array()
+                    .map(|v| v.clamp(0., 1.));
+                return V(x, y, z);
+            }
+            return f;
         };
         let channel = |n: f64, k: f64| {
             // Unpolarized Fresnel for the complex index n + i k.
@@ -245,7 +276,12 @@ impl Bsdf {
     /// `e` = 1 is single scattering: no compensation, diffuse 1 − `ed`, where
     /// the caller passes E_D/E as `ed`.
     pub fn multiscatter(mut self, e: f64, eavg: f64, ed: f64) -> Self {
-        let favg = self.base + (V::splat(1.) - self.base) * (1. / 21.);
+        let favg = if self.glossy {
+            self.base
+        } else {
+            self.base + (V::splat(1.) - self.base) * (1. / 21.)
+                - self.f82_coefficient() * (1. / 126.)
+        };
         let cd = compensation(e, eavg, DIELECTRIC_FAVG);
         let diffuse = (1. - ed * cd).clamp(0., 1.);
         self.energy = e;
@@ -413,7 +449,18 @@ impl Bsdf {
         };
         // Keep the GGX proposal PDF. Only the physical distribution and
         // correlated Smith masking change for Beckmann conductors.
-        let d = if self.beckmann && nh > 0. {
+        let d = if self.ashikhmin && nh > 0. {
+            let a = self.aspect;
+            let nx = (2. * a * a / self.a2 - 2.).max(0.);
+            let ny = (2. / (a * a * self.a2) - 2.).max(0.);
+            let e = if a == 1. {
+                nx
+            } else {
+                (nx * h.dot(self.tangent).powi(2) + ny * h.dot(n.cross(self.tangent)).powi(2))
+                    / (1. - nh * nh).max(1e-12)
+            };
+            ((nx + 1.) * (ny + 1.)).sqrt() * nh.min(1.).powf(e) / (8. * PI)
+        } else if self.beckmann && nh > 0. {
             let s2 = if self.aspect == 1. {
                 (1. - nh * nh).max(0.)
             } else {
@@ -436,7 +483,9 @@ impl Bsdf {
             };
             let gv = nl * smith(v, nv);
             let gl = nv * smith(l, nl);
-            if self.beckmann {
+            if self.ashikhmin {
+                (vh * nv.max(nl)).max(1e-6).recip()
+            } else if self.beckmann {
                 let lambda = |w, c: f64| {
                     let sin2 = if self.aspect == 1. {
                         (1. - c * c).max(0.)

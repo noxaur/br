@@ -384,6 +384,9 @@ impl Builder {
             let mut film = None;
             let mut conductor = None;
             let mut beckmann = false;
+            let mut glossy = false;
+            let mut ashikhmin = false;
+            let mut edge = None;
             let args = match (kind, args) {
                 (
                     "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
@@ -395,6 +398,32 @@ impl Builder {
                 _ => args,
             };
             let args = match (kind, args) {
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [
+                        core @ ..,
+                        "glossy",
+                        dist @ ("beckmann" | "ashikhmin_shirley" | "ggx" | "multi_ggx"),
+                    ],
+                ) => {
+                    glossy = true;
+                    beckmann = *dist == "beckmann";
+                    ashikhmin = *dist == "ashikhmin_shirley";
+                    core
+                }
+                (
+                    "principled" | "principled_multi" | "anisotropic" | "anisotropic_multi",
+                    [
+                        core @ ..,
+                        "f82",
+                        dist @ ("beckmann" | "ggx" | "multi_ggx"),
+                        tint,
+                    ],
+                ) => {
+                    edge = Some(color(tint)?);
+                    beckmann = *dist == "beckmann";
+                    core
+                }
                 ("principled" | "anisotropic", [core @ .., "beckmann"]) => {
                     beckmann = true;
                     core
@@ -415,6 +444,8 @@ impl Builder {
                 }
                 (
                     "glass"
+                    | "glass_beckmann"
+                    | "glass_beckmann_medium"
                     | "glass_multi"
                     | "glass_medium"
                     | "glass_multi_medium"
@@ -434,6 +465,9 @@ impl Builder {
             };
             let opaque = closure::OpaqueFlags {
                 conductor,
+                edge,
+                glossy,
+                ashikhmin,
                 beckmann,
                 multi: kind.ends_with("_multi"),
                 film,
@@ -442,10 +476,15 @@ impl Builder {
                 ("subsurface", [_, _, _, "walk" | "skin" | "legacy", _, _, _, n])
                 | ("subsurface", [_, _, _, "walk", _, n])
                 | ("diffuse" | "diffuse_weight" | "translucent", [_, n])
-                | ("toon" | "refraction_beckmann", [_, _, _, n])
+                | (
+                    "toon" | "toon_glossy" | "refraction_ggx" | "refraction_beckmann",
+                    [_, _, _, n],
+                )
                 | ("oren_nayar", [_, _, n])
                 | (
                     "glass"
+                    | "glass_beckmann"
+                    | "glass_beckmann_medium"
                     | "glass_multi"
                     | "glass_medium"
                     | "glass_multi_medium"
@@ -470,11 +509,22 @@ impl Builder {
                     Closure::Diffuse(color(c)?, normal, kind == "diffuse_weight")
                 }
                 ("translucent", [c]) => Closure::Translucent(color(c)?, normal),
-                ("toon", [c, a, b]) => Closure::Toon(color(c)?, scalar(a)?, scalar(b)?, normal),
+                ("toon" | "toon_glossy", [c, a, b]) => Closure::Toon(
+                    color(c)?,
+                    scalar(a)?,
+                    scalar(b)?,
+                    normal,
+                    kind == "toon_glossy",
+                ),
                 ("oren_nayar", [c, a]) => Closure::OrenNayar(color(c)?, scalar(a)?, normal),
-                ("refraction_beckmann", [c, a, b]) => {
-                    Closure::Refraction(color(c)?, scalar(a)?, scalar(b)?, normal)
-                }
+                ("refraction_beckmann" | "refraction_ggx", [c, a, b]) => Closure::Refraction(
+                    color(c)?,
+                    scalar(a)?,
+                    scalar(b)?,
+                    normal,
+                    kind == "refraction_ggx",
+                ),
+                ("portal", [c, p, d]) => Closure::Portal(color(c)?, color(p)?, color(d)?),
                 ("transparent", [c]) => Closure::Transparent(color(c)?),
                 ("emission", [c, s]) => Closure::Emission(color(c)?, Some(scalar(s)?)),
                 ("radiance", [c]) => Closure::Emission(color(c)?, None),
@@ -483,6 +533,8 @@ impl Builder {
                 }
                 (
                     "glass"
+                    | "glass_beckmann"
+                    | "glass_beckmann_medium"
                     | "glass_multi"
                     | "glass_medium"
                     | "glass_multi_medium"
@@ -495,6 +547,7 @@ impl Builder {
                     scalar(r)?,
                     normal,
                     closure::GlassFlags {
+                        beckmann: kind.starts_with("glass_beckmann"),
                         optics,
                         multi: kind.contains("_multi"),
                         medium: kind.ends_with("_medium"),
@@ -508,6 +561,7 @@ impl Builder {
                     scalar(r)?,
                     normal,
                     closure::GlassFlags {
+                        beckmann: kind.starts_with("glass_beckmann"),
                         optics: None,
                         multi: false,
                         medium: false,
@@ -939,9 +993,9 @@ impl Program {
                     c,
                     Closure::Diffuse(_, Some(_), _)
                         | Closure::Translucent(_, Some(_))
-                        | Closure::Toon(_, _, _, Some(_))
+                        | Closure::Toon(_, _, _, Some(_), _)
                         | Closure::OrenNayar(_, _, Some(_))
-                        | Closure::Refraction(_, _, _, Some(_))
+                        | Closure::Refraction(_, _, _, Some(_), _)
                         | Closure::Glass(_, _, _, Some(_), _)
                         | Closure::Anisotropic(_, _, _, _, Some(_), ..)
                         | Closure::Layer(_, _, _, _, _, Some(_), _)
@@ -963,7 +1017,7 @@ impl Program {
     pub fn binds_transparent(&self) -> bool {
         self.transparent.is_some()
             || self.surface.iter().any(|c| {
-                matches!(c, Closure::Transparent(_))
+                matches!(c, Closure::Transparent(_) | Closure::Portal(..))
                     || matches!(c, Closure::Glass(_,_,_,_,f) if f.sheet.is_some())
             })
     }

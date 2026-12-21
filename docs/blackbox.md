@@ -75,11 +75,18 @@ A scene record that may appear once (`camera`, `clip_start`, `clip_end`, `pixel_
 
 ## Texture rows
 
-A `tex NAME WIDTH HEIGHT linear|srgb` record is followed by HEIGHT `row` records of WIDTH texels, each texel three
-little-endian float32 values in hexadecimal. The first row is v = 0, the bottom of the image, which is also the
+A `row_rle` may replace any ordinary row up to 65535 texels wide. Each run consists of
+a four-digit hexadecimal count followed by one 24-digit RGB texel, with no separators.
+Counts must be positive and sum to the declared width. Both row forms use the same
+range and finite-value checks. For example, `row_rle 00023f8000000000000000000000`
+represents two red texels.
+
+A `tex NAME WIDTH HEIGHT linear|srgb` record is followed by HEIGHT rows of WIDTH texels.
+A `row` contains three float32 bit patterns per texel in RGB order, each written as eight hex digits,
+most significant digit first. The first row is v = 0, the bottom of the image, which is also the
 order Blender stores pixels in. Texel x of row y covers u in [x, x + 1) / WIDTH and v in [y, y + 1) / HEIGHT.
 
 ```sh
 # A 1 x 2 texture, red at the bottom (v = 0) and green at the top (v = 1).
-python3 -c 'import struct; print("tex t 1 2 linear"); [print("row " + struct.pack("<3f", *c).hex()) for c in ((1, 0, 0), (0, 1, 0))]'
+python3 -c 'import struct; print("tex t 1 2 linear"); [print("row " + struct.pack(">3f", *c).hex()) for c in ((1, 0, 0), (0, 1, 0))]'
 ```

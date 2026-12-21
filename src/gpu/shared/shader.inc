@@ -265,7 +265,7 @@ struct ShaderSurface {
     int glassFlags;
     BR_VEC sheetTint;
     float boundary;
-    bool translucent, toon;
+    bool translucent, toon, glossyToon, ggxRefraction;
     float size, refraction;
     BR_VEC averageNormal;
     int hairKind;
@@ -273,7 +273,10 @@ struct ShaderSurface {
     float hairIor, hairOffset;
     BR_FRAME hairTable;
     BR_VEC etaMetal, kMetal;
-    bool physicalMetal, beckmann;
+    bool physicalMetal, beckmann, glossy, ashikhmin;
+    BR_VEC edgeLoss;
+    bool portal;
+    BR_VEC portalPosition, portalDirection;
 };
 // Keep hair parameters in the selected closure through the by-value
 // ShaderSurface and PrincipledMs calls, including nested Mix Shader graphs.
@@ -287,11 +290,13 @@ BR_FN Hair surfaceHair(ShaderSurface lobe, BR_VEC albedo, BR_VEC n, BR_VEC ng, B
     }
     return hair;
 }
-BR_FN float toonWeight(ShaderSurface lobe, float c) {
+BR_FN float toonWeight(ShaderSurface lobe, BR_VEC n, BR_VEC wo, BR_VEC wi) {
     // A negative size marks Oren-Nayar (closure 17), weighted by orenWeight instead.
     if (!lobe.toon || lobe.size<0) return 1;
     float limit=lower(1.f,lobe.size+lobe.roughness)*1.57079632679f;
-    float theta=acos(lower(1.f,higher(c,0.f)));
+    float c=dot(n,wi);
+    float axis=lobe.glossyToon ? 2*dot(n,wo)*c-dot(wo,wi) : c;
+    float theta=acos(lower(1.f,higher(axis,0.f)));
     if (theta>=limit || c<=0) return 0;
     float falloff=lobe.roughness>0 ? lower(1.f,(lobe.size+lobe.roughness-theta*0.63661977237f)/lobe.roughness) : 1.f;
     return falloff/(2*(1-cos(limit))*c);
@@ -598,7 +603,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                         tint=tint+w*sheetTerms(shaderUnit(dot(n,ctx.incoming)),color,spec,film).t;
                     }
                 }
-                if (scatter) total += magnitude;
+                if (kind==18 ? allowPass : scatter) total += magnitude;
             } else {
                 BR_VEC rgb = {higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 if (kind == 1 && scatter) {
@@ -613,7 +618,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
             }
             if(kind!=0 && kind!=3 && kind!=6 && kind!=7 && kind!=16) {
                 BR_VEC nw=weights[i];
-                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17)
+                if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17 || kind==18)
                     nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 BR_VEC n=shaderNormal(arg.w,r);
                 avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
@@ -646,6 +651,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 BR_VEC w = weights[i];
                 float magnitude = higher(w.x,higher(w.y,w.z));
                 if (leaf.x==16 || magnitude==0 || (leaf.x!=4 && leaf.x!=5 && leaf.x<8 && !(leaf.x==1 && arg.w!=0))) continue;
+                if (leaf.x==18 ? !allowPass : !scatter) continue;
                 selected = i;
                 result.attenuation = w*(1/magnitude);
                 end += magnitude;
@@ -662,15 +668,21 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 int kind = int(leaf.x);
                 if (kind==1 && arg.x!=0)
                     result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
-                if (kind==12) result.translucent=true;
+                if (kind==18) {
+                    result.portal=true;
+                    result.portalPosition=shaderTriple(extra.x,r);
+                    result.portalDirection=shaderNormal(extra.y,r);
+                } else if (kind==12) result.translucent=true;
                 else if (kind==13) {
                     result.toon=true;
+                    result.glossyToon=arg.z!=0;
                     result.size=shaderUnit(r[int(arg.x)]);
                 } else if (kind==17) {
                     result.toon=true;
                     result.size=-1-shaderUnit(r[int(arg.x)]);
                     result.roughness=1;
                 } else if (kind==14) {
+                    result.ggxRefraction=arg.z!=0;
                     result.refraction=lower(higher(r[int(arg.x)],1e-5f),1e5f);
                     float a=result.roughness*result.roughness;
                     if(a*a>2e-10f && fabs(result.refraction-1)>=1e-4f) result.ior=result.refraction;
@@ -714,7 +726,14 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     result.physicalMetal = (int(arg.z)&4)!=0;
                     result.beckmann = (int(arg.z)&2)!=0;
                     result.multi = int(arg.z)&1;
-                    result.metallic = result.physicalMetal ? 1.f : shaderUnit(r[int(arg.x)]);
+                    result.glossy=(int(arg.z)&8)!=0;
+                    result.ashikhmin=(int(arg.z)&16)!=0;
+                    bool f82=(int(arg.z)&32)!=0;
+                    result.metallic = (result.physicalMetal || f82) ? 1.f : shaderUnit(r[int(arg.x)]);
+                    if(f82) {
+                        BR_VEC tint=shaderTriple(arg.x,r);
+                        result.edgeLoss=BR_VEC{1-shaderUnit(tint.x),1-shaderUnit(tint.y),1-shaderUnit(tint.z)};
+                    }
                     if(result.physicalMetal) {
                         result.etaMetal=shaderTriple(extra.w,r);
                         result.kMetal=shaderTriple(arg.x,r);

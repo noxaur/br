@@ -25,6 +25,9 @@ first, and asserts closed forms or independent quadrature derived from the docum
                        of decode(filter(uv)) x W for closest/linear, repeat/extend and linear/srgb textures.
   emissive-enclosure   A camera inside a closed emissive Lambertian box: E x sum_{k=0..depth} rho^k, and the world
                        never leaks in.
+  closure-composition  Add and Mix must reproduce the weighted sum of separately rendered scattering lobes.
+  portal-graph         A nested path-dependent portal uses the same medium oracle as portal-jump.
+  texture-runs         The texture oracle with run-length encoded rows.
   portal-jump          A portal plane translates rays past, into or beyond an absorbing box and two emitters; the
                        jump itself skips the medium: tint x exp(-sigma x traversed length) x the radiance it reaches.
 """
@@ -717,7 +720,7 @@ def _lookup(tex, tw, th, u, v, linear, extend):
     return out
 
 
-def texture_check(case, render):
+def texture_check(case, render, runs=False):
     tw, th = 1 + _get(case, "tw", 3), 1 + _get(case, "th", 3)
     linear, extend, srgb = (_get(case, k, 1) == 1 for k in ("linear", "extend", "srgb"))
     u0, v0 = 0.25 * (_get(case, "u0", 4) - 2), 0.25 * (_get(case, "v0", 4) - 2)
@@ -736,6 +739,10 @@ def texture_check(case, render):
     cuv = [uv(*p) for p in corners]
     filt = ("linear" if linear else "closest") + ("_extend" if extend else "")
     rows = "".join("row " + "".join(_hex(tex[j][i]) for i in range(tw)) + "\n" for j in range(th))
+    if runs:
+        from itertools import groupby
+        rows = "".join("row_rle " + "".join(f"{len(list(group)):04x}" + _hex(value)
+                                            for value, group in groupby(row)) + "\n" for row in tex)
     tri = lambda a, b, c: (f"tri plate {_f(*corners[a], 0, *corners[b], 0, *corners[c], 0)} "
                            f"uv img {filt} {_f(*cuv[a], *cuv[b], *cuv[c])}\n")
     scene = (_camera((0, 0, dist), (0, 0, 0), (0, 1, 0), fov) + f"world {_f(world, world, world)}\n"
@@ -792,13 +799,47 @@ def enclosure_check(case, render):
         assert max(max(p) for p in pixels) == 0.0, f"{label}: a closed dark box shows light (world leak)"
 
 
+MIXED_SPEC = dict(pair=3, weight=4, roughness=3, angle=2, seed=999)
+
+
+def mixed_closure_check(case, render):
+    """A single hit in a white furnace is linear in the closure weights."""
+    pairs = (
+        ("glass_beckmann red eta r", "principled green one r glossy ashikhmin_shirley"),
+        ("refraction_ggx red eta r", "toon_glossy green size r"),
+        ("principled red one r f82 ggx edge", "refraction_beckmann green eta r"),
+        ("principled red one r glossy beckmann", "glass_multi green eta r"),
+    )
+    a, b = pairs[_get(case, "pair", 3)]
+    weight = (_get(case, "weight", 4) + 1) / 6
+    roughness = .25 + .1 * _get(case, "roughness", 3)
+    x = .5 * _get(case, "angle", 2)
+    prefix = (_camera((x, 0, 2), (0, 0, 0), (0, 1, 0), 3) + "world 1 1 1\nmat m 0 0 0\n"
+              "node m red color .7 0 0\nnode m green color 0 .5 0\nnode m blue color 0 0 .125\n"
+              "node m edge color .25 .75 .5\nnode m one value 1\nnode m eta value 1.4\n"
+              f"node m r value {roughness}\nnode m size value .6\nnode m w value {weight}\n"
+              f"node m a closure_{a}\nnode m b closure_{b}\n"
+              "node m light closure_emission blue one\nnode m choice closure_mix w a b\n"
+              "node m sum closure_add light choice\n")
+    plane = _quad("m", (0, 0, 0), (5, 0, 0), (0, 5, 0), (0, 0, 1))
+
+    def image(root):
+        return _frame(render, prefix + f"bind m surface {root}\n" + plane, spp=512,
+                      seed=37 + _get(case, "seed", 999), label=root)
+
+    red, green = _stats(image("a"), 0)[0], _stats(image("b"), 1)[0]
+    assert min(red, green) > .01, f"inactive closure: {a} {red}, {b} {green}"
+    expected = ((1-weight)*red, weight*green, .125)
+    _expect_mean(image("sum"), expected, expected, .015, f"{a} mixed with {b} at {weight}")
+
+
 # ---------------------------------------------------------------- portal-jump
 
 PORTAL_SPEC = dict(jump=4, dx=3, dy=3, tint_r=4, tint_g=4, tint_b=4, sigma=4, near=3, far=3, world=3)
 JUMPS = (0.0, -0.5, -3.0, -8.0, -1.6)
 
 
-def portal_check(case, render):
+def portal_check(case, render, graph=False):
     dz = JUMPS[_get(case, "jump", 4)]
     shift = (0.7 * _get(case, "dx", 3), -0.7 * _get(case, "dy", 3), dz)
     tint = [1.0 - 0.2 * _get(case, k, 4) for k in ("tint_r", "tint_g", "tint_b")]
@@ -813,6 +854,18 @@ def portal_check(case, render):
              + _quad("near", (0, 0, -1), (2 * big, 0, 0), (0, 2 * big, 0), (0, 0, 1))
              + _quad("far", (0, 0, -6), (2 * big, 0, 0), (0, 2 * big, 0), (0, 0, 1))
              + f"medium {_f(-2 * big, -2 * big, -0.9, 2 * big, 2 * big, -0.1, 0, 0, 0, *sigma, 0, 0)}\n")
+    if graph:
+        # Same analytic oracle, now with a shared portal nested under two
+        # path-dependent branches. Camera rays must skip the opaque branch.
+        program = (f"mat gate 0 0 0\nnode gate tint color {_f(*tint)}\n"
+                   f"node gate offset color {_f(*shift)}\nnode gate p position\n"
+                   "node gate dest add p offset\nnode gate zero color 0 0 0\n"
+                   "node gate exit closure_portal tint dest zero\n"
+                   "node gate opaque closure_diffuse zero\nnode gate cam camera_ray\n"
+                   "node gate inner closure_mix cam opaque exit\n"
+                   "node gate depth portal_depth\nnode gate outer closure_mix depth inner exit\n"
+                   "bind gate surface outer")
+        scene = scene.replace(f"mat gate {_f(*tint)} portal {_f(*shift)}", program)
     # Rays cross the portal at z = 0 heading down and continue from z = dz.
     inside = max(0.0, min(dz, -0.1) - (-0.9)) if dz > -0.9 else 0.0
     radiance = e1 if dz > -1 else e2 if dz > -6 else world
@@ -866,7 +919,10 @@ PROPERTIES = {
     "medium-mesh-scatter": (_ranged(dict(seed=999, phase=2)), mesh_scatter_check),
     "medium-emission-scatter": (_ranged(GLOW_SPEC), glow_check),
     "medium-shadow": (_ranged(SHADOW_SPEC), shadow_check),
+    "texture-runs": (_ranged(TEXTURE_SPEC), lambda case, render: texture_check(case, render, runs=True)),
     "texture-lookup": (_ranged(TEXTURE_SPEC), texture_check),
     "emissive-enclosure": (_ranged(ENCLOSURE_SPEC), enclosure_check),
     "portal-jump": (_ranged(PORTAL_SPEC), portal_check),
+    "closure-composition": (_ranged(MIXED_SPEC), mixed_closure_check),
+    "portal-graph": (_ranged(PORTAL_SPEC), lambda case, render: portal_check(case, render, graph=True)),
 }

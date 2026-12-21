@@ -1437,6 +1437,17 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           lobe.ior = dispersedIndex(lobe.ior,lobe.invAbbe,spectralChannel);
         }
         T = T * lobe.weight * lobe.attenuation;
+        if(lobe.portal && !lobe.crossing) {
+            T=T*lobe.base;
+            o=lobe.portalPosition;
+            if(dot(lobe.portalDirection,lobe.portalDirection)>0) d=lobe.portalDirection;
+            rayDP+=t*rayDD;
+            path.portals=++portals;
+            ++crossings;
+            --b;
+            noMis=true;
+            continue;
+        }
         if (lobe.crossing) {
           P3 gn = hitNormal(tri+4*h,d);
           T = T * lobe.base;
@@ -1547,7 +1558,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         gf = {n, d*(-1.f), composed ? lobe.base : mk(tri[4*h+3]), ior == 1 ? 0.f : fmaxf(alpha, alphaFloor), ior, enter ? ior : 1/ior,
               sp.y < 0 ? 1.f : sp.y, sp.y >= 0,
               !path.fromDiffuse || !(worldFlags & 256), !path.fromDiffuse || !(worldFlags & 512),
-              lobe.tangent, film, lobe.aspect, lobe.refraction>0, sheet ? (reflect ? 1 : -1) : 0};
+              lobe.tangent, film, lobe.aspect, lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction), sheet ? (reflect ? 1 : -1) : 0};
         if(sheet) { gf.tint=se.tint; gf.alpha=fmaxf(alpha,alphaFloor); }
         if (!composed) gf.tint = glassCompensate(gf, corners + 3 * (-sk - 1), enter);
         if (gf.alpha > 0) {
@@ -1805,12 +1816,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         int ci = __float_as_int(pr.w);
         const V* coat = ci < 0 ? corners + 3 * (-ci - 1) : nullptr;
         bool multi = coat ? coat[1].w != 0 : pr.w != 0;
-        ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f), multi);
+        ms = principledEnergy(data + po - 289, alb, rough, dot(n, d * -1.0f), multi,lobe.glossy,lobe.edgeLoss);
         if(composed) {
             ms.film=lobe.film;
             ms.graphIor=lobe.coatIor;
             ms.sheen=lobe.sheen;
             ms.physicalMetal=lobe.physicalMetal; ms.beckmann=lobe.beckmann;
+            ms.glossy=lobe.glossy; ms.ashikhmin=lobe.ashikhmin; ms.edgeLoss=lobe.edgeLoss;
             ms.etaMetal=lobe.etaMetal; ms.kMetal=lobe.kMetal;
             ms.tangent=lobe.tangent;
             ms.aspect=lobe.aspect;
@@ -1999,7 +2011,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
         if (int(light[3].w)&excluded) continue;
-        c *= toonWeight(lobe,dot(n,wl)) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl, ms);
+        c *= toonWeight(lobe,n,wo,wl) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl, ms);
         if (principled && (worldFlags & 2048))
           c *= localLightWeight(light, target.projection, wl, dist, BR_SURFACE_EVAL(wl).pdf);
         if (!principled && sphereMis)
@@ -2045,7 +2057,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           float d2, c, ts;
           if (!lightGeometry(light, p, n, ng, ns, index, mapped, ms.hair.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
           if (int(light[3].w)&excluded) continue;
-          c *= toonWeight(lobe,dot(n,wl[j])) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl[j], ms);
+          c *= toonWeight(lobe,n,wo,wl[j]) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl[j], ms);
           if (principled && (worldFlags & 2048)) {
             P3 center = mk(light[0]) - p;
             float projection = sqrtf(dot(center, center)) / dist[j];
@@ -2109,7 +2121,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       sobol2(key, mask, (unsigned)s, 0x70000000u + ((unsigned)k << 16) + (unsigned)b, su, sv);
       P3 wl = sunDirection(mk(sun[0]), sun[0].w, su, sv);
       if (int(sun[1].w)&excluded) continue;
-      float cosine = (ms.hair.kind ? 1.0f : fmaxf(0.0f, dot(n, wl))) * toonWeight(lobe,dot(n,wl)) * lampVisibility(int(sun[1].w), principled, alb, metallic, a2, n, wo, wl, ms);
+      float cosine = (ms.hair.kind ? 1.0f : fmaxf(0.0f, dot(n, wl))) * toonWeight(lobe,n,wo,wl) * lampVisibility(int(sun[1].w), principled, alb, metallic, a2, n, wo, wl, ms);
       if (cosine > 0.0f && (!(index || mapped) || dot(ng, wl) > 0.0f)) {
         float ts;
         // From the offset hit point p: o is still the previous vertex until the bounce ends.
@@ -2158,7 +2170,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             f = pe.f;
             bp = pe.pdf;
           } else {
-            f = alb * orenWeight(lobe, n, wo, wl) * (invPi*toonWeight(lobe,c));
+            f = alb * orenWeight(lobe, n, wo, wl) * (invPi*toonWeight(lobe,n,wo,wl));
             bp = c * invPi;
           }
           if (nmOut) e = attenuate(e, transmittance(media, nmOut, p, wl, dist));
@@ -2226,7 +2238,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       // Translucent rays are diffuse and transmitted: a world hidden from either is hidden.
       worldMask = worldVisibility(worldFlags, lobe.translucent ? 32 | 128 : 32);
       bsdfPdf = dot(n, d) * invPi;
-      T = T * orenWeight(lobe, n, wo, d) * toonWeight(lobe,dot(n,d));
+      T = T * orenWeight(lobe, n, wo, d) * toonWeight(lobe,n,wo,d);
     }
     // A sampled glossy lobe takes no bump shadowing term (B18).
     if (mapped && diffuse) {

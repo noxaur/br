@@ -17,11 +17,12 @@ pub(super) enum Closure {
     Holdout,
     Diffuse([u8; 3], Normal, bool),
     Translucent([u8; 3], Normal),
-    Toon([u8; 3], u8, u8, Normal),
+    Toon([u8; 3], u8, u8, Normal, bool),
     // Color, roughness sigma: Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h).
     OrenNayar([u8; 3], u8, Normal),
-    Refraction([u8; 3], u8, u8, Normal),
+    Refraction([u8; 3], u8, u8, Normal, bool),
     Transparent([u8; 3]),
+    Portal([u8; 3], [u8; 3], [u8; 3]),
     Emission([u8; 3], Option<u8>),
     Principled([u8; 3], u8, u8, OpaqueFlags, Normal),
     Glass([u8; 3], u8, u8, Normal, GlassFlags),
@@ -41,6 +42,9 @@ pub(super) enum Closure {
 #[derive(Clone, Copy)]
 pub(super) struct OpaqueFlags {
     pub conductor: Option<[[u8; 3]; 2]>,
+    pub edge: Option<[u8; 3]>,
+    pub glossy: bool,
+    pub ashikhmin: bool,
     pub beckmann: bool,
     pub multi: bool,
     pub film: Option<[u8; 3]>,
@@ -56,6 +60,7 @@ pub(super) struct GlassOptics {
 
 #[derive(Clone, Copy)]
 pub(super) struct GlassFlags {
+    pub beckmann: bool,
     pub optics: Option<GlassOptics>,
     pub multi: bool,
     pub medium: bool,
@@ -105,9 +110,9 @@ impl Closure {
         match self {
             Diffuse(_, n, _)
             | Translucent(_, n)
-            | Toon(_, _, _, n)
+            | Toon(_, _, _, n, _)
             | OrenNayar(_, _, n)
-            | Refraction(_, _, _, n)
+            | Refraction(_, _, _, n, _)
             | Principled(_, _, _, _, n)
             | Glass(_, _, _, n, _)
             | Anisotropic(_, _, _, _, n, ..)
@@ -127,9 +132,14 @@ impl Closure {
             Empty => (0, [0; 3], 0, 0, 0),
             Diffuse(c, _, weight) => (1, c, u8::from(weight), 0, 0),
             Translucent(c, _) => (12, c, 0, 0, 0),
-            Toon(c, a, b, _) => (13, c, a, b, 0),
+            Toon(c, a, b, _, variant) => (13, c, a, b, variant.into()),
             OrenNayar(c, a, _) => (17, c, a, 0, 0),
-            Refraction(c, a, b, _) => (14, c, a, b, 0),
+            Refraction(c, a, b, _, variant) => (14, c, a, b, variant.into()),
+            Portal(c, p, d) => {
+                extra[0] = super::pack_normal(Some(p));
+                extra[1] = super::pack_normal(Some(d));
+                (18, c, 0, 0, 0)
+            }
             Transparent(c) => (2, c, 0, 0, 0),
             Emission(c, s) => (3, c, s.unwrap_or_default(), u8::from(s.is_none()), 0),
             Principled(c, m, r, flags, _) => {
@@ -157,7 +167,8 @@ impl Closure {
                     u8::from(flags.multi)
                         | (u8::from(flags.medium) << 1)
                         | (u8::from(flags.principled) << 2)
-                        | (u8::from(flags.sheet.is_some()) << 3),
+                        | (u8::from(flags.sheet.is_some()) << 3)
+                        | (u8::from(flags.beckmann) << 4),
                 )
             }
             Anisotropic(c, m, r, flags, _, a, rot, tangent) => {
@@ -202,8 +213,13 @@ impl Closure {
         // Physical conductors are fully metallic. Reuse the metallic
         // register and film slot for their two RGB optical constants.
         let (x, z) = if let Principled(_, _, _, flags, _) | Anisotropic(_, _, _, flags, ..) = self {
-            let z = z | (u8::from(flags.beckmann) << 1);
-            if let Some([eta, k]) = flags.conductor {
+            let z = z
+                | (u8::from(flags.beckmann) << 1)
+                | (u8::from(flags.glossy) << 3)
+                | (u8::from(flags.ashikhmin) << 4);
+            if let Some(edge) = flags.edge {
+                (super::pack_normal(Some(edge)), z | 32)
+            } else if let Some([eta, k]) = flags.conductor {
                 if let Some([t, ior, _]) = flags.film {
                     axis = super::pack_normal(Some([0, t, ior]));
                 }
@@ -225,6 +241,7 @@ impl Closure {
 
 #[derive(Default, Clone, Copy)]
 pub struct Scattering {
+    pub portal: Option<(Vec3, Vec3)>,
     pub color: Vec3,
     pub metallic: Option<f32>,
     pub multiscatter: bool,
@@ -233,7 +250,8 @@ pub struct Scattering {
     pub weight: f32,
     pub pass: bool,
     pub translucent: bool,
-    pub toon: Option<[f64; 2]>,
+    pub toon: Option<(f64, f64, bool)>,
+    pub ggx_refraction: bool,
     /// Oren-Nayar roughness sigma, with `color` as the albedo.
     pub oren: Option<f64>,
     pub refraction: Option<f64>,
@@ -244,6 +262,9 @@ pub struct Scattering {
     pub coat_ior: f64,
     pub sheen: bool,
     pub conductor: Option<[Vec3; 2]>,
+    pub edge: Option<Vec3>,
+    pub glossy: bool,
+    pub ashikhmin: bool,
     pub beckmann: bool,
     pub tangent: Vec3,
     pub aspect: f64,
@@ -406,6 +427,11 @@ pub(super) fn interpret(
                     total += magnitude;
                 }
             }
+            Portal(..) => {
+                if pass {
+                    total += magnitude;
+                }
+            }
             Diffuse(_, Some(_), _)
             | Translucent(..)
             | Toon(..)
@@ -427,6 +453,7 @@ pub(super) fn interpret(
             if let Diffuse(c, ..)
             | Translucent(c, ..)
             | Transparent(c)
+            | Portal(c, ..)
             | Glass(c, ..)
             | Refraction(c, ..)
             | Toon(c, ..)
@@ -482,14 +509,28 @@ pub(super) fn interpret(
             ) {
                 continue;
             }
+            if matches!(node, Portal(..)) {
+                if !pass {
+                    continue;
+                }
+            } else if !scatter {
+                continue;
+            }
             selected = Scattering::default();
             match node {
-                Translucent(c, n) | Toon(c, _, _, n) | Refraction(c, _, _, n) => {
+                Portal(c, p, d) => {
+                    selected.color = c.map(unit).into();
+                    selected.portal = Some((p.map(read).into(), d.map(read).into()));
+                }
+                Translucent(c, n) | Toon(c, _, _, n, _) | Refraction(c, _, _, n, _) => {
                     normal = n;
                     selected.color = c.map(unit).into();
                     match node {
-                        Toon(_, a, b, _) => selected.toon = Some([unit(a) as f64, unit(b) as f64]),
-                        Refraction(_, a, b, _) => {
+                        Toon(_, a, b, _, glossy) => {
+                            selected.toon = Some((unit(a) as f64, unit(b) as f64, glossy))
+                        }
+                        Refraction(_, a, b, _, ggx) => {
+                            selected.ggx_refraction = ggx;
                             selected.refraction = Some(read(a).clamp(1e-5, 1e5) as f64);
                             selected.roughness = unit(b);
                         }
@@ -553,6 +594,9 @@ pub(super) fn interpret(
                     selected.metallic = Some(unit(m));
                     selected.multiscatter = multi.multi;
                     selected.beckmann = multi.beckmann;
+                    selected.glossy = multi.glossy;
+                    selected.ashikhmin = multi.ashikhmin;
+                    selected.edge = multi.edge.map(|v| Vec3::from(v.map(unit)));
                     selected.conductor = multi
                         .conductor
                         .map(|pair| pair.map(|v| Vec3::from(v.map(|i| read(i).max(0.)))));
@@ -584,6 +628,7 @@ pub(super) fn interpret(
                     selected.medium = flags.medium;
                     selected.transmission = flags.principled;
                     selected.multiscatter = flags.multi;
+                    selected.beckmann = flags.beckmann;
                     normal = n;
                     selected.color = c.map(unit).into();
                     selected.ior = Some(read(ior).clamp(1e-5, 1e5));

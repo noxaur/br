@@ -45,7 +45,8 @@ BR_FN float worldVisibility(int flags, int eventBit) {
 // remainder under the dielectric.
 struct PrincipledMs {
     BR_VEC conductor, tangent, film, etaMetal, kMetal;
-    bool physicalMetal, beckmann;
+    bool physicalMetal, beckmann, glossy, ashikhmin;
+    BR_VEC edgeLoss;
     float aspect, graphIor, sheen;
     float dielectric, diffuse, energy;
     BR_VEC transmission;
@@ -62,6 +63,17 @@ BR_FN float metalChannel(float c,float n,float k) {
 BR_FN BR_VEC metalFresnel(float c,PrincipledMs ms) {
     return BR_VEC{metalChannel(c,ms.etaMetal.x,ms.kMetal.x),metalChannel(c,ms.etaMetal.y,ms.kMetal.y),
                   metalChannel(c,ms.etaMetal.z,ms.kMetal.z)};
+}
+BR_FN BR_VEC f82Coefficient(BR_VEC base, BR_VEC edgeLoss) {
+    float x=6.f/7, x5=x*x*x*x*x;
+    return (base+(BR_VEC{1,1,1}-base)*x5)*edgeLoss*(7/(x5*x));
+}
+BR_FN BR_VEC conductorReflectance(BR_VEC base, float s, PrincipledMs ms) {
+    if(ms.glossy) return base;
+    if(ms.physicalMetal) return metalFresnel(1-s,ms);
+    float s5=s*s*s*s*s;
+    BR_VEC f=base+(BR_VEC{1,1,1}-base)*s5-f82Coefficient(base,ms.edgeLoss)*((1-s)*s5*s);
+    return BR_VEC{f.x>0 ? f.x : 0.f, f.y>0 ? f.y : 0.f, f.z>0 ? f.z : 0.f};
 }
 BR_FN float beckmannLambda(float c,float alpha) {
     float a=c/(alpha*sqrt(1-c*c>0 ? 1-c*c : 0.f)+1e-12f);
@@ -115,11 +127,11 @@ BR_FN float metalAiry(int channel,float a,float r23,float re,float im,float opd)
     }
     return value;
 }
-BR_FN float metalFilm(int channel,float c,BR_VEC film,float f0,bool physical,float eta,float k) {
+BR_FN float metalFilm(int channel,float c,BR_VEC film,float f0,bool physical,float eta,float k,float edgeLoss) {
     float nf=film.y>1e-5f ? film.y : 1e-5f, s2=1-c*c;
     if(nf*nf<=s2) return 1;
     float cf=sqrt(nf*nf-s2), ct=cf/nf, r=f0>.999f ? .999f : f0;
-    float f=6.f/7, f5=f*f*f*f*f, g=f0+(1-f0)*f5;
+    float f=6.f/7, f5=f*f*f*f*f, g=(f0+(1-f0)*f5)*(1-edgeLoss);
     float n=(1-g)*(1+sqrt(r))/(1-sqrt(r))+g*(1-r)/(1+r);
     float k2=(r*(n+1)*(n+1)-(n-1)*(n-1))/(1-r);
     k2=k2>0 ? k2 : 0.f;
@@ -147,9 +159,9 @@ BR_FN float metalFilm(int channel,float c,BR_VEC film,float f0,bool physical,flo
 BR_FN BR_VEC filmSpecular(float c,BR_VEC base,float m,PrincipledMs ms) {
     BR_VEC fd=iridescence(c,ms.film,BR_VEC{1,1,1}*ms.film.z);
     if(m==0) return fd*ms.dielectric;
-    BR_VEC fm={metalFilm(0,c,ms.film,base.x,ms.physicalMetal,ms.etaMetal.x,ms.kMetal.x),
-               metalFilm(1,c,ms.film,base.y,ms.physicalMetal,ms.etaMetal.y,ms.kMetal.y),
-               metalFilm(2,c,ms.film,base.z,ms.physicalMetal,ms.etaMetal.z,ms.kMetal.z)};
+    BR_VEC fm={metalFilm(0,c,ms.film,base.x,ms.physicalMetal,ms.etaMetal.x,ms.kMetal.x,ms.edgeLoss.x),
+               metalFilm(1,c,ms.film,base.y,ms.physicalMetal,ms.etaMetal.y,ms.kMetal.y,ms.edgeLoss.y),
+               metalFilm(2,c,ms.film,base.z,ms.physicalMetal,ms.etaMetal.z,ms.kMetal.z,ms.edgeLoss.z)};
     return fm*ms.conductor*m+fd*((1-m)*ms.dielectric);
 }
 BR_FN float principledC(float e, float eavg, float f) {
@@ -167,7 +179,7 @@ BR_FN float principledFresnel(float c) {
 // 17*row+col holding E in x, Eavg in y and ED in z. Without compensation
 // (single scattering) the diffuse remainder is 1-ED/E and E counts as 1, so
 // every C is 1.
-BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, float nv, bool compensate) {
+BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, float nv, bool compensate, bool glossy=false, BR_VEC edgeLoss=BR_VEC{}) {
     float y = 16*(rough > 0 ? rough < 1 ? rough : 1.f : 0.f);
     float x = 16*sqrt(nv > 0 ? nv < 1 ? nv : 1.f : 0.f);
     int r0 = int(y), c0 = int(x);
@@ -184,9 +196,8 @@ BR_FN PrincipledMs principledEnergy(BR_FRAME lut, BR_VEC base, float rough, floa
         e = 1;
     }
     PrincipledMs m = {};
-    m.conductor = BR_VEC{principledC(e, eavg, base.x + (1-base.x)*(1.f/21)),
-                     principledC(e, eavg, base.y + (1-base.y)*(1.f/21)),
-                     principledC(e, eavg, base.z + (1-base.z)*(1.f/21))};
+    BR_VEC avg=glossy ? base : base+(BR_VEC{1,1,1}-base)*(1.f/21)-f82Coefficient(base,edgeLoss)*(1.f/126);
+    m.conductor = BR_VEC{principledC(e,eavg,avg.x),principledC(e,eavg,avg.y),principledC(e,eavg,avg.z)};
     // br::ggx_energy::DIELECTRIC_FAVG, the cosine-weighted average of Fd.
     m.dielectric = principledC(e, eavg, .0917779593f);
     float rest = 1 - ed*m.dielectric;
@@ -268,7 +279,7 @@ BR_FN float principledWorldVisibility(int flags, BR_VEC base, float metallic, fl
     float nv = dot(n,wo);
     nv = nv > 0 ? nv < 1 ? nv : 1.f : 0.f;
     float s = 1-nv;
-    BR_VEC metal = (base + (BR_VEC{1.f,1.f,1.f}-base)*(s*s*s*s*s))*ms.conductor;
+    BR_VEC metal = conductorReflectance(base,s,ms)*ms.conductor;
     float glossy = metallic*(metal.x+metal.y+metal.z)/3*ms.energy + (1-metallic)*(1-ms.diffuse);
     float diffuse = (1-metallic)*(base.x+base.y+base.z)/3*ms.diffuse;
     BR_VEC h = wo+wi;
@@ -326,7 +337,7 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
         return r;
     }
     float fd = ms.graphIor>0 ? coatFresnel(1-s,ms.graphIor) : principledFresnel(1-s);
-    BR_VEC Fm = ms.physicalMetal ? metalFresnel(1-s,ms) : base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
+    BR_VEC Fm = conductorReflectance(base,s,ms);
     r.f = base*((1-metallic)*ms.diffuse*.318309886f);
     if(ms.film.x>0) r.f=base*(BR_VEC{1,1,1}-iridescence(co,ms.film,BR_VEC{1,1,1}*ms.film.z))*((1-metallic)*.318309886f);
     float ps = specProbability(metallic,ms);
@@ -346,7 +357,15 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
                 k=ci*sqrt(a2*principledEllipse(n,wo,ms.tangent,1/ms.aspect)+co*co)
                  +co*sqrt(a2*principledEllipse(n,wi,ms.tangent,1/ms.aspect)+ci*ci);
             }
-            if(ms.beckmann) {
+            if(ms.ashikhmin) {
+                float a=ms.aspect>0 ? ms.aspect : 1.f;
+                float nx=2*a*a/a2-2, ny=2/(a*a*a2)-2;
+                nx=nx>0 ? nx : 0.f; ny=ny>0 ? ny : 0.f;
+                float hx=dot(h,ms.tangent),hy=dot(h,cross(n,ms.tangent));
+                float e=a==1 ? nx : (nx*hx*hx+ny*hy*hy)/(1-ch*ch>1e-12f ? 1-ch*ch : 1e-12f);
+                float den=voh*(co>ci ? co : ci);
+                r.f=r.f+Fc*(sqrt((nx+1)*(ny+1))*pow(ch<1 ? ch : 1.f,e)*.03978873577f/(den>1e-6f ? den : 1e-6f));
+            } else if(ms.beckmann) {
                 float s2=dot(cross(n,h),cross(n,h));
                 float av=sqrt(a2), al=av;
                 if(ms.aspect>0 && ms.aspect!=1) {
@@ -394,8 +413,8 @@ BR_FN BR_VEC validSpecularNormal(BR_VEC ng, BR_VEC i, BR_VEC n) {
 }
 BR_FN bool principledSingular(float rough) { return rough*rough*rough*rough <= 2e-10f; }
 BR_FN BR_VEC principledMirror(BR_VEC base, float metallic, float co, PrincipledMs ms) {
-    float s = 1-(co > 0 ? co < 1 ? co : 1.f : 0.f), s5 = s*s*s*s*s;
-    BR_VEC Fm = ms.physicalMetal ? metalFresnel(1-s,ms) : base + (BR_VEC{1.f, 1.f, 1.f} - base)*s5;
+    float s = 1-(co > 0 ? co < 1 ? co : 1.f : 0.f);
+    BR_VEC Fm = conductorReflectance(base,s,ms);
     if(ms.film.x>0) return filmSpecular(co,base,metallic,ms);
     if (ms.graphIor>0) return BR_VEC{1,1,1}*coatFresnel(co,ms.graphIor);
     return Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*principledFresnel(1-s)*ms.dielectric);

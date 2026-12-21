@@ -73,6 +73,38 @@ Graph images accept `closest`, `linear` or `cubic` with an explicit `_repeat`, `
 
 `rgb_to_hsv 0 rgb` and `hsv_to_rgb 0 hsv` convert triples. The zero selects the standard mode. RGB Curves and Vector Curves accept uniform inputs and a varying factor. A linked dielectric diffuse weight can exceed one through `principled_weight` or `closure_diffuse_weight`. Existing `base_color` and `closure_diffuse` records still saturate.
 
+## Surface closures
+
+A frontend can emit values and closures with no Blender node identifiers in the program.
+The final `bind` selects one root. For example, this material moves camera rays two units
+along negative Z and absorbs other rays.
+
+```text
+mat gate 0 0 0
+node gate p position
+node gate offset color 0 0 -2
+node gate destination add p offset
+node gate direction color 0 0 0
+node gate tint color 1 0.5 1
+node gate jump closure_portal tint destination direction
+node gate black closure_empty
+node gate camera camera_ray
+node gate root closure_mix camera black jump
+bind gate surface root
+```
+
+A zero direction preserves the incident direction. A crossing consumes the transparent
+budget and increments Portal Depth. The destination is absolute. Older portal, glass
+and image-emission records remain valid CLI inputs. Constant smooth Principled boundaries
+use the compact glass instruction to keep the opaque and refracting fractions in one
+Fresnel and Filter Glossy decision. Linked and layered transmission uses surface closures.
+
+Repeat zones unroll within the graph expansion budget. Bundle fields retain their defining
+group and iteration. Closure calls bind arguments in the caller and evaluate the body in
+its defining scope. A direct runtime path, occlusion or geometry iteration count produces
+Blender's constant-count diagnostic and forwards the initial values. Eevee-only outputs
+are disconnected in Cycles and the exporter reports the affected socket.
+
 ## Shading decisions
 
 - Generated coordinates follow original points or Blender’s propagated rest positions. Recomputing from deformed bounds makes textures slide. Missing correspondence still warns.
@@ -82,13 +114,13 @@ Graph images accept `closest`, `linear` or `cubic` with an explicit `_repeat`, `
 - Linear HSV/HSL ramps use a 257-entry lookup. Check narrow transitions against Cycles.
 - Camera-visible point lights evaluate Is Camera Ray as false in Blender 5.3. Treating them like mesh emitters inverted the red/green [control](../tests/transport.py).
 - Hair BSDF and both Principled Hair models scatter around the strand in every direction, so no hemisphere is culled. Keep Cycles' Coat sampling: it draws the primary lobe with Roughness and gains energy under broad light. Huang samples microfacet reflection, transmission, internal reflection and higher orders. The component-wise `ln` operation supports linked hair pigmentation and returns zero on nonpositive inputs. See [hair checks](../tests/hair.py).
-- Translucent scatters into the opposite hemisphere. Diffuse Toon uses a cone with angular falloff. Rough Beckmann Refraction combines explicit lamp samples with transmitted rays using the projected microfacet density and refraction Jacobian.
+- Translucent scatters into the opposite hemisphere. Diffuse and glossy Toon measure angular falloff about the normal and mirror direction respectively. Rough Beckmann and GGX Refraction combines explicit lamp samples with transmitted rays using the projected microfacet density and refraction Jacobian.
 - Ambient Occlusion is baked at vertices. Small occluders between vertices can disappear.
 - Preserve branch normals when mixing closures. A single averaged normal changes both highlights. Nested bump heights replay the inner normal at each offset, including its own height samples through second order. Blender 5.3 holds the inner normal fixed in the live curvature control. Exported layers use the optional `center_normals` suffix to reproduce this behavior.
 - Clamp individual diffuse colors before adding them. Clamping the sum loses valid energy. The double-diffuse Cycles control returns red 1.75.
 - Transparent crossings preserve direction and scattering depth. Camera and shadow paths share the crossing budget.
 - Graph emission participates in light sampling. Small bright regions can be noisy with area sampling. Legacy portal-dependent image emission remains hit-only.
-- Physical Metallic BSDF graphs carry `conductor DISTRIBUTION ETA K` before any film suffix. ETA and K are RGB nodes. Beckmann evaluates the exponential distribution and Smith masking with a GGX sampling proposal.
+- Physical Metallic BSDF graphs carry `conductor DISTRIBUTION ETA K` before any film suffix. ETA and K are RGB nodes. F82 uses `f82 DISTRIBUTION EDGE_TINT` with an RGB tint. Glossy uses `glossy DISTRIBUTION` for constant reflectance. Beckmann and Ashikhmin-Shirley evaluate their own responses with a GGX sampling proposal.
 - Sheen uses the Cycles LTC tables. The directional albedo determines how much light reaches the layers below.
 - Subsurface graphs use `walk`, `legacy` or `skin` before anisotropy, IOR and roughness. Burley omits the walk parameters. The exporter scales Burley and Legacy radii by 0.25/π. Skin computes its radius per channel at the entry point.
 - RGB dispersion and dielectric thin film remain approximations. Metallic films integrate three Airy orders against the Cycles color matching functions. See the [stacked and conductor controls](../tests/surface_optics.py).
