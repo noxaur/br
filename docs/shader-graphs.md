@@ -99,6 +99,12 @@ and image-emission records remain valid CLI inputs. Constant smooth Principled b
 use the compact glass instruction to keep the opaque and refracting fractions in one
 Fresnel and Filter Glossy decision. Linked and layered transmission uses surface closures.
 
+For an Automatic Box camera, a signed radiance program with only emission,
+empty or Lambertian surroundings and no analytic lights can use the Cycles 5.3
+raster sampler. This matters for unbounded arithmetic such as division near
+zero, where a subpixel difference can dominate the whole image. Explicit jitter,
+motion blur and non-Box filters retain their own sampling paths.
+
 Repeat zones unroll within the graph expansion budget. Bundle fields retain their defining
 group and iteration. Closure calls bind arguments in the caller and evaluate the body in
 its defining scope. A direct runtime path, occlusion or geometry iteration count produces

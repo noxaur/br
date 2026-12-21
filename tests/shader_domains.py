@@ -169,6 +169,20 @@ def generate(folder, seed):
             reference(kind)
             bpy.data.objects.remove(ob, do_unlink=True)
 
+        # With no scattering or lights the camera sample alone determines
+        # the radiance. A moving threshold exposes even subpixel differences.
+        t, output = tree(mat, "Material")
+        window = t.nodes.new("ShaderNodeTexCoord").outputs["Window"]
+        gate = node(t, "Math", node(t, "SeparateXYZ", window), rng.uniform(.3, .7))
+        gate.node.operation = "GREATER_THAN"
+        t.links.new(gate, output)
+        c.sampling_pattern = "AUTOMATIC"
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / "RASTER.blend"))
+        reference("RASTER")
+        c.pixel_filter_type = "GAUSSIAN"
+        bpy.ops.wm.save_as_mainfile(filepath=str(folder / "FILTER.blend"))
+        c.pixel_filter_type = "BOX"
+
         for ob in list(scene.objects):
             if ob != scene.camera:
                 bpy.data.objects.remove(ob, do_unlink=True)
@@ -246,11 +260,17 @@ def verify(exe, blender, folder, seed):
     assert lit[0][0] > dark[0][0]+.12 and lit[0][0] > lit[1][0]+.05, lit
     assert dark[2][1] > dark[2][0]*2 and dark[4][2] > dark[4][1]*3 and dark[6][0] > .9, dark
     if seed == SEEDS[-1]:
-        for kind in ("POINT", "SPOT", "SUN", "WINDOW"):
+        filtered = folder / "FILTER.br"
+        code, log, warnings = export(blender, ROOT / "tools/export_blender.py",
+                                     filtered.with_suffix(".blend"), filtered)
+        assert not code and not warnings and "sampler " not in filtered.read_text(), (warnings, log[-500:])
+        for kind in ("POINT", "SPOT", "SUN", "WINDOW", "RASTER"):
             path = folder / (kind + ".br")
             code, log, warnings = export(blender, ROOT / "tools/export_blender.py", path.with_suffix(".blend"), path)
             (folder / (kind + ".log")).write_text(log)
             assert not code and not warnings, (kind, warnings, log[-500:])
+            if kind == "RASTER":
+                assert "sampler cycles_5_3_box" in path.read_text()
             result = render(kind, path.read_text())
             reference = json.loads(path.with_suffix(".json").read_text())
             errors = [(a-b)**2 for p, q in zip(result, reference, strict=True) for a, b in zip(p, q)]

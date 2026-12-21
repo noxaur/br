@@ -7630,6 +7630,17 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     lines = ["world " + f(*world) + world_flags]
     # Total path depth remains a br CLI setting. Export the independent Cycles lobe limits.
     cy = scene.cycles
+    # A camera sample can land arbitrarily close to a pole of a signed
+    # radiance expression. Use the Cycles raster draws for emission programs
+    # with only Lambertian surroundings, where the sampler covers every BSDF.
+    # General scattering, light trees and explicit jitter have their own draws.
+    if (cy.pixel_filter_type == "BOX" and cy.sampling_pattern == "AUTOMATIC"
+            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur
+            and not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())):
+        closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
+        if "closure_radiance" in closures and closures <= {
+                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}:
+            lines.append("sampler cycles_5_3_box")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:
         lines.append("transparent_roulette %d" % cy.min_transparent_bounces)
