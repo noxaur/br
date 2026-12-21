@@ -8167,7 +8167,12 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
             and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values()))
         glass = (closures == {"closure_glass"} and len(lights) == 1
                  and lights[0].startswith("point ") and "sphere" in lights[0].split())
-        if emission_only or glass:
+        # Fractional coverage at a transparent boundary also affects Z
+        # and Normal, even when the underlying surface is smooth.
+        veil = (not lights and "closure_transparent" in closures and closures <= {
+            "closure_diffuse", "closure_transparent", "closure_mix", "closure_add", "closure_empty"}
+            and all(len(m.split()) == 3 for m in mats.values()))
+        if emission_only or glass or veil:
             lines.append("sampler cycles_5_3_box")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:

@@ -2611,11 +2611,21 @@ impl World<'_> {
                         length: prior_distance + h.t,
                         ..state.path
                     };
-                    let data = shader.evaluate(
+                    let pick = if s.cycles_box {
+                        st.cycles(si, 19 + 16 * step as u32)[2]
+                    } else {
+                        st.light(si, 0x5d00_0000 + step as u64).0
+                    };
+                    let data = shader.evaluate_hit(
                         p,
                         self.shader_context(h, d, dp + h.t * spread, path),
                         uv.map(|x| x as f32),
                         |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
+                        br::ClosureSample {
+                            pick: pick as f32,
+                            scatter: true,
+                            pass: true,
+                        },
                     );
                     if data.holdout == V::splat(1.) {
                         return V::ZERO;
@@ -2629,7 +2639,10 @@ impl World<'_> {
                         // kernel/film/data_passes.h: a surface below the threshold writes nothing, and a
                         // sample passes it only when its closure pick is the transparent one. Otherwise the
                         // path scatters there: no normal, and the first sample's depth stays at it.
-                        if st.light(si, 0x5d00_0000 + step as u64).0 >= transparency {
+                        if !data
+                            .scattering
+                            .map_or(pick < transparency, |lobe| lobe.pass)
+                        {
                             if s.pass == Pass::Depth {
                                 let delta = p - s.eye;
                                 return V::splat(if s.panorama.is_some() {

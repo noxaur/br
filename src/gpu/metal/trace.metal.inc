@@ -1322,6 +1322,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 path.transparent=crossings;
                 float pick, unused;
                 strata(key,mask,uint(s),0x5d000000u+uint(crossings),pick,unused);
+                if(cyclesBoxMode) pick=cyclesDraw(sequence,19+16*crossings).z;
                 int action=filmDataHit(data,corners,j.ntri,i,uv,o+d*dist,d,rayDP+dist*rayDD,path,
                                        data[j.camera_offset+4].w,crossings,pick);
                 if(action<0 || (action==2 && filmPass==FILM_NORMAL)) break;

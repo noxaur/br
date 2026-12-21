@@ -101,7 +101,8 @@ SNAPSHOT_UNTRACKED = (
     "tools/corpus.py", "tools/corpus_catalog.py", "tools/corpus_images.py", "tools/corpus_host.py",
     "tools/ingest.py", "tools/ingest_lower.py", "tools/ingest_blend.py", "tools/ingest_sandbox.py",
     "tools/blender/ingest.py", "tools/blender/ingest_snapshot.py",
-    "tools/blender/corpus.py", "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt", "corpus/broad.txt",
+    "tools/blender/corpus.py", "tools/blender/uv_bake.py", "tools/osl_subset.py",
+    "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt", "corpus/broad.txt",
 )
 # Never shipped, even when tracked or matched above.
 LOCAL_ONLY = ("results/*", "assets/*", "build/*", "target/*", "*liberty_prime*", "*Liberty*",

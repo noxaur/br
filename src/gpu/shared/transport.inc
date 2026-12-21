@@ -46,12 +46,15 @@ BR_FN int filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 u
     if(!code) return 0;
     BR_VEC zero={};
     ShaderSurface lobe=shaderSurface(data+code,data+BR_BITS(data[4].w),corners,BR_BITS(entry.y),
-        uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero);
+        uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero,u,true,true);
     if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return -1;
     float transparency=filmMeanRGB(lobe.transparent);
     if(threshold>0 && transparency>1-threshold) {
         if(crossings+1>=int(fabs(entry.w))) return -1;
-        return u<transparency ? 1 : 2;
+        // Opacity gates the film write. The conditional continuation
+        // depends on the other lobes as well as the transparent weight.
+        bool pass=int(data[code+3].w)>0 ? lobe.crossing : u<transparency;
+        return pass ? 1 : 2;
     }
     return 0;
 }
