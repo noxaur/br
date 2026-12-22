@@ -74,6 +74,7 @@ void strata(uint key,uint mask,uint s,uint d,thread float &u,thread float &v) {
 // shadow call site stalls Metal pipeline compilation on medium_fields.py shell0.
 #define BR_NOINLINE __attribute__((noinline))
 #define BR_VEC float3
+#define BR_BITS(x) as_type<int>(x)
 #include "triangle.inc"
 R"MSL(
 float3 triNormal(device const float4 *t) {
@@ -133,7 +134,6 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #include "principled.inc"
 #undef BR_MS_PARAM
 #define BR_INT_BITS(x) as_type<float>(x)
-#define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
 BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio);)
 #include "cycles_directions.inc"

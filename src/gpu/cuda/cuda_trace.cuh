@@ -76,6 +76,7 @@ __device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, 
 #define BR_FN __device__ inline
 #define BR_NOINLINE BR_FN
 #define BR_VEC P3
+#define BR_BITS(x) __float_as_int(x)
 #include "triangle.inc"
 
 __device__ inline P3 triNormal(const V* t) {
@@ -142,7 +143,6 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #include "principled.inc"
 #undef BR_MS_PARAM
 #define BR_INT_BITS(x) __int_as_float(x)
-#define BR_BITS(x) __float_as_int(x)
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit);
 static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u, float v, P3& tl, float& ratio);
 #include "cycles_directions.inc"

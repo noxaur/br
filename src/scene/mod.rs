@@ -92,6 +92,8 @@ pub struct Triangle {
     pub radii: [f32; 2],
     /// Bit 0 closes an interior join, bit 1 selects a round tube, 4 is a sphere.
     pub curve_flags: u8,
+    /// Gaussian standard deviations, first two principal axes and peak opacity.
+    pub gaussian: Option<Box<(V, V, V, f64)>>,
     /// Shared cross sections on either side of a bend.
     pub curve_tangents: Option<Box<[V; 2]>>,
     pub a: V,
@@ -1262,14 +1264,14 @@ impl Parser {
         if self.asset.is_some()
             && !matches!(
                 kind,
-                "" | "tri" | "strand" | "sphere" | "patch" | "endasset"
+                "" | "tri" | "strand" | "sphere" | "splat" | "patch" | "endasset"
             )
         {
             return Err(error("expected asset geometry or endasset"));
         }
         let s = &mut self.scene;
         match kind {
-            "asset" | "endasset" | "instance" | "strand" | "sphere" | "patch" => {
+            "asset" | "endasset" | "instance" | "strand" | "sphere" | "splat" | "patch" => {
                 self.geometry_record(kind, &mut f).map_err(|e| error(&e))?;
             }
             "" => return Ok(()),

@@ -23,16 +23,50 @@ BR_FN BR_VEC decodeAxis(int code) {
     return q*(1.f/sqrt(dot(q,q)));
 }
 BR_FN int curveFlags(float tag,float code) {
+    if(tag==2.5f) return 5;
     return tag>2 ? (int(code)&3) : int(code);
 }
 BR_FN BR_VEC curveAxis(BR_VEC axis,float tag,float code,float u) {
+    if(tag==2.5f) return BR_VEC{0.f,0.f,0.f};
     return tag>2 ? decodeAxis(int(tag)-3)*(1-u)+decodeAxis(int(code)>>2)*u : axis;
+}
+// Stateless opacity sampling as in Cycles gsplat_intersect_test
+// (Blender Foundation, 2026, Apache-2.0). Hash the world-space hit.
+BR_FN unsigned splatStep(unsigned x, unsigned y, int s) {
+    return (x^y)-((y<<s)|(y>>(32-s)));
+}
+BR_FN float splatRandom(BR_VEC p) {
+    unsigned seed=0xdeadbeefu+25u;
+    unsigned a=seed+unsigned(BR_BITS(p.x)), b=seed+unsigned(BR_BITS(p.y)), c=seed+unsigned(BR_BITS(p.z));
+    c=splatStep(c,b,14); a=splatStep(a,c,11); b=splatStep(b,a,25);
+    c=splatStep(c,b,16); a=splatStep(a,c,4); b=splatStep(b,a,14);
+    return float(splatStep(c,b,24))*(1.f/4294967296.f);
+}
+BR_FN BR_VEC splatLocal(BR_VEC v, BR_VEC x, BR_VEC y, BR_VEC z, BR_VEC s) {
+    return BR_VEC{dot(v,x)/s.x,dot(v,y)/s.y,dot(v,z)/s.z};
 }
 BR_FN BR_VEC ribbonHit(BR_VEC a, BR_VEC b, BR_VEC radii, BR_VEC o, BR_VEC d, float tag) {
     BR_VEC miss = {0.f,0.f,-1.f};
     BR_VEC axis=b-a, side=cross(d,axis), ao=o-a;
     float dd=dot(d,d);
     int flags=curveFlags(tag,radii.z);
+    if(flags==5) {
+        BR_VEC x=decodeAxis(int(radii.x)), y=decodeAxis(int(radii.y));
+        y=y-x*dot(x,y);
+        y=y*(1.f/sqrt(dot(y,y)));
+        BR_VEC z=cross(x,y), v=splatLocal(d,x,y,z,b);
+        float t=-dot(splatLocal(ao,x,y,z,b),v)/dot(v,v);
+        BR_VEC q=o+d*t, offset=q-a;
+        float extent=b.x>b.y ? b.x : b.y;
+        if(b.z>extent) extent=b.z;
+        if(!(dot(offset,offset)<=extent*extent*2.f*log(100.f*radii.z))) return miss;
+        BR_VEC w=splatLocal(offset,x,y,z,b);
+        if(splatRandom(q)>radii.z*exp(-.5f*dot(w,w))) return miss;
+        BR_VEC n=b.x<=b.y&&b.x<=b.z ? x : b.y<=b.z ? y : z;
+        if(dot(n,d)>0.f) n=n*(-1.f);
+        BR_VEC u=sphereAxis(d);
+        return BR_VEC{dot(n,u),dot(n,cross(d,u)),t};
+    }
     if(tag>2 && flags<2) {
         BR_VEC wa=cross(d,decodeAxis(int(tag)-3)), wb=cross(d,decodeAxis(int(radii.z)>>2));
         if(dot(wa,wa)==0 || dot(wb,wb)==0) return miss;

@@ -491,7 +491,16 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             // triplet index. Keep c.w for all existing shadow visibility flags.
             b[3] = 2.;
             c[..3].copy_from_slice(&[t.radii[0], t.radii[1], f32::from(t.curve_flags)]);
-            if let Some(axes) = &t.curve_tangents {
+            if let Some(&(scale, x, y, opacity)) = t.gaussian.as_deref() {
+                // 2.5 lies between the sphere tag and the first encoded ribbon.
+                b = frame(scale);
+                b[3] = 2.5;
+                c[..3].copy_from_slice(&[
+                    curve_direction(x) as f32,
+                    curve_direction(y) as f32,
+                    opacity as f32,
+                ]);
+            } else if let Some(axes) = &t.curve_tangents {
                 b[3] = (3 + curve_direction(axes[0])) as f32;
                 c[2] = (4 * curve_direction(axes[1]) + u32::from(t.curve_flags)) as f32;
             }

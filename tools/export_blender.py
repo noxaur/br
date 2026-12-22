@@ -384,7 +384,7 @@ Surface = namedtuple("Surface", "id emission", defaults=(False,))
 PARAMETRIC, POINTINESS = object(), object()
 GENERATED_POSITION, OBJECT_NORMAL = object(), object()
 # Point Info on a point cloud: the world center with the world radius as alpha, and the per-point random number.
-POINT_CENTER, POINT_RANDOM = object(), object()
+POINT_CENTER, POINT_RANDOM, SPLAT_RADIANCE = object(), object(), object()
 
 
 # CIE 1931 2-degree observer, 380–780 nm in 5 nm steps.
@@ -467,7 +467,7 @@ class ShaderGraph:
         # Match Builder's byte addresses before committing an export. Texture
         # instructions store three components even for a scalar result.
         triples = {"bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
-                   "window", "attribute", "image", "tangent_normal", "bump", "uv", "position", "combine",
+                   "window", "attribute", "splat_color", "image", "tangent_normal", "bump", "uv", "position", "combine",
                    "fractal_color", "fractal4_color", "gabor", "voronoi_color", "voronoi_position",
                    "voronoi1_color", "voronoi1_w", "voronoi4_color", "voronoi4_position",
                    "box_weights", "project_uv", "magic", "white_noise", "brick", "gamma", "rotate",
@@ -1805,6 +1805,11 @@ class ShaderGraph:
         strength = self.emit("max", strength, self.constant(0))
         return self.unit_vector(self.emit("mix", strength, self.displaced_normal or self.emit("normal"), self.unit_vector(v)))
 
+    def splat_color(self):
+        if self.ob.data.attributes.get("radiance:sh_0"):
+            return self.emit("srgb_to_linear", "0", self.emit("splat_color"))
+        return self.emit("attribute", self.attribute_slot(SPLAT_RADIANCE))
+
     def attribute(self, node, socket):
         self.per_instance = True
         mesh = self.ob.data
@@ -1825,6 +1830,11 @@ class ShaderGraph:
                 raise ValueError("unsupported Attribute source %s" % node.attribute_type)
             name = node.attribute_name
         attr = mesh.attributes.get(name)
+        if cloud and getattr(mesh, "type", "") == "GAUSSIAN_SPLAT" and name == "radiance" and not attr:
+            if socket.identifier == "Alpha":
+                return self.constant(1)
+            value = self.splat_color()
+            return self.emit("div", self.sum_components(value), self.constant(3)) if socket.identifier == "Fac" else value
         if not attr and self.ob.type == "MESH" and node.type == "ATTRIBUTE":
             # Cycles synthesizes the standard tangent and sign from the
             # render UV map, and exposes layer-specific frames by suffix.
@@ -1899,7 +1909,7 @@ class ShaderGraph:
     def attribute_slot(self, name):
         if self.particle_path:
             raise ValueError("mesh attributes unavailable on particle paths")
-        if self.ob.type == "POINTCLOUD" and not (isinstance(name, str) or name in (POINT_CENTER, POINT_RANDOM)):
+        if self.ob.type == "POINTCLOUD" and not (isinstance(name, str) or name in (POINT_CENTER, POINT_RANDOM, SPLAT_RADIANCE)):
             raise ValueError("mesh attributes unavailable on point clouds")
         if name not in self.attributes:
             if len(self.attributes) >= 8:
@@ -6561,8 +6571,27 @@ def point_keys(ob):
     return coords, point_topology(ob)
 
 
-def sampled_points(inst, frozen, sample):
+def sampled_points(inst, frozen, sample, motion_keys=None):
     ob = inst.object
+    if frozen is not None and ob.type == "POINTCLOUD":
+        key = ("velocity_points", instance_key(inst))
+        if motion_keys is None:
+            velocity = ob.data.attributes.get("velocity")
+            if velocity and velocity.domain == "POINT" and velocity.data_type == "FLOAT_VECTOR":
+                import numpy as np
+                coords, topology = point_keys(ob)
+                speed = np.empty(3*topology, dtype=np.float32)
+                velocity.data.foreach_get("vector", speed)
+                frozen[key] = coords, speed.reshape(-1,3)
+        elif key in frozen:
+            coords, speed = frozen[key]
+            if len(coords) == len(ob.data.points):
+                result = coords.copy()
+                if ob.cycles.use_motion_blur and ob.cycles.use_deform_motion:
+                    render = bpy.context.scene.render
+                    seconds = (motion_keys.t-.5)*(motion_keys.end-motion_keys.start)*render.fps_base/render.fps
+                    result[:,:3] += speed*seconds
+                return result
     if frozen is not None and not (getattr(ob.cycles, "use_motion_blur", True)
                                    and getattr(ob.cycles, "use_deform_motion", True)):
         key = ("point_keys", instance_key(inst))
@@ -6728,10 +6757,91 @@ def cull_point_exits():
         release(device)
 
 
+def gaussian_geometry(inst, mw, mats, tris, images, graphs, objects, options, positions):
+    """Lower Cycles Gaussian points into independent anisotropic ray primitives."""
+    from mathutils import Quaternion
+    ob = inst.object
+    cloud = ob.data
+    mat = ob.material_slots[0].material if ob.material_slots else None
+    graph = ShaderGraph(images, ob, mw, mat)
+    graph.random = object_random(inst)
+    attrs = cloud.attributes
+    harmonics = []
+    for j in range(15):
+        coefficient = attrs.get("radiance:sh_%d" % j)
+        if not coefficient:
+            break
+        harmonics.append(coefficient)
+    if harmonics:
+        graph.attributes.extend([None]*7)
+        inverse = mw.to_3x3().inverted()
+    if mat:
+        name = hair_material(ob, mat, mats, images, graph, "gaussian")
+    else:
+        name = "gaussian%d" % len(mats)
+        mats[name] = "0 0 0 emission 1 1 1"
+        graph.bindings["emission_color"] = graph.splat_color()
+    graphs[name] = graph
+    CLAMP_FACTS["surfaces"][name] = "Gaussian cloud " + ob.name
+    if options:
+        tris.append("object %d" % objects + options)
+    def linear(x):
+        c = .5 + .28209479177387814*x
+        return max(c, 0)/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4
+    for i, p in enumerate(cloud.points):
+        def field(key, default):
+            attr = attrs.get(key)
+            if attr is None:
+                return default
+            item = attr.data[i]
+            if attr.data_type == "FLOAT_COLOR":
+                return tuple(item.color)
+            if attr.data_type == "QUATERNION":
+                return tuple(item.value)
+            return tuple(item.vector)
+        center = mw @ (Vector(positions[i,:3]) if positions is not None else p.co)
+        base = field("radiance:base", (0, 0, 0, .5))
+        scale = field("scale", (.001,)*3)
+        rotation = Quaternion(field("rotation", (1,0,0,0))).normalized().to_matrix()
+        axes = mw.to_3x3() @ rotation
+        widths = [abs(s)*v.length for s,v in zip(scale,axes.col)]
+        opacity = base[3]
+        if opacity <= .01 or min(widths) == 0:
+            continue
+        x, y, z = (v.normalized() for v in axes.col)
+        if max(abs(x.dot(y)), abs(x.dot(z)), abs(y.dot(z))) > 1e-5:
+            raise ValueError("sheared Gaussian point transform")
+        line = "splat %s " % name + f(*center, *widths, *x, *y, opacity)
+        if harmonics:
+            coeff = [base[:3], *(a.data[i].vector for a in harmonics)]
+            coeff.extend([(0.,)*3]*(16-len(coeff)))
+            line += " harmonics " + f(*(v for row in (*inverse, *coeff) for v in row))
+        for key in graph.attributes:
+            if key is None:
+                continue
+            if key is SPLAT_RADIANCE:
+                values = (*map(linear,base[:3]), 1.)
+            elif key is POINT_CENTER:
+                values = (*center, max(widths)*math.sqrt(2*math.log(100*opacity)))
+            elif key is POINT_RANDOM:
+                values = (index_random(i),)*3 + (1.,)
+            else:
+                values = attribute_value(attrs[key], i)
+            line += " point_attr " + f(*values)
+        tris.append(line)
+    if options:
+        tris.append("object -1")
+    return objects + int(bool(options))
+
+
 def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions, lights):
     # Cycles renders each point of a point cloud as a sphere shaded by the first material slot.
     ob = inst.object
     cloud = ob.data
+    if getattr(cloud, "type", "") == "GAUSSIAN_SPLAT":
+        if motion:
+            warn("point cloud %s: continuous Gaussian transform motion unavailable" % ob.name)
+        return gaussian_geometry(inst, mw, mats, tris, images, graphs, objects, options, positions)
     spheres = []
     for i, p in enumerate(cloud.points):
         center, radius = ((Vector(positions[i, :3]), float(positions[i, 3])) if positions is not None
@@ -7474,7 +7584,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
-                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample), lights)
+                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample, motion_keys), lights)
             continue
         if ob.type == "LIGHT_PROBE":
             message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name
@@ -8681,7 +8791,7 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     if media and not source:
         emitters = {name for name, record in mats.items() if " emission " in record and " novolume" not in record}
         source = emitters and any(line.split(None, 2)[1] in emitters for line in tris
-                                  if line.startswith(("tri ", "strand ", "sphere ", "patch ")))
+                                  if line.startswith(("tri ", "strand ", "sphere ", "splat ", "patch ")))
     # A lamp hidden from direct phase sampling can still illuminate a
     # diffuse receiver along a phase ray.
     indirect = bool(mats) and (any(world) or any(

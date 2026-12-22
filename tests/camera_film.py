@@ -147,6 +147,33 @@ def check(args, folder):
     for invalid in (response+"\n"+response, "camera_response 1 1 1 0 -2 0 0 0 0", "camera_response 0 0"):
         render(invalid, invalid=True)
 
+    # A rotated Gaussian under an orthographic camera. The degree-one
+    # coefficient changes red alone, independent of stochastic coverage.
+    theta = random.Random(args.seed ^ 0x5350).uniform(.18, .48)
+    c, s = math.cos(theta), math.sin(theta)
+    axes = f"{c} {s} 0 {-s} {c} 0"
+    harmonics = "1 0 0 0 1 0 0 0 1 " + "0 0 0 "*2 + ".5 0 0 " + "0 0 0 "*13
+    splat = folder / "splat.br"
+    scene = ("camera 0 0 5 0 0 0 0 1 0 45\northographic 4\nworld 0 0 0\n"
+             "mat g 0 0 0 emission 1 1 1\nnode g sh splat_color\nbind g emission_color sh\n"
+             f"splat g 0 0 0 .54 .16 .04 {axes} .85 harmonics {harmonics}\n")
+    splat.write_text(scene)
+    rgb = render(scene=splat, spp=64)
+    mass = along = across = 0.
+    for i, green in enumerate(rgb[1::3]):
+        y, x = divmod(i, SIZE)
+        u, v = (x+.5)/SIZE-.5, (y+.5)/SIZE-.5
+        mass += green
+        along += green*(u*c+v*s)**2
+        across += green*(v*c-u*s)**2
+        assert abs(rgb[3*i] - green*(1-.488602512)) < 2e-5
+    assert 5 < mass < 12 and along > 6*across, (mass, along, across)
+    for bad in (scene.replace(axes, "1 0 0 1 0 0"), scene.replace(".54 .16", "0 .16"),
+                scene.replace(".85 harmonics", "1.5 harmonics"), scene.rstrip().rsplit(" ", 1)[0]):
+        splat.write_text(bad)
+        render(scene=splat, invalid=True)
+    splat.write_text(scene)
+
     # Red and green lights are colocated between parallel diffuse planes.
     # With depth two, a limit of one must reproduce unrestricted sampling.
     # A zero limit must remove only red indirect illumination.

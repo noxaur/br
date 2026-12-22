@@ -101,6 +101,36 @@ BR_FN float shaderContextValue(ShaderContext ctx, int field, int lane, BR_FRAME 
             BR_VEC y=ctx.dpdy-ctx.incoming*dot(ctx.incoming,ctx.dpdy);
             return (sqrt(dot(x,x))+sqrt(dot(y,y)))*0.5f;
         }
+        case 26: {
+            // Real spherical harmonic basis through degree three, in object space.
+            if(!index) return 0;
+            auto uv=corners+3*(index-1);
+            if(uv[0].w<7) return 0;
+            auto m=uv+3;
+            BR_VEC d=ctx.incoming*(-1.f);
+            BR_VEC q={dot(BR_GET(m[0]),d),dot(BR_GET(m[1]),d),dot(BR_GET(m[2]),d)};
+            if(!(dot(q,q)>0)) return 0;
+            q=BR_NORM(q);
+            float x=q.x,y=q.y,z=q.z;
+            value=BR_VEC{.5f,.5f,.5f};
+            value=value+BR_GET(m[3])*(0.282094792f);
+            value=value+BR_GET(m[4])*(-0.488602512f*y);
+            value=value+BR_GET(m[5])*(0.488602512f*z);
+            value=value+BR_GET(m[6])*(-0.488602512f*x);
+            value=value+BR_GET(m[7])*(1.092548431f*x*y);
+            value=value+BR_GET(m[8])*(-1.092548431f*y*z);
+            value=value+BR_GET(m[9])*(0.315391565f*(3.0f*z*z-1.0f));
+            value=value+BR_GET(m[10])*(-1.092548431f*x*z);
+            value=value+BR_GET(m[11])*(0.546274215f*(x*x-y*y));
+            value=value+BR_GET(m[12])*(-0.590043589f*y*(3.0f*x*x-y*y));
+            value=value+BR_GET(m[13])*(2.890611442f*y*x*z);
+            value=value+BR_GET(m[14])*(-0.457045799f*y*(5.0f*z*z-1.0f));
+            value=value+BR_GET(m[15])*(0.373176332f*z*(5.0f*z*z-3.0f));
+            value=value+BR_GET(m[16])*(-0.457045799f*x*(5.0f*z*z-1.0f));
+            value=value+BR_GET(m[17])*(1.445305721f*z*(x*x-y*y));
+            value=value+BR_GET(m[18])*(-0.5900435899f*x*(x*x-3.0f*y*y));
+            break;
+        }
         case 19:
         case 20: {
             if (!index) return 0;

@@ -172,3 +172,34 @@ br's path sampler. A range uses the full sample count to define the table
 and each sample's absolute index, including on GPU. Run
 `python3 tests/cycles_sampling.py build/br --seed 646415` to compare a
 position-emitting plane with Cycles at full and partial sample ranges.
+
+## Gaussian point clouds
+
+The optional world-space primitive has the following form. All vectors
+are three numbers. X and Y are orthogonal unit vectors. Their cross
+product is the third principal axis.
+
+```
+splat MATERIAL CENTER SCALE X Y OPACITY [harmonics INVERSE L0 L1 L2 L3] [point_attr R G B A ...]
+```
+
+Scale gives the three positive standard deviations. Opacity is greater
+than 0.01 and at most 1. As in Cycles, the exporter drops splats with no
+extent above the 0.01 opacity cutoff. Intersection uses closest approach
+in the Gaussian frame and a stochastic opacity test at the world-space
+hit. CPU and device floating-point evaluations can produce different
+draws. The devices also quantize the two axes with octahedral encoding.
+
+The optional harmonics block contains three rows of the inverse linear
+object transform and 16 RGB triples in increasing band and order. It
+occupies seven attribute slots. The shader node `splat_color` evaluates
+the coefficients along the local ray, adds the 0.5 offset and returns
+encoded RGB. The exporter applies the sRGB transfer function. A named
+radiance attribute still takes precedence over the synthesized value.
+The current conversion assumes Rec.709. Sheared ellipsoids and continuous
+instance transforms are unsupported. The shutter exporter samples
+evaluated clouds and applies authored point velocities in seconds.
+
+Run `python3 tests/camera_film.py build/br --blender none --seed 646415`
+to reproduce the rotated ellipsoid, directional color, malformed record
+and camera gain checks. Failure artifacts include the input and command.
