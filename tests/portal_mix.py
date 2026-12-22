@@ -244,6 +244,50 @@ def live(render, blender, exporter, g, points, seed, tmp):
             raise AssertionError("a failed mix retained a partial portal program")
 
 
+def partial_scene():
+    graph = f"""camera 0 -3 0 0 0 0 0 0 1 {FOV}
+world 0 0 0
+mat gate 0 0 0
+node gate p position
+node gate x x p
+node gate zero value 0
+node gate one value 1
+node gate pos clamp x zero one
+node gate right ceil pos
+node gate low value .25
+node gate high value .75
+node gate factor mix right low high
+node gate leftOffset color -6 0 0
+node gate rightOffset color 6 0 0
+node gate a add p leftOffset
+node gate b add p rightOffset
+node gate first color {fmt(*FIRST)}
+node gate alt color {fmt(*ALT)}
+node gate d color 0 0 0
+node gate primary closure_portal first a d
+node gate other closure_portal alt b d
+node gate root closure_mix factor primary other
+bind gate surface root
+mat left 0 0 0 emission {fmt(*LIGHTS[0][2])}
+mat right 0 0 0 emission {fmt(*LIGHTS[1][2])}
+"""
+    return graph + quad("gate", 0) + quad("left", 1, -8, -4) + quad("right", 1, 4, 8)
+
+
+def check_fractional(label, image, size):
+    for right, factor in enumerate((.25, .75)):
+        pixels = [p for i, p in enumerate(image) if (i % size >= size // 2) == right]
+        for c in range(3):
+            expected = (1-factor)*FIRST[c]*LIGHTS[0][2][c] + factor*ALT[c]*LIGHTS[1][2][c]
+            mean = sum(p[c] for p in pixels) / len(pixels)
+            if not math.isclose(mean, expected, abs_tol=.01):
+                raise AssertionError(f"{label} portal mix {factor} channel {c}: {mean} vs {expected}")
+            # A pure exit differs by at least .16875 in green, even on the nearer side.
+            worst = max(abs(p[c] - expected) for p in pixels)
+            if not worst <= .12:
+                raise AssertionError(f"{label} portal mix {factor} channel {c}: pixel error {worst}")
+
+
 def fractional(render, blender, exporter, g, seed, tmp):
     # X selects 25% or 75% of a second portal. Each exit has one constant emitter.
     size, spp = 16, 512
@@ -260,13 +304,7 @@ def fractional(render, blender, exporter, g, seed, tmp):
         raise AssertionError("expected two graph portals with a programmable mix")
     for label, image in [("Cycles", json.loads(Path(spec["out"]).read_text())),
                          ("br", render.file(path, size, size, spp, DEPTH, seed))]:
-        for right, factor in enumerate((.25, .75)):
-            pixels = [p for i, p in enumerate(image) if (i % size >= size // 2) == right]
-            for c in range(3):
-                expected = (1-factor)*FIRST[c]*lights[0][2][c] + factor*ALT[c]*lights[1][2][c]
-                mean = sum(p[c] for p in pixels) / len(pixels)
-                if not math.isclose(mean, expected, abs_tol=.01):
-                    raise AssertionError(f"{label} portal mix {factor} channel {c}: {mean} vs {expected}")
+        check_fractional(label, image, size)
 
 
 def malformed(render, g, seed):
@@ -309,6 +347,9 @@ def main():
                         check(render(pane, SIZE, SIZE, 4, DEPTH, seed), points, "through glass")
                     if depth == 0:
                         malformed(render, g, seed)
+                        path = tmp / "partial-cli.br"
+                        path.write_text(partial_scene())
+                        check_fractional("CLI", render.file(path, 16, 16, 512, DEPTH, seed), 16)
                     if blender != "none":
                         live(render, blender, args.exporter, g, points, seed, tmp)
                         if depth == 0:
