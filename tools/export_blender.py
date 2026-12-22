@@ -2004,7 +2004,7 @@ class ShaderGraph:
             return self.emit("z", point)
         if output == "Camera":
             return point
-        camera_frame = camera.data.view_frame(scene=scene)
+        frame = camera.data.view_frame(scene=scene)
         if camera.data.type == "ORTHO":
             a, _, c, _ = frame
             projected = point
@@ -4633,7 +4633,7 @@ def window_checker(scene, socket):
     if pixels.min() < 0:
         raise ValueError("negative checker radiance")
     peak = max(1., float(pixels.max()))
-    camera_frame = camera.data.view_frame(scene=scene)
+    frame = camera.data.view_frame(scene=scene)
     view = camera.matrix_world.normalized().inverted().to_3x3()
     rows = []
     for axis in (0, 1):
@@ -5074,7 +5074,7 @@ def dicing_target(scene, modifier, world):
         return lambda p: modifier.adaptive_object_edge_length
     camera = scene.cycles.dicing_camera or scene.camera
     view = camera.matrix_world.normalized().inverted() @ world
-    camera_frame = camera.data.view_frame(scene=scene)
+    frame = camera.data.view_frame(scene=scene)
     left, right = min(v.x for v in frame), max(v.x for v in frame)
     bottom, top = min(v.y for v in frame), max(v.y for v in frame)
     r = scene.render
@@ -5111,7 +5111,7 @@ def dicing_footprint(scene):
     r = scene.render
     width = max(1, r.resolution_x * r.resolution_percentage // 100)
     height = max(1, r.resolution_y * r.resolution_percentage // 100)
-    camera_frame = camera.data.view_frame(scene=scene)
+    frame = camera.data.view_frame(scene=scene)
     left, right = min(v.x for v in frame), max(v.x for v in frame)
     bottom, top = min(v.y for v in frame), max(v.y for v in frame)
     rows = [tuple(row) for row in camera.matrix_world.normalized().inverted()][:3]
