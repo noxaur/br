@@ -1235,6 +1235,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
     int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
     if (rayHidden(data,h,visibilityKind)) h=linkedHit(scene,data,job.ntri,o,d,reach,-visibilityKind,t,uv);
+    for(int k=0;b==0 && h>=0 && k<nm && boxExit(media,nm,tri+4*h,o+d*t,d);++k) {
+        float start=t+1e-5f;
+        h=linkedHit(scene,data,job.ntri,o+d*start,d,reach-start,-visibilityKind,t,uv);
+        if(h>=0) t+=start;
+    }
     int role=filmRole(data,h);
     bool holdout=cameraPath && (role&32);
     if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {

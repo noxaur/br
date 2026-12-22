@@ -1323,6 +1323,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 dist=bounce==0 && portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance,0.f) : INFINITY;
                 i=LINK_RAY(o,d,dist,-visibilityKind,uv);
             }
+#ifdef BR_MEDIA
+            for(int k=0;bounce==0 && i>=0 && k<nm && boxExit(media,nm,tris+4*i,o+d*dist,d);++k) {
+                float start=dist+1e-5f;
+                dist=portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance-start,0.f) : INFINITY;
+                i=LINK_RAY(o+d*start,d,dist,-visibilityKind,uv);
+                if(i>=0) dist+=start;
+            }
+#endif
             int role=filmRole(data,i);
             bool holdout=cameraPath && (role&32);
             if((camera.w==2 || filmPass==FILM_NORMAL) && i>=0) {

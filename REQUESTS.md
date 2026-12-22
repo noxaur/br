@@ -23,7 +23,6 @@
 - Isolate the spot-light contributions after glossy bounces in the Light Path Ray Depth scene with paired Filter Glossy controls.
 - Support volume boundaries on open water surfaces and degenerate volume-only sediment geometry where Cycles defines them.
 - Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
-
 - Evaluate Ambient Occlusion per hit instead of the vertex bake: `tests/cycles_live.py --only ao-coarse-mesh` gives br 0.915 against Cycles 0.848 on a coarse cube (#27).
 
 ## Cycles correctness
@@ -41,13 +40,9 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Media and geometry
 
-- Match a volume box whose face lies in a lit surface: `tests/cycles_live.py --only fog-on-floor --strict` gives br 0.91 against Cycles 0.56.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 - Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
-
-## Camera and input
-
 
 ## Workers
 

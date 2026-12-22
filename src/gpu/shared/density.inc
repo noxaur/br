@@ -1,5 +1,21 @@
 // Positive flags select fields via an integer offset. Negative offsets address box transforms or hulls.
 BR_SHADER(
+// A camera ray leaving a volume-only box passes a coplanar surface.
+// Test the plane of all three corners to keep nearby surfaces visible.
+BR_FN bool boxExit(BR_FRAME media, int nm, BR_FRAME face, BR_VEC p, BR_VEC d) {
+    if(face[1].w>=2.f) return false;
+    for(int k=0;k<nm;++k) {
+        BR_FRAME m=media+6*k;
+        if(m[4].w!=0 || m[4].y!=-1.f || (int(m[5].x)&1)) continue;
+        BR_VEC lo=BR_GET(m[0]), hi=BR_GET(m[1]);
+        BR_VEC a=BR_GET(face[0]), b=BR_GET(face[1]), c=BR_GET(face[2]);
+        bool x=p.x>=lo.x && p.x<=hi.x, y=p.y>=lo.y && p.y<=hi.y, z=p.z>=lo.z && p.z<=hi.z;
+        if(y && z && d.x!=0 && a.x==b.x && a.x==c.x && a.x==(d.x>0 ? hi.x : lo.x)) return true;
+        if(x && z && d.y!=0 && a.y==b.y && a.y==c.y && a.y==(d.y>0 ? hi.y : lo.y)) return true;
+        if(x && y && d.z!=0 && a.z==b.z && a.z==c.z && a.z==(d.z>0 ? hi.z : lo.z)) return true;
+    }
+    return false;
+}
 BR_FN BR_VEC boxLocal(BR_FRAME m, BR_VEC v, float w) {
     BR_FRAME rows=m[4].w>0 ? m+BR_BITS(m[5].w)+1 : m-int(m[4].w);
     return BR_VEC{dot(BR_GET(rows[0]),v)+w*rows[0].w,

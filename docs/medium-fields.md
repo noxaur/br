@@ -13,6 +13,8 @@
 
 See the [medium checks](../tests/medium_fields.py) and [open cases](../REQUESTS.md).
 
+For homogeneous axis-aligned mesh volumes, the exporter writes `volume_exit_priority` after the medium. On a camera ray, the box exit takes precedence over a triangle lying on the same plane within the box face. The `fog-on-floor` control and its two offsets of ±0.001 distinguish this tie from a gap or a floor within the volume.
+
 ## Volume-only point clouds
 
 For a static homogeneous cloud, append `points N` and N world-space `x y z radius` groups to the medium before any `hidden` mask. A primary ray enters at the closest front crossing. Cycles clears the object volume on a world miss. A new ray starting inside a point sees its exit unless `cull_exits` follows the points. The exporter reads Embree's sphere back-face setting for CPU renders when available and otherwise uses the native Cycles culling rule. The choice travels with the scene across devices.

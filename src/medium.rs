@@ -629,6 +629,7 @@ mod tests {
             planes: Vec::new(),
             points: Vec::new(),
             cull_point_exits: false,
+            exit_priority: false,
             min: V(min[0], min[1], min[2]),
             max: V(max[0], max[1], max[2]),
             scatter: V(s[0], s[1], s[2]),

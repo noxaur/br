@@ -7832,6 +7832,8 @@ def medium_records(ob, me, mw, names, co, records, images, random, boundaries, p
             append_medium(records, lo, hi, params, False)
             if len(records) != start:
                 records[-1] += geometry + (" hidden %d" % hidden if hidden else "")
+                if not geometry and not params[-1] and volume_only(mat):
+                    records.append("volume_exit_priority")
         except ValueError as e:
             reasons[mat.name] = str(e)
             if not volume_only(mat):

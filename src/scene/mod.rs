@@ -353,6 +353,7 @@ pub struct Medium {
     /// Front faces of a volume-only point cloud, in world space.
     pub points: Vec<[f64; 4]>,
     pub cull_point_exits: bool,
+    pub exit_priority: bool,
     pub min: V,
     pub max: V,
     pub scatter: V,
@@ -2286,6 +2287,7 @@ impl Parser {
                     planes,
                     points,
                     cull_point_exits,
+                    exit_priority: false,
                     boundary: u8::from(interior),
                     world_to_box,
                     density,
@@ -2333,6 +2335,21 @@ impl Parser {
                     }
                 }
                 s.media.push(m);
+            }
+            "volume_exit_priority" => {
+                let Some(m) = s.media.last_mut() else {
+                    return Err(error("missing volume box"));
+                };
+                if m.exit_priority
+                    || m.interior
+                    || m.world_to_box.is_some()
+                    || m.density.is_some()
+                    || !m.points.is_empty()
+                    || !m.planes.is_empty()
+                {
+                    return Err(error("expected a homogeneous volume box"));
+                }
+                m.exit_priority = true;
             }
             "spot" => {
                 let position = f.vec();
@@ -2936,6 +2953,7 @@ mod tests {
                     planes: Vec::new(),
                     points: Vec::new(),
                     cull_point_exits: false,
+                    exit_priority: false,
                     min: V(-13., 0.489999771, -6.27999973),
                     max: V(13., 15.29, 22.7200012),
                     scatter: V(0.00470399992, 0.008172, 0.01056),

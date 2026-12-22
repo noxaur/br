@@ -758,7 +758,12 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                 hi,
                 s,
                 e,
-                [f32::from(m.boundary), 0., 0., 0.],
+                [
+                    f32::from(m.boundary),
+                    if m.exit_priority { -1. } else { 0. },
+                    0.,
+                    0.,
+                ],
                 [m.hidden as f32, 0., 0., 0.],
             ]);
         }

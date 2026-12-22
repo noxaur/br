@@ -885,14 +885,29 @@ def point_diffuse():
     cloud_witness(False)
 
 
-@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08, open="fog-on-floor")
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
 def fog_on_floor():
-    """A scattering box whose bottom face lies in the lit floor. Cycles renders the floor 0.56 on average and
-    br 0.91: the coplanar boundary resolves differently (REQUESTS.md)."""
+    """A volume exit and a lit floor occupy exactly the same plane."""
+    floor_box(1.5)
+
+
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
+def fog_above_floor():
+    """A narrow gap separates the volume exit and the floor."""
+    floor_box(1.501)
+
+
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
+def fog_below_floor():
+    """The floor lies just inside the volume."""
+    floor_box(1.499)
+
+
+def floor_box(height):
     import bpy
     world(.05, .05, .05)
     material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
-    bpy.ops.mesh.primitive_cube_add(size=3, location=(0, 0, 1.5))
+    bpy.ops.mesh.primitive_cube_add(size=3, location=(0, 0, height))
     fog = bpy.context.object
     ftree, fout = graph(fog, "Fog")
     scatter = node(ftree, "VolumeScatter", Density=.08)
