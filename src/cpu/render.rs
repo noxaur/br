@@ -105,6 +105,10 @@ fn sun_direction(axis: V, angle: f64, u: f64, v: f64) -> V {
 }
 
 fn direction_about(axis: V, z: f64, v: f64) -> V {
+    direction_polar(axis, z, (1. - z * z).sqrt(), v)
+}
+
+fn direction_polar(axis: V, z: f64, radius: f64, v: f64) -> V {
     let a = if axis.0.abs() > 0.8 {
         V(0., 1., 0.)
     } else {
@@ -113,15 +117,13 @@ fn direction_about(axis: V, z: f64, v: f64) -> V {
     let tangent = axis.cross(a).unit();
     let bitangent = axis.cross(tangent);
     let p = TAU * v;
-    (axis * z
-        + tangent * ((1. - z * z).sqrt() * p.cos())
-        + bitangent * ((1. - z * z).sqrt() * p.sin()))
-    .unit()
+    (axis * z + tangent * (radius * p.cos()) + bitangent * (radius * p.sin())).unit()
 }
 
 /// GGX glass with an optional Filter Glossy lower bound on alpha. The opaque
 /// Principled layer still uses the original Fresnel to attenuate diffuse.
 struct GlassFilter {
+    base_ior: f64,
     refraction_only: bool,
     beckmann: bool,
     sheet_reflection: Option<bool>,
@@ -148,6 +150,17 @@ fn glass_fresnel(c: f64, eta: f64) -> f64 {
     let t = t2.sqrt();
     let p = eta * eta * c;
     0.5 * (((c - t) / (c + t)).powi(2) + ((p - t) / (p + t)).powi(2))
+}
+
+// Principled uses the dispersed Fresnel curve between the authored F0 and white.
+fn dispersive_fresnel(f: f64, eta: f64, base: f64) -> f64 {
+    if base == 0. {
+        return f;
+    }
+    let f0 = |n: f64| ((n - 1.) / (n + 1.)).powi(2);
+    let actual = f0(eta);
+    let t = ((f - actual) / (1. - actual)).clamp(0., 1.);
+    f0(base) * (1. - t) + t
 }
 
 fn sample_sheet(
@@ -207,7 +220,7 @@ impl GlassFilter {
         } else {
             0.
         };
-        let fg = glass_fresnel(nv, self.eta);
+        let fg = dispersive_fresnel(glass_fresnel(nv, self.eta), self.eta, self.base_ior);
         let wd = (1. - t) * (1. - fv) * mean(self.tint * self.tint);
         let wr = (1. - t) * fv;
         let wt = if self.principled {
@@ -325,7 +338,7 @@ impl GlassFilter {
         let h = h.unit();
         let vh = self.view.dot(h).abs();
         let nh = self.n.dot(h);
-        let f = glass_fresnel(vh, self.eta);
+        let f = dispersive_fresnel(glass_fresnel(vh, self.eta), self.eta, self.base_ior);
         let pr = if self.principled {
             f / (f + (1. - f) * tint).max(1e-12)
         } else {
@@ -461,7 +474,7 @@ impl GlassFilter {
         let h = stretch(w).unit();
         let vh = h.dot(self.view);
         let eta = if opaque { self.ior } else { self.eta };
-        let f = glass_fresnel(vh, eta);
+        let f = dispersive_fresnel(glass_fresnel(vh, eta), eta, self.base_ior);
         let tint = if self.principled {
             (self.tint.0 + self.tint.1 + self.tint.2) / 3.
         } else {
@@ -1044,22 +1057,15 @@ impl World<'_> {
         }
     }
     /// Radiance leaving a hit on an emissive material, the same on both sides.
-    fn emitted(&self, e: &Emission, tri: &Triangle, h: Hit, d: V, dp: f64, path: PathState) -> V {
+    fn emitted(&self, e: &Emission, position: V, h: Hit, d: V, dp: f64, path: PathState) -> V {
+        let tri = &self.scene.triangles[h.index];
         if let Some(shader) = &self.scene.shaders[tri.material]
             && shader.binds_emission()
         {
             let uv = texture::uv_at(tri.graph_uv.unwrap_or_default(), h);
             return shader
                 .evaluate(
-                    tri.a
-                        + tri.e1 * h.u
-                        + if tri.curve_flags >= 2 {
-                            tri.curve_normal(d, h.u, h.v) * tri.curve_radius(h.u)
-                        } else if tri.has_radii() {
-                            tri.ribbon_side(d) * (h.v * tri.curve_radius(h.u))
-                        } else {
-                            tri.e2 * h.v
-                        },
+                    position,
                     self.shader_context(h, d, dp, path),
                     uv.map(|v| v as f32),
                     |m, u, v| texture::sample_uv(&self.scene.pixels, m, [u.into(), v.into()]),
@@ -1074,7 +1080,7 @@ impl World<'_> {
             e.color * map.eval(blue)
         })
     }
-    /// A point on a two-sided mesh emitter, its area density and emitted radiance.
+    /// Emitter position, solid-angle density and radiance. A missed span returns black.
     fn emitter_point(
         &self,
         table: &Emitters,
@@ -1086,9 +1092,20 @@ impl World<'_> {
         let (k, u) = table.pick(u);
         let index = table.triangles[k];
         let tri = &self.scene.triangles[index];
-        let (u, v) = emitters::barycentrics(u, v);
+        let (p, u, v) = if tri.curve_flags >= 2 {
+            let (axis, width) = emitters::cone(tri, origin);
+            let delta = width * u;
+            let d = direction_polar(axis, 1. - delta, (delta * (2. - delta)).sqrt(), v);
+            let Some((r, u, v)) = tri.curve_hit(origin, d).filter(|h| h.0 > 0.) else {
+                return (index, origin, 0., V::ZERO);
+            };
+            (origin + d * r, u, v)
+        } else {
+            let (u, v) = emitters::barycentrics(u, v);
+            (tri.a + tri.e1 * u + tri.e2 * v, u, v)
+        };
         let h = Hit { index, t: 0., u, v };
-        let direction = tri.a + tri.e1 * u + tri.e2 * v - origin;
+        let direction = p - origin;
         let path = PathState {
             depth: path.depth + 1,
             length: direction.length(),
@@ -1118,10 +1135,21 @@ impl World<'_> {
             self.scene.emission[tri.material]
                 .as_ref()
                 .map_or(V::ZERO, |e| {
-                    self.emitted(e, tri, h, direction.unit(), 0., path)
+                    self.emitted(e, p, h, direction.unit(), 0., path)
                 })
         };
-        (index, tri.a + tri.e1 * u + tri.e2 * v, table.density[k], e)
+        (
+            index,
+            p,
+            emitters::solid_angle_pdf(
+                tri,
+                table.density[k],
+                origin,
+                direction.unit(),
+                direction.length(),
+            ),
+            e,
+        )
     }
     /// One light sample of the emissive triangles, without the path
     /// throughput, weighted by the power heuristic against BSDF sampling.
@@ -1150,11 +1178,13 @@ impl World<'_> {
             return V::ZERO;
         }
         let dir = w * r.recip();
-        // Two-sided emitter: either face counts.
-        let facing = t.normal.dot(dir).abs();
         let spherical = bsdf.is_some_and(|b| b.hair.is_some());
         let cosine = if spherical { 1. } else { at.n.dot(dir) };
-        if facing <= 0. || cosine <= 0. || at.smooth && at.ng.dot(dir) <= 0. {
+        if !density.is_finite()
+            || density <= 0.
+            || cosine <= 0.
+            || at.smooth && at.ng.dot(dir) <= 0.
+        {
             return V::ZERO;
         }
         let Some(pass) = self.shadow(
@@ -1201,7 +1231,7 @@ impl World<'_> {
         } else {
             f
         };
-        let light_pdf = density * r2 / facing;
+        let light_pdf = density;
         let mut le = e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf);
         if self.shadow_glass || MEDIA && at.inside != 0 {
             le = le * pass;
@@ -1445,8 +1475,8 @@ impl World<'_> {
                 if hidden & kind == 0 && r2 > 0. && r2.is_finite() && e != V::ZERO {
                     let r = r2.sqrt();
                     let dir = w * r.recip();
-                    let facing = s.triangles[i].normal.dot(dir).abs();
-                    if facing > 0.
+                    if density > 0.
+                        && density.is_finite()
                         && let Some(pass) = self.shadow(
                             ShadowRay {
                                 path,
@@ -1461,10 +1491,7 @@ impl World<'_> {
                         )
                     {
                         let tr = medium::transmittance(self.media(0), x, dir, r) * pass;
-                        sum = sum
-                            + contribution(
-                                e * tr * (angular(d.dot(dir)) * facing / (density * r2)),
-                            );
+                        sum = sum + contribution(e * tr * (angular(d.dot(dir)) / density));
                     }
                 }
             }
@@ -1753,7 +1780,7 @@ impl World<'_> {
                                 let le = if let Some(h) = target {
                                     let face = &s.triangles[h.index];
                                     s.emission[face.material].as_ref().map_or(V::ZERO, |e| {
-                                        self.emitted(e, face, h, wi, 0., arrival)
+                                        self.emitted(e, p + wi * h.t, h, wi, 0., arrival)
                                     })
                                 } else if !s.world_no_glossy {
                                     domains::world(s, wi, arrival)
@@ -2195,7 +2222,7 @@ impl World<'_> {
     /// unpolarized Fresnel probability (picked by `u`), else Snell refraction.
     /// The caller supplies the incident-to-transmitted index ratio eta.
     /// Returns the unit outgoing direction, whether it reflected and the chosen normal.
-    fn glass(d: V, eta: f64, u: f64, ns: V, ng: V, film: V) -> (V, bool, V) {
+    fn glass(d: V, eta: f64, u: f64, ns: V, ng: V, film: V, base_ior: f64) -> (V, bool, V) {
         let scatter = |n: V| {
             let cosi = -d.dot(n);
             if cosi <= 0. {
@@ -2211,7 +2238,7 @@ impl World<'_> {
                 let probability = if film.0 > 0. {
                     br::coat::iridescence(cosi, film, None).dot(V::splat(1. / 3.))
                 } else {
-                    0.5 * (rs * rs + rp * rp)
+                    dispersive_fresnel(0.5 * (rs * rs + rp * rp), eta, base_ior)
                 };
                 if u < probability {
                     (d + n * (2. * cosi), true)
@@ -2544,7 +2571,7 @@ impl World<'_> {
         let mut state = transport::Transport::camera(s, o);
         state.path.window = ray.window;
         state.passed_distance = ray.clip;
-        let mut spectral_channel = None;
+        let mut path_wavelength = None;
         let strength = s.filter_glossy.unwrap_or_default() as f64;
         let max_crossings = s.transparent_bounces.unwrap_or(8);
         for step in 0..=depth + max_crossings {
@@ -2775,9 +2802,14 @@ impl World<'_> {
                             length: prior_distance + h.t,
                             ..state.path
                         };
-                        let le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
-                        let pdf = self.emitters.density_of(h.index) * path.length.powi(2)
-                            / tri.geometric(d).dot(d).abs();
+                        let le = self.emitted(e, o + d * h.t, h, d, dp + h.t * spread, path);
+                        let pdf = emitters::solid_angle_pdf(
+                            tri,
+                            self.emitters.density_of(h.index),
+                            o - d * prior_distance,
+                            d,
+                            path.length,
+                        );
                         let w = state.mesh_pdf.map_or(1., |p| mis(p, pdf));
                         light = light + cap_hit(throughput * le * w, limit);
                     }
@@ -2869,7 +2901,9 @@ impl World<'_> {
                 && crossings > s.transparent_roulette.unwrap_or(0) + 1
                 && survival > 0.
             {
-                probability = (throughput.largest() / survival).sqrt().min(1.);
+                probability = (throughput.map(f64::abs).largest() / survival)
+                    .sqrt()
+                    .min(1.);
                 survival *= probability;
                 if hit.is_some_and(|h| s.emission[s.triangles[h.index].material].is_some()) {
                     probability = 1.;
@@ -2945,13 +2979,19 @@ impl World<'_> {
             }
             let before_emission = light;
             if !holdout && let Some(e) = &s.emission[tri.material] {
-                let mut le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
+                let mut le = self.emitted(e, o + d * h.t, h, d, dp + h.t * spread, path);
                 let density = self.emitters.density_of(h.index);
                 if let Some(pdf) = state.mesh_pdf
                     && density > 0.
                 {
-                    let facing = geometric.dot(d).abs();
-                    le = le * mis(pdf, density * (prior_distance + h.t).powi(2) / facing);
+                    let light_pdf = emitters::solid_angle_pdf(
+                        tri,
+                        density,
+                        o - d * prior_distance,
+                        d,
+                        prior_distance + h.t,
+                    );
+                    le = le * mis(pdf, light_pdf);
                 }
                 light = light + cap_hit(throughput * le, limit);
             }
@@ -2983,6 +3023,7 @@ impl World<'_> {
             } else {
                 0.
             };
+            let mut base_ior = 0.;
             let mut special = s.special[tri.material].map(|sp| sp.kind);
             let mut surface = s.principled[tri.material];
             let mut color = s.materials[tri.material];
@@ -3063,17 +3104,29 @@ impl World<'_> {
                     .refraction
                     .filter(|&eta| (eta - 1.).abs() >= 1e-4 && lobe.roughness.powi(4) > 2e-10);
                 if let Some(mut ior) = lobe.ior.or(rough_refraction.map(|eta| eta as f32)) {
-                    if lobe.inv_abbe > 0. {
-                        // Sample one RGB band for the entire path, so a parallel
-                        // slab uses the same refractive index at both interfaces.
-                        let channel = *spectral_channel.get_or_insert_with(|| {
-                            let i = (st.light(si, 0x5a00_0000).0 * 3.) as usize;
-                            let mut mask = [0f32; 3];
-                            mask[i] = 3.;
-                            throughput = throughput * V::from(mask);
-                            i
+                    if lobe.inv_abbe > 0. && ior != 1. {
+                        if lobe.transmission {
+                            base_ior = f64::from(ior);
+                        }
+                        // Both faces of a slab share the same wavelength and one RGB weight.
+                        let wavelength = *path_wavelength.get_or_insert_with(|| {
+                            let u = if s.cycles_box {
+                                st.cycles(si, 28)[0]
+                            } else {
+                                st.light(si, 0x5a00_0000).0
+                            };
+                            let (wave, weight) = if lobe.transmission {
+                                br::spectrum::sample(u)
+                            } else {
+                                // Standalone glass retains the original three-band CLI model.
+                                let i = (u * 3.) as usize;
+                                let mut mask = [0f32; 3];
+                                mask[i] = 3.;
+                                ([0.610, 0.545, 0.450][i], V::from(mask))
+                            };
+                            throughput = throughput * weight;
+                            wave
                         });
-                        let wavelength = [0.610f64, 0.545, 0.450][channel];
                         let shift = (wavelength.powi(-2) - 0.5876f64.powi(-2))
                             / (0.4861f64.powi(-2) - 0.6563f64.powi(-2));
                         ior = (ior + (ior - 1.) * (shift * lobe.inv_abbe) as f32).max(1e-5);
@@ -3214,7 +3267,7 @@ impl World<'_> {
                     } else if alpha > 0. {
                         (d, false, if ns.dot(d) < 0. { ns } else { ng })
                     } else {
-                        Self::glass(d, eta, u, ns, ng, film)
+                        Self::glass(d, eta, u, ns, ng, film, base_ior)
                     };
                     let [reflect, refract] = if state.path.from_diffuse {
                         s.glass_caustics.unwrap_or([true; 2])
@@ -3231,6 +3284,7 @@ impl World<'_> {
                             table.compensate(tint, n.dot(-d), geometric.dot(d) < 0., refract)
                         });
                     let filter = GlassFilter {
+                        base_ior,
                         refraction_only: graph_lobe.is_some_and(|g| g.refraction.is_some()),
                         beckmann: graph_lobe.is_some_and(|g| {
                             g.beckmann || (g.refraction.is_some() && !g.ggx_refraction)
@@ -3431,7 +3485,7 @@ impl World<'_> {
                             break;
                         }
                         throughput = throughput * value * pdf.recip();
-                        if throughput.largest() <= 0. {
+                        if throughput.map(f64::abs).largest() <= 0. {
                             break;
                         }
                         state.min_pdf = state.min_pdf.min(pdf);
@@ -3505,7 +3559,7 @@ impl World<'_> {
                         state.scatter(s, false, reflected);
                         state.path.singular = true;
                         state.analytic = Some(LightRay::delta(reflected, excluded));
-                        if throughput.largest() <= 0. {
+                        if throughput.map(f64::abs).largest() <= 0. {
                             break;
                         }
                         continue;
@@ -3539,7 +3593,7 @@ impl World<'_> {
                     d = d * mirror;
                     throughput = throughput * tint;
                     state.mesh_pdf = None;
-                    if throughput.largest() <= 0. {
+                    if throughput.map(f64::abs).largest() <= 0. {
                         break;
                     }
                     continue;
@@ -4128,7 +4182,7 @@ impl World<'_> {
                         sample_limit,
                     );
             }
-            if throughput.largest() <= 0.
+            if throughput.map(f64::abs).largest() <= 0.
                 || !cfg!(feature = "trace-black")
                     && bounce + 1 == depth
                     && s.world == V::ZERO
@@ -4242,7 +4296,7 @@ impl World<'_> {
                 if sampled_diffuse {
                     throughput = throughput * texture::shadow(ns, n, d);
                 }
-                if throughput.largest() <= 0. {
+                if throughput.map(f64::abs).largest() <= 0. {
                     break;
                 }
             }

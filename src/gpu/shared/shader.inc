@@ -352,11 +352,11 @@ BR_FN BR_VEC shaderNormal(float packed, BR_LOCAL const float *r) {
     BR_VEC n = shaderTriple(packed,r);
     return dot(n,n)>1e-30f ? BR_NORM(n) : BR_VEC{};
 }
-// Stackless triangle hierarchy shared with shader/raycast.rs. The escape
+// Stackless geometry hierarchy shared with shader/raycast.rs. The escape
 // offset is measured in frames from this node, including its descendants.
 BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
                                   int object, bool localOnly, int field, float minT,
-                                  BR_VEC center, BR_VEC normal, float radius, float radial, float prob) {
+                                  BR_VEC center, BR_VEC normal, float radius, float radial, float prob, BR_VEC sourceC) {
     BR_VEC result = {0,0,field == 0 ? limit : 0.f};
     int end = BR_BITS(tree[0].w);
     for (int j=0; j<end;) {
@@ -381,16 +381,37 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         auto face=tree+j+2;
         j=next;
         bool same=BR_BITS(face[0].w)==object;
-        if (localOnly ? !same : face[1].w!=0) continue;
+        if (localOnly ? !same : (int(face[1].w) & (field==20 ? 2 : 1))!=0) continue;
         BR_VEC a=BR_GET(face[0]), b=BR_GET(face[1]), c=BR_GET(face[2]);
-        BR_VEC p=cross(d,c), s=o-a, q=cross(s,b);
-        float det=dot(b,p);
-        if (det==0) continue;
-        float u=dot(s,p)/det, v=dot(d,q)/det, t=dot(c,q)/det;
-        if (!(u>=0 && v>=0 && u+v<=1 && t>minT && t<limit)) continue;
+        if (field==20 && same && a.x==center.x && a.y==center.y && a.z==center.z &&
+            b.x==normal.x && b.y==normal.y && b.z==normal.z &&
+            c.x==sourceC.x && c.y==sourceC.y && c.z==sourceC.z) continue;
+        b=b-a; c=c-a;
+        bool curve=hi.w==2;
+        BR_VEC curveN={};
+        float u,v,t;
+        if (curve) {
+            BR_VEC radii=BR_GET(face[3]);
+            float tag=face[3].w;
+            float len=sqrt(dot(d,d));
+            if (!(len>0)) continue;
+            BR_VEC dir=d*(1.f/len);
+            BR_VEC hit=ribbonHit(a,a+b,radii,o,dir,tag);
+            u=hit.x; v=0; t=hit.z/len;
+            if (!(t>minT && t<limit)) continue;
+            curveN=(u==1.f && (curveFlags(tag,radii.z)&1)) ? BR_NORM(o+d*t-a-b)
+                : ribbonNormal(curveAxis(b,tag,radii.z,u),dir,u,hit.y);
+        } else {
+            BR_VEC p=cross(d,c), s=o-a, q=cross(s,b);
+            float det=dot(b,p);
+            if (det==0) continue;
+            u=dot(s,p)/det; v=dot(d,q)/det; t=dot(c,q)/det;
+            if (!(u>=0 && v>=0 && u+v<=1 && t>minT && t<limit)) continue;
+        }
+        if (field==20) return BR_VEC{1,1,1};
         if (field==19) {
-            BR_VEC g=BR_NORM(cross(b,c)), delta=o+d*t-center;
-            BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
+            BR_VEC g=curve ? curveN : BR_NORM(cross(b,c)), delta=o+d*t-center;
+            BR_VEC n=curve ? curveN : BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
             if (dot(n,n)<1e-20f) n=g;
             float pdf=prob*fabs(dot(g,d)), cosine=dot(g,normal);
             float falloff=higher(0,safe_div(radius-sqrt(dot(delta,delta)),radius-radial));
@@ -400,6 +421,7 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         limit=t;
         if (field==0) result=BR_VEC{1.f,same ? 1.f : 0.f,t};
         else if (field==1) result=o+d*t;
+        else if (field==2 && curve) result=curveN;
         else if (field==2) {
             BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
             BR_VEC g=cross(b,c);
@@ -416,6 +438,29 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         }
     }
     return result;
+}
+// Cosine-weighted hemisphere at the shading point. Field 20 stops at
+// the first shadow-visible blocker within the requested distance.
+BR_NOINLINE BR_VEC shaderOcclusion(BR_FRAME tree, ShaderContext ctx, BR_VEC p, BR_VEC n,
+                                    float radius, int object, int flags, int samples) {
+    if (radius<=0 || dot(n,n)<=1e-20f) return BR_VEC{1,1,1};
+    n=BR_NORM(n)*((flags&2) ? -1.f : 1.f);
+    BR_VEC a=bumpAxis(n), b=cross(n,a);
+    unsigned y=unsigned(BR_BITS(ctx.bary.y));
+    unsigned state=unsigned(BR_BITS(ctx.bary.x)) ^ ((y<<16)|(y>>16));
+    state=1664525u*state+1013904223u;
+    float rotation=(state>>8)*(6.28318530718f/16777216.f);
+    state=1664525u*state+1013904223u;
+    float jitter=(state>>8)/16777216.f;
+    float visible=0;
+    for(int i=0;i<samples;++i) {
+        float r2=(i+jitter)/samples, angle=rotation+i*2.39996323f;
+        BR_VEC d=(a*cos(angle)+b*sin(angle))*sqrt(r2)+n*sqrt(1.f-r2);
+        BR_VEC hit=shaderRaycast(tree,p,d,radius,object,(flags&1)!=0,20,
+                                ctx.queryMin,ctx.sourceA,ctx.sourceB,0,0,0,ctx.sourceC);
+        if (hit.x==0) visible+=1.f;
+    }
+    return BR_VEC{1,1,1}*(visible/samples);
 }
 // Cubic disk samples with the three projection axes of Cycles bevel.h.
 BR_NOINLINE BR_VEC shaderBevel(BR_FRAME tree, ShaderContext ctx, BR_VEC p, float radius,
@@ -443,7 +488,7 @@ BR_NOINLINE BR_VEC shaderBevel(BR_FRAME tree, ShaderContext ctx, BR_VEC p, float
         float radial=radius*x, h=sqrt(higher(0,radius*radius-radial*radial));
         angle*=6.28318530718f;
         BR_VEC origin=p+axis*h+(tangent*cos(angle)+bitangent*sin(angle))*radial;
-        sum=sum+shaderRaycast(tree,origin,axis*(-1.f),2*h,object,true,19,0,p,n,radius,radial,prob);
+        sum=sum+shaderRaycast(tree,origin,axis*(-1.f),2*h,object,true,19,0,p,n,radius,radial,prob,BR_VEC{});
     }
     return dot(sum,sum)<=1e-20f ? ctx.normal : BR_NORM(sum)*(ctx.backfacing ? -1.f : 1.f);
 }
@@ -469,9 +514,11 @@ BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners
             BR_VEC o=shaderTriple(inst.y,r), d=shaderTriple(inst.z,r);
             float minT = higher(ctx.queryMin, args.z>=2 ? 1e-5f : 0.f);
             auto tree=program-BR_BITS(args.x);
-            BR_VEC result=args.w>18 ? shaderBevel(tree,ctx,o,r[int(inst.w)],BR_BITS(args.y),int(args.w)-18)
+            BR_VEC result=args.z>=4 ? shaderOcclusion(tree,ctx,o,d,r[int(inst.w)],BR_BITS(args.y),
+                                                      int(args.z),int(args.w)-18)
+                : args.w>18 ? shaderBevel(tree,ctx,o,r[int(inst.w)],BR_BITS(args.y),int(args.w)-18)
                 : shaderRaycast(tree,o,d,r[int(inst.w)],BR_BITS(args.y),int(args.z)%2!=0,int(args.w),
-                                minT,BR_VEC{},BR_VEC{},0,0,0);
+                                minT,BR_VEC{},BR_VEC{},0,0,0,BR_VEC{});
             r[first+i]=shaderFinite(result.x);
             r[first+i+1]=shaderFinite(result.y);
             r[first+i+2]=shaderFinite(result.z);
@@ -829,7 +876,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                         result.film=BR_VEC{r[int(extra.z)],r[int(extra.w)],result.ior};
                     } else if(extra.z!=0) {
                         result.film=shaderTriple(extra.z,r);
-                        result.invAbbe=shaderUnit(result.film.z);
+                        result.invAbbe=(result.glassFlags&4) ? higher(0.f,result.film.z) : shaderUnit(result.film.z);
                         result.film.z=0;
                     }
                     if (result.glassFlags&2) result.boundary = extra.y;
@@ -945,16 +992,10 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
 }
 // Evaluate at the actual triangle sample for both path hits and mesh light samples.
 BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv, BR_VEC fallback,
-                                BR_VEC d, ShaderPath path, float dp) {
+                                BR_VEC position, BR_VEC d, ShaderPath path, float dp) {
     auto entry = data[BR_BITS(data[0].w) + ntri + h];
     if (entry.z == 0) return fallback;
     auto tri = data + 6 + 4 * h;
-    BR_VEC a = BR_GET(tri[0]);
-    BR_VEC e1 = BR_GET(tri[1])-a, e2 = BR_GET(tri[2])-a;
-    if (tri[1].w>=2.f) e2 = ribbonSide(e1,d)*(tri[2].x*(1-uv.x)+tri[2].y*uv.x);
-    BR_VEC position = a + e1 * uv.x + e2 * uv.y;
-    if (tri[1].w>=2.f && curveFlags(tri[1].w,tri[2].z)>=2)
-        position = a + e1 * uv.x + ribbonNormal(e1,d,uv.x,uv.y)*(tri[2].x*(1-uv.x)+tri[2].y*uv.x);
     return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
                          BR_BITS(entry.y), uv, position,
                          shaderContext(tri, corners, BR_BITS(entry.y), uv, d, dp, path),

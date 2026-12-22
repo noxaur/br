@@ -259,3 +259,52 @@ Use the original renderer and exporter at 32 × 32, depth 9, br 2048 spp seed 23
 
 - `camera_polygonal_bokeh` needs only `Icosphere`. With the three authored aperture blades the error is 0.12487 against 0.07134. Set camera DOF aperture blades to zero and it falls to 0.01800 against 0.05550. See also the independent B9 triangle orientation control.
 - `subsurface_thickness` needs only `Plane.001`, whose Thickness input is unlinked. Cycles RMS is 0.03770 and br is black, so RMSE is 0.03770 against 0.02754. Linking Generated → Separate XYZ → X to Thickness on that plane gives identical results. Keeping only `Plane.003` also fails at 0.03811 against 0.02762. Keeping only `Plane` or `Plane.002` gives black on both sides. This is a manual black-frame comparison. The automated reducer correctly declined a signal-preserving witness. The failure does not require a linked Thickness input.
+
+## Camera recheck on ea42a9f
+
+The Linux CPU renderer and exporter from `7bf0462` are identical to the
+corresponding sources merged at `ea42a9f`. Blender 5.3.0 build `02f0899d78e3`
+rendered the pinned inputs at 64 × 64, depth 9, seed 9631, with a box filter.
+The candidate used seed 237. Both exports were free of warnings.
+
+| Scene | Samples on each side | Linear RGB RMSE | Corpus limit | Mean signed difference |
+| --- | ---: | ---: | ---: | ---: |
+| camera_ortho | 256 | 0.002326 | 0.048807 | +0.000021 |
+| camera_ortho with only the candidate Clip Start removed | 256 | 0.052914 | 0.048807 | +0.008469 |
+| camera_equirectangular | 2048 | 0.001030 | 0.089941 | −0.000008 |
+
+Removing only `clip_start 0.400999993` changes 180 pixels and reproduces
+the orthographic failure. The current orthographic export retains the near
+plane. The shifted panorama retains the cube. Its material projects the
+camera-relative position into longitude and latitude and feeds those values
+to the radiance closure. The original +11.43% brightness difference is
+now −0.0033% with the cube present.
+
+To reproduce, use the pinned files in the offline cache and the shared CPU
+queue. The orthographic SHA-256 is
+`87fd75110c77993b0c1a98e5643435037c76c65bcf8ce1e83411d5dd1e5af418`.
+The panorama SHA-256 is
+`6ae6979ed16c1fc726a3001162b0ca5c8ae658b3a218947ed6f24f5edd1ef5a6`.
+
+```sh
+cache="$PWD/build/corpus/cache/blender"
+for id in camera_ortho camera_equirectangular; do
+    n=256
+    if [ "$id" = camera_equirectangular ]; then n=2048; fi
+    dir="$PWD/build/recheck-$id"
+    blender -b --factory-startup --disable-autoexec --offline-mode -t 2 --python-exit-code 1 \
+        -P tools/blender/corpus.py -- "$cache/camera/$id.blend" "$dir" --root "$cache" \
+        --size 64 --spp "$n" --depth 9 --seed 9631 --mutation-seed 237
+    build/br "$dir/scene.br" "$dir/br.pfm" 64 64 "$n" 9 237
+done
+dir=build/recheck-camera_ortho
+sed '/^clip_start /d' "$dir/scene.br" > "$dir/noclip.br"
+build/br "$dir/noclip.br" "$dir/noclip.pfm" 64 64 256 9 237
+python3 - <<'PY'
+from pathlib import Path
+from tools.corpus_images import compare
+for path in Path("build").glob("recheck-camera_*/*.pfm"):
+    if path.name in ("br.pfm", "noclip.pfm"):
+        print(path, compare(path.with_name("cycles.pfm"), path))
+PY
+```

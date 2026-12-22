@@ -137,8 +137,8 @@ lattice shape, three output IDs, attribute count, active count and sorted X-fast
 A hidden mask selects camera, diffuse, glossy, transmission, phase and shadow visibility. See docs/medium-fields.md.
 Glass, including Beckmann, and shadow-ray mixes compile to surface closures. Ray Portal
 takes color, position and direction expressions. Linked Principled transmission uses the same closure program.
-A constant smooth Principled boundary uses the joint glass instruction. Thin film, dispersion and anisotropic glass use RGB optical
-approximations. The medium suffix marks glass whose
+A constant smooth Principled boundary uses the joint glass instruction. Principled dispersion samples one wavelength per path.
+Thin film and anisotropic glass use RGB optical approximations. The medium suffix marks glass whose
 material has a Volume: when the object holds only that closed glass and the Volume is supported, its Volume
 exports as "medium ... interior [emission Er Eg Eb]" over the object's world bounds. Only path segments
 inside its named boundary see that volume. The optional camera flag initializes a submerged camera.
@@ -431,7 +431,7 @@ class ShaderGraph:
     def check_capacity(self):
         # Match Builder's byte addresses before committing an export. Texture
         # instructions store three components even for a scalar result.
-        triples = {"bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
+        triples = {"occlusion", "bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
                    "window", "attribute", "image", "tangent_normal", "bump", "uv", "position", "combine",
                    "fractal_color", "fractal4_color", "gabor", "voronoi_color", "voronoi_position",
                    "voronoi1_color", "voronoi1_w", "voronoi4_color", "voronoi4_position",
@@ -709,8 +709,8 @@ class ShaderGraph:
             dispersive = active("Transmission Dispersion Scale")
             if not (dispersive or active("Thin Film Thickness") or active(amount)):
                 return ()
-            inv_abbe = (self.emit("div", read(inputs["Transmission Dispersion Scale"]),
-                                  read(inputs["Transmission Dispersion Abbe Number"])) if dispersive else self.constant(0))
+            inv_abbe = (self.emit("div", self.saturate(read(inputs["Transmission Dispersion Scale"])),
+                                  self.emit("max", read(inputs["Transmission Dispersion Abbe Number"]), self.constant(0))) if dispersive else self.constant(0))
             direction = tangent_axis() if active(amount) else self.constant((0, 0, 0))
             return ("optics", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), inv_abbe,
                     read(inputs[amount]), read(inputs[rotation]), direction)
@@ -1731,39 +1731,6 @@ class ShaderGraph:
             return self.emit("div", self.sum_components(value), self.constant(3))
         return value
 
-    def bake_occlusion(self, node):
-        # A static vertex field, cosine weighted around the evaluated normal.
-        from mathutils.bvhtree import BVHTree
-        mesh, world = self.render_mesh, self.world
-        points = [world @ v.co for v in mesh.vertices]
-        faces = [tuple(t.vertices) for t in mesh.loop_triangles]
-        if not node.only_local:
-            for inst in self.depsgraph.object_instances:
-                other = inst.object
-                if (not inst.show_self or other.type != "MESH" or not other.visible_shadow or
-                        (other.original == self.ob.original and inst.matrix_world == world)):
-                    continue
-                base = len(points)
-                points.extend(inst.matrix_world @ v.co for v in other.data.vertices)
-                faces.extend(tuple(base+i for i in t.vertices) for t in other.data.loop_triangles)
-        tree = BVHTree.FromPolygons(points, faces, all_triangles=True)
-        distance = node.inputs["Distance"].default_value or getattr(getattr(self.depsgraph.scene_eval.world, "light_settings", None), "distance", 0.0)
-        count = max(32, node.samples)
-        directions = []
-        for i in range(count):
-            a, r = i*2.399963229728653, math.sqrt((i+.5)/count)
-            directions.append(Vector((r*math.cos(a), r*math.sin(a), math.sqrt(1-r*r))))
-        nm = world.to_3x3().inverted().transposed()
-        values = []
-        for v, p in zip(mesh.vertices, points):
-            n = (nm @ v.normal).normalized()
-            if node.inside:
-                n.negate()
-            rot = n.to_track_quat("Z", "Y")
-            origin = p + n * 1e-5
-            values.append(sum(tree.ray_cast(origin, rot @ d, distance)[0] is None for d in directions)/count)
-        return values
-
     def strand_slot(self, key):
         if key not in self.strand_channels:
             if len(self.strand_channels) >= 8:
@@ -1784,9 +1751,6 @@ class ShaderGraph:
 
     def attribute_records(self, mesh, triangle, frames, corners, normal_matrix):
         for name in self.attributes:
-            if isinstance(name, bpy.types.ShaderNodeAmbientOcclusion):
-                yield " graph_attr " + f(*(x for i in triangle.vertices for x in ((self.occlusion[name][i],)*3 + (1,))))
-                continue
             if name is OBJECT_NORMAL:
                 normals = [(corners[i].vector if corners else mesh.loops[i].normal)
                            if triangle.use_smooth else triangle.normal for i in triangle.loops]
@@ -1940,14 +1904,19 @@ class ShaderGraph:
             return self.constant(frame if socket.identifier == "Frame" else
                                  frame * scene.render.fps_base / scene.render.fps)
         if kind == "AMBIENT_OCCLUSION":
-            if self.render_mesh is None or node.inputs["Normal"].is_linked or node.inputs["Distance"].is_linked:
-                raise ValueError("ambient occlusion requires mesh normals and constant distance")
+            if self.render_mesh is None or not hasattr(self, "query_object"):
+                raise ValueError("ambient occlusion requires a mesh surface")
             self.per_instance = True
-            if not hasattr(self, "occlusion"):
-                self.occlusion = {}
-            if node not in self.occlusion:
-                self.occlusion[node] = self.bake_occlusion(node)
-            value = self.emit("attribute", self.attribute_slot(node))
+            flags = int(node.only_local) | (int(node.inside) << 1)
+            distance = node.inputs["Distance"]
+            if not distance.is_linked and distance.default_value == 0:
+                settings = getattr(self.depsgraph.scene_eval.world, "light_settings", None)
+                radius = self.constant(getattr(settings, "distance", 0.))
+            else:
+                radius = read(distance)
+            normal = node.inputs["Normal"]
+            axis = read(normal) if normal.is_linked else self.emit("normal")
+            value = self.emit("occlusion", radius, axis, str(self.query_object), str(flags), str(node.samples))
             if socket.identifier == "AO":
                 return self.emit("x", value)
             return self.emit("mul", value, read(node.inputs["Color"]))
@@ -6301,7 +6270,7 @@ def sampled_points(inst, frozen, sample):
     return None
 
 
-def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
+def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_attributes):
     # Blender's modern Curves data is not a Mesh. Cycles reads its control points as Catmull-Rom keys with
     # per-point radii and shades every curve with the first material slot (blender/curves.cpp). Legacy beveled
     # Curve objects still use to_mesh.
@@ -6318,8 +6287,8 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
     CLAMP_FACTS["surfaces"][name] = "curves on " + ob.name
     radii = data.attributes.get("radius")
     segments = sum(max(c.points_length - 1, 0) for c in data.curves)
-    # Keep sampled mesh lights for small emissive tubes. Analytic round
-    # segments have no triangle area for the mesh light distribution.
+    # Preserve small emissive tube meshes and their existing shading normals.
+    # Large round segments participate in direct lighting analytically.
     native = not ribbon and (" emission " not in mats[name] or segments * 16 > MODERN_TRIANGLES)
     if native:
         sides, divisions = 8, 8
@@ -6376,7 +6345,18 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
         if len(points) < 2 or any(a[:3] == b[:3] for a, b in zip(points, points[2:])):
             continue
         channels = []
-        for field in graph.strand_channels:
+        # Named Raycast fields follow material channels, in reverse
+        # order like mesh corner records. Reserve missing fields too.
+        if len(graph.strand_channels) + len(query_attributes) > 8:
+            raise ValueError("Raycast and local attributes exceed eight strand fields")
+        fields = list(graph.strand_channels)
+        for attr_name in reversed(query_attributes):
+            attr = data.attributes.get(attr_name)
+            fields.append(("query", attr_name) if attr and attr.domain in {"POINT", "CURVE"} else None)
+        for field in fields:
+            if field is None:
+                channels.append([(0, 0, 0, 0)] * len(points))
+                continue
             if field == "dimensions":
                 channels.append([(lengths[-1], width, 0, 1) for width in widths])
             elif isinstance(field, tuple):
@@ -6937,8 +6917,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "CURVES":
             start = len(tris)
-            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs, sampled_points(inst, frozen, sample))
-            objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
+            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs,
+                          sampled_points(inst, frozen, sample), query_attributes)
+            options = link_options(ob, groups, shadows, inst)
+            if not getattr(ob, "visible_raycast", True):
+                options += " noraycast"
+            objects = linked_instance(tris, start, assets, mw, motion, objects, options)
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
             message = "object %s: Grease Pencil skipped, its strokes are not exported" % ob.name
@@ -7145,7 +7129,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if not getattr(ob, "visible_raycast", True):
             options += " noraycast"
         tagged = tagged or bool(options) or any(
-            op in {"raycast", "bevel"} for n in names if n in graphs for op, *_ in graphs[n].nodes)
+            op in {"raycast", "bevel", "occlusion"} for n in names if n in graphs for op, *_ in graphs[n].nodes)
         if tagged:
             tris.append("object %d" % objects + options)
             objects += 1
@@ -7978,6 +7962,21 @@ def _evaluate_render(scene, extract):
     return _CollectEngine.result
 
 
+def has_dispersion(tris):
+    """The optics tuple stores inverse Abbe after film thickness and index."""
+    zeros = set()
+    for line in tris:
+        if not line.startswith("node "):
+            continue
+        tokens = line.split()
+        if tokens[3] == "value" and float(tokens[4]) == 0:
+            zeros.add((tokens[1], tokens[2]))
+        if tokens[3] in {"closure_transmission", "closure_transmission_medium"} and "optics" in tokens[4:]:
+            if (tokens[1], tokens[tokens.index("optics", 4) + 3]) not in zeros:
+                return True
+    return False
+
+
 def has_glass(mats, tris):
     # Unsupported open meshes can leave unused glass materials. Check the actual faces.
     glass = {n for n, record in mats.items() if " glass " in record}
@@ -8057,13 +8056,15 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     # A camera sample can land arbitrarily close to a pole of a signed
     # radiance expression. Use the Cycles raster draws for emission programs
     # with only Lambertian surroundings, where the sampler covers every BSDF.
-    # General scattering, light trees and explicit jitter have their own draws.
+    # Dispersive highlights also need aligned camera, wavelength and glass draws.
     if (cy.pixel_filter_type == "BOX" and cy.sampling_pattern == "AUTOMATIC"
-            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur
-            and not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())):
-        closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
-        if "closure_radiance" in closures and closures <= {
-                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}:
+            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur):
+        emission_only = not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())
+        if emission_only:
+            closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
+            emission_only = "closure_radiance" in closures and closures <= {
+                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}
+        if emission_only or has_dispersion(tris):
             lines.append("sampler cycles_5_3_box")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:
@@ -8372,7 +8373,6 @@ def compatibility_report(path, scene_path):
                     tokens = line.split()
                     start = tokens.index("optics", 4) + 1
                     for feature, idx, detail in (("thin_film", 0, "RGB interference model"),
-                                                 ("dispersion", 2, "RGB wavelength sampling"),
                                                  ("anisotropy", 3, "Anisotropic GGX approximation")):
                         if (tokens[1], tokens[start+idx]) not in zero_nodes:
                             issue(feature, "approximated", detail)

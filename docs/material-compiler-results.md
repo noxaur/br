@@ -120,8 +120,8 @@ scan passed the Metal replay.
 - Bump Glass and Normal Map Displaced still exceed the RGB limit. The
   normal chains now export, but the displacement differentials and
   refracted paths need further comparison.
-- Principled Dispersion still exceeds the limit. The RGB approximation
-  cannot reproduce wavelength sampling.
+- Principled Dispersion still exceeds the 32-sample limit. See the
+  [wavelength replay](#wavelength-replay) for the point-light isolation.
 - Light Path Ray Depth still exceeds the limit. The portal now executes.
   A diagnostic render isolated bright differences around spot lighting
   after glossy bounces. The scored run retains the original lights and
@@ -203,3 +203,30 @@ for family in sphere-light ray-visibility medium-light-noise; do
     python3 tests/blackbox.py build/br-cuda --only "$family" --seed 361 -v
 done
 ```
+
+### Wavelength replay
+
+The Principled transmission closure samples a continuous wavelength and
+uses the daylight-weighted CIE observer to accumulate signed linear RGB.
+The standalone glass closure keeps its three-band CLI behavior. The public
+edge tests exercise both cases, including a negative blue response, an
+index-matched pane and roulette on a blue transmission path.
+
+Run `python3 tests/surface_optics.py build/br --seed 4703` with Blender
+5.3.0 `02f0899d78e3`. On Mac CPU and Metal all 44 CLI cases passed.
+Against live Cycles the single-interface Abbe case measured RGB RMSE
+0.01677 and 0.01678 respectively. The stacked case measured 0.02093 and
+0.02088. The limit is 0.035.
+
+The pinned `principled_bsdf/principled_bsdf_dispersion.blend` still has
+a bright point-light residual. At 64 × 64, depth 9 and seed 237, the Mac
+CPU replay with matched Automatic Box draws measured 6.20347 against
+2.62958 at 32 spp and 0.64495 against 1.13197 at 256 spp. The 32-sample
+failure remains open.
+
+In a separate isolation run before matching the draws and correcting
+normal-incidence Fresnel, the 256-sample CPU pair measured 4.59948.
+Hiding only the point light in both renderers gave 0.01923 against
+0.03912. Setting only the Glass material's Transmission Dispersion Scale
+to zero gave 0.33786 against 1.25727. Combining the two changes gave
+0.00456 against 0.03906. These controls leave the scored input intact.

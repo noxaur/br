@@ -272,8 +272,7 @@ __device__ __forceinline__ int sampleEmitter(const V* em, float u, float v, floa
   float c0 = lo ? em[lo].x : 0.0f, span = em[1 + lo].x - c0;
   u = span > 0.0f ? fminf((u - c0) / span, 0.99999994f) : 0.0f;
   int li = __float_as_int(em[1 + lo].y);
-  float su = sqrtf(u);
-  lb = make_float2(su * (1 - v), su * v);
+  lb = make_float2(u,v);
   density = em[1 + lo].z;
   return li;
 }
@@ -282,7 +281,7 @@ __device__ __forceinline__ int sampleEmitter(const V* em, float u, float v, floa
 // the radiance, or with a nonzero w (a one-based Map Range, negative when unclamped) Emission Color times
 // the Map Range of the mr texel's blue channel. Out of line so BSDF hits and light samples share one body.
 static __device__ __noinline__ P3 emittedAt(const V* data, const V* corners, int ntri, int h, float2 uv,
-                                             P3 d, ShaderPath path, float dp = 0) {
+                                             P3 position, P3 d, ShaderPath path, float dp = 0) {
   V e = data[__float_as_int(data[1].w) + h];
   P3 le = mk(e);
   if (int k = __float_as_int(e.w)) {
@@ -293,7 +292,7 @@ static __device__ __noinline__ P3 emittedAt(const V* data, const V* corners, int
     if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
     le = le * strength;
   }
-  return (int(data[5].z) & 1024) ? shaderEmission(data, corners, ntri, h, uv, le, d, path, dp) : le;
+  return (int(data[5].z) & 1024) ? shaderEmission(data, corners, ntri, h, uv, le, position, d, path, dp) : le;
 }
 // Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
 __device__ __forceinline__ float emitterDensity(const V* em, int h) {
@@ -703,15 +702,16 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     sobol2(key, mask, (unsigned)s, 0x28000000u + (unsigned)b + shift, u, v);
     int li = sampleEmitter(data + table, u, v, lb, density);
     const V* lt = data + 6 + 4 * li;
-    P3 l = mk(lt[0]) + (mk(lt[1])-mk(lt[0])) * lb.x + (mk(lt[2])-mk(lt[0])) * lb.y - x;
+    EmitterPoint sample=emitterPoint(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,x,lb.x,lb.y,density);
+    lb=make_float2(sample.u,sample.v);
+    P3 l=sample.offset;
     float r2 = dot(l, l);
     if (r2 > 0.0f) {
       float r = sqrtf(r2), t;
       l = l * (1.0f / r);
-      float facing = fabsf(dot(triNormal(lt), l));
       float2 uv;
       int k = trace(scene, x, l, r * 1.001f, false, t, uv, true);
-      if (facing > 0.0f && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k < 0 || k == li || t >= r)) {
+      if (sample.pdf>0 && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k < 0 || k == li || t >= r)) {
         int special = __float_as_int(lt[3].w);
         P3 e;
         if (special < 0 && corners[3*(-special-1)].w == 2) {
@@ -720,11 +720,11 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
           float strength = fmaxf(gate[0].z, gate[0].y + gate[0].x * float(path.diffuse));
           for (int n=1; n<=2; ++n) strength *= float(path.portals)>gate[n].x ? gate[n].z : gate[n].y;
           e = c*c*strength;
-        } else e = emittedAt(data, corners, job.ntri, li, lb, l, lightPath(path,crossings,r,false));
+        } else e = emittedAt(data, corners, job.ntri, li, lb, x+sample.offset, l, lightPath(path,crossings,r,false));
         P3 tr = transmittance(media, nmOut, x, l, r);
         if (passOn)
           tr = tr * lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, l, r, inside, 0, nullptr, li,false,path,emitterGroup(data,li));
-        sum = sum + volumeClamp(attenuate(e, tr) * (angular(dot(d, l)) * facing / (density * r2)),pathWeight,cap);
+        sum = sum + volumeClamp(attenuate(e, tr) * (angular(dot(d, l)) / sample.pdf),pathWeight,cap);
       }
     }
   }
@@ -892,7 +892,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
                   P3 le=mk(0,0,0);
                   if(target<0) {
                       if(!(int(data[5].z)&64)) le=worldRadiance(data,wi)*skyFactor(data,wi,arrival);
-                  } else if(__float_as_int(data[1].w)!=0) le=emittedAt(data,corners,job.ntri,target,uv,wi,arrival);
+                  } else if(__float_as_int(data[1].w)!=0) le=emittedAt(data,corners,job.ntri,target,uv,p+wi*end,wi,arrival);
                   int count=inside ? nmAll : nmOut;
                   P3 light=transmittance(media,count,p,wi,end,inside,4)*le;
                   if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
@@ -1201,7 +1201,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   const V* em = __float_as_int(data[2].w) ? data + __float_as_int(data[2].w) : nullptr;
   float minPdf = INFINITY;
   float bsdfPdf = 0;  // solid-angle pdf of the BSDF sample that produced d (b > 0)
-  int spectralChannel = -1;
+  float wavelength = 0;
   bool noMis = false;  // no mesh light sample matches this direction
   int limits = ClampHits ? __float_as_int(data[5].w) : 0;
   // data[limits].z (gpu.rs): 0 per contribution, 1 uniform, 2 tree point clamp (br_render only).
@@ -1317,12 +1317,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       int offset = __float_as_int(media[-1].z);
       if (offset) L = L + capHit(T * volumeEmission(media, nm, offset, o, d, tend, inside,rayKind),cap);
       T = T * transmittance(media, nm, o, d, tend, inside,rayKind);
-      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;  // opaque: nothing further can add light
+      if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;  // opaque: nothing further can add light
     }
     // Integrate the last uncompensated transparent roulette trial.
     float matteProbability=1;
     if(filmPass==FILM_MATTE_ALPHA && crossings>data[job.camera_offset+5].x && survival>0) {
-        matteProbability=fminf(1.f,sqrtf(fmaxf(T.x,fmaxf(T.y,T.z))/survival));
+        matteProbability=fminf(1.f,sqrtf(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z)))/survival));
         survival*=matteProbability;
         if(h>=0 && __float_as_int(data[1].w)) {
             auto emission=data[__float_as_int(data[1].w)+h];
@@ -1381,9 +1381,10 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (emitterGroup(data,lamp)!=bit || !__float_as_int(data[1].w)) continue;
       ShaderPath q=path;
       q.distance=pathDistance-t+distance;
-      P3 le=emittedAt(data,corners,job.ntri,lamp,bary,d,q,rayDP+distance*rayDD);
+      P3 le=emittedAt(data,corners,job.ntri,lamp,bary,o+d*distance,d,q,rayDP+distance*rayDD);
       if (em && !noMis) {
-        float pdf=emitterDensity(em,lamp)*q.distance*q.distance/fabsf(dot(hitNormal(tri+4*lamp,d),d));
+        const V* lt=tri+4*lamp;
+        float pdf=emitterPdf(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,o-d*(pathDistance-t),d,q.distance,emitterDensity(em,lamp));
         le=le*misPower(bsdfPdf,pdf);
       }
       L=L+capHit(T*le,cap);
@@ -1393,14 +1394,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 beforeEmission=L;
     if(holdout && !hasTint) { coverage-=filmMeanRGB(T); break; }
     if (!holdout && sk >= 0 && __float_as_int(data[1].w)) {
-      P3 le = emittedAt(data, corners, job.ntri, h, uv, d, shaderPath, rayDP + t*rayDD);
+      P3 le = emittedAt(data, corners, job.ntri, h, uv, o+d*t, d, shaderPath, rayDP + t*rayDD);
       if (b > 0 && !noMis && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
         // Triangles missing from the table (zero probability) keep full weight.
         float density = emitterDensity(em, h);
         if (density > 0.0f) {
-          float facing = fabsf(dot(hitNormal(tri + 4 * h, d), d));
-          le = le * misPower(bsdfPdf, density * pathDistance * pathDistance / facing);
+          const V* lt=tri+4*h;
+          float pdf=emitterPdf(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,o-d*(pathDistance-t),d,pathDistance,density);
+          le = le * misPower(bsdfPdf,pdf);
         }
       }
       L = L + capHit(T * le, cap);
@@ -1421,6 +1423,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       T = T * (1.f / probability);
     }
     if(filmPass==FILM_DIRECT && b>0 && !hasTint) break;
+    float baseIor=0;
     ShaderSurface lobe={};
     bool composed = false;
     if (worldFlags & 1024) {
@@ -1450,14 +1453,16 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             if(dot(lobe.holdout,mk(1,1,1))==3) { L=beforeEmission; break; }
         }
         if(lobe.weight==0) break;
-        if (lobe.invAbbe>0) {
-          if (spectralChannel<0) {
+        if (lobe.invAbbe>0 && lobe.ior!=1) {
+          if(lobe.glassFlags&4) baseIor=lobe.ior;
+          if (wavelength==0) {
             float band, unusedBand;
-            sobol2(key, mask, (unsigned)s, 0x5a000000u, band, unusedBand);
-            spectralChannel = int(3*band);
-            T = T*mk(spectralChannel==0 ? 3.f:0.f, spectralChannel==1 ? 3.f:0.f, spectralChannel==2 ? 3.f:0.f);
+            if (cyclesBoxMode) band=cyclesDraw(sequence,28).x; else sobol2(key, mask, (unsigned)s, 0x5a000000u, band, unusedBand);
+            SpectralDraw draw=spectralDraw(data,job.ntri,band,(lobe.glassFlags&4)!=0);
+            wavelength=draw.wave;
+            T=T*draw.rgb;
           }
-          lobe.ior = dispersedIndex(lobe.ior,lobe.invAbbe,spectralChannel);
+          lobe.ior = dispersedIndex(lobe.ior,lobe.invAbbe,wavelength);
         }
         T = T * lobe.weight * lobe.attenuation;
         if(lobe.portal && !lobe.crossing) {
@@ -1568,7 +1573,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             if (s2 < 1.0f) {  // otherwise total internal reflection
               ct = sqrtf(1.0f - s2);
               float rs = (eta * ci - ct) / (eta * ci + ct), rp = (ci - eta * ct) / (ci + eta * ct);
-              F = .5f * (rs * rs + rp * rp);
+              F = dispersiveFresnel(.5f * (rs * rs + rp * rp),eta,baseIor);
             }
             if (film.x>0) F = filmMean(filmFresnel(ci,film));
             reflect = !(r1 >= F);
@@ -1581,7 +1586,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         gf = {n, d*(-1.f), composed ? lobe.base : mk(tri[4*h+3]), ior == 1 ? 0.f : fmaxf(alpha, alphaFloor), ior, enter ? ior : 1/ior,
               sp.y < 0 ? 1.f : sp.y, sp.y >= 0,
               !path.fromDiffuse || !(worldFlags & 256), !path.fromDiffuse || !(worldFlags & 512),
-              lobe.tangent, film, lobe.aspect, lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction), sheet ? (reflect ? 1 : -1) : 0};
+              lobe.tangent, film, lobe.aspect, lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),baseIor, sheet ? (reflect ? 1 : -1) : 0};
         if(sheet) { gf.tint=se.tint; gf.alpha=fmaxf(alpha,alphaFloor); }
         if (!composed) gf.tint = glassCompensate(gf, corners + 3 * (-sk - 1), enter);
         if (gf.alpha > 0) {
@@ -1625,7 +1630,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           Principled e = glassSampleEval(gf, gs);
           if (!(e.pdf > 0)) break;
           T = T * e.f * (1/e.pdf);
-          if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0)) break;
+          if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0)) break;
           minPdf = fminf(minPdf, e.pdf);
           if (sp.z != 0 && !gs.reflect) {
             inside = crossBoundary(inside, sp.z, enter);
@@ -1649,7 +1654,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           if (!(reflect ? gf.allowReflect : gf.allowRefract)) break;
           if (film.x>0) T = T*filmWeight(-dot(n,d),film,reflect);
           if (!(reflect && sp.y >= 0.0f)) T = T * gf.tint;
-          if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+          if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;
           // Transmission through `medium` glass (sp.z) moves the path in or out of its interior media.
           if (sp.z != 0.0f && !reflect) {
             inside = crossBoundary(inside, sp.z, enter);
@@ -1687,7 +1692,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           }
         }
         T = T * tint;
-        if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+        if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;
         path.portals=++portals;
         ++crossings;
         --b;
@@ -2022,7 +2027,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         P3 tl = target.w;
         float ratio = target.ratio;
         float d2 = dot(tl, tl), dist = sqrtf(d2);
-        P3 wl = tl * (1.0f / dist);
+        P3 wl = tl * (dist>0 ? 1.0f / dist : 0.f);
         float c = (ms.hair.kind ? 1.0f : dot(n, wl)) * target.projection, ts;
         if (pair) c /= l ? pmf1 : pmf0;
         if (ratio > 0.0f) {
@@ -2169,13 +2174,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float density;
       int li = sampleEmitter(em, u, v, lb, density);
       // A Map Range emitter is evaluated where it is sampled; a dark point needs no shadow ray.
-      P3 le1 = mk(tri[4 * li + 1]) - mk(tri[4 * li]), le2 = mk(tri[4 * li + 2]) - mk(tri[4 * li]);
-      P3 tl = mk(tri[4 * li]) + le1 * lb.x + le2 * lb.y - p;
+      const V* lt=tri+4*li;
+      EmitterPoint sample=emitterPoint(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,p,lb.x,lb.y,density);
+      lb=make_float2(sample.u,sample.v);
+      P3 tl=sample.offset;
       float d2 = dot(tl, tl), dist = sqrtf(d2);
-      P3 wl = tl * (1.0f / dist);
-      P3 e = li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
+      P3 wl = tl * (dist>0 ? 1.0f / dist : 0.f);
+      P3 e = sample.pdf>0 && li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, p+tl, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
       if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
-        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = ms.hair.kind ? 1.0f : dot(n, wl);
+        float c = ms.hair.kind ? 1.0f : dot(n, wl);
         float shadow = mapped && c > 0.0f ? (glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) : 1.0f, ts;
         float2 suv;
         // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
@@ -2183,9 +2190,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // distance in front of the emitter is the closest hit, so it shadows without a margin.
         // A closest shadow query: noshadow triangles are passed through.
         int k;
-        if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
+        if (d2 > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
             (emitterGroup(data,li) || (k = trace(scene, p, wl, dist * 1.001f, false, ts, suv, true)) < 0 || k == li || ts >= dist)) {
-          float lp = density * d2 / facing;
+          float lp = sample.pdf;
           P3 f;
           float bp;
           if (principled) {
@@ -2208,7 +2215,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     }
     if (!principled) {
       T = T * alb;  // cosine-weighted sampling: (albedo/pi)*cos/pdf == albedo
-      if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
+      if (fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) <= 0.0f) break;
     }
     float r1, r2;  // r1: azimuth (principled: lobe, then azimuth), r2: radius squared or GGX polar
     sobol2(key, mask, (unsigned)s, (sk < 0 ? 0x48000000u : 1u) + (unsigned)b, r1, r2);
@@ -2225,7 +2232,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (!(hs.pdf > 0.0f)) break;
       d = hs.wo;
       T = T * hs.weight;
-      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+      if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;
       if (dot(ng, d) < 0) p = p - ng * 2e-4f;
       hairReflect = hs.reflected;
       diffuse = false;
@@ -2240,7 +2247,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       d = norm(n * (2.f * co) - wo);
       if ((index || mapped) && dot(ng, d) <= 0) break;
       T = T * principledDelta(alb, metallic, co, ms, pick);
-      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.f)) break;
+      if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.f)) break;
       worldMask = worldVisibility(worldFlags, 64);
       previousExcluded=excluded;
       lightRay = 1;
@@ -2252,7 +2259,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       worldMask = principledWorldVisibility(worldFlags, alb, metallic, a2, n, wo, d, ms);
       T = T * e.f * (dot(n, d) / e.pdf);
       bsdfPdf = e.pdf;
-      if (!(fmaxf(T.x, fmaxf(T.y, T.z)) > 0.0f)) break;
+      if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;
     } else {
       float r = sqrtf(r2), ph = 6.28318530718f * r1;
       if ((worldFlags & 65536) && sk>=0 && !lobe.translucent) {
@@ -2271,7 +2278,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     // A sampled glossy lobe takes no bump shadowing term (B18).
     if (mapped && diffuse) {
       T = T * bumpShadowingOnce(ns, n, d);
-      if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.0f) break;
+      if (fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) <= 0.0f) break;
     }
     rayDD = fmaxf(rayDD, bumpWiden());
     o = p;

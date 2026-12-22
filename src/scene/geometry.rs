@@ -132,6 +132,35 @@ fn sphere_axis(d: V) -> V {
 }
 
 impl Triangle {
+    // Octahedral unit-vector encoding. Two 11-bit components and two flag
+    // bits fit exactly in a float, including when Metal flushes subnormals.
+    pub fn curve_direction(v: V) -> u32 {
+        let v = v * (v.0.abs() + v.1.abs() + v.2.abs()).recip();
+        let encode = |a: f64, b: f64| {
+            let x = if v.2 < 0. {
+                (1. - b.abs()).copysign(a)
+            } else {
+                a
+            };
+            (x * 1023.).round() as i32 + 1023
+        };
+        (encode(v.0, v.1) + (encode(v.1, v.0) << 11)) as u32
+    }
+
+    /// Shared device representation for path and shader intersections.
+    pub fn curve_record(&self) -> (f32, [f32; 3]) {
+        let (tag, code) =
+            self.curve_tangents
+                .as_ref()
+                .map_or((2, u32::from(self.curve_flags)), |axes| {
+                    (
+                        3 + Self::curve_direction(axes[0]),
+                        4 * Self::curve_direction(axes[1]) + u32::from(self.curve_flags),
+                    )
+                });
+        (tag as f32, [self.radii[0], self.radii[1], code as f32])
+    }
+
     pub fn curve_axis(&self, u: f64) -> V {
         self.curve_tangents
             .as_ref()
@@ -150,7 +179,9 @@ impl Triangle {
                 return None;
             }
             let x = sphere_axis(d);
-            return Some((t - (h / dd).sqrt(), q.dot(x) / r0, q.dot(d.cross(x)) / r0));
+            let dt = (h / dd).sqrt();
+            let hit = if t < dt { t + dt } else { t - dt };
+            return Some((hit, q.dot(x) / r0, q.dot(d.cross(x)) / r0));
         }
         if self.curve_flags < 2
             && let Some(tangents) = &self.curve_tangents
@@ -298,6 +329,9 @@ impl Scene {
         }
         for instance in self.geometry.instances.iter().filter(|i| i.close.is_some()) {
             instance.apply(&mut self.triangles, &mut self.normals, time)?;
+        }
+        if self.geometry_motion() {
+            crate::shader::raycast::attach(self)?;
         }
         Ok(())
     }

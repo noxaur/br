@@ -139,7 +139,7 @@ impl Transport {
             return true;
         }
         self.last_trial = depth;
-        let p = weight.largest().max(0.).sqrt().min(1.);
+        let p = weight.map(f64::abs).largest().sqrt().min(1.);
         if draw(depth) >= p {
             return false;
         }

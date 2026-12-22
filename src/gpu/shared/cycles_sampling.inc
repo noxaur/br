@@ -30,8 +30,8 @@ BR_FN BR_VEC cyclesDraw(unsigned index,unsigned set) {
     unsigned h=(set^(set>>16))*0x21f0aaadu;
     h=(h^(h>>15))*0xd35a2d97u;
     unsigned family=h^(h>>15)^0xe6fe3bebu;
-    // Roulette uses the scalar family, distinct from both camera and BSDF draws.
-    if(set!=0 && set%16==0) {
+    // Roulette and wavelength sampling use the scalar family, distinct from both camera and BSDF draws.
+    if(set==28 || (set!=0 && set%16==0)) {
         unsigned lane=BR_REVERSE(cyclesPermute(BR_REVERSE(index),family^0xbff95bfeu,false));
         return BR_VEC{cyclesLane(lane,family^0x635c77bdu),0,0};
     }

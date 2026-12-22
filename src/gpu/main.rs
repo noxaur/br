@@ -45,21 +45,6 @@ unsafe extern "C" {
     fn br_render_grouped(job: Job, buffers: Buffers) -> i32;
 }
 
-// Octahedral unit-vector encoding. Two 11-bit components and two flag
-// bits fit exactly in a float, including when Metal flushes subnormals.
-fn curve_direction(v: Vec3) -> u32 {
-    let v = v * (v.0.abs() + v.1.abs() + v.2.abs()).recip();
-    let encode = |a: f64, b: f64| {
-        let x = if v.2 < 0. {
-            (1. - b.abs()).copysign(a)
-        } else {
-            a
-        };
-        (x * 1023.).round() as i32 + 1023
-    };
-    (encode(v.0, v.1) + (encode(v.1, v.0) << 11)) as u32
-}
-
 fn frame(v: Vec3) -> Frame {
     [v.0 as f32, v.1 as f32, v.2 as f32, 0.]
 }
@@ -371,7 +356,7 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             if let Some(axes) = &t.curve_tangents {
                 // Shading only. The tessellated tube keeps triangle traversal.
                 let start = corners.len() - 3;
-                corners[start][3] = (1 + curve_direction(axes[0])) as f32;
+                corners[start][3] = (1 + br::Triangle::curve_direction(axes[0])) as f32;
             }
         }
         if let Some(i) = t.noise_ramp {
@@ -496,12 +481,9 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         if t.has_radii() {
             // b.w = 2.0 (index 2^30) is beyond the corner buffer's maximum
             // triplet index. Keep c.w for all existing shadow visibility flags.
-            b[3] = 2.;
-            c[..3].copy_from_slice(&[t.radii[0], t.radii[1], f32::from(t.curve_flags)]);
-            if let Some(axes) = &t.curve_tangents {
-                b[3] = (3 + curve_direction(axes[0])) as f32;
-                c[2] = (4 * curve_direction(axes[1]) + u32::from(t.curve_flags)) as f32;
-            }
+            let (tag, radii) = t.curve_record();
+            b[3] = tag;
+            c[..3].copy_from_slice(&radii);
         }
         data.extend([a, b, c, color]);
         if !scene.exclusions.is_empty() {
@@ -628,6 +610,8 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             let start = data.len();
             data.resize(start + shader_materials.len(), [0.; 4]);
             let mut offsets = vec![0; scene.materials.len()];
+            // Both GPU traces read the observer table just past the two per-hit arrays.
+            data.extend(br::spectrum::CIE_D65);
             let query_table = data.len();
             if let Some(tree) = scene
                 .shaders
