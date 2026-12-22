@@ -527,6 +527,54 @@ def area_spread():
     lamp("AREA", (0, 0, 1.5), 60., size=.6, spread=math.radians(30))
 
 
+def ellipse_witness(degrees, mis):
+    import bpy
+    camera = bpy.context.scene.camera.data
+    camera.type = "ORTHO"
+    camera.ortho_scale = 2
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    light = lamp("AREA", (0, 0, 1.5), 6., shape="ELLIPSE", size=1.5, size_y=.75,
+                 spread=math.radians(degrees))
+    light.visible_camera = False
+    light.data.cycles.use_multiple_importance_sampling = mis
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_wide_mis():
+    """Unequal ellipse axes, 180 degree spread, MIS enabled."""
+    ellipse_witness(180, True)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_wide_no_mis():
+    """Unequal ellipse axes, 180 degree spread, MIS disabled."""
+    ellipse_witness(180, False)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_narrow_mis():
+    """Unequal ellipse axes, 10 degree spread, MIS enabled."""
+    ellipse_witness(10, True)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_narrow_no_mis():
+    """Unequal ellipse axes, 10 degree spread, MIS disabled."""
+    ellipse_witness(10, False)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_collimated_mis():
+    """Unequal ellipse axes, 0 degree spread, MIS enabled."""
+    ellipse_witness(0, True)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_collimated_no_mis():
+    """Unequal ellipse axes, 0 degree spread, MIS disabled."""
+    ellipse_witness(0, False)
+
+
 @case(samples=512, abs_tol=.01, rel_tol=.05, open="B14")
 def conductor_fresnel():
     """kernel/svm/closure.h:564: the Metallic BSDF Physical Conductor uses the complex Fresnel of n and k. br
