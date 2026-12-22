@@ -4661,7 +4661,7 @@ def world_rgb(scene, images=None, compile_surface=None):
             background = active_link(output.inputs["Surface"]).from_node
             if background.type == "TEX_SKY":
                 return sky_world(scene, background, 1.0, images)
-            if background.type != "BACKGROUND":
+            if background.type not in {"BACKGROUND", "EMISSION"}:
                 return tuple(map(float, EvaluatedGraph().read(output.inputs["Surface"])))
         except ValueError as error:
             if compile_surface and compile_surface(output):
