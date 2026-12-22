@@ -210,10 +210,17 @@ def check(exe, tag, root, failures):
             continue
         img[name] = read_pfm(out)
 
-    for kind, records, diagnostic in (("global", GLOBALS, "too many media"),
-                                      ("interior", INTERIORS, "too many interior media")):
-        path = root / f"too_many_{kind}.br"
-        path.write_text(scene(ALBEDO, plane("floor", 0), records, records[0]))
+    sheet = [water_mat("water", medium=True), *plane("water", 1), interior(*SLAB) + " open"]
+    for kind, records, diagnostic in (
+            ("too_many_global", [*GLOBALS, GLOBALS[0]], "too many media"),
+            ("too_many_interior", [*INTERIORS, INTERIORS[0]], "too many interior media"),
+            ("unbound_sheet", sheet, "requires a named boundary"),
+            ("closed_sheet", [*sheet, "boundary water 1 closed"], "open glass cannot"),
+            ("submerged_sheet", [*sheet, "boundary water 1 camera"], "open glass cannot"),
+            ("emitting_sheet", [*sheet[:-1], sheet[-1] + " emission 1 0 0", "boundary water 1"],
+             "open glass requires constant absorption")):
+        path = root / f"{kind}.br"
+        path.write_text(scene(ALBEDO, plane("floor", 0), records))
         p = subprocess.run([exe, str(path), str(path.with_suffix(".pfm")), "1", "1", "1", "1", str(SEED)],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if p.returncode == 0 or diagnostic not in p.stderr:
