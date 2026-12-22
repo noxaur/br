@@ -63,24 +63,23 @@ BR_FN int shaderInt(float x) {
     return int(higher(x,-2147483648.f));
 }
 BR_FN unsigned shaderMagnitude(int x) { return x<0 ? 0u-unsigned(x) : unsigned(x); }
-BR_FN float integer_math(int op,float av,float bv,float cv) {
-    int a=shaderInt(av), b=shaderInt(bv);
+BR_FN int integer_math(int op,int a,int b,int c) {
     unsigned x=unsigned(a), y=unsigned(b);
-    if (op==0) return float(int(x+y));
-    if (op==1) return float(int(x-y));
-    if (op==2) return float(int(x*y));
-    if (op==3) return float(int(x*y+unsigned(shaderInt(cv))));
+    if (op==0) return int(x+y);
+    if (op==1) return int(x-y);
+    if (op==2) return int(x*y);
+    if (op==3) return int(x*y+unsigned(c));
     if (op<=9) {
         if (!b) return 0;
-        if (x==0x80000000u && b==-1) return op>=8 ? 0 : float(a);
+        if (x==0x80000000u && b==-1) return op>=8 ? 0 : a;
         int q=a/b, r=a%b;
         bool opposite=(a<0)!=(b<0);
-        if (op==5 && opposite && r) return float(q-1);
-        if (op==6 && !opposite && r) return float(q+1);
-        if (op==7 && 2u*shaderMagnitude(r)>=shaderMagnitude(b)) return float(q+(opposite?-1:1));
-        if (op==8) return float(r);
-        if (op==9) return float(opposite && r ? r+b : r);
-        return float(q);
+        if (op==5 && opposite && r) return q-1;
+        if (op==6 && !opposite && r) return q+1;
+        if (op==7 && 2u*shaderMagnitude(r)>=shaderMagnitude(b)) return q+(opposite?-1:1);
+        if (op==8) return r;
+        if (op==9) return opposite && r ? r+b : r;
+        return q;
     }
     if (op==10) {
         if (b<0 && shaderMagnitude(a)!=1) return 0;
@@ -90,13 +89,13 @@ BR_FN float integer_math(int op,float av,float bv,float cv) {
             x*=x;
             y>>=1;
         }
-        return float(int(power));
+        return int(power);
     }
-    if (op==11) return float(a<b?a:b);
-    if (op==12) return float(a>b?a:b);
-    if (op==13) return float(int(shaderMagnitude(a)));
-    if (op==14) return float(int(0u-x));
-    if (op==15) return float(int(a>0)-int(a<0));
+    if (op==11) return a<b?a:b;
+    if (op==12) return a>b?a:b;
+    if (op==13) return int(shaderMagnitude(a));
+    if (op==14) return int(0u-x);
+    if (op==15) return int(a>0)-int(a<0);
     x=shaderMagnitude(a);
     y=shaderMagnitude(b);
     while (y) {
@@ -105,7 +104,7 @@ BR_FN float integer_math(int op,float av,float bv,float cv) {
         y=rem;
     }
     if (op==17 && x) x=(shaderMagnitude(a)/x)*shaderMagnitude(b);
-    return float(int(x));
+    return int(x);
 }
 BR_FN float shaderUnit(float x) { return lower(higher(x, 0), 1); }
 BR_FN float shaderBase(float x, bool diffuseWeight) {
@@ -448,11 +447,23 @@ BR_NOINLINE BR_VEC shaderBevel(BR_FRAME tree, ShaderContext ctx, BR_VEC p, float
     }
     return dot(sum,sum)<=1e-20f ? ctx.normal : BR_NORM(sum)*(ctx.backfacing ? -1.f : 1.f);
 }
+BR_FN int integerOperand(BR_LOCAL float *r, int i) {
+    return i<0 ? BR_BITS(r[-i]) : shaderInt(r[i]);
+}
 BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
                        ShaderContext ctx, BR_LOCAL float *r, int begin, int end, bool shifted) {
     const int first = 7;
     for (int i = begin; i < end; ++i) {
         auto inst = program[4 + i];
+        if (inst.x <= -100) {
+            int v = inst.x == -100 ? BR_BITS(inst.y) :
+                integer_math(-101-int(inst.x),integerOperand(r,int(inst.y)),
+                             integerOperand(r,int(inst.z)),integerOperand(r,int(inst.w)));
+            r[first+i]=float(v);
+            r[first+i+1]=BR_INT_BITS(v);
+            ++i;
+            continue;
+        }
         if (inst.x == -42) {
             auto args = program[4+i+1];
             BR_VEC o=shaderTriple(inst.y,r), d=shaderTriple(inst.z,r);
@@ -694,13 +705,9 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     if(a*a<1e-10f || albedo<1e-5f) albedo=0;
                     f=albedo*shaderUnit(higher(r[int(leaf.y)],higher(r[int(leaf.z)],r[int(leaf.w)])));
                 }
-                BR_VEC spec=white;
-                if(kind==8 && nodes[3*i+2].y!=0) {
-                    spec=BR_VEC{shaderUnit(r[int(leaf.y)]),shaderUnit(r[int(leaf.z)]),shaderUnit(r[int(leaf.w)])};
-                    tr=white;
-                }
+                if(kind==8 && nodes[3*i+2].y!=0) tr=white;
                 weights[int(arg.x)] = weights[int(arg.x)] + w*(white*(1-amount)+tr*(amount*(1-f)));
-                weights[i] = w*spec*(amount*albedo);
+                weights[i] = w*(amount*albedo);
                 if (scatter) total += higher(weights[i].x,higher(weights[i].y,weights[i].z));
             } else if (kind >= 4 || (kind == 1 && arg.w != 0)) {
                 if (kind==5 && (int(arg.z)&8) && ctx.path.depth>0) {
@@ -858,6 +865,10 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 } else if (kind==8 || kind==9) {
                     result.metallic = 0;
                     if (kind==8) {
+                        if(extra.y!=0) {
+                            result.edgeLoss=BR_VEC{1-shaderUnit(r[int(leaf.y)]),1-shaderUnit(r[int(leaf.z)]),
+                                                   1-shaderUnit(r[int(leaf.w)])};
+                        }
                         result.coatIor = lower(higher(r[int(extra.x)],1),1000);
                         result.base = BR_VEC{};
                     } else result.sheen = higher(result.roughness,.001f);
@@ -890,7 +901,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                             float phi = r[kind==11 ? int(extra.y) : int(arg.z)>>16]*6.28318530718f;
                             result.tangent = axis*cos(phi)+cross(n,axis)*sin(phi);
                             float amount = r[kind==11 ? int(extra.x) : (int(arg.z)>>8)&255];
-                            if(kind==5 && !(result.glassFlags&4)) {
+                            if((kind==5 && !(result.glassFlags&4)) || (kind==11 && result.glossy)) {
                                 amount=lower(.99f,higher(-.99f,amount));
                                 result.aspect = amount<0 ? 1+amount : 1/(1-amount);
                             } else result.aspect = sqrt(1-.9f*shaderUnit(amount));
@@ -910,14 +921,15 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
     if (program[1].y != 0) roughness = shaderUnit(r[int(program[1].y)]);
     auto outRGB = program[2];
     if (outRGB.x != 0) {
-        emission.x = r[int(outRGB.x)];
+        emission.x = r[int(outRGB.x<0 ? -1-outRGB.x : outRGB.x)];
         emission.y = r[int(outRGB.y)];
         emission.z = r[int(outRGB.z)];
     }
     float strength = outRGB.w != 0 ? higher(r[int(outRGB.w)], 0) : 1;
-    emission.x = lower(higher(emission.x, 0) * strength, 1e12f);
-    emission.y = lower(higher(emission.y, 0) * strength, 1e12f);
-    emission.z = lower(higher(emission.z, 0) * strength, 1e12f);
+    float minimum = outRGB.x<0 ? -1e12f : 0.f;
+    emission.x = lower(higher(emission.x * strength, minimum), 1e12f);
+    emission.y = lower(higher(emission.y * strength, minimum), 1e12f);
+    emission.z = lower(higher(emission.z * strength, minimum), 1e12f);
     auto pass = program[3];
     BR_VEC tint = {higher(r[int(pass.x)], 0), higher(r[int(pass.y)], 0), higher(r[int(pass.z)], 0)};
     result = ShaderSurface{base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};

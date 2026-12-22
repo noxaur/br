@@ -13,7 +13,7 @@
  "spp": 1024,
  "cases": {
   "refract133_off": {
-   "candidate_sha256": "1170011acf493a4069d24d429a78c91fdc7772045f81f920ed5201794661dc0e",
+   "candidate_sha256": "0897f9ffb9c3724afe4d8ac61d3d31e2a9f6e53978288a8946aa3c6aca83ba8e",
    "export_warnings": [],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -26,9 +26,9 @@
    }
   },
   "refract133": {
-   "candidate_sha256": "d3a455de44cb00ba4fe92fd46616f3139d8c6b027f3cd8b3e527913262155098",
+   "candidate_sha256": "ddc91252dbdc9d67abeb4c9dbcbdb2c1c4977ff272b77afadf4717d4b3d23187",
    "export_warnings": [
-    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 100, indirect 2) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -41,7 +41,7 @@
    }
   },
   "refract150_off": {
-   "candidate_sha256": "69d71037b3d391403807f6562a7884414871e6c451e30d4510d160828ee5252e",
+   "candidate_sha256": "fa946256e7b32da6a0634328204848365c985cdc23d1442ba26a4132f67b8807",
    "export_warnings": [],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -54,9 +54,9 @@
    }
   },
   "refract150": {
-   "candidate_sha256": "b06f28cc751a377fe7a7b7af7e1828477681f4923826b59876fdd3da395bdb85",
+   "candidate_sha256": "db5a5665760abca48617565e84ecae2c761bd8d4b68e4eb04d777c2d55199af9",
    "export_warnings": [
-    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 100, indirect 2) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -69,7 +69,7 @@
    }
   },
   "refract190_off": {
-   "candidate_sha256": "3f41b52c20737768d65aaf3d366e39db58ba4483e36c896e7eb2dbc2a484d710",
+   "candidate_sha256": "4d18c8a7b6f12656facfd1966da09f8ad977f732bcb6f954648a73aec66cd5a2",
    "export_warnings": [],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -82,9 +82,9 @@
    }
   },
   "refract190": {
-   "candidate_sha256": "97c84b9465bc28815b9c025507799546749f5d7399e4880df2fea236d616da86",
+   "candidate_sha256": "e3d5ef754bf0bf60dacd912a60b9c9c9f8ab262a0d4791540262aa3f75f4fa81",
    "export_warnings": [
-    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 100, indirect 2) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -97,7 +97,7 @@
    }
   },
   "reflect150_off": {
-   "candidate_sha256": "771b30164ab2447bcb92a1660795d02d8ede17f601fde35723c147db204a4264",
+   "candidate_sha256": "2d641fb023ddbb69248efe8599c8372ebc6fbd6b19d7c43c1a470af6c89b1dc1",
    "export_warnings": [],
    "boxes": {
     "glass": [25, 17, 28, 20]
@@ -110,9 +110,9 @@
    }
   },
   "reflect150": {
-   "candidate_sha256": "5eb930f3ef432b94fef7d9570094045a7d9a55e9784ef64664cf8ebff9aad918",
+   "candidate_sha256": "28a1f482866ac496f0d2eeeaf7e3bc06bcede0e2b36e5b2cb84b06a95ec7c1e5",
    "export_warnings": [
-    "Partial Cycles clamp (direct 2, indirect 100) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 2, indirect 100) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [25, 17, 28, 20]
@@ -125,9 +125,9 @@
    }
   },
   "reflect150_indirect": {
-   "candidate_sha256": "e27593cf0dbd0c5f06605cbd22fca8b3d24f76f146c479a24ae29b0ea25a4aef",
+   "candidate_sha256": "e1abcf3fbf56328155c058647686d9ddd4ad10a8d64a154a7cf262fbff7d64a2",
    "export_warnings": [
-    "Partial Cycles clamp (direct 100, indirect 2) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 100, indirect 2) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [25, 17, 28, 20]
@@ -140,7 +140,7 @@
    }
   },
   "world_off": {
-   "candidate_sha256": "9ee5e0a7c78535da93a4ca0d67f7f551b2e511f3bddd706ce5f82745eb6ccfd9",
+   "candidate_sha256": "f8860cc7641a35d15e3efc09cf123c7ddf86c7dc876ee43d2175ecee64bd16a4",
    "export_warnings": [],
    "boxes": {
     "glass": [38, 17, 41, 20],
@@ -155,9 +155,9 @@
    }
   },
   "world": {
-   "candidate_sha256": "88845cf6deeaee36d4ca79ce3867b84ee06580447530b4577c4840b05ef59252",
+   "candidate_sha256": "4b4596de3a6cd81658f258e5c0c673107a918317beb55c194df9f3e53ad33cc1",
    "export_warnings": [
-    "Partial Cycles clamp (direct 3, indirect 1.5) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (the world emits light; the scene has no lights to select). MIS and roulette can differ."
+    "Cycles clamp (direct 3, indirect 1.5) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; the world emits light; the scene has no lights to select). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [38, 17, 41, 20],
@@ -172,7 +172,7 @@
    }
   },
   "roulette_on_off": {
-   "candidate_sha256": "95f038a8fe799dbb9c80d6b13dd08782558495c8e510564a3a4b21169b5d2610",
+   "candidate_sha256": "23e7a0810e84f4feb6161c153ac9fecb5b6af480275469940f4321be7841e3c2",
    "export_warnings": [],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -185,7 +185,7 @@
    }
   },
   "roulette_suppressed_off": {
-   "candidate_sha256": "95f038a8fe799dbb9c80d6b13dd08782558495c8e510564a3a4b21169b5d2610",
+   "candidate_sha256": "1c6ea8efc00159893631a44f5a6447c9bf5603a65599b6799bc06be2318206a9",
    "export_warnings": [],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -198,9 +198,9 @@
    }
   },
   "roulette_on": {
-   "candidate_sha256": "afac7fc2e64e5d03a5ce7d601e0efc1af5fe88773850d8e0143ac25409e590c1",
+   "candidate_sha256": "8a701c363e00bb8e5ccfc3087b47f198163abe8beb48888b4d416af2b6acec7b",
    "export_warnings": [
-    "Partial Cycles clamp (direct 100, indirect 0.5) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 100, indirect 0.5) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -213,9 +213,9 @@
    }
   },
   "roulette_suppressed": {
-   "candidate_sha256": "afac7fc2e64e5d03a5ce7d601e0efc1af5fe88773850d8e0143ac25409e590c1",
+   "candidate_sha256": "1d50b2a3dda1f28cf0392d085a44ca02ee45e119d3441da6328ed965783b52bf",
    "export_warnings": [
-    "Partial Cycles clamp (direct 100, indirect 0.5) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area; the world emits light). MIS and roulette can differ."
+    "Cycles clamp (direct 100, indirect 0.5) applies per contribution. Light selection probabilities can differ (material Glass Surface is Glass BSDF, not a Diffuse BSDF; area light Area; the world emits light). MIS and roulette can differ."
    ],
    "boxes": {
     "glass": [23, 17, 26, 20]
@@ -228,7 +228,7 @@
    }
   },
   "mesh_mis_off": {
-   "candidate_sha256": "5700a499fc26337b2c2b998a952b5de0e699f7b6ce94048745df4e9dbbf51de5",
+   "candidate_sha256": "c6c77a2d2fd86941067673de77bbd970f1ff34eee8751a4bc12848c537e46350",
    "export_warnings": [],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -241,7 +241,7 @@
    }
   },
   "mesh_nomis_off": {
-   "candidate_sha256": "5700a499fc26337b2c2b998a952b5de0e699f7b6ce94048745df4e9dbbf51de5",
+   "candidate_sha256": "76ff77946557b93b750f400009f274831e6616b3fe1bec45a36d598f145bf691",
    "export_warnings": [],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -254,9 +254,9 @@
    }
   },
   "mesh_mis": {
-   "candidate_sha256": "1005f8b4c9e91885925c7dcdcedb8a6b4ebe9107f00b5eee252466981f890a13",
+   "candidate_sha256": "6dd74be24711936e4da1eaeb93db6c919cc29781a4269cdd94fe9d947ae86a74",
    "export_warnings": [
-    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (material record m0_Lamp emits; the scene has no lights to select). MIS and roulette can differ."
+    "Cycles clamp (direct 0.3, indirect 0.3) applies per contribution. Light selection probabilities can differ (material record m0_Lamp emits; the scene has no lights to select). MIS and roulette can differ."
    ],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -269,9 +269,9 @@
    }
   },
   "mesh_nomis": {
-   "candidate_sha256": "1005f8b4c9e91885925c7dcdcedb8a6b4ebe9107f00b5eee252466981f890a13",
+   "candidate_sha256": "25ac0f4db243dc969b6683ce51eea4c39659a2eb6f5ce854f8ce9287ae332ab9",
    "export_warnings": [
-    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (material record m0_Lamp emits; the scene has no lights to select). MIS and roulette can differ."
+    "Cycles clamp (direct 0.3, indirect 0.3) applies per contribution. Light selection probabilities can differ (material record m0_Lamp emits; the scene has no lights to select). MIS and roulette can differ."
    ],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -284,7 +284,7 @@
    }
   },
   "area_mis_off": {
-   "candidate_sha256": "bf262a3f46427e77c9b3ebd9dc18c3a2607dbbbd5b1906ec80d4e4d2095933f1",
+   "candidate_sha256": "01c65d74713895dc09c882d7dc840e733fd13fb622024c7476e742bc9e0ce5bc",
    "export_warnings": [],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -297,7 +297,7 @@
    }
   },
   "area_nomis_off": {
-   "candidate_sha256": "bf262a3f46427e77c9b3ebd9dc18c3a2607dbbbd5b1906ec80d4e4d2095933f1",
+   "candidate_sha256": "ebc5cfe84b9f5474583d728d59b21561831bd469148119b1e8ee0cee75471160",
    "export_warnings": [],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -310,9 +310,9 @@
    }
   },
   "area_mis": {
-   "candidate_sha256": "ab92977f6e66a74bbff2c5197bf0bce25855c7b4cc5fc6a67cbad3998e87d25e",
+   "candidate_sha256": "fb86a9ed50100ad8dc301b17c472bb568dd694142442e0729ce3240a78f392a6",
    "export_warnings": [
-    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area). MIS and roulette can differ."
+    "Cycles clamp (direct 0.3, indirect 0.3) applies per contribution. Light selection probabilities can differ (area light Area). MIS and roulette can differ."
    ],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -325,9 +325,9 @@
    }
   },
   "area_nomis": {
-   "candidate_sha256": "ab92977f6e66a74bbff2c5197bf0bce25855c7b4cc5fc6a67cbad3998e87d25e",
+   "candidate_sha256": "75cec2d57f44ce762529d1ca6f8b058b79199f84825a054d56a90dcd2613cfb6",
    "export_warnings": [
-    "Partial Cycles clamp (direct 0.3, indirect 0.3) applies only to ray hits and world escape. Sampled lights and volume scattering remain unclamped (area light Area). MIS and roulette can differ."
+    "Cycles clamp (direct 0.3, indirect 0.3) applies per contribution. Light selection probabilities can differ (area light Area). MIS and roulette can differ."
    ],
    "boxes": {
     "wall": [34, 17, 37, 20]
@@ -340,5 +340,5 @@
    }
   }
  },
- "exporter_sha256": "a962432679c79c77bf43370a60bd22151d84acab1c35cc47e94de6850be7ea8b"
+ "exporter_sha256": "900047e0dc79da4f2305120ded1c5a67c8da548f4f233cacfb8790231409ef27"
 }

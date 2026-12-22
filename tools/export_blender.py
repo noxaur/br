@@ -44,13 +44,14 @@ Format (whitespace separated, one record per line, '#' comments):
       (1 - 0.6 (1 - sqrt(1 - (2a / angle)^2))), y = (e - axis elevation) / angle + 1/2, and is zero for
       e <= horizon radians. The sky around it is the world's environment texture)
   mat name r g b [principled metallic roughness [multiscatter] [coat weight roughness ior r g b [nospecular]]] [emission Er Eg Eb [blue from_min from_max to_min
-      to_max clamp] [novolume]] [noshadow]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled
+      to_max clamp] [nomis] [novolume]] [noshadow]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled
       BSDF distribution is Multiscatter GGX, absent for GGX; emission is two-sided radiance Color x Strength, or with
       blue the Emission Color times a Map Range of the blue channel of each triangle's mr texel.
+      nomis disables direct sampling but retains emission on ray hits.
       novolume disables emission into volume scattering. Use noshadow on a
       NAME_noshadow copy for objects with Ray Visibility > Shadow off, which then cast no shadows)
   node name id operation [arguments...]  (see docs/shader-graphs.md)
-  bind name surface|normal|base_color|transparent_weight|diffuse_weight|principled_weight|metallic|roughness|emission_color|emission_strength id
+  bind name surface|normal|base_color|transparent_weight|diffuse_weight|principled_weight|metallic|roughness|emission_color|emission_vector|emission_strength id
   mat name 0 0 0 image_emission scale bias floor [portal_gain threshold low high]... [noshadow]
       Squared filtered linear RGB times max(floor, bias + scale * Diffuse Depth), then times up to two gains.
       Each gain is high when Portal Depth > threshold and low otherwise. Requires uv. Hit only, no light sampling.
@@ -96,7 +97,7 @@ Format (whitespace separated, one record per line, '#' comments):
   glass_caustics R T (allow glossy reflection and refraction after diffuse scattering, each 0 or 1, default 1)
   filter_glossy amount (Cycles Filter Glossy in [0, 10], zero or absent disables)
   transparent_bounces N (Cycles transparent crossings including tinted shadows, 0..1024)
-  roulette N (begin Russian roulette after N guaranteed surface scatters, 0..1024)
+  roulette N [after_emission] (N guaranteed scatters, 0..1024; optionally retain incoming emission before the trial)
   boundary MATERIAL N [closed] [camera] (bind a glass material to the Nth interior, one-based)
   surface_bounces D G T (Cycles diffuse, glossy and transmission limits, each 0..1024)
   volume_bounces N (Cycles volume bounces, 0..1024, for illuminated scattering media)
@@ -491,7 +492,8 @@ class ShaderGraph:
                 width = max((widths.get(a, 1) for a in args), default=1)
             widths[name] = width
             if op not in {"position", "uv", "combine", "x", "y", "z"}:
-                lanes += 3 if op in scalar_textures else 2 if op == "noise" else width
+                paired = op in {"noise", "integer"} or op.startswith("int_")
+                lanes += 3 if op in scalar_textures else 2 if paired else width
 
     def smooth_boundary(self, node):
         """Encode a single constant smooth dielectric as one scattering event.
@@ -771,10 +773,6 @@ class ShaderGraph:
             return ("optics", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), inv_abbe,
                     read(inputs[amount]), read(inputs[rotation]), direction)
 
-        def anisotropic(base, metallic, roughness, amount, rotation):
-            return leaf("anisotropic" + multi, base, metallic, roughness,
-                        read(inputs[amount]), read(inputs[rotation]), tangent_axis(), *normal, *film())
-
         multi = "_multi" if getattr(node, "distribution", None) == "MULTI_GGX" else ""
         medium = "_medium" if cycles_volume(self.material) else ""
         if medium:
@@ -847,12 +845,16 @@ class ShaderGraph:
             if thin and (inputs["Thin Wall"].is_linked or medium or active("Anisotropic") or
                          active("Transmission Dispersion Scale") or active("Subsurface Weight")):
                 raise ValueError("Thin Wall needs a constant switch, isotropic transmission and no volume or SSS")
-            if active("Diffuse Roughness"):
-                raise ValueError("unsupported Principled Diffuse Roughness on %s" % node.name)
+            rough_diffuse = active("Diffuse Roughness")
             base, metallic, rough = (read(inputs[k]) for k in ("Base Color", "Metallic", "Roughness"))
             level = inputs["Specular IOR Level"]
             custom = custom_specular(node)
             diffuse = "diffuse_weight" if inputs["Base Color"].is_linked else "diffuse"
+            def diffuse_lobe():
+                if rough_diffuse:
+                    return leaf("oren_nayar", base, read(inputs["Diffuse Roughness"]), *normal)
+                return leaf(diffuse, base, *normal)
+
             def dielectric(child):
                 eta = read(inputs["IOR"])
                 one = self.constant(1)
@@ -863,24 +865,29 @@ class ShaderGraph:
                 return leaf("specular", child.id, read(inputs["Specular Tint"]), one, rough, eta, *normal)
             # Separate the conductor before transmission and diffusion.
             # They replace only the dielectric portion of the base layer.
-            separate = active("Transmission Weight") or active("Subsurface Weight") or level.default_value == 0 or custom
+            separate = (active("Transmission Weight") or active("Subsurface Weight") or
+                        level.default_value == 0 or custom or rough_diffuse)
             def opaque(m):
+                tint = inputs["Specular Tint"]
+                edge = (("f82", node.distribution.lower(), read(tint))
+                        if tint.is_linked or min(tint.default_value[:3]) < 1 else ())
                 if active("Anisotropic"):
-                    return anisotropic(base, m, rough, "Anisotropic", "Anisotropic Rotation")
-                return leaf("principled" + multi, base, m, rough, *normal, *film())
+                    return leaf("anisotropic" + multi, base, m, rough, read(inputs["Anisotropic"]),
+                                read(inputs["Anisotropic Rotation"]), tangent_axis(), *normal, *edge, *film())
+                return leaf("principled" + multi, base, m, rough, *normal, *edge, *film())
             if separate:
                 if active("Subsurface Weight"):
                     sss = subsurface(base, "Subsurface ", node.subsurface_method)
-                    result = mix(read(inputs["Subsurface Weight"]), leaf(diffuse, base, *normal), sss)
+                    result = mix(read(inputs["Subsurface Weight"]), diffuse_lobe(), sss)
                     if custom:
                         result = dielectric(result)
                     elif level.default_value:
                         result = leaf("coat", result.id, self.constant((1, 1, 1)), self.constant(1), rough,
                                       read(inputs["IOR"]), *normal)
-                elif custom:
-                    result = dielectric(leaf(diffuse, base, *normal))
+                elif custom or (rough_diffuse and level.default_value):
+                    result = dielectric(diffuse_lobe())
                 else:
-                    result = leaf(diffuse, base, *normal) if not level.default_value else opaque(self.constant(0))
+                    result = diffuse_lobe() if not level.default_value else opaque(self.constant(0))
                 if active("Transmission Weight"):
                     if thin:
                         glass = leaf("sheet", base, read(inputs["IOR"]), rough, read(inputs["Specular Tint"]),
@@ -983,6 +990,8 @@ class ShaderGraph:
             # Cycles inserts an emission closure at a numeric surface socket.
             return Surface(self.emit("closure_radiance", value), True)
         if source is None:
+            if socket.type == "INT":
+                return self.emit("integer", str(socket.default_value))
             return self.constant(socket.default_value)
         value = self.output(source, path)
         if source.type in {"VALUE", "INT", "BOOLEAN"} and socket.type in {"RGBA", "VECTOR"}:
@@ -1256,11 +1265,19 @@ class ShaderGraph:
         if default_mapping(node):
             return vector
         m = node.texture_mapping
-        if (m.mapping != "FLAT" or (m.mapping_x, m.mapping_y, m.mapping_z) != ("X", "Y", "Z")
-                or m.use_min or m.use_max or m.vector_type not in {"TEXTURE", "VECTOR", "POINT"}):
+        if m.mapping != "FLAT" or m.vector_type not in {"TEXTURE", "VECTOR", "POINT", "NORMAL"}:
             raise ValueError("unsupported %s mapping" % node.bl_label)
+        # Blender 5.3 get_tex_mapping transfers the projection axes but does
+        # not copy TexMapping's min/max switches to Cycles.
+        axes = m.mapping_x, m.mapping_y, m.mapping_z
+        if axes != ("X", "Y", "Z"):
+            vector = self.emit("combine", *(self.constant(0) if axis == "NONE" else
+                                            self.emit(axis.lower(), vector) for axis in axes))
         location = self.constant(m.translation) if m.vector_type in {"POINT", "TEXTURE"} else None
-        return self.mapping_transform(vector, m.vector_type, self.constant(m.scale), m.rotation, location)
+        scale = tuple(m.scale)
+        if m.vector_type in {"NORMAL", "TEXTURE"}:
+            scale = tuple(math.copysign(max(abs(x), 1e-5), x) for x in scale)
+        return self.mapping_transform(vector, m.vector_type, self.constant(scale), m.rotation, location)
 
     def mapping_transform(self, vector, mode, scale, angles, location):
         if mode == "TEXTURE":
@@ -2083,7 +2100,7 @@ class ShaderGraph:
                 raise ValueError("unsupported Boolean Math " + op)
             return negate(result) if op in {"NAND", "NOR", "XNOR", "NIMPLY"} else result
         if kind == "INPUT_INT":
-            return self.constant(node.integer)
+            return self.emit("integer", str(node.integer))
         if kind == "INTEGER_MATH":
             return self.emit("int_" + node.operation.lower(), *(read(s) for s in node.inputs if s.enabled))
         if kind == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER":
@@ -3446,7 +3463,7 @@ def packed_channel(socket, *, require_data=True):
 
 # Principled inputs outside the exported model: the zero-Metallic dielectric layer opts in only when each is at
 # its off value (a constant 0, Alpha a constant 1). Sockets missing from older Blender versions are off.
-UNMODELLED_LAYERS = (("Transmission Weight", 0.0), ("Sheen Weight", 0.0),
+UNMODELLED_LAYERS = (("Diffuse Roughness", 0.0), ("Transmission Weight", 0.0), ("Sheen Weight", 0.0),
                      ("Subsurface Weight", 0.0), ("Thin Film Thickness", 0.0), ("Anisotropic", 0.0),
                      ("Alpha", 1.0))
 
@@ -3634,7 +3651,10 @@ def emission_params(shader, surface, mr, graph=None):
         if not principled and graph.ob and graph.ob.type == "POINTCLOUD":
             graph.bind(surface, "surface")
         else:
-            graph.bind_all(((color, "emission_color"), (strength, "emission_strength")))
+            source = graph.source(color)
+            signed = not principled and source and source.type == "VECTOR"
+            graph.bind_all(((color, "emission_vector" if signed else "emission_color"),
+                            (strength, "emission_strength")))
     except ValueError as reason:
         return "", ["%s (%s)" % (notes[0], reason)]
     # The suffix also marks emitting materials for object visibility and volume export.
@@ -4641,6 +4661,22 @@ def world_rgb(scene, images=None, compile_surface=None):
             if s < 0:
                 raise ValueError("negative world strength")
         except ValueError as error:
+            if (compile_surface and color.is_linked and color.links[0].from_node.type == "TEX_SKY"
+                    and images is not None):
+                # Bake the direction-dependent sky at unit strength. Keep
+                # Light Path inputs live on both the sky and its solar disc.
+                baked = []
+                try:
+                    rgb = sky_world(scene, active_link(color).from_node, 1., baked)
+                except ValueError as reason:
+                    warn("Sky Texture: %s" % reason)
+                else:
+                    if compile_surface(output, strength):
+                        images.extend(baked)
+                        if WORLD_SUNS:
+                            WORLD_SUNS.append("shade sun world_program")
+                        return rgb
+                    WORLD_SUNS.clear()
             if compile_surface and compile_surface(output):
                 return (1.,) * 3
             warn("world strength is linked, using default value (%s)" % error)
@@ -7218,6 +7254,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     mats[n] += " principled " + f(*principled[0]) + (" multiscatter" if principled[2] else "") + suffix
                     packed[n] = principled[1]
                 mats[n] += emission
+                if emission and mt and mt.cycles.emission_sampling == "NONE":
+                    mats[n] += " nomis"
             if not getattr(ob, "visible_volume_scatter", True) and " emission " in mats[n]:
                 n = visibility_record(n, mats, (mappings, normals, bumps, packed, coats, graphs), "novolume")
             if not getattr(ob, "visible_shadow", True):
@@ -8190,14 +8228,22 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         mats, tris, lights, images = evaluate_render(scene, lambda dg: collect(dg, frozen=frozen, motion_keys=motion_keys))
     environment = []
     WORLD_SUNS.clear()
-    def compile_world(output):
+    def compile_world(output, sky_strength=None):
         if not output or output.mute:
             return False
         # Existing texture names are reserved across the material and world passes.
         textures = dict(enumerate(images))
         graph = RadianceGraph(textures)
         try:
-            graph.bind(output.inputs["Surface"], "surface")
+            if sky_strength is None:
+                graph.bind(output.inputs["Surface"], "surface")
+            else:
+                graph.remaining = 4096
+                graph.whole_program = True
+                factor = graph.input(sky_strength, ())
+                rgb = graph.emit("combine", factor, factor, factor)
+                graph.bindings["surface"] = graph.emit("closure_radiance", rgb)
+                graph.check_capacity()
         except ValueError as error:
             warn("world program: %s" % error)
             return False
@@ -8244,7 +8290,7 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         lines.append("transparent_roulette %d" % cy.min_transparent_bounces)
     # The first reflection or transmission is guaranteed in Cycles.
     if cy.min_light_bounces or sample_clamp:
-        lines.append("roulette %d" % max(1, cy.min_light_bounces))
+        lines.append("roulette %d" % max(1, cy.min_light_bounces) + (" after_emission" if sample_clamp else ""))
     lines.append("surface_bounces %d %d %d" % (cy.diffuse_bounces, cy.glossy_bounces, cy.transmission_bounces))
     lines.append("filter_glossy " + f(cy.blur_glossy))
     # Cycles applies both switches to every glossy and refractive closure after a diffuse scatter, so

@@ -6,7 +6,7 @@ mod shutter;
 pub(crate) use geometry::interpolate_frame;
 use rayon::prelude::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
@@ -486,6 +486,8 @@ pub struct Scene {
     pub glass_energy: Vec<crate::GlassEnergy>,
     /// Parallel to `materials`; `None` emits nothing.
     pub emission: Vec<Option<Emission>>,
+    /// Emission Sampling None keeps hit radiance but excludes direct sampling.
+    pub unsampled_emission: HashSet<usize>,
     /// Parallel to materials. Exclude this emitter from volume light sampling only.
     pub no_volume: Vec<bool>,
     /// Parallel to `materials`; `None` for ordinary materials.
@@ -523,6 +525,7 @@ pub struct Scene {
     pub interior_ior: [f32; MAX_INTERIOR_MEDIA],
     /// Number of ordinary scatters guaranteed before roulette is enabled.
     pub roulette: Option<usize>,
+    pub roulette_after_emission: bool,
     pub pixels: Vec<[f32; 3]>,
     pub normals: Vec<[V; 3]>,
     pub mappings: Vec<Mapping>,
@@ -1703,6 +1706,9 @@ impl Parser {
                             let e = f.emission(principled.is_some()).ok_or_else(|| {
                                 format!("line {ln}: invalid emission for material {name}")
                             })?;
+                            if f.flag("nomis") {
+                                s.unsampled_emission.insert(s.materials.len());
+                            }
                             no_volume = !f.volume();
                             no_shadow = f.no_shadow();
                             Some(e)
@@ -2068,6 +2074,7 @@ impl Parser {
                 let n = token
                     .parse::<usize>()
                     .map_err(|_| error("invalid roulette"))?;
+                s.roulette_after_emission = f.flag("after_emission");
                 if s.roulette.is_some()
                     || token.starts_with('+')
                     || n > 1024

@@ -273,7 +273,10 @@ impl Emitters {
         let mut bounds = Bounds::new(scan);
         let (mut constant, mut bounded) = (0., 0.);
         for (i, t) in scene.triangles.iter().enumerate() {
-            if scene.reference_hidden(t.object) || volume && scene.no_volume[t.material] {
+            if scene.reference_hidden(t.object)
+                || scene.unsampled_emission.contains(&t.material)
+                || volume && scene.no_volume[t.material]
+            {
                 continue;
             }
             if volume

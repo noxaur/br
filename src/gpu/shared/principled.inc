@@ -294,6 +294,13 @@ BR_FN float principledWorldVisibility(int flags, BR_VEC base, float metallic, fl
     float share = pd > 0 ? pd/(pd+pg) : 0.f;
     return noGlossy ? share : 1-share;
 }
+BR_FN BR_VEC dielectricRGB(float f, PrincipledMs ms) {
+    BR_VEC white={1,1,1};
+    if(ms.graphIor<=0) return white*f;
+    float a=(ms.graphIor-1)/(ms.graphIor+1), f0=a*a;
+    float s=f<=f0 ? 0.f : f>=1 ? 1.f : (f-f0)/(1-f0);
+    return (white-ms.edgeLoss)*(f0*(1-s))+white*s;
+}
 BR_FN float principledEllipse(BR_VEC n, BR_VEC w, BR_VEC t, float aspect) {
     float x=dot(t,w)*aspect, y=dot(cross(n,t),w)/aspect;
     return x*x+y*y;
@@ -346,7 +353,7 @@ BR_FN Principled principledEval(BR_VEC base, float metallic, float a2, BR_VEC n,
             D=a2/(3.14159265f*b*b);
         }
         if (co > 0) {
-            BR_VEC Fc = Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*fd*ms.dielectric);
+            BR_VEC Fc = Fm*ms.conductor*metallic + dielectricRGB(fd,ms)*((1-metallic)*ms.dielectric);
             if(ms.film.x>0) Fc=filmSpecular(voh,base,metallic,ms);
             float k = ci*sqrt(a2 + (1-a2)*co*co) + co*sqrt(a2 + (1-a2)*ci*ci);
             if (ms.aspect>0 && ms.aspect!=1) {
@@ -412,7 +419,7 @@ BR_FN BR_VEC principledMirror(BR_VEC base, float metallic, float co, PrincipledM
     float s = 1-(co > 0 ? co < 1 ? co : 1.f : 0.f);
     BR_VEC Fm = conductorReflectance(base,s,ms);
     if(ms.film.x>0) return filmSpecular(co,base,metallic,ms);
-    if (ms.graphIor>0) return BR_VEC{1,1,1}*coatFresnel(co,ms.graphIor);
+    if (ms.graphIor>0) return dielectricRGB(coatFresnel(co,ms.graphIor),ms);
     return Fm*ms.conductor*metallic + BR_VEC{1.f, 1.f, 1.f}*((1-metallic)*principledFresnel(1-s)*ms.dielectric);
 }
 struct PrincipledPick { float a2, u, ps; bool coat, diffuse; };

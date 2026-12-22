@@ -1027,10 +1027,14 @@ fn run() -> Result<()> {
             sample_total: opts.sample_total as i32,
             sun_offset: 0,
             camera_media: scene.camera_media,
-            roulette: scene
-                .roulette
-                .unwrap_or(if scene.cycles_box { 1 } else { opts.depth })
-                as i32,
+            // A complemented limit schedules roulette after incoming emission.
+            roulette: {
+                let n = scene
+                    .roulette
+                    .unwrap_or(if scene.cycles_box { 1 } else { opts.depth })
+                    as i32;
+                if scene.roulette_after_emission { !n } else { n }
+            },
             jitter_offset: 0,
             camera_offset: 0,
             filter_glossy: scene.filter_glossy.unwrap_or_default(),

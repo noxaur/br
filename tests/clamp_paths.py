@@ -13,8 +13,7 @@ a channel of an ROI mean matches when it lies within REL x |Cycles| + ABS + 3 x 
 seed spread). REL and ABS are one pair for every case.
 
 SUPPORTED includes the clamp-off controls, camera and indirect hits, world escape, sampled area
-lights and mesh emission with MIS. REPRO cases are clamped scenes whose clamp-off controls match, so each
-nonzero gap isolates one stated limitation; --repro fails while any of them mismatches.
+lights, roulette and mesh emission with and without MIS. --repro replays the two historical failures.
 """
 import hashlib
 import json
@@ -45,19 +44,19 @@ SUPPORTED = {
     "area_mis": "clamped area light with MIS",
     "area_nomis": "clamped area light without MIS",
     "roulette_suppressed": "six grey interfaces, Clamp Indirect binds, Min Light Bounces = depth",
+    "roulette_on": "incoming light is clamped before roulette at the next surface",
+    "mesh_nomis": "mesh emission reached only by a BSDF hit",
 }
-REPRO = {
-    "roulette_on": "the frozen export omits the Cycles roulette setting",
-    "mesh_nomis": "the frozen export is identical to mesh_mis and omits Emission Sampling None",
-}
+
+
+REPRO = ("roulette_on", "mesh_nomis")
 
 
 def measure(renderer, only=()):
     metrics = json.loads((HERE / "metrics.json").read_text())
     require_match(metrics["reference"], provenance(HERE / "scene.py", frame=FRAME, camera=CAMERA, width=WIDTH,
                                                    height=HEIGHT, depth=DEPTH, inputs=()))
-    assert SUPPORTED.keys() | REPRO.keys() == metrics["cases"].keys() and not SUPPORTED.keys() & REPRO.keys(), \
-        "every frozen case must be SUPPORTED or REPRO, not both"
+    assert SUPPORTED.keys() == metrics["cases"].keys(), "every frozen case must be covered"
     with tarfile.open(HERE / "exports.tar.xz", "r:xz") as archive:
         exports = {m.name.removesuffix(".br"): archive.extractfile(m).read() for m in archive.getmembers()}
     assert exports.keys() == metrics["cases"].keys(), "exports.tar.xz and metrics.json list different cases"
@@ -95,8 +94,7 @@ def main(renderer, mode):
         if mode == "supported" and ok:
             continue
         status = "match" if ok else "MISMATCH" if ok is False else "ERROR"
-        reason = f" ({REPRO[case]})" if case in REPRO and not ok else ""
-        print(f"{'SUPPORTED' if case in SUPPORTED else 'REPRO'} {case} {status}{reason} {detail}")
+        print(f"SUPPORTED {case} {status} {detail}")
     return 1 if failed else 0
 
 

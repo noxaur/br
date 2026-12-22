@@ -202,6 +202,28 @@ def create(folder, seed):
     bpy.ops.render.render(write_still=True)
     pixels = bpy.data.images.load(r.filepath, check_existing=False).pixels[:]
     (folder / "embedded.rgb").write_bytes(struct.pack("<192f", *(v for i, v in enumerate(pixels) if i%4 != 3)))
+    # Force a visible difference if clipping is applied. Blender 5.3
+    # leaves these switches out of its Cycles node translation.
+    textures = [n for n in tree.nodes if n.type in {"TEX_GRADIENT", "TEX_NOISE", "TEX_MAGIC"}]
+    for tex in textures:
+        mapping = tex.texture_mapping
+        mapping.use_min = mapping.use_max = True
+        mapping.min = (.41, .42, .43)
+        mapping.max = (.42, .43, .44)
+        mapping.mapping_x, mapping.mapping_y, mapping.mapping_z = "Y", "NONE", "X"
+        if tex.type == "TEX_NOISE":
+            mapping.vector_type = "NORMAL"
+    bpy.ops.wm.save_as_mainfile(filepath=str(folder / "axes.blend"))
+    r.filepath = str(folder / "axes.exr")
+    bpy.ops.render.render(write_still=True)
+    pixels = bpy.data.images.load(r.filepath, check_existing=False).pixels[:]
+    (folder / "axes.rgb").write_bytes(struct.pack("<192f", *(v for i, v in enumerate(pixels) if i%4 != 3)))
+    for tex in textures:
+        mapping = tex.texture_mapping
+        mapping.use_min = mapping.use_max = False
+        mapping.mapping_x, mapping.mapping_y, mapping.mapping_z = "X", "Y", "Z"
+        if tex.type == "TEX_NOISE":
+            mapping.vector_type = "VECTOR"
     for tex in [n for n in tree.nodes if n.type in {"TEX_GRADIENT", "TEX_NOISE", "TEX_MAGIC"}]:
         mapping = tex.texture_mapping
         explicit = new("ShaderNodeMapping")
@@ -235,7 +257,13 @@ def check(args, folder):
     run("render", args.exe, scene, frame, "8", "8", "4", "1", str(args.seed))
     got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
     target = struct.unpack("<192f", (folder / "cycles.rgb").read_bytes())
-    # br clips negative emission after graph evaluation.
+    # Row 6 feeds transformed vectors. Keep the original clipped-color
+    # comparison as a second CLI render using the same graph.
+    assert max(abs(got[i]-target[i]) for i in range(6*24, 7*24)) < .00025
+    clipped = folder / "clipped.br"
+    clipped.write_text(scene.read_text().replace(" emission_vector ", " emission_color "))
+    run("clipped", args.exe, clipped, frame, "8", "8", "4", "1", str(args.seed))
+    got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
     errors = [abs(a-max(0, b)) for a, b in zip(got, target, strict=True)]
     for row in range(SIZE):
         i = max(range(row*24, row*24+24), key=errors.__getitem__)
@@ -252,6 +280,18 @@ def check(args, folder):
     errors = [abs(a-b) for a, b in zip(got, target, strict=True)]
     assert max(target) - min(target) > .35
     print("pattern field MAE", sum(errors)/len(errors), "maximum", max(errors))
+    assert sum(errors)/len(errors) < .004 and max(errors) < .025
+
+    scene = folder / "axes.br"
+    log = run("export-axes", *blender, scene.with_suffix(".blend"), "-P",
+              ROOT / "tools/export_blender.py", "--", scene)
+    assert "warning: material PatternField" not in log, log[-2000:]
+    run("render-axes", args.exe, scene, frame, "8", "8", "1024", "1", str(args.seed))
+    got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
+    target = struct.unpack("<192f", (folder / "axes.rgb").read_bytes())
+    assert max(target[::3]) - min(target[::3]) > .4
+    errors = [abs(a-b) for a, b in zip(got, target, strict=True)]
+    print("embedded axes MAE", sum(errors)/len(errors), "maximum", max(errors))
     assert sum(errors)/len(errors) < .004 and max(errors) < .025
 
     target = struct.unpack("<192f", (folder / "embedded.rgb").read_bytes())

@@ -141,6 +141,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_MS_PARAM const PrincipledMs&
 #include "principled.inc"
 #undef BR_MS_PARAM
+#define BR_INT_BITS(x) __int_as_float(x)
 #define BR_BITS(x) __float_as_int(x)
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit);
 static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u, float v, P3& tl, float& ratio);
@@ -180,6 +181,7 @@ __device__ __forceinline__ float emissionLength(float,float);
 #include "density.inc"
 #undef BR_LOG
 #undef BR_EXP
+#undef BR_INT_BITS
 #undef BR_BITS
 #undef overlayChannel
 #undef overlayAmount
@@ -1207,7 +1209,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   for (int b = 0;; ++b) {
     // The first over-limit ray can still hit lights and escape to the world.
     bool canScatter = b < job.depth && scatterAllowed(path, job.max_diffuse, job.max_glossy, job.max_transmission);
-    if (!cyclesBoxMode && path.depth > job.roulette && path.depth > lastTrial) {
+    if (!cyclesBoxMode && job.roulette>=0 && path.depth > job.roulette && path.depth > lastTrial) {
       lastTrial = path.depth;
       float u, v, probability = continuation(T);
       sobol2(key, mask, (unsigned)s, 0x61000000u + (unsigned)path.depth, u, v);
@@ -1393,7 +1395,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     }
     // Emission along this segment has already been accumulated. Roulette
     // decides only whether to shade and continue from the new surface.
-    if (cyclesBoxMode && path.depth > job.roulette && path.depth > lastTrial) {
+    if (!cyclesBoxMode && job.roulette<0 && path.depth > ~job.roulette && path.depth > lastTrial) {
+      lastTrial = path.depth;
+      float u, v, probability = continuation(T);
+      sobol2(key, mask, (unsigned)s, 0x61000000u + (unsigned)path.depth, u, v);
+      if (u >= probability) break;
+      T = T * (1.f / probability);
+    }
+    if (cyclesBoxMode && path.depth > (job.roulette<0 ? ~job.roulette : job.roulette) && path.depth > lastTrial) {
       lastTrial = path.depth;
       float probability = continuation(T);
       if (cyclesDraw(sequence,16*(1+b+crossings)).x >= probability) break;

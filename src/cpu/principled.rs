@@ -212,6 +212,17 @@ impl Bsdf {
             dielectric(c)
         }
     }
+    // Principled tints normal incidence and keeps white grazing reflectance.
+    fn dielectric_rgb(&self, f: f64) -> V {
+        if self.coat_ior > 0.
+            && let Some(tint) = self.edge
+        {
+            let f0 = ((self.coat_ior - 1.) / (self.coat_ior + 1.)).powi(2);
+            let s = ((f - f0) / (1. - f0)).clamp(0., 1.);
+            return tint * (f0 * (1. - s)) + V::splat(s);
+        }
+        V::splat(f)
+    }
     fn ellipse(&self, n: V, w: V, aspect: f64) -> f64 {
         (w.dot(self.tangent) * aspect).powi(2) + (w.dot(n.cross(self.tangent)) / aspect).powi(2)
     }
@@ -249,11 +260,11 @@ impl Bsdf {
         let fd = self.fresnel(nv);
         let (fresnel, rest) = match self.ms {
             None => (
-                metal * self.metallic + V::splat(fd * (1. - self.metallic)),
+                metal * self.metallic + self.dielectric_rgb(fd) * (1. - self.metallic),
                 1. - fd,
             ),
             Some((cm, cd, rest)) => (
-                metal * cm * self.metallic + V::splat(fd * cd * (1. - self.metallic)),
+                metal * cm * self.metallic + self.dielectric_rgb(fd) * (cd * (1. - self.metallic)),
                 rest,
             ),
         };
@@ -432,9 +443,9 @@ impl Bsdf {
         let metal = self.metal(vh);
         let fd = self.fresnel(vh);
         let fresnel = match self.ms {
-            None => metal * self.metallic + V::splat(fd * (1. - self.metallic)),
+            None => metal * self.metallic + self.dielectric_rgb(fd) * (1. - self.metallic),
             Some((cm, cd, _)) => {
-                metal * cm * self.metallic + V::splat(fd * cd * (1. - self.metallic))
+                metal * cm * self.metallic + self.dielectric_rgb(fd) * (cd * (1. - self.metallic))
             }
         };
         let (d, spec_pdf) = if nh > 0. && vh > 0. {

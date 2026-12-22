@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from contextlib import nullcontext
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import check, test_workers  # noqa: E402
+from tools import check, test_status, test_workers  # noqa: E402
 
 
 def say(line):
@@ -41,7 +44,7 @@ def local_backends(args, failures):
     return ["cpu", *gpus]
 
 
-def run_local(backend, args, built, results, folder):
+def run_local(backend, args, built, results, folder, save):
     if args.plan or args.verbose:
         say(f"Local {backend}")
     if args.plan:
@@ -57,9 +60,18 @@ def run_local(backend, args, built, results, folder):
     logs = folder / backend
     logs.mkdir()
 
+    lock = threading.Lock()
+
+    def mark(step, state):
+        with lock:
+            results[backend][step.name] = state
+            save("pending")
+
     def run(step, env):
-        error = check.run(step, env, log_dir=logs, verbose=args.verbose)
-        results[backend][step.name] = "fail" if error else "pass"
+        mark(step, "waiting" if step.queue else "running")
+        error = check.run(step, env, log_dir=logs, verbose=args.verbose,
+                          admitted=lambda: mark(step, "running"))
+        mark(step, "fail" if error else "pass")
         if not error and (step is check.BUILD or step is check.GPU_BUILDS.get(backend)):
             built.append(backend)
         return error
@@ -85,7 +97,7 @@ def run_local(backend, args, built, results, folder):
     return status
 
 
-def run(args):
+def run(args, folder):
     flags = ["--backend", args.backend] if args.backend else []
     for device in args.device:
         flags.extend(["--device", device])
@@ -97,14 +109,29 @@ def run(args):
         workers.append("--verbose")
     # Start workers and local checks together. A unique report directory
     # prevents overlapping runs from reading each other's hardware results.
-    folder = None
     remote, local_results, evidence = set(), {}, {}
+    for name in args.fixture:
+        workers.extend(["--fixture", name])
+    started = time.time()
+
+    def save(scene_status, state="running"):
+        if args.plan:
+            return
+        summary = dict(schema=1, state=state, started=started, updated=time.time(),
+                       fixtures=args.fixture, scene_ids=args.scene, devices=args.device,
+                       requested=args.backend or "all", snapshot=evidence.get("snapshot"),
+                       local=local_results, local_counts={b: dict(Counter(rows.values())) for b, rows in local_results.items()},
+                       worker_counts=evidence.get("counts", {}), workers=evidence.get("workers", {}),
+                       unreachable=evidence.get("unreachable", []), scenes=scene_status, failures=failures)
+        test_workers.write_json(folder / "summary.json", summary)
+
     if not args.plan:
-        runs = ROOT / "build/test-runs"
-        if runs.resolve() != runs:
-            raise ValueError("unsafe test report directory")
-        runs.mkdir(parents=True, exist_ok=True)
-        folder = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
+        save("pending")
+        if args.detach:
+            with (folder / "runner.log").open("x") as log:
+                say(folder.name)
+                os.dup2(log.fileno(), 1)
+                os.dup2(log.fileno(), 2)
         report = folder / "workers.json"
         if args.verbose:
             say(f"Test reports: {folder}")
@@ -114,10 +141,11 @@ def run(args):
     transcript = nullcontext() if args.plan or args.verbose else (folder / "workers.log").open("w")
     with transcript as log, subprocess.Popen(workers, cwd=ROOT, stdout=log) as proc:
         try:
-            for backend in local_backends(args, failures):
-                if run_local(backend, args, built, local_results, folder):
+            for backend in ([] if args.fixture else local_backends(args, failures)):
+                if run_local(backend, args, built, local_results, folder, save):
                     failures.append(f"local {backend}")
-            if proc.wait():
+            worker_status = proc.wait()
+            if worker_status:
                 failures.append("worker fixtures")
         except BaseException:
             if proc.poll() is None:
@@ -130,7 +158,7 @@ def run(args):
         remote.update(r["backend"] for r in evidence["results"] if r["status"] == "pass")
 
     available = remote.union(built)
-    if not available:
+    if not available and not args.fixture:
         say(f"FAIL no usable {args.backend or 'renderer'} backend locally or on workers")
         failures.append("backend availability")
     env = dict(os.environ, BR_TEST_BACKENDS=",".join(sorted(available)),
@@ -140,21 +168,15 @@ def run(args):
     if args.strict:
         env["BR_TEST_STRICT"] = "1"
 
-    def save(scene_status):
-        if args.plan:
-            return
-        summary = dict(schema=1, requested=args.backend or "all", snapshot=evidence.get("snapshot"),
-                       local=local_results, local_counts={b: dict(Counter(rows.values())) for b, rows in local_results.items()},
-                       worker_counts=evidence.get("counts", {}), workers=evidence.get("workers", {}),
-                       unreachable=evidence.get("unreachable", []), scenes=scene_status, failures=failures)
-        (folder / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-
-    save("pending")
     if args.verbose:
         flags.append("--verbose")
-    if subprocess.call([sys.executable, "tools/scene_tests.py", *flags], cwd=ROOT, env=env):
-        failures.append("public scenes")
-    save("fail" if "public scenes" in failures else "pass")
+    scenes = "excluded"
+    if not args.fixture:
+        save("pending")
+        if subprocess.call([sys.executable, "tools/scene_tests.py", *flags, *args.scene], cwd=ROOT, env=env):
+            failures.append("public scenes")
+        scenes = "fail" if "public scenes" in failures else "pass"
+    save(scenes, "fail" if failures else "pass")
     if args.plan and not failures:
         return 0
     if failures:
@@ -171,19 +193,75 @@ def run(args):
         details.append(os.path.relpath(folder))
         status += ("  ·  " if failures else "  ") + "  ·  ".join(details)
     say(status)
-    return int(bool(failures))
+    return worker_status if args.fixture else int(bool(failures))
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="br test", description=__doc__)
-    parser.add_argument("--device", "--worker", action="append", default=[], help="limit remote workers (repeatable)")
-    parser.add_argument("--backend", choices=test_workers.BACKENDS, help="restrict all stages to one backend")
+    if sys.argv[1:2] == ["workflow"]:
+        parser = argparse.ArgumentParser(prog="br test workflow", description="Run isolated CLI and worker workflow tests.")
+        parser.add_argument("-k", action="append", default=[], help="unittest name pattern (repeatable)")
+        parser.add_argument("-v", "--verbose", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests/workflow"]
+        for pattern in args.k:
+            cmd.extend(["-k", pattern])
+        if args.verbose:
+            cmd.append("-v")
+        with tempfile.TemporaryDirectory(prefix="br-workflow-") as queue:
+            return subprocess.call(cmd, cwd=ROOT, env=dict(os.environ, BR_QUEUE_DIR=queue))
+    commands = ("status", "watch", "runs", "failures", "workers")
+    if len(sys.argv) > 1 and sys.argv[1] in commands:
+        return test_status.main(sys.argv[1:])
+    start = sys.argv[1:2] == ["start"]
+    parser = argparse.ArgumentParser(
+        prog="br test start" if start else "br test",
+        description="Start a detached run and print its ID. Follow it with br test watch RUN." if start else __doc__,
+        epilog="Commands: start, runs, status, watch, failures, workers, workflow. See br test COMMAND --help.")
+    parser.add_argument("--detach", action="store_true", help=argparse.SUPPRESS)
+    test_status.add_selectors(parser)
     parser.add_argument("--plan", "--list", action="store_true", help="list potential checks without probing or rendering")
     parser.add_argument("-v", "--verbose", action="store_true", help="show individual checks, worker diagnostics and scene batches")
     parser.add_argument("--strict", action="store_true", help="fail on missing local test prerequisites")
-    args = parser.parse_args()
+    args = parser.parse_args(sys.argv[2:] if start else sys.argv[1:])
+    if args.scene:
+        try:
+            ids = (ROOT / "corpus/broad.txt").read_text().splitlines()
+        except OSError as exc:
+            parser.error(str(exc))
+        for i, name in enumerate(args.scene):
+            matches = [key for key in ids if key == name or key.rsplit("/", 1)[-1] == name]
+            if len(matches) != 1:
+                parser.error(f"unknown or ambiguous public scene {name!r}, use a full ID")
+            args.scene[i] = matches[0]
+        args.scene = list(dict.fromkeys(args.scene))
     try:
-        return run(args)
+        if args.plan:
+            return run(args, None)
+        if start:
+            # Read only the startup handshake. The child switches both output
+            # streams to its own log before launching any checks.
+            child = subprocess.Popen([sys.executable, __file__, "--detach", *sys.argv[2:]],
+                                     start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            with child.stdout:
+                message = child.stdout.read().strip()
+            if not message.startswith("run-"):
+                sys.exit(message or "failed to start test run")
+            say(message)
+            return 0
+        runs = ROOT / "build/test-runs"
+        if runs.resolve() != runs:
+            raise ValueError("unsafe test report directory")
+        runs.mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
+        # A kernel lock distinguishes an abandoned run even after SIGKILL
+        # or PID reuse. Children never inherit it across exec.
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return run(args, folder)
+        finally:
+            os.close(fd)
     except KeyboardInterrupt:
         say("br test interrupted")
         return 130

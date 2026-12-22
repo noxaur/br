@@ -31,6 +31,43 @@ Scenes run in batches through `tools/corpus.py`, and each scene's folder moves i
 - [Workflow tests](../tests/workflow/) cover job dispatch and recovery.
 - `make ingestion` runs the seeded preservation, replay and corruption tests.
 
+## Start and follow a run
+
+```sh
+./br test start --backend cuda
+./br test runs
+./br test status
+./br test status -b cuda -s area_light light_falloff
+./br test watch -f dense camera_shift
+./br test failures -o error timeout -j
+./br test workers
+```
+
+`start` prints the run ID once the report folder is ready and continues in a separate session. Its console output goes to `runner.log` in that folder. A successful start means the runner launched. Use `watch` for the result. Foreground runs publish the same progress.
+
+`status`, `watch` and `failures` accept a run ID or report directory after the command. By default they select the newest run in this checkout. A watch stays on its original run even if another starts. It prints changes every five seconds at most, adjustable with `--interval SECONDS`. Stopping a watch leaves the runner alone. It exits 0 for a pass and 1 for a failed, interrupted or unknown run. A report query exits 0 when it can read the run, including one that failed. Invalid queries exit 2.
+
+- `status` shows the last report update, counts by backend, local queue waits, active worker fixtures and scene assignments. Assigned scenes can share one remote job. A provisional result is still awaiting batch validation. Accepted scene totals exclude these rows.
+- Filter rows with `--backend`, `--device`, `--fixture` (also matches local step names), `--scene`, `--required` or `--outcome omission`. Put a run ID before the filters, as in `./br test status RUN -s area_light light_falloff`. Run state, blocking problems and accepted totals always refer to the whole run.
+- `failures` shows diagnostics, local log paths and available replay commands. It includes image differences and omissions even when they do not block the suite. For remote scenes, the text view prefers the farm replay. JSON preserves both `farm_replay` and `replay` when recorded. Detached setup failures include a diagnostic and the path to `runner.log`. Review replay commands before running them. Report readers never execute them.
+- Add `--json` to any of these queries, including `runs` and `workers`. A watch writes one JSON object per change. A standalone matrix directory supports row queries but lacks the fleet run state.
+- Only `workers` contacts the configured machines. It reports backend availability and current CPU and GPU job totals, including the number waiting across all checkouts. Use `--device NAME` to select a worker. It exits 1 if no workers are configured or a selected worker is unreachable or offers no backend. Use `./br queue` for local tickets.
+
+## Focus a test
+
+```sh
+./br test --plan --backend cuda
+./br test -b cuda -f dense camera_shift
+./br test -b cuda -s area_light attribute_quaternion
+./br test workflow -k test_agent_
+```
+
+Use `-s` for `--scene`, `-f` for `--fixture`, `-d` for `--device` and `-o` for `--outcome`. Each accepts a list separated by spaces or commas. Repeated flags also work. For example, `-s diffuse glass_furnace`, `--scene diffuse,glass_furnace` and `--scene diffuse --scene glass_furnace` select the same scenes. Use `-b` for one backend and `-j` for JSON output on queries.
+
+`--fixture` runs only the selected remote fixtures on the working tree snapshot. It requires a capable worker for each name. `--scene` keeps the normal local and worker checks and limits the public scene stage. Use a full catalog ID or a unique basename. Both selectors are repeatable and work with `start`. Use one selector type per run.
+
+`workflow` runs the workflow CLI tests locally with an isolated queue and simulated workers. Repeat `-k` for multiple unittest name patterns or omit it to run the whole workflow suite.
+
 ## Versioned parity matrix
 
 ```sh

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """br - render and benchmark linear RGB frames.
 
-  br test [--backend cpu|metal|cuda] [--plan] [--verbose] [--strict]
+  br test [start] [--backend cpu|metal|cuda] [-f NAME ... | -s ID ...] [--plan] [--verbose] [--strict]
+  br test status|watch|failures [RUN] [-b BACKEND] [-f NAME ... | -s ID ...] [--json]
+  br test runs|workers [--json]
+  br test workflow [-k PATTERN]
   br diagnose INPUT [-o DIR] [--backend cpu|metal|cuda] [--region X,Y,W,H] [--budget N]
   br tui [scene.br] [-o frame.pfm] [--backend cpu|metal|cuda] [--size WxH] [--spp N]
   br bench [scene.br] [--size 640x480] [--spp 32] [--runs 3]
