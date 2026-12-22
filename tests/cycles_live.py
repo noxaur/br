@@ -553,6 +553,35 @@ def nested_absorbing_shells():
         link(tree, absorb, out, 0, "Volume")
 
 
+def glass_bump_width(blur):
+    """Measure the footprint after GGX transmission via a signed bump normal."""
+    import bpy
+    bpy.context.scene.cycles.blur_glossy = blur
+    glass = material(plane(12, (0, 0, 2)), "BsdfGlass", Color=(1., 1., 1.), Roughness=.45, IOR=1.45)
+    glass.distribution = "GGX"
+    tree, out = graph(plane(16))
+    coord = node(tree, "TexCoord")
+    noise = node(tree, "TexNoise", Scale=12., Detail=2.)
+    link(tree, coord, noise, "Object", "Vector")
+    bump = node(tree, "Bump", Strength=1., Distance=.15)
+    link(tree, noise, bump, 0, "Height")
+    emission = node(tree, "Emission", Strength=1.)
+    link(tree, bump, emission, "Normal", "Color")
+    link(tree, emission, out)
+
+
+@case(samples=1024, depth=4)
+def glass_bump_width_zero():
+    """Filter Glossy off preserves the incoming ray spread through rough glass."""
+    glass_bump_width(0.)
+
+
+@case(samples=1024, depth=4)
+def glass_bump_width_one():
+    """At full strength the rough glass broadens the footprint on the second plane."""
+    glass_bump_width(1.)
+
+
 @case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
 def glass_noise_generated():
     """Layered glass with a Noise Bump on Generated coordinates (#47)."""
