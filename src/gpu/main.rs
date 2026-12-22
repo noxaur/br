@@ -671,7 +671,15 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                 data[start + i] = [
                     bits(offsets[m]),
                     bits(uv),
-                    if emits { gain } else { 0. },
+                    // Volume-only sheets never emit. Negative entries carry
+                    // the boundary slot for a crossing without a BSDF event.
+                    if let Some(&slot) = scene.volume_sheets.get(&m) {
+                        -f32::from(slot)
+                    } else if emits {
+                        gain
+                    } else {
+                        0.
+                    },
                     pass,
                 ];
             }

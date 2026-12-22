@@ -1,7 +1,19 @@
 # Media and light linking
 
 - Use closed, outward-wound boundaries. Test each lens origin for occupancy. A single camera-inside flag fails when a lens straddles glass.
-- An open glass sheet with constant absorption uses `medium ... interior open` and a named `boundary MATERIAL ID` without `closed` or `camera`. Front-face transmission activates absorption until the next hit, even beyond the sheet's bounds. Back-face transmission clears it. A ray escaping directly to the world drops the open medium. Finite volume emission along that ray still sees the absorption. A transparent branch of a mixed glass surface crosses the same boundary. The eight `open-water` cases in `tests/cycles_live.py` check these paths at seed 237. Spatial water, scattering sheets and volume-only sediment remain unsupported.
+- An open glass sheet with constant absorption uses `medium ... interior open` and a named `boundary MATERIAL ID` without `closed` or `camera`. Front-face transmission activates absorption until the next hit, even beyond the sheet's bounds. Back-face transmission clears it. A ray escaping directly to the world drops the open medium. Finite volume emission along that ray still sees the absorption. A transparent branch of a mixed glass surface crosses the same boundary. The eight `open-water` cases in `tests/cycles_live.py` check these paths at seed 237. Spatial fields extend half the longest sheet dimension beyond each side of the boundary bounds. Longer finite paths use the nearest edge coefficients outside this lattice. This approximation keeps distant geometry from changing interpolation near the sheet.
+- A consistently oriented planar volume-only mesh with one material uses `boundary MATERIAL ID sheet` and an open interior. The transparent placeholder identifies a null crossing. It consumes no transparent bounce and contributes no surface to depth or normal passes. The `open-sediment` cases cover both directions, world escape, zero transparent bounces, overlapping media, shadows, isotropic scattering and Fournier–Forand scattering. For a nearby mesh light, the direct estimator samples the phase and intersects the selected triangle, counting misses as zero. This avoids the area estimator's inverse-square peak.
+- The pinned `volume/implicit_volume.blend` scene combines a sediment plane with spatial water. Replay at 64 × 64, 256 spp, depth 9, seed 237. Check both named boundaries and the absence of volume omissions as well as image error. A passing image alone can miss these small surfaces.
+
+  On Blender 5.3.0 `02f0899d78e3`, both exports have an empty warning list, a 2³ sediment field with Fournier–Forand scattering and a 97³ water field. The 21 live water and sediment comparisons passed on Linux CPU, CUDA, Mac CPU and Metal. The full scene still misses its 32-sample limit.
+
+  | Samples | Linux and Mac CPU RMSE | Metal RMSE | Limit |
+  |---|---:|---:|---:|
+  | 32 | 0.04836 | 0.05196 | 0.04684 |
+  | 256 | 0.03100 | 0.02768 | 0.04612 |
+
+  On an RTX 5060 the 32-sample CUDA replay timed out after 90 seconds (exit 124). The 256-sample CUDA diagnostic was stopped after 12 minutes without an image.
+
 - Relative IOR assumes strictly nested constant dielectrics. Intersecting shells need separate evidence.
 - Sparse density indexes X fastest. Missing entries are vacuum. Each source sees the accumulated optical depth in front of it.
 - `radius R` is a disk facing each receiver, Blender's Soft Falloff. `radius R sphere` is a uniformly emitting sphere.

@@ -317,6 +317,7 @@ __device__ __forceinline__ bool clipAxis(float o, float d, float lo, float hi, f
 // The part [t0, t1] of [0, tend] where o + t d lies in the closed box m, if it has positive length.
 __device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, float& t0, float& t1, int kind) {
   t0 = 0.0f; t1 = tend;
+  if (int(m[5].x)&64) return tend>0 && tend<3.e38f;
   if (m[4].w < 0 && m[4].y < 0) {
     P3 interval = pointInterval(m, o, d, tend, kind);
     t0 = interval.x; t1 = interval.y;
@@ -401,6 +402,7 @@ __device__ __forceinline__ P3 exactQuotient(P3 a, P3 b, P3 d, float pdf) {
 }
 // Selection weight W_i of medium m on [0, tend] (medium.rs sample) and its clipped interval.
 __device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float tend, float& a, float& b, unsigned inside, int kind) {
+  if (tend>=3.e38f && (int(m[5].x)&64)) return 0;
   float s = m[2].w;
   if (!(s > 0.0f) || !mediumActive(m, inside,kind) || !clipMedium(m, o, d, tend, a, b,kind)) return 0.0f;
   float l = b - a, k = m[3].w;
@@ -492,10 +494,11 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
   P3 tint = mk(1, 1, 1);
   int glass = 0;
   const V* data = tri - 6;
+  float tmin = 1e-4f;
   for (int k = 0; k <= ntri; ++k) {
     float t;
     float2 uv;
-    int h = group ? linkedHit(scene,data,ntri,o,d,limit,group,t,uv) : trace(scene, o, d, limit, false, t, uv);
+    int h = group ? linkedHit(scene,data,ntri,o,d,limit,group,t,uv) : trace(scene, o, d, limit, false, t, uv, false, tmin);
     if (offset || next || world) {
       int nm = inside ? nmAll : nmOut;
       float end = h < 0 ? limit : t;
@@ -536,7 +539,8 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
       return incoming;
     } else if (int(data[5].z) & 1024) {
       V entry = data[__float_as_int(data[0].w) + ntri + h];
-      if (entry.w > 0) {
+      if (entry.z < 0) inside = crossBoundary(inside,-entry.z,dot(d,g)<0);
+      else if (entry.w > 0) {
         if (++crossings + glass >= int(entry.w)) return incoming;
         auto surface = shaderSurface(data + __float_as_int(entry.x), data + __float_as_int(data[4].w), corners,
                                    __float_as_int(entry.y), uv, o + d * t,
@@ -548,7 +552,8 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
       }
     }
     if (!(fmaxf(tint.x, fmaxf(tint.y, tint.z)) > 0.0f)) return incoming;
-    o = o + d * t + (dot(d, g) > 0.0f ? g : g * -1.0f) * 1e-4f;
+    tmin = volumeSheet(data,ntri,h)>0 ? 1e-6f : 1e-4f;
+    o = o + d * t + (dot(d, g) > 0.0f ? g : g * -1.0f) * tmin;
     limit -= t;
   }
   return incoming;
@@ -704,7 +709,8 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     sobol2(key, mask, (unsigned)s, 0x28000000u + (unsigned)b + shift, u, v);
     int li = sampleEmitter(data + table, u, v, lb, density);
     const V* lt = data + 6 + 4 * li;
-    EmitterPoint sample=emitterPoint(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,x,lb.x,lb.y,density);
+    ScatterEmitter proposal=scatterEmitter(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,x,lb.x,lb.y,density,m,d,receiver);
+    EmitterPoint sample=proposal.point;
     lb=make_float2(sample.u,sample.v);
     P3 l=sample.offset;
     float r2 = dot(l, l);
@@ -726,7 +732,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
         P3 tr = transmittance(media, nmOut, x, l, r);
         if (passOn)
           tr = tr * lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, l, r, inside, 0, nullptr, li,false,path,emitterGroup(data,li));
-        sum = sum + volumeClamp(attenuate(e, tr) * (angular(dot(d, l)) / sample.pdf),pathWeight,cap);
+        sum = sum + volumeClamp(attenuate(e, tr) * ((proposal.phaseWeight>=0 ? proposal.phaseWeight : angular(dot(d, l))) / sample.pdf),pathWeight,cap);
       }
     }
   }
@@ -1167,6 +1173,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   int mediaAt = __float_as_int(data[5].x);
   int nmAll = nm, nmOut = mediaAt ? __float_as_int(data[mediaAt - 1].x) : nm;
   bool sglass = mediaAt && data[mediaAt - 1].y != 0.0f;
+  int sheetHits=0;
   int crossings = 0;
   float passedDistance = 0;
   ShaderPath path = {};
@@ -1231,7 +1238,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     float2 uv;
     // Clip End limits the camera ray through transparent crossings, not past a portal.
     float reach = b == 0 && portals == 0 && primary.far < 3.0e38f ? fmaxf(primary.far - passedDistance, 0.f) : 3.0e38f;
-    int h = trace(scene, o, d, reach, false, t, uv);
+    int h = trace(scene, o, d, reach, false, t, uv, false, sheetHits ? 1e-6f : 1e-4f);
     int rayKind = path.depth==0 ? 1 : (path.fromDiffuse ? 2 : 4)|(path.transmitted ? 8 : 0);
     bool cameraPath=b==glassDepth;
     if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
@@ -1241,6 +1248,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float start=t+1e-5f;
         h=linkedHit(scene,data,job.ntri,o+d*start,d,reach-start,-visibilityKind,t,uv);
         if(h>=0) t+=start;
+    }
+    float sheet=volumeSheet(data,job.ntri,h);
+    if(sheet==0) sheetHits=0;
+    else if(++sheetHits>job.ntri) break;
+    if(sheet>0 && (camera.w==2 || camera.w>=4 || filmPass==FILM_NORMAL)) {
+        o=o+d*t+d*1e-6f;
+        passedDistance+=t;
+        --b;
+        continue;
     }
     int role=filmRole(data,h);
     bool holdout=cameraPath && (role&32);
@@ -1329,6 +1345,17 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (offset) L = L + capHit(T * volumeEmission(media, nm, offset, o, d, tend, inside,rayKind),cap);
       T = T * transmittance(media, nm, o, d, tend, inside,rayKind);
       if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;  // opaque: nothing further can add light
+    }
+    if(sheet>0) {
+        inside=crossBoundary(inside,sheet,dot(d,hitNormal(tri+4*h,d))<0);
+        nm=inside ? nmAll : nmOut;
+        o=o+d*t+d*1e-6f;
+        rayDP+=t*rayDD;
+        lightRay=lightEvent;
+        lightPdf=hitPdf;
+        passedDistance=pathDistance;
+        --b;
+        continue;
     }
     // Integrate the last uncompensated transparent roulette trial.
     float matteProbability=1;

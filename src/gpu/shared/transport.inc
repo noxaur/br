@@ -60,6 +60,10 @@ BR_FN FilmDataHit filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, 
     }
     return FilmDataHit{0,{}};
 }
+BR_FN float volumeSheet(BR_FRAME data,int ntri,int h) {
+    if(h<0 || !(int(data[5].z)&1024)) return 0;
+    return higher(0,-data[BR_BITS(data[0].w)+ntri+h].z);
+}
 BR_FN int filmRole(BR_FRAME data,int i) {
     return i>=0 && (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-i].w)&48 : 0;
 }

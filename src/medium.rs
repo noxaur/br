@@ -237,8 +237,9 @@ impl Medium {
 
     /// Positive-length part of the ray segment inside this medium.
     fn clip_ray(&self, o: V, d: V, t0: f64, t1: f64, kind: u8) -> Option<(f64, f64)> {
-        if self.open_sheet && t1.is_infinite() {
-            return None;
+        if self.open_sheet {
+            // The lattice bounds control interpolation, not containment.
+            return (t1.is_finite() && t0 < t1).then_some((t0, t1));
         }
         if !self.points.is_empty() {
             // A point does not initialize the camera volume stack. After

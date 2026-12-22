@@ -7267,6 +7267,18 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         omitted = Counter()
         boundaries = {n: "glass" for n in names if n in graphs and any(
             op.endswith("_medium") for op, *_ in graphs[n].nodes)}
+        # A flat volume-only mesh has oriented crossings but no extent to
+        # integrate as a closed box. Keep it distinct from an incomplete hull.
+        used = {min(t.material_index, len(names)-1) for t in me.loop_triangles}
+        sheet_slot = next(iter(used)) if len(used) == 1 else None
+        null_sheet = sheet_slot is not None and names[sheet_slot] is None and planar_volume_sheet(me)
+        if null_sheet:
+            mt = ob.material_slots[sheet_slot].material
+            n = "volume_sheet%d" % len(mats)
+            graph = ShaderGraph(images, ob, mw, mt)
+            graph.bindings["surface"] = graph.emit("closure_transparent", graph.constant((1., 1., 1.)))
+            graphs[n], mats[n], names[sheet_slot] = graph, "0 0 0", n
+            boundaries[n] = "glass"
         glass = set(boundaries)
         volume_start = len(lights)
         reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass,
@@ -7294,6 +7306,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                                 table[dst] = table[src]
                     if opened:
                         sheet_names = {t.index: labels[min(t.material_index, len(labels)-1)] for t in group}
+        if null_sheet and len(lights) == volume_start:
+            # Empty or unsupported volume. Do not leave a transparent BSDF
+            # consuming a path bounce when there is no boundary to cross.
+            sheet_names.clear()
+            del graphs[names[sheet_slot]], mats[names[sheet_slot]]
+            names[sheet_slot] = None
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers) or any(
             op == "closure_subsurface" and any(mode in args for mode in ("walk", "skin", "legacy"))
@@ -7657,6 +7675,17 @@ def visibility_record(n, mats, per_name, flag):
     return name
 
 
+def planar_volume_sheet(me):
+    """A consistently oriented plane, including triangulated sediment."""
+    if not me.loop_triangles:
+        return False
+    first = me.loop_triangles[0]
+    n = first.normal
+    origin = me.vertices[first.vertices[0]].co
+    return (all(t.normal.dot(n) > 1 - 1e-6 for t in me.loop_triangles)
+            and all(abs((v.co - origin).dot(n)) <= 1e-6 * (v.co - origin).length for v in me.vertices))
+
+
 def glass_mesh(ob, me, mw, faces):
     """Return triangles in open components, or None for invalid winding."""
     key = [tuple(v.co) for v in me.vertices]
@@ -7734,7 +7763,7 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
 
     The glass faces bound the medium exactly: br applies an interior medium only on path segments that entered
     a `medium` glass boundary, so its box is just the object's world bounds and the surface may be any closed
-    mesh. Open sheets have no enclosing box and start outside. Only the glass crossing activates absorption."""
+    mesh. Open sheets have no enclosing box and start outside. Front crossings activate their volume, including null crossings on volume-only planes."""
     slots = {min(t.material_index, len(names) - 1) for t in faces}
     glass = {ob.material_slots[i].material for i in slots
              if names[i] is not None and special_layers.get(names[i]) == "glass"}
@@ -7753,7 +7782,12 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             indices = {i for t in faces for i in t.vertices}
             lo = [min(points[i][k] for i in indices) for k in range(3)]
             hi = [max(points[i][k] for i in indices) for k in range(3)]
+            domain = (lo, hi, "")
             if opened:
+                # Anchor the lattice to the actual boundary. A distant mesh
+                # must not stretch the cells near the water surface.
+                span = max(b-a for a, b in zip(lo, hi))
+                domain = ([a - span*.5 for a in lo], [b + span*.5 for b in hi], "")
                 # A transmitted ray stays in the medium until it exits or
                 # reaches its next hit, even beyond the sheet's own bounds.
                 lo, hi = [-COORD_MAX]*3, [COORD_MAX]*3
@@ -7764,11 +7798,9 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             try:
                 params = medium_params(mt)
             except ValueError:
-                if opened:
-                    raise ValueError("open glass with a spatial volume")
-                field_records(ob, mw, mt, images, random, records, (lo, hi, ""), interior=True)
+                field_records(ob, mw, mt, images, random, records, domain, interior=True, opened=opened)
             else:
-                if opened and (any(params[0]) or any(params[4]) or params[5]):
+                if opened and ((any(params[0]) and not volume_only(mt)) or any(params[4]) or params[5]):
                     raise ValueError("open glass requires constant absorption")
                 append_medium(records, lo, hi, params, interior=True)
                 if opened and len(records) > before:
@@ -7795,7 +7827,8 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
         camera = bpy.context.scene.camera
         inside = (not opened and camera and all(lo[k] <= camera.matrix_world.translation[k] <= hi[k] for k in range(3))
                   and encloses_camera(points, faces, camera.matrix_world.translation))
-        tris.append("boundary %s %d%s%s" % (name, ordinal, "" if opened else " closed", " camera" if inside else ""))
+        kind = " sheet" if volume_only(mt) else "" if opened else " closed"
+        tris.append("boundary %s %d%s%s" % (name, ordinal, kind, " camera" if inside else ""))
         return (original, name) if name != original else None
 
 
@@ -7848,7 +7881,7 @@ def hidden_rays(ob):
     return sum(1 << i for i, key in enumerate(BOX_VISIBILITY) if not getattr(ob, key, True))
 
 
-def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None, interior=False, dg=None):
+def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None, interior=False, dg=None, opened=False):
     """Lower one spatial program, specializing ray-dependent inputs per visibility class."""
     grids, scale = {}, 1.
     if ob.type == "VOLUME":
@@ -7934,6 +7967,8 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             append_medium(pending, lo, hi, (flags[0], flags[1], g, alpha, flags[2], None), interior)
             if not pending[-1].startswith("medium "):
                 raise ValueError("empty field program")
+            if opened:
+                pending[-1] = pending[-1].replace(" interior", " interior open", 1)
             pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
             pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, " ".join((*params, data)))
     check = lambda r: r.startswith("medium ") and ("interior" in r.split(None, 16)[:16]) == interior

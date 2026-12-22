@@ -349,8 +349,13 @@ def synthetic(exporter_path):
     if len(got_media) != len(want_media):
         failed += 1
         print("medium records %d expected %d FAIL" % (len(got_media), len(want_media)))
+    # Each homogeneous volume-only world-aligned box needs its own
+    # coincident-exit marker immediately after the medium it qualifies.
+    marked = [records[i-1].split() for i, line in enumerate(records) if line == "volume_exit_priority"]
+    assert all(row[0] == "medium" for row in marked), marked
+    assert sorted(round(float(row[1]), 6) for row in marked) == [-.5, 4.5, 9.5, 19.5, 29.5, 59.5], marked
     lamps = {line.split()[0] + (" novolume" if line.endswith(" novolume") else "") for line in records
-             if not line.startswith(("medium ", "volume_node "))}
+             if line != "volume_exit_priority" and not line.startswith(("medium ", "volume_node "))}
     expect = [r for r in records if r.endswith(" novolume")]
     ok = len(expect) == 2 and sum(r.startswith("point ") for r in records) == 2 and lamps == {
         "point", "point novolume", "area novolume"}
