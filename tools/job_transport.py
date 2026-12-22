@@ -985,6 +985,10 @@ def _probe_result(data, where):
             or not all(type(v) is int and v >= 0 for v in result["queue"].values())
             or not all(0.0 <= v <= 1.0 for v in result["load"].values())):
         _fail(f"{where}: malformed probe {data!r}")
+    waiting = data.get("waiting")
+    if isinstance(waiting, dict) and all(type(waiting.get(k)) is int and 0 <= waiting[k] <= n
+                                         for k, n in result["queue"].items()):
+        result["waiting"] = {k: waiting[k] for k in result["queue"]}
     return result
 
 

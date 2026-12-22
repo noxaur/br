@@ -479,11 +479,12 @@ class Farm:
                 files = list(dict.fromkeys(f for i in picked for f in self.sendable[i][0]))
                 channels = 1 + len(self.remote) * (4 if args.aux else 1)
                 limit = BUILD_ALLOWANCE + 120 + args.timeout * channels * len(picked)
-                entry = dict(job=name, device=device, ids=[self.ids[i] for i in picked],
+                entry = dict(job=name, device=device, backends=self.remote, ids=[self.ids[i] for i in picked],
                              sent_bytes=sum(len(d) for _, d in files), outcome="running")
                 start = time.monotonic()
                 with lock:
                     jobs.append(entry)
+                events.put(("assigned",))
                 outcome = problem = None
                 try:
                     cache = dispatch.run_on(self.fleet, device, where, self.sha, self.remote[0],
@@ -585,8 +586,11 @@ class Farm:
                                     waiting.remove(i)
                                 events.put(("stay", i, gone()))
                     continue
-                if event[0] == "note":
-                    print("farm:", event[1], file=sys.stderr, flush=True)
+                if event[0] in ("assigned", "note"):
+                    # Publish assignments and losses on the same thread as results.
+                    record([])
+                    if event[0] == "note":
+                        print("farm:", event[1], file=sys.stderr, flush=True)
                 elif event[0] == "stay":
                     _, i, reason = event
                     if i in done:
