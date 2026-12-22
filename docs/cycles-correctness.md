@@ -48,7 +48,7 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 | B9 (fixed) | Polygonal aperture is turned by π/n | Three blades: blur skewness +0.54 in br, −0.54 in Cycles (corner on the opposite side) | Measured |
 | B19 (fixed) | Specular Tint controls dielectric F0 and metallic F82 | Grazing spheres mean 0.7532 against 0.7534 at seed 361 | Live control |
 | B12 (fixed) | A spot sphere light applies its cone to points inside the sphere | Floor point inside the sphere, outside the cone: br 0.041, Cycles 0.159 | Measured |
-| B20 (partly fixed) | Small node differences | Scalar Map Range with equal From values: br `to_min`, Cycles 0. Constant Color Ramp switches up to 1/255 early. Legacy tangent normal maps normalize the interpolated normal. Negative Bump strength is not clamped | Source |
+| B20 | Node boundary cases | Equal From values, Constant ramp steps, negative Bump strength and unnormalized legacy tangent frames match Cycles | Controls |
 | B21 (partly fixed) | Film and camera gaps | Far clip, denoising albedo and normal definitions, panorama shift on the short axis, 16-step shutter, aperture blades 1 or 2 rejected | Source |
 
 Corrections should land with the matching case moved from `OPEN` to `CONTROLS` in the [test](../tests/cycles_correctness.py).
@@ -57,7 +57,7 @@ Status after the parity pass: B1, B2, B6, B7, B9, B10, B11, B12, B17 and B18 are
 pass live Cycles cases in `tests/cycles_live.py` or controls in `tests/cycles_correctness.py`. B6 measures Cycles 0.7261
 and br 0.7258 (`tests/cycles_correctness_blender.py`). B15 is fixed on CPU; CUDA and Metal refuse Cast Shadow off and light
 Max Bounces with a diagnostic. For B20, live Cycles renders `to_min` for equal From values and clamps a negative Bump
-strength, as br does; the Constant ramp now steps on the 256-entry table; legacy tangent frames remain. For B21, Clip End
+strength, as br does; the Constant ramp now steps on the 256-entry table; the legacy tangent map preserves the interpolated normal length through reconstruction (`tests/inputs.py`). For B21, Clip End
 and 1- or 2-blade apertures are fixed. The live suite now enforces `glossy-fresnel`, `glossy-anisotropy` and `specular-tint-grazing`.
 
 Found and fixed by live Cycles cases in the same pass, on CPU, CUDA and Metal sources:
