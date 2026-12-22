@@ -232,7 +232,8 @@ def cycles(scene, args, meta):
             raise RuntimeError("Cycles render cancelled")
         bpy.data.images["Render Result"].save_render(str(exr), scene=scene)
         with OpenEXR.File(str(exr), separate_channels=True) as frame:
-            channels = frame.channels()
+            # Blender 5.3 can write each render pass in a separate EXR part.
+            channels = {name: channel for part in frame.parts for name, channel in part.channels.items()}
 
             def read(name):
                 return channels[layer.name + "." + name].pixels

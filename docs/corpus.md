@@ -92,7 +92,7 @@ The row's detail gives the measured use, the limit and the host's memory. `pytho
 
 [104 pinned IDs](../corpus/expanded.txt) include the pilot and additional Blender regression scenes.
 After caching inputs, use `python3 tools/corpus.py run --expanded --backend cpu --backend metal`.
-Add `--aux` only when checking data passes. Missing EXR depth channels previously prevented valid RGB comparisons.
+Add `--aux` only when checking data passes. Blender 5.3 can store each pass in a separate EXR part. The reader collects channels from all parts. `python3 tests/cycles_passes.py build/br --seed 37` checks the resulting depth and normals against an independent OpenImageIO read.
 
 At `8b61716`, CPU, Metal and CUDA agreed on all 104 inputs at 64 px, 32 spp, depth 9 and seed 237.
 Each recorded **86 clean passes**, six omissions, seven image failures and five unsupported inputs.

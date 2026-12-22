@@ -118,6 +118,27 @@ def check(exe, blender, exporter, folder, threshold, seed):
     if warnings:
         failures.append("threshold %g: unexpected warnings %s" % (threshold, warnings))
     cycles = json.loads((folder / "cycles.json").read_text())
+    if threshold == .5:
+        # Cross-check the corpus reader against the independent OpenImageIO
+        # extraction above, using the same Cycles sample pattern.
+        aux = Path(tempfile.mkdtemp(dir=folder, prefix="aux-"))
+        result = subprocess.run([
+            blender, "-b", "--factory-startup", "--disable-autoexec", "--offline-mode",
+            "--python-exit-code", "1", "-P", str(ROOT / "tools/blender/corpus.py"), "--",
+            str(folder / "scene.blend"), str(aux), "--root", str(folder), "--aux",
+            "--size", str(SIZE), "--spp", str(SPP), "--seed", "7"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
+        if result.returncode or not (aux / "cycles-depth.pfm").is_file():
+            failures.append("corpus --aux failed: " + (result.stdout + result.stderr)[-1200:])
+        else:
+            for name in ("depth", "normal"):
+                pixels = read_pfm(aux / f"cycles-{name}.pfm")
+                expected = cycles[name]
+                if name == "depth":
+                    expected = [(v if v < 1e10 else 0.,) * 3 for v in expected]
+                error = max(abs(a-b) for p, q in zip(pixels, expected) for a, b in zip(p, q))
+                if error > 1e-5:
+                    failures.append(f"corpus --aux {name} differs from Cycles by {error}")
     got = {}
     for name in ("depth", "normal"):
         frame = folder / ("%s.pfm" % name)
