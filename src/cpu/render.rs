@@ -2802,7 +2802,8 @@ impl World<'_> {
                         let pass = if data.data_weight > 0. {
                             pick >= 1. - probability
                         } else {
-                            data.scattering.map_or(pick < transparency, |lobe| lobe.pass)
+                            data.scattering
+                                .map_or(pick < transparency, |lobe| lobe.pass)
                         };
                         if !pass {
                             if s.pass == Pass::Depth {

@@ -1,13 +1,15 @@
 # Render job validation
 
-**758 of 844** scenes passed on all four backends against a target of 750. The full run gained 92 shared passes and lost 0 of the 666 previously demonstrated shared passes.
+**759 of 844** scenes passed on all four backends against a target of 750. All 666 previously demonstrated shared passes and every earlier individual pass were preserved. The 93 shared gains bring the total nine above target.
+
+The [final ledger](../results/quality/render-jobs-6a62d72.csv) contains 3,376 unique scene and backend pairs at `6a62d72`. It records 22 replays separately. The [initial ledger](../results/quality/render-jobs-6a62d72-initial.csv) captured 754 shared passes before complete CPU and Metal repeats. Both ledgers use the same four binaries and the same CUDA sweep.
 
 | Backend | Required | Pass | Gained | Lost | Above limit | Omission | Unsupported | Error | Timeout | RGB within limit |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Linux CPU | 86/86 | 761 | 91 | 0 | 47 | 18 | 17 | 1 | 0 | 773 |
-| CUDA | 86/86 | 761 | 94 | 0 | 46 | 18 | 17 | 2 | 0 | 773 |
-| Mac CPU | 86/86 | 760 | 89 | 0 | 46 | 17 | 17 | 4 | 0 | 771 |
-| Metal | 86/86 | 761 | 91 | 0 | 45 | 17 | 17 | 4 | 0 | 772 |
+| Linux CPU | 86/86 | 762 | 92 | 0 | 48 | 16 | 17 | 1 | 0 | 774 |
+| CUDA | 86/86 | 762 | 95 | 0 | 47 | 15 | 17 | 3 | 0 | 773 |
+| Mac CPU | 86/86 | 761 | 90 | 0 | 47 | 16 | 17 | 3 | 0 | 773 |
+| Metal | 86/86 | 762 | 92 | 0 | 46 | 16 | 17 | 3 | 0 | 774 |
 
 An omission takes precedence over image error. The RGB column includes omitted jobs whose measured pixels met the threshold. Those jobs remain outside the pass count.
 
@@ -33,14 +35,14 @@ An omission takes precedence over image error. The RGB column includes omitted j
 ## Replays
 
 - Linux CPU recorded 1 error → error, 2 fail → fail, 1 pass → pass.
-- CUDA recorded 2 error → error, 2 fail → fail, 1 pass → pass.
-- Mac CPU recorded 2 error → omission, 2 error → pass, 2 fail → fail, 1 pass → pass.
-- Metal recorded 2 error → omission, 2 error → pass, 2 fail → fail, 1 pass → pass.
+- CUDA recorded 3 error → error, 2 fail → fail, 1 pass → pass.
+- Mac CPU recorded 1 error → omission, 2 error → pass, 2 fail → fail, 1 pass → pass.
+- Metal recorded 1 error → omission, 2 error → pass, 2 fail → fail, 1 pass → pass.
 
 ## Residual gaps
 
-Of the 86 IDs without a shared pass, 45 exceeded the image limit on all
-four backends, 16 had omissions on all four and 17 were unsupported
+Of the 85 IDs without a shared pass, 46 exceeded the image limit on all
+four backends, 14 had omissions on all four and 17 were unsupported
 everywhere. The remaining eight had different outcomes by backend.
 
 - `mesh_light` passed on both GPUs and failed on both CPUs. `points_volume`
@@ -48,10 +50,11 @@ everywhere. The remaining eight had different outcomes by backend.
 - `image_mapping_udim` referenced Blender's system sculpt brush library
   outside the capture root on Linux. The error repeated. Both Mac results
   had omissions. CUDA ran out of memory on `image_mipmap_large_tex`
-  twice. Its other three results passed.
+  twice. Its other three results passed. CUDA also ran out of memory
+  on `instance_types` twice. The other three backends reported omissions.
 - On each Mac backend, the original Blender Bevel UV snapshots differed
-  for four texture coordinate jobs. Camera and Object With Reference
-  passed on retry. Normal and UV retained omissions. All four original
+  for three texture coordinate jobs. Camera and Object With Reference
+  passed on retry. Normal retained an omission. All three original
   ingestion errors remain in the totals.
 
 The largest shared errors include the volume with all light types,
@@ -64,8 +67,8 @@ also reproduced on the #64 base. Those checks remain in place.
 
 ## Reproducing the integrated run
 
-The [scene ledger](../results/quality/render-jobs-7b938bb.csv) uses
-`7b938bb04a17215ff07d4a04e0ec161ae52f5813`. The 595e210 input table
+The [scene ledger](../results/quality/render-jobs-6a62d72.csv) uses
+`6a62d72a2210f526cffb5b578a4175f20ee4c005`. The 595e210 input table
 is overlaid with both [material compiler ledgers](material-compiler-results.md)
 before calculating gains and losses. The resulting 666 shared passes were
 demonstrated by earlier targeted runs. No targeted result replaces a sweep
@@ -80,17 +83,26 @@ See [render jobs](render-jobs.md) for camera, pass, OSL and bake limits.
 In particular, the trusted OSL reference and the candidate share a static
 recognizer, and the sweep does not compare every auxiliary pass.
 
-The [first complete run](render-job-first-run.md) reached 717 shared
-passes. The [interim run](render-job-interim.md) and the [interrupted
-attempt](render-job-interrupted.md) each have separate ledgers. This
-comparison uses the entire Linux CPU sweep from the latter attempt, a
-new complete CUDA sweep with the first run's build settings, and full
-Mac repeats with the original binaries. No individual rows were selected
-from the two attempts. The repeat matters because the first Mac capture
-lost a prior pass to nondeterministic Bevel UV evaluation, and the first
-CUDA binary timed out even on a required volume job.
+The [first comparison](render-job-first-run.md) reached 717 shared passes.
+The [interim run](render-job-interim.md), [interrupted validation](render-job-interrupted.md)
+and [complete pre-integration comparison](render-job-758.md) retain their
+own ledgers. The latter verified 758 shared passes before integration
+of main through #86. The final comparison includes the directional
+volume crossing and nearby emitter changes together.
 
-Linux CPU gained 40 former omissions, 31 unsupported jobs, 14 image
+The [initial sweep at this revision](../results/quality/render-jobs-6a62d72-initial.csv)
+retains all four original groups. It reached 754 shared passes, with 90
+gains and two shared losses. All four groups passed the required 86. Linux CPU had export errors on
+`image_mapping_udim_packed` and `subd_motion_blur` during CUDA compilation.
+Both passed on replay. Both Mac backends lost `texture_coordinate_object`
+to non-identical UV snapshots, and both passed it on replay. The final
+comparison uses complete independent 844-ID repeats for Linux CPU, Mac CPU
+and Metal, with identical binaries, plus the one CUDA sweep. The two
+ledgers share the CUDA group. No isolated retry replaces an original row.
+For both comparisons, use the matching group reports and their replays
+in the command below.
+
+Linux CPU gained 40 former omissions, 31 unsupported jobs, 15 image
 failures and six errors. It retained all 670 earlier individual passes.
 
 ## Public controls
@@ -181,7 +193,7 @@ metrics, so the gains and losses can be counted without that artifact.
 
 ```sh
 python3 tools/render_ledger.py "$BASELINE/scenes.csv" render-jobs.csv \
-  --revision 7b938bb04a17215ff07d4a04e0ec161ae52f5813 \
+  --revision 6a62d72a2210f526cffb5b578a4175f20ee4c005 \
   --linux linux/*/report.json --mac mac/*/report.json \
   --linux-replay linux-retry/*/report.json --mac-replay mac-retry/*/report.json
 ```
