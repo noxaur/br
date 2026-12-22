@@ -2649,6 +2649,18 @@ impl World<'_> {
             let holdout = primary && role & 32 != 0;
             if matches!(s.pass, Pass::Depth | Pass::Normal) {
                 let Some(h) = hit else { return V::ZERO };
+                if crossings > s.transparent_roulette.unwrap_or(0) + 1 {
+                    let survival = throughput.map(f64::abs).largest().sqrt().min(1.);
+                    let draw = if s.cycles_box {
+                        st.cycles(si, 16 + 16 * crossings as u32)[0]
+                    } else {
+                        st.light(si, 0x6100_0000 + crossings as u64).0
+                    };
+                    if draw >= survival {
+                        return V::ZERO;
+                    }
+                    throughput = throughput * survival.recip();
+                }
                 let tri = &s.triangles[h.index];
                 let p = o + d * h.t;
                 if let Some(shader) = &s.shaders[tri.material]
@@ -2684,7 +2696,14 @@ impl World<'_> {
                         } else {
                             transparency
                         };
-                        if st.light(si, 0x5d00_0000 + step as u64).0 >= probability {
+                        // PRNG_SURFACE_BSDF.z selects the closure. Put the
+                        // transparent interval after the diffuse contribution.
+                        let pick = if s.cycles_box {
+                            st.cycles(si, 19 + 16 * crossings as u32)[2]
+                        } else {
+                            st.light(si, 0x5d00_0000 + step as u64).0
+                        };
+                        if pick < 1. - probability {
                             if s.pass == Pass::Depth {
                                 let delta = p - s.eye;
                                 return V::splat(if s.panorama.is_some() {
@@ -2695,6 +2714,7 @@ impl World<'_> {
                             }
                             return V::ZERO;
                         }
+                        throughput = throughput * data.transparent * probability.recip();
                         o = p + d * 1e-7;
                         state.path.transparent += 1;
                         state.passed_distance = prior_distance + h.t;

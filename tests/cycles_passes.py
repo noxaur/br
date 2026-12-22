@@ -177,6 +177,22 @@ def check(exe, blender, exporter, folder, threshold, seed):
             threshold, edges))
     print("threshold %g: %d interior pixels compared, %d other pixels outside Cycles' neighbourhood depth" % (
         threshold, interior, edges))
+    # The reference uses seed 7. Check the explicit Cycles sampler separately
+    # from the independent-seed comparisons above, including veiled pixels.
+    aligned = folder / "aligned.br"
+    source = scene.read_text()
+    if "sampler cycles_5_3_box" not in source:
+        source += "\nsampler cycles_5_3_box\n"
+    aligned.write_text(source)
+    frame = folder / "aligned.pfm"
+    subprocess.run([exe, "--pass", "normal", str(aligned), str(frame), str(SIZE), str(SIZE),
+                    str(SPP), "4", "7"], check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+    values = read_pfm(frame)
+    error = math.sqrt(sum((a-b)**2 for p, q in zip(values, cycles["normal"])
+                          for a, b in zip(p, q)) / (3*SIZE*SIZE))
+    print(f"threshold {threshold:g}: matched-seed normal RMSE {error:.6g}")
+    if error > .002:
+        failures.append(f"threshold {threshold:g}: matched-seed normal RMSE {error:.6g}")
     return failures[:12]
 
 
