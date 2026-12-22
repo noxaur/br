@@ -23,7 +23,6 @@
 - Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
 
 - Check grazing Charlie sheen and tint against microfiber.
-- Preserve exact 32-bit integer values across shader nodes beyond float32 precision. Cycles keeps integer sockets as int bits; br rounds the exported integer constants and every integer result to float32, so `tests/cycles_live.py --only exact-integers --strict` gives 16777217 - 16777216 = 0 and 16777219 mod 4 = 0 where Cycles gives 1 and 3.
 - Match embedded texture remapping, clipping and normal transforms.
 - Preserve finite GPU means across float32 sample overflow.
 - Evaluate Ambient Occlusion per hit instead of the vertex bake: `tests/cycles_live.py --only ao-coarse-mesh` gives br 0.915 against Cycles 0.848 on a coarse cube (#27).

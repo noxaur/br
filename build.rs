@@ -243,18 +243,14 @@ fn shader_ops() {
         device.push_str(&format!("case {code}: return {expr};\n"));
     }
     for (i, (name, arity)) in integer_ops.iter().enumerate() {
-        let code = ops.len() + 1 + i;
-        variants.push_str(&format!("Int{i} = {code},"));
-        integer_parser.push_str(&format!("(\"int_{name}\",{arity}) => Some(Op::Int{i}),"));
-        rust.push_str(&format!("{code} => integer_math({i},a,b,c),"));
-        device.push_str(&format!("case {code}: return integer_math({i},a,b,c);\n"));
+        integer_parser.push_str(&format!("(\"int_{name}\",{arity}) => Some({i}),"));
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(
         out.join("shader_ops.rs"),
         format!(
             "#[derive(Clone, Copy)] enum Op {{ {variants} }}
-        fn integer_op(name: &str, arity: usize) -> Option<Op> {{
+        fn integer_op(name: &str, arity: usize) -> Option<u8> {{
             match (name,arity) {{ {integer_parser} _ => None }}
         }}
         fn apply(op: u8, a: f32, b: f32, c: f32) -> f32 {{

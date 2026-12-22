@@ -167,7 +167,7 @@ differ from direct evaluation.
 
 - Generated coordinates follow original points or Blender’s propagated rest positions. Recomputing from deformed bounds makes textures slide. Missing correspondence still warns.
 - Numeric surface links preserve signed radiance. Explicit emission still clips negative colors.
-- Integer Math truncates inputs and uses 32-bit arithmetic. Float registers can round results beyond ±2²⁴.
+- Integer Math truncates float inputs. Use `integer N` for a signed 32-bit literal. Integer links retain all bits, including intermediate results. Float consumers receive the numeric conversion.
 - Voronoi uses W alone in 1D and XYZ plus W in 4D. The 1D lattice hashes floating-point coordinates. Using integer PCG there changes the pattern.
 - Linear HSV/HSL ramps use a 257-entry lookup. Check narrow transitions against Cycles.
 - Camera-visible point lights evaluate Is Camera Ray as false in Blender 5.3. Treating them like mesh emitters inverted the red/green [control](../tests/transport.py).

@@ -132,6 +132,7 @@ int hit(device const float4 *tris,int count,float3 o,float3 d,thread float &limi
 #define BR_MS_PARAM thread const PrincipledMs&
 #include "principled.inc"
 #undef BR_MS_PARAM
+#define BR_INT_BITS(x) as_type<float>(x)
 #define BR_BITS(x) as_type<int>(x)
 BR_SHADER(float3 sampleImage(BR_FRAME pixels, BR_FRAME m, float2 hit);)
 BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float v,thread float3 &tl,thread float &ratio);)
@@ -163,6 +164,7 @@ BR_SHADER(float emissionLength(float k,float len);)
 #include "density.inc"
 #undef BR_LOG
 #undef BR_EXP
+#undef BR_INT_BITS
 #undef BR_BITS
 #undef fminf
 #undef fmaxf

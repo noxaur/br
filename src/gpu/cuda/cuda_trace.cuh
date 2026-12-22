@@ -141,6 +141,7 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #define BR_MS_PARAM const PrincipledMs&
 #include "principled.inc"
 #undef BR_MS_PARAM
+#define BR_INT_BITS(x) __int_as_float(x)
 #define BR_BITS(x) __float_as_int(x)
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit);
 static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u, float v, P3& tl, float& ratio);
@@ -180,6 +181,7 @@ __device__ __forceinline__ float emissionLength(float,float);
 #include "density.inc"
 #undef BR_LOG
 #undef BR_EXP
+#undef BR_INT_BITS
 #undef BR_BITS
 #undef overlayChannel
 #undef overlayAmount

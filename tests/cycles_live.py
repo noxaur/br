@@ -864,7 +864,7 @@ def sky_mapped_hosek_texture():
 
 
 
-@case(samples=16, abs_tol=.002, rel_tol=.002, open="#15")
+@case(samples=16, abs_tol=.002, rel_tol=.002)
 def exact_integers():
     """Integer nodes keep 32-bit values beyond float32's 2^24: 16777217 - 16777216 is 1 and 16777219 mod 4 is
     3, where float arithmetic would give 0 and 0 (#15)."""

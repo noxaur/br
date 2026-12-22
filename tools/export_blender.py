@@ -931,6 +931,8 @@ class ShaderGraph:
             # Cycles inserts an emission closure at a numeric surface socket.
             return Surface(self.emit("closure_radiance", value), True)
         if source is None:
+            if socket.type == "INT":
+                return self.emit("integer", str(socket.default_value))
             return self.constant(socket.default_value)
         value = self.output(source, path)
         if source.type in {"VALUE", "INT", "BOOLEAN"} and socket.type in {"RGBA", "VECTOR"}:
@@ -1963,7 +1965,7 @@ class ShaderGraph:
                 raise ValueError("unsupported Boolean Math " + op)
             return negate(result) if op in {"NAND", "NOR", "XNOR", "NIMPLY"} else result
         if kind == "INPUT_INT":
-            return self.constant(node.integer)
+            return self.emit("integer", str(node.integer))
         if kind == "INTEGER_MATH":
             return self.emit("int_" + node.operation.lower(), *(read(s) for s in node.inputs if s.enabled))
         if kind == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER":

@@ -63,24 +63,23 @@ BR_FN int shaderInt(float x) {
     return int(higher(x,-2147483648.f));
 }
 BR_FN unsigned shaderMagnitude(int x) { return x<0 ? 0u-unsigned(x) : unsigned(x); }
-BR_FN float integer_math(int op,float av,float bv,float cv) {
-    int a=shaderInt(av), b=shaderInt(bv);
+BR_FN int integer_math(int op,int a,int b,int c) {
     unsigned x=unsigned(a), y=unsigned(b);
-    if (op==0) return float(int(x+y));
-    if (op==1) return float(int(x-y));
-    if (op==2) return float(int(x*y));
-    if (op==3) return float(int(x*y+unsigned(shaderInt(cv))));
+    if (op==0) return int(x+y);
+    if (op==1) return int(x-y);
+    if (op==2) return int(x*y);
+    if (op==3) return int(x*y+unsigned(c));
     if (op<=9) {
         if (!b) return 0;
-        if (x==0x80000000u && b==-1) return op>=8 ? 0 : float(a);
+        if (x==0x80000000u && b==-1) return op>=8 ? 0 : a;
         int q=a/b, r=a%b;
         bool opposite=(a<0)!=(b<0);
-        if (op==5 && opposite && r) return float(q-1);
-        if (op==6 && !opposite && r) return float(q+1);
-        if (op==7 && 2u*shaderMagnitude(r)>=shaderMagnitude(b)) return float(q+(opposite?-1:1));
-        if (op==8) return float(r);
-        if (op==9) return float(opposite && r ? r+b : r);
-        return float(q);
+        if (op==5 && opposite && r) return q-1;
+        if (op==6 && !opposite && r) return q+1;
+        if (op==7 && 2u*shaderMagnitude(r)>=shaderMagnitude(b)) return q+(opposite?-1:1);
+        if (op==8) return r;
+        if (op==9) return opposite && r ? r+b : r;
+        return q;
     }
     if (op==10) {
         if (b<0 && shaderMagnitude(a)!=1) return 0;
@@ -90,13 +89,13 @@ BR_FN float integer_math(int op,float av,float bv,float cv) {
             x*=x;
             y>>=1;
         }
-        return float(int(power));
+        return int(power);
     }
-    if (op==11) return float(a<b?a:b);
-    if (op==12) return float(a>b?a:b);
-    if (op==13) return float(int(shaderMagnitude(a)));
-    if (op==14) return float(int(0u-x));
-    if (op==15) return float(int(a>0)-int(a<0));
+    if (op==11) return a<b?a:b;
+    if (op==12) return a>b?a:b;
+    if (op==13) return int(shaderMagnitude(a));
+    if (op==14) return int(0u-x);
+    if (op==15) return int(a>0)-int(a<0);
     x=shaderMagnitude(a);
     y=shaderMagnitude(b);
     while (y) {
@@ -105,7 +104,7 @@ BR_FN float integer_math(int op,float av,float bv,float cv) {
         y=rem;
     }
     if (op==17 && x) x=(shaderMagnitude(a)/x)*shaderMagnitude(b);
-    return float(int(x));
+    return int(x);
 }
 BR_FN float shaderUnit(float x) { return lower(higher(x, 0), 1); }
 BR_FN float shaderBase(float x, bool diffuseWeight) {
@@ -448,11 +447,23 @@ BR_NOINLINE BR_VEC shaderBevel(BR_FRAME tree, ShaderContext ctx, BR_VEC p, float
     }
     return dot(sum,sum)<=1e-20f ? ctx.normal : BR_NORM(sum)*(ctx.backfacing ? -1.f : 1.f);
 }
+BR_FN int integerOperand(BR_LOCAL float *r, int i) {
+    return i<0 ? BR_BITS(r[-i]) : shaderInt(r[i]);
+}
 BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners, int uvIndex,
                        ShaderContext ctx, BR_LOCAL float *r, int begin, int end, bool shifted) {
     const int first = 7;
     for (int i = begin; i < end; ++i) {
         auto inst = program[4 + i];
+        if (inst.x <= -100) {
+            int v = inst.x == -100 ? BR_BITS(inst.y) :
+                integer_math(-101-int(inst.x),integerOperand(r,int(inst.y)),
+                             integerOperand(r,int(inst.z)),integerOperand(r,int(inst.w)));
+            r[first+i]=float(v);
+            r[first+i+1]=BR_INT_BITS(v);
+            ++i;
+            continue;
+        }
         if (inst.x == -42) {
             auto args = program[4+i+1];
             BR_VEC o=shaderTriple(inst.y,r), d=shaderTriple(inst.z,r);

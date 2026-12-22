@@ -49,9 +49,8 @@ fn safe_mod(a: f32, b: f32) -> f32 {
 }
 // Integer sockets truncate their inputs. Keep intermediate arithmetic in
 // wrapping 32-bit lanes, including the signed minimum divided by -1.
-fn integer_math(op: u8, a: f32, b: f32, c: f32) -> f32 {
-    let (a, b, c) = (a as i32, b as i32, c as i32);
-    let result = match op {
+fn integer_math(op: u8, a: i32, b: i32, c: i32) -> i32 {
+    match op {
         0 => a.wrapping_add(b),
         1 => a.wrapping_sub(b),
         2 => a.wrapping_mul(b),
@@ -89,8 +88,7 @@ fn integer_math(op: u8, a: f32, b: f32, c: f32) -> f32 {
                 x as i32
             }
         }
-    };
-    result as f32
+    }
 }
 
 fn safe_floor_mod(a: f32, b: f32) -> f32 {
@@ -118,12 +116,13 @@ fn higher(a: f32, b: f32) -> f32 {
 #[derive(Clone, Copy)]
 enum Value {
     Scalar(u8),
+    Integer(u8),
     Triple([u8; 3]),
 }
 impl Value {
     fn scalar(self) -> Result<u8> {
         match self {
-            Self::Scalar(r) => Ok(r),
+            Self::Scalar(r) | Self::Integer(r) => Ok(r),
             _ => Err("expected scalar".into()),
         }
     }
@@ -135,7 +134,7 @@ impl Value {
     }
     fn lane(self, i: usize) -> u8 {
         match self {
-            Self::Scalar(r) => r,
+            Self::Scalar(r) | Self::Integer(r) => r,
             Self::Triple(r) => r[i],
         }
     }
@@ -204,7 +203,7 @@ impl<const N: usize> ValueProgram<N> {
         let r = self.program.evaluate_values(position, context, uv, sample);
         let load = |i: u8| r[i as usize];
         self.outputs.map(|v| match v {
-            Value::Scalar(i) => ShaderValue::Scalar(load(i)),
+            Value::Scalar(i) | Value::Integer(i) => ShaderValue::Scalar(load(i)),
             Value::Triple(ids) => ShaderValue::Triple(ids.map(load)),
         })
     }
@@ -233,6 +232,10 @@ enum Instruction {
     TangentNormal([u8; 3], u8, [[u8; 3]; 3]),
     Context(Field, u8),
     Literal(f32),
+    // The first lane is the numeric conversion used by float consumers.
+    // The second carries all 32 bits unchanged for subsequent Integer Math.
+    Integer(i32),
+    IntegerMath(u8, [i16; 3]),
     Texture(procedural::Texture),
     Arithmetic(Op, [u8; 3]),
     Image {
@@ -253,7 +256,7 @@ impl Instruction {
             | Self::Texture(_)
             | Self::Bump { .. }
             | Self::TangentNormal(..) => 3,
-            Self::Noise { .. } => 2,
+            Self::Noise { .. } | Self::Integer(_) | Self::IntegerMath(..) => 2,
             _ => 1,
         }
     }
@@ -304,6 +307,11 @@ impl Instruction {
                     pack_normal(Some(b)),
                     pack_normal(Some(n)),
                 ],
+                [0.; 4],
+            ]),
+            Self::Integer(v) => data.extend([[-100., f32::from_bits(v as u32), 0., 0.], [0.; 4]]),
+            Self::IntegerMath(op, [a, b, c]) => data.extend([
+                [-101. - f32::from(op), a.into(), b.into(), c.into()],
                 [0.; 4],
             ]),
             Self::Literal(v) => data.push([0., v, 0., 0.]),
@@ -379,7 +387,10 @@ impl Builder {
     }
     fn arithmetic(&mut self, op: Op, args: [Value; 3]) -> Value {
         let mut lane = |i| self.emit(Instruction::Arithmetic(op, args.map(|arg| arg.lane(i))));
-        if args.iter().all(|x| matches!(x, Value::Scalar(_))) {
+        if args
+            .iter()
+            .all(|x| matches!(x, Value::Scalar(_) | Value::Integer(_)))
+        {
             Value::Scalar(lane(0))
         } else {
             Value::Triple(std::array::from_fn(lane))
@@ -781,6 +792,9 @@ impl Builder {
                 ));
                 Triple([first, first + 1, first + 2])
             }
+            ("integer", [x]) => Integer(self.emit(Instruction::Integer(
+                x.parse().map_err(|_| format!("invalid integer {x}"))?,
+            ))),
             ("value", [x]) => Scalar(self.literal(x)?),
             ("color", [x, y, z]) => Triple([self.literal(x)?, self.literal(y)?, self.literal(z)?]),
             (name, []) if Field::parse(name).is_some() => {
@@ -858,9 +872,13 @@ impl Builder {
                     .ok_or_else(|| format!("invalid operation or arity for {name}"))?;
                 let mut lanes = [0; 3];
                 for (dst, id) in lanes.iter_mut().zip(args) {
-                    *dst = self.get(id)?.scalar()?;
+                    // Negative references read the exact second lane.
+                    *dst = match self.get(id)? {
+                        Integer(r) => -i16::from(r) - 1,
+                        v => i16::from(v.scalar()?),
+                    };
                 }
-                Scalar(self.emit(Instruction::Arithmetic(opcode, lanes)))
+                Integer(self.emit(Instruction::IntegerMath(opcode, lanes)))
             }
             (_, [a]) => {
                 let op = match op {
@@ -1360,6 +1378,24 @@ impl Program {
                     r[dst..dst + 3].copy_from_slice(&rgb);
                 }
                 Instruction::Context(field, lane) => r[dst] = finite(ctx.value(field, lane)),
+                Instruction::Integer(_) | Instruction::IntegerMath(..) => {
+                    let value = match instruction {
+                        Instruction::Integer(v) => v,
+                        Instruction::IntegerMath(op, args) => {
+                            let [a, b, c] = args.map(|i| {
+                                if i < 0 {
+                                    r[(-i) as usize].to_bits() as i32
+                                } else {
+                                    r[i as usize] as i32
+                                }
+                            });
+                            integer_math(op, a, b, c)
+                        }
+                        _ => unreachable!(),
+                    };
+                    r[dst] = value as f32;
+                    r[dst + 1] = f32::from_bits(value as u32);
+                }
                 Instruction::Literal(v) => r[dst] = v,
                 Instruction::Arithmetic(op, args) => {
                     let [a, b, c] = args.map(load);
