@@ -1421,6 +1421,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       T = T * (1.f / probability);
     }
     if(filmPass==FILM_DIRECT && b>0 && !hasTint) break;
+    float baseIor=0;
     ShaderSurface lobe={};
     bool composed = false;
     if (worldFlags & 1024) {
@@ -1450,10 +1451,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             if(dot(lobe.holdout,mk(1,1,1))==3) { L=beforeEmission; break; }
         }
         if(lobe.weight==0) break;
-        if (lobe.invAbbe>0) {
+        if (lobe.invAbbe>0 && lobe.ior!=1) {
+          if(lobe.glassFlags&4) baseIor=lobe.ior;
           if (wavelength==0) {
             float band, unusedBand;
-            sobol2(key, mask, (unsigned)s, 0x5a000000u, band, unusedBand);
+            if (cyclesBoxMode) band=cyclesDraw(sequence,28).x; else sobol2(key, mask, (unsigned)s, 0x5a000000u, band, unusedBand);
             SpectralDraw draw=spectralDraw(data,job.ntri,band,(lobe.glassFlags&4)!=0);
             wavelength=draw.wave;
             T=T*draw.rgb;
@@ -1569,7 +1571,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             if (s2 < 1.0f) {  // otherwise total internal reflection
               ct = sqrtf(1.0f - s2);
               float rs = (eta * ci - ct) / (eta * ci + ct), rp = (ci - eta * ct) / (ci + eta * ct);
-              F = .5f * (rs * rs + rp * rp);
+              F = dispersiveFresnel(.5f * (rs * rs + rp * rp),eta,baseIor);
             }
             if (film.x>0) F = filmMean(filmFresnel(ci,film));
             reflect = !(r1 >= F);
@@ -1582,7 +1584,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         gf = {n, d*(-1.f), composed ? lobe.base : mk(tri[4*h+3]), ior == 1 ? 0.f : fmaxf(alpha, alphaFloor), ior, enter ? ior : 1/ior,
               sp.y < 0 ? 1.f : sp.y, sp.y >= 0,
               !path.fromDiffuse || !(worldFlags & 256), !path.fromDiffuse || !(worldFlags & 512),
-              lobe.tangent, film, lobe.aspect, lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction), sheet ? (reflect ? 1 : -1) : 0};
+              lobe.tangent, film, lobe.aspect, lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),baseIor, sheet ? (reflect ? 1 : -1) : 0};
         if(sheet) { gf.tint=se.tint; gf.alpha=fmaxf(alpha,alphaFloor); }
         if (!composed) gf.tint = glassCompensate(gf, corners + 3 * (-sk - 1), enter);
         if (gf.alpha > 0) {

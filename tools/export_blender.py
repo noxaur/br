@@ -7975,6 +7975,21 @@ def _evaluate_render(scene, extract):
     return _CollectEngine.result
 
 
+def has_dispersion(tris):
+    """The optics tuple stores inverse Abbe after film thickness and index."""
+    zeros = set()
+    for line in tris:
+        if not line.startswith("node "):
+            continue
+        tokens = line.split()
+        if tokens[3] == "value" and float(tokens[4]) == 0:
+            zeros.add((tokens[1], tokens[2]))
+        if tokens[3] in {"closure_transmission", "closure_transmission_medium"} and "optics" in tokens[4:]:
+            if (tokens[1], tokens[tokens.index("optics", 4) + 3]) not in zeros:
+                return True
+    return False
+
+
 def has_glass(mats, tris):
     # Unsupported open meshes can leave unused glass materials. Check the actual faces.
     glass = {n for n, record in mats.items() if " glass " in record}
@@ -8054,13 +8069,15 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     # A camera sample can land arbitrarily close to a pole of a signed
     # radiance expression. Use the Cycles raster draws for emission programs
     # with only Lambertian surroundings, where the sampler covers every BSDF.
-    # General scattering, light trees and explicit jitter have their own draws.
+    # Dispersive highlights also need aligned camera, wavelength and glass draws.
     if (cy.pixel_filter_type == "BOX" and cy.sampling_pattern == "AUTOMATIC"
-            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur
-            and not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())):
-        closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
-        if "closure_radiance" in closures and closures <= {
-                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}:
+            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur):
+        emission_only = not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())
+        if emission_only:
+            closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
+            emission_only = "closure_radiance" in closures and closures <= {
+                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}
+        if emission_only or has_dispersion(tris):
             lines.append("sampler cycles_5_3_box")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:

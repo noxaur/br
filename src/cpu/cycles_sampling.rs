@@ -38,7 +38,7 @@ pub fn pixel_base(x: usize, y: usize, seed: u32, total: u32) -> u32 {
 
 // Width is part of the sequence identity. Only the pixel filter uses a pair.
 pub fn draw(index: u32, set: u32) -> [f64; 3] {
-    let salts = if set.is_multiple_of(16) && set != 0 {
+    let salts = if set == 28 || (set.is_multiple_of(16) && set != 0) {
         [0xbff9_5bfe, 0x635c_77bd, 0, 0]
     } else if set == 0 {
         [0xf8ad_e99a, 0xe0aa_af76, 0x9496_4d4e, 0]

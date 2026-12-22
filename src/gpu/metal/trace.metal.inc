@@ -1593,6 +1593,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 weight/=probability;
             }
             if(filmPass==FILM_DIRECT && bounce>0 && !hasTint) break;
+            float baseIor=0;
             ShaderSurface lobe={};
             bool composed=false;
             if(worldFlags&1024) {
@@ -1622,10 +1623,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(dot(lobe.holdout,float3(1))==3) { sum=beforeEmission; break; }
                     }
                     if(lobe.weight==0) break;
-                    if(lobe.invAbbe>0) {
+                    if(lobe.invAbbe>0 && lobe.ior!=1) {
+                        if(lobe.glassFlags&4) baseIor=lobe.ior;
                         if(wavelength==0) {
                             float band,unusedBand;
-                            strata(key,mask,uint(s),0x5a000000u,band,unusedBand);
+                            if(cyclesBoxMode) band=cyclesDraw(sequence,28).x; else strata(key,mask,uint(s),0x5a000000u,band,unusedBand);
                             SpectralDraw draw=spectralDraw(data,j.ntri,band,(lobe.glassFlags&4)!=0);
                             wavelength=draw.wave;
                             weight*=draw.rgb;
@@ -1734,7 +1736,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                                 // Exact unpolarized Fresnel: mean of squared s and p amplitudes.
                                 ct=sqrt(1-st2);
                                 float rs=(eta*ci-ct)/(eta*ci+ct), rp=(ci-eta*ct)/(ci+eta*ct);
-                                fr=.5f*(rs*rs+rp*rp);
+                                fr=dispersiveFresnel(.5f*(rs*rs+rp*rp),eta,baseIor);
                             }
                             if(film.x>0) fr=filmMean(filmFresnel(ci,film));
                             mirror=st2>=1 || az<fr;  // total internal reflection takes no random decision
@@ -1750,7 +1752,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     gf={n,-d,composed ? lobe.base : tri[3].xyz,ior==1 ? 0.f : max(alpha,alphaFloor),ior,enter ? ior : 1/ior,
                         sp.y<0 ? 1.f : sp.y,sp.y>=0,
                         !path.fromDiffuse || !(worldFlags&256),!path.fromDiffuse || !(worldFlags&512),
-                        lobe.tangent,film,lobe.aspect,lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),sheet ? (mirror ? 1 : -1) : 0};
+                        lobe.tangent,film,lobe.aspect,lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),baseIor,sheet ? (mirror ? 1 : -1) : 0};
                     if(sheet) { gf.tint=tint; gf.alpha=max(alpha,alphaFloor); }
                     if(!composed) gf.tint=glassCompensate(gf,corners+3*(-special-1),enter);
                     if(gf.alpha>0) {

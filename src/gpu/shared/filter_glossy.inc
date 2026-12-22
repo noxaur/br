@@ -8,9 +8,17 @@ struct GlassFilter {
     BR_VEC tangent, film;
     float aspect;
     bool refractionOnly, beckmann;
+    float baseIor;
     int sheet; // +1 reflection, -1 transmission, zero ordinary glass
 };
 // See spectrum::sample. The observer and illuminant interpolate separately.
+BR_FN float dispersiveFresnel(float f,float eta,float base) {
+    if(base==0) return f;
+    float a=(eta-1)/(eta+1), b=(base-1)/(base+1);
+    float t=(f-a*a)/(1-a*a);
+    t=t<0 ? 0 : t>1 ? 1 : t;
+    return b*b*(1-t)+t;
+}
 struct SpectralDraw { float wave; BR_VEC rgb; };
 BR_FN SpectralDraw spectralDraw(BR_FRAME data,int count,float u,bool principled) {
     if(!principled) {
@@ -148,7 +156,7 @@ BR_FN BR_VEC glassStretch(GlassFilter g,BR_VEC w) {
 BR_FN BR_VEC glassWeights(GlassFilter g) {
     float nv = dot(g.n,g.view);
     float t = g.transmission, tint = (g.tint.x+g.tint.y+g.tint.z)/3;
-    float fv = g.allowReflect ? glassFresnel(nv,g.ior) : 0.f, fg = glassFresnel(nv,g.eta);
+    float fv = g.allowReflect ? glassFresnel(nv,g.ior) : 0.f, fg = dispersiveFresnel(glassFresnel(nv,g.eta),g.eta,g.baseIor);
     float wd = (1-t)*(1-fv)*dot(g.tint,g.tint)/3, wr = (1-t)*fv;
     float wt = g.principled ? t*(fg+(1-fg)*tint) : t;
     float total = wd+wr+wt;
@@ -198,7 +206,7 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
     if (h2 <= 1e-20f) return e;
     h = BR_NORM(h);
     float vh = fabs(dot(g.view,h)), nh = dot(g.n,h);
-    float f = glassFresnel(vh,g.eta), den = f+(1-f)*tint;
+    float f = dispersiveFresnel(glassFresnel(vh,g.eta),g.eta,g.baseIor), den = f+(1-f)*tint;
     float pr = g.principled && den > 0 ? f/den : f;
     BR_VEC color = g.principled ? BR_VEC{1.f,1.f,1.f} : g.tint;
     // Mask the direct evaluation only. Glass remains eligible if either
@@ -266,7 +274,7 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     } else w=directionAbout(g.n,z,u)+view;
     BR_VEC h = BR_NORM(glassStretch(g,w));
     float vh = dot(h,g.view), eta = opaque ? g.ior : g.eta;
-    float f = glassFresnel(vh,eta);
+    float f = dispersiveFresnel(glassFresnel(vh,eta),eta,g.baseIor);
     float tint = g.principled ? (g.tint.x+g.tint.y+g.tint.z)/3 : 1.f;
     s.reflect = opaque || choice*(f+(1-f)*tint) < f;
     s.l = s.reflect ? BR_NORM(h*(2*vh)-g.view)

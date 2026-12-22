@@ -122,6 +122,7 @@ fn direction_about(axis: V, z: f64, v: f64) -> V {
 /// GGX glass with an optional Filter Glossy lower bound on alpha. The opaque
 /// Principled layer still uses the original Fresnel to attenuate diffuse.
 struct GlassFilter {
+    base_ior: f64,
     refraction_only: bool,
     beckmann: bool,
     sheet_reflection: Option<bool>,
@@ -148,6 +149,17 @@ fn glass_fresnel(c: f64, eta: f64) -> f64 {
     let t = t2.sqrt();
     let p = eta * eta * c;
     0.5 * (((c - t) / (c + t)).powi(2) + ((p - t) / (p + t)).powi(2))
+}
+
+// Principled uses the dispersed Fresnel curve between the authored F0 and white.
+fn dispersive_fresnel(f: f64, eta: f64, base: f64) -> f64 {
+    if base == 0. {
+        return f;
+    }
+    let f0 = |n: f64| ((n - 1.) / (n + 1.)).powi(2);
+    let actual = f0(eta);
+    let t = ((f - actual) / (1. - actual)).clamp(0., 1.);
+    f0(base) * (1. - t) + t
 }
 
 fn sample_sheet(
@@ -207,7 +219,7 @@ impl GlassFilter {
         } else {
             0.
         };
-        let fg = glass_fresnel(nv, self.eta);
+        let fg = dispersive_fresnel(glass_fresnel(nv, self.eta), self.eta, self.base_ior);
         let wd = (1. - t) * (1. - fv) * mean(self.tint * self.tint);
         let wr = (1. - t) * fv;
         let wt = if self.principled {
@@ -325,7 +337,7 @@ impl GlassFilter {
         let h = h.unit();
         let vh = self.view.dot(h).abs();
         let nh = self.n.dot(h);
-        let f = glass_fresnel(vh, self.eta);
+        let f = dispersive_fresnel(glass_fresnel(vh, self.eta), self.eta, self.base_ior);
         let pr = if self.principled {
             f / (f + (1. - f) * tint).max(1e-12)
         } else {
@@ -461,7 +473,7 @@ impl GlassFilter {
         let h = stretch(w).unit();
         let vh = h.dot(self.view);
         let eta = if opaque { self.ior } else { self.eta };
-        let f = glass_fresnel(vh, eta);
+        let f = dispersive_fresnel(glass_fresnel(vh, eta), eta, self.base_ior);
         let tint = if self.principled {
             (self.tint.0 + self.tint.1 + self.tint.2) / 3.
         } else {
@@ -2195,7 +2207,7 @@ impl World<'_> {
     /// unpolarized Fresnel probability (picked by `u`), else Snell refraction.
     /// The caller supplies the incident-to-transmitted index ratio eta.
     /// Returns the unit outgoing direction, whether it reflected and the chosen normal.
-    fn glass(d: V, eta: f64, u: f64, ns: V, ng: V, film: V) -> (V, bool, V) {
+    fn glass(d: V, eta: f64, u: f64, ns: V, ng: V, film: V, base_ior: f64) -> (V, bool, V) {
         let scatter = |n: V| {
             let cosi = -d.dot(n);
             if cosi <= 0. {
@@ -2211,7 +2223,7 @@ impl World<'_> {
                 let probability = if film.0 > 0. {
                     br::coat::iridescence(cosi, film, None).dot(V::splat(1. / 3.))
                 } else {
-                    0.5 * (rs * rs + rp * rp)
+                    dispersive_fresnel(0.5 * (rs * rs + rp * rp), eta, base_ior)
                 };
                 if u < probability {
                     (d + n * (2. * cosi), true)
@@ -2985,6 +2997,7 @@ impl World<'_> {
             } else {
                 0.
             };
+            let mut base_ior = 0.;
             let mut special = s.special[tri.material].map(|sp| sp.kind);
             let mut surface = s.principled[tri.material];
             let mut color = s.materials[tri.material];
@@ -3065,10 +3078,17 @@ impl World<'_> {
                     .refraction
                     .filter(|&eta| (eta - 1.).abs() >= 1e-4 && lobe.roughness.powi(4) > 2e-10);
                 if let Some(mut ior) = lobe.ior.or(rough_refraction.map(|eta| eta as f32)) {
-                    if lobe.inv_abbe > 0. {
+                    if lobe.inv_abbe > 0. && ior != 1. {
+                        if lobe.transmission {
+                            base_ior = f64::from(ior);
+                        }
                         // Both faces of a slab share the same wavelength and one RGB weight.
                         let wavelength = *path_wavelength.get_or_insert_with(|| {
-                            let u = st.light(si, 0x5a00_0000).0;
+                            let u = if s.cycles_box {
+                                st.cycles(si, 28)[0]
+                            } else {
+                                st.light(si, 0x5a00_0000).0
+                            };
                             let (wave, weight) = if lobe.transmission {
                                 br::spectrum::sample(u)
                             } else {
@@ -3221,7 +3241,7 @@ impl World<'_> {
                     } else if alpha > 0. {
                         (d, false, if ns.dot(d) < 0. { ns } else { ng })
                     } else {
-                        Self::glass(d, eta, u, ns, ng, film)
+                        Self::glass(d, eta, u, ns, ng, film, base_ior)
                     };
                     let [reflect, refract] = if state.path.from_diffuse {
                         s.glass_caustics.unwrap_or([true; 2])
@@ -3238,6 +3258,7 @@ impl World<'_> {
                             table.compensate(tint, n.dot(-d), geometric.dot(d) < 0., refract)
                         });
                     let filter = GlassFilter {
+                        base_ior,
                         refraction_only: graph_lobe.is_some_and(|g| g.refraction.is_some()),
                         beckmann: graph_lobe.is_some_and(|g| {
                             g.beckmann || (g.refraction.is_some() && !g.ggx_refraction)
