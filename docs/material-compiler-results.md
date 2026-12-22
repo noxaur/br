@@ -18,6 +18,16 @@ The [control ledger](../results/quality/material-controls-595e210.csv)
 tracks each baseline pass individually. Its `clean` group passed everywhere
 and `backend` covers the remaining passes on each host and backend.
 
+### CPU agreement between workers
+
+Pairing the Linux and Mac CPU rows by scene and nonempty input SHA-256
+gives 613 pairs in the control ledger and 63 in the material ledger.
+All 613 control pairs passed on both workers. The material pairs agreed
+on all 63 verdicts, with 57 shared passes and six shared failures.
+One control scene lacks a CPU pair and is excluded. This compares each
+worker’s verdict against its own Cycles reference at seed 237. It does
+not establish pixel identity between machines.
+
 The check for `legacy_before` and `legacy_after` looks for “legacy” in
 exporter warning lines. The narrower `explicit_fallback_before` field
 matches the literal diagnostic. The original Mac report did not include

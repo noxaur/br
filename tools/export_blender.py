@@ -457,7 +457,8 @@ class ShaderGraph:
                 width = max((widths.get(a, 1) for a in args), default=1)
             widths[name] = width
             if op not in {"position", "uv", "combine", "x", "y", "z"}:
-                lanes += 3 if op in scalar_textures else 2 if op == "noise" else width
+                paired = op in {"noise", "integer"} or op.startswith("int_")
+                lanes += 3 if op in scalar_textures else 2 if paired else width
 
     def smooth_boundary(self, node):
         """Encode a single constant smooth dielectric as one scattering event.
