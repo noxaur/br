@@ -139,3 +139,41 @@ pub fn proposal(l: &br::Light, o: V, u: f64, v: f64) -> Option<(V, f64)> {
     };
     Some((w, scale))
 }
+
+/// Pick between the sky and cosine proposals with equal probability.
+/// Return a likelihood ratio relative to the original diffuse path.
+/// Existing emitter MIS weights and Filter Glossy use the BSDF density.
+pub fn sky_sample(s: &Scene, n: V, u: f64, v: f64, cosine: impl FnOnce(f64, f64) -> V) -> (V, f64) {
+    use std::f64::consts::{PI, TAU};
+    let cells = &s.sky_distribution;
+    let im = s.environment.unwrap();
+    let w = im.width;
+    let (d, i) = if u < 0.5 {
+        let x = 2. * u;
+        let i = cells.partition_point(|c| f64::from(c[0]) <= x);
+        let prev = if i > 0 {
+            f64::from(cells[i - 1][0])
+        } else {
+            0.
+        };
+        let [end, _, lo, hi] = cells[i].map(f64::from);
+        let angle = TAU * (0.5 - ((i % w) as f64 + (x - prev) / (end - prev)) / w as f64);
+        let z = lo + (hi - lo) * v;
+        let r = (1. - z * z).max(0.).sqrt();
+        (V(r * angle.cos(), r * angle.sin(), z), i)
+    } else {
+        let d = cosine(2. * u - 1., v);
+        let x = ((0.5 - d.1.atan2(d.0) / TAU) * w as f64) as usize % w;
+        let y = ((0.5 + d.2.clamp(-1., 1.).asin() / PI) * im.height as f64) as usize;
+        (d, y.min(im.height - 1) * w + x)
+    };
+    let pdf = n.dot(d).max(0.) / PI;
+    (
+        d,
+        if pdf > 0. {
+            2. * pdf / (pdf + f64::from(cells[i][1]))
+        } else {
+            0.
+        },
+    )
+}
