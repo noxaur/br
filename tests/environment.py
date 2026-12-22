@@ -143,7 +143,28 @@ def visibility(renderer, root, header):
     print(f"world visibility: constant and mapped path partitions and emission passed, seed {SEED}")
 
 
+def sky_patch(renderer, root):
+    # An isolated texel has a bilinear tent in longitude and latitude.
+    # Integrate that tent times cos(latitude)*sin(latitude) over the
+    # upper hemisphere, then divide by pi for the white Lambertian floor.
+    w, h, x, y = 128, 64, 37, 47
+    step = math.pi / h
+    theta = (y+.5)*step - math.pi/2
+    expected = 4096 * math.sin(2*theta) * step/w * (math.sin(step)/step)**2
+    rows = [["0"*24]*w for _ in range(h)]
+    rows[y][x] = struct.pack(">3f", 1, 1, 1).hex()
+    scene = root / "sky-patch.br"
+    scene.write_text("camera 0 0 1 0 0 0 0 1 0 30\n" + f"tex sky {w} {h} linear\n"
+                     + "".join("row " + "".join(row) + "\n" for row in rows)
+                     + "world 4096 4096 4096 environment sky poles\n"
+                     + FLOOR.replace(".5 .75 1", "1 1 1"))
+    pixels = render(renderer, scene, 8, 64)
+    close("diffuse sky patch", means(pixels), (expected,)*3, .08)
+    assert min(pixels) > 0, "bright sky patch missed by an entire pixel"
+
+
 def properties(renderer, root):
+    sky_patch(renderer, root)
     # The atlas is half the radiance of the packed EXR, with twice the strength.
     atlas = "tex sky 8 4 linear\n"
     for y in range(4):

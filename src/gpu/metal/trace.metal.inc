@@ -2536,7 +2536,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 bsdfPdf=e.pdf;
             } else {
                 float a=2*M_PI_F*az;
-                if(cyclesBoxMode && special>=0) d=cyclesDiffuse(n,cyclesDraw(sequence,19+16*(bounce+crossings)));
+                if((worldFlags&65536) && special>=0 && !lobe.translucent) {
+                    SkySample sky=sampleSky(data,n,tangent,az,u);
+                    if(!(sky.weight>0)) break;
+                    d=sky.direction;
+                    weight*=sky.weight;
+                } else if(cyclesBoxMode && special>=0) d=cyclesDiffuse(n,cyclesDraw(sequence,19+16*(bounce+crossings)));
                 else d=sqrt(1-u)*n+sqrt(u)*(cos(a)*tangent+sin(a)*cross(n,tangent));
                 if((index || mapped) && dot(ng,d)<=0) break;
                 worldMask=worldVisibility(worldFlags,lobe.translucent ? 32|128 : 32);  // translucent: diffuse and transmitted

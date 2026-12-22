@@ -582,6 +582,9 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
     // Put an identity UV mapping immediately before the shared pixel table.
     // The world direction supplies (u,v) in place of triangle barycentrics.
     if let Some(image) = scene.environment {
+        if !scene.sky_distribution.is_empty() {
+            data.extend_from_slice(&scene.sky_distribution);
+        }
         if let Some(rows) = scene.environment_mapping {
             data.extend(rows.map(|row| row.map(|v| v as f32)));
         }
@@ -880,6 +883,9 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         | (u16::from(scene.environment_poles) << 13)
         | (u16::from(scene.environment_projective) << 14)
         | (u16::from(domains) << 15)) as f32;
+    if !scene.sky_distribution.is_empty() {
+        data[5][2] += 65536.;
+    }
     let surface = pack_emitters(&mut data, &emitters)?;
     data[2][3] = surface;
     if !scene.media.is_empty() {

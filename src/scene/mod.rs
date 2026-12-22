@@ -467,6 +467,8 @@ pub struct Scene {
     pub environment_mapping: Option<[[f64; 4]; 3]>,
     /// `poles`: latitude filtering stops at the first and last rows instead of wrapping.
     pub environment_poles: bool,
+    /// Baked sky CDF, density per steradian and lower/upper sin(latitude).
+    pub sky_distribution: Vec<Frame>,
     /// Nearest repeated image after homogeneous division of the mapped ray.
     pub environment_projective: bool,
     /// World visibility by the event producing the escaping ray.
@@ -2795,6 +2797,13 @@ impl Scene {
             if camera {
                 s.camera_media |= 1 << (slot - 1);
             }
+        }
+        if s.environment_poles
+            && s.environment_mapping.is_none()
+            && !s.world_no_diffuse
+            && let Some(im) = s.environment
+        {
+            s.sky_distribution = sampling::sky_distribution(&s.pixels, im, s.world);
         }
         Ok(s)
     }
