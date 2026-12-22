@@ -2,6 +2,11 @@
 
 ## Next
 
+- Compare native motion blur with Cycles on custom shutter curves, constrained cameras and NLA tracks.
+- Add native subdivision for meshes with face-varying attributes and non-quad topology.
+- Compare native bevel junctions and weighted normals against Cycles on mixed smooth and flat faces.
+- Extend native shader translation to nested groups with paired Cycles fixtures.
+- Support additional compositor chains and saved PNG output when rendering a .blend directly.
 - Run the OpenTUI terminal smoke suite on CUDA and Metal workers with the matching GPU renderer and Python pyte installed.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.

@@ -170,6 +170,8 @@ CHECKS = [
           "rerun with python3 -m unittest discover -v -s tests/regression/tests"),
     Check("silhouette", [PY, "-m", "unittest", "discover", "-q", "-s", "tests/silhouette/tests"], ["numpy"],
           "rerun with python3 -m unittest discover -v -s tests/silhouette/tests"),
+    Check("blend-features", [PY, "tests/blend_features.py"], ["blender-cli"],
+          "compare native Blender input with evaluated geometry and Cycles using python3 tests/blend_features.py"),
     Check("exporter-regression", [PY, "tests/exporter_regression.py"], ["blender-cli"],
           "tools/export_blender.py changed render visibility, line endings or skip warnings; rerun "
           "python3 tests/exporter_regression.py"),

@@ -17,6 +17,32 @@ Use `./br BACKEND SCENE OUTPUT WIDTH HEIGHT SPP DEPTH SEED`. For Metal or CUDA, 
 
 ## Blender 5.3
 
+The CLI and TUI read saved meshes directly in Rust. No Blender executable or intermediate
+scene file is required for native import. Start with a small preview if the saved sample count is high.
+
+```sh
+./br blend-info input.blend
+./br input.blend
+./br tui input.blend
+./br cpu input.blend --size 640x480 --spp 8 --linear --no-denoise -o build/preview.pfm
+```
+
+The native path reads the active camera, scaled resolution, Cycles samples, bounce limits, seed,
+pixel filter, adaptive threshold and film settings. Override individual values with `--size`,
+`--spp`, `--depth` or `--seed`. The br depth includes the camera ray (max bounces + 1).
+Output defaults to `build/input.pfm` or `build/input-tui.pfm`. Saved display transforms are baked
+into these frames. `--linear` disables them and `--no-denoise` skips OIDN. Use both to avoid
+the optional [film dependencies](docs/camera-film.md#optional-film-dependencies).
+For a direct linear render with explicit settings and no Python launcher, use
+`build/br input.blend build/preview.pfm 640 480 8 4 37`.
+
+Native import evaluates selected animation, motion blur, modifiers, shader graphs, volumes,
+strands and Fog Glow compositing. It reports detected approximations. Some Blender features
+still require evaluation in Blender, and native image parity varies by scene. See
+[native ingestion](docs/ingestion.md#native-rendering) for coverage and limits.
+For Blender evaluation use `./br input.blend --evaluated` or `./br tui input.blend --evaluated`.
+These commands run Blender and keep a temporary export for the render. To retain it for reuse, run
+
 ```sh
 ./br export input.blend build/input.br --report build/input.json
 ./br cpu build/input.br build/input.pfm 640 480 128 4 37
@@ -38,7 +64,7 @@ The first TUI build downloads and verifies the matching native OpenTUI archive f
 
 Use `c` to cancel, `r` to rerun, `+/-` for preview exposure and `q` to quit. Only completion replaces the PFM. Use `--image kitty|sixel|blocks` to override terminal detection.
 
-With Python’s `pyte` installed, run `python3 tests/tui_smoke.py` to check the interactive controls, terminal graphics and saved frame.
+With Blender, the film dependencies and Python’s `pyte` installed, run `python3 tests/blend_render.py` to check direct input, compression, overrides and evaluated rendering. With `pyte` installed, run `python3 tests/tui_smoke.py` to check the interactive controls, terminal graphics and saved frame.
 
 ## Repository map
 

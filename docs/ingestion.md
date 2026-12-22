@@ -12,6 +12,55 @@ A package preserves the original Blender file and captured dependencies byte for
 
 Use new directories for capture and restore. Restore reproduces the source tree relative to `--root` without rewriting absolute paths or recompressing files. It will refuse an incomplete package.
 
+## Native rendering
+
+`./br input.blend` and `./br tui input.blend` load the source directly. `./br blend-info input.blend`
+prints the saved scene name, frame and render and display settings as JSON. Native rendering and
+metadata inspection do not execute embedded scripts, run Blender or open external asset paths.
+The independent package capture and replay commands above still require Blender for evaluation.
+
+The Rust loader supports little-endian 64-bit Blender files, tested with 5.3, uncompressed,
+gzip or Zstandard, up to 4 GiB decoded. It uses the file's SDNA schema, scopes local data
+addresses to the owning ID and walks the active scene's collection tree.
+
+- Cameras support perspective and orthographic projection. Lights include point, spot,
+  area and sun. Camera, diffuse, glossy, transmission, volume and shadow visibility are
+  recorded per object, including when objects share materials.
+- The loader triangulates indexed meshes, including concave polygons, and shares the
+  source mesh across compatible instances and resolves object material overrides.
+  It handles a subset of angle-based circular
+  bevels, area-weighted normals, quad subdivision, adaptive bilinear patches, scalar
+  displacement and relative shape keys. Beveled legacy curves use swept segments.
+  Modern strands use Catmull–Rom samples, ribbon or round intersections and hair shaders.
+  Mesh-to-points graphs with a named radius attribute can produce particle geometry.
+- Constant, linear and Bézier transform curves and parent transforms are evaluated at
+  the saved frame. Motion blur uses 16 shutter intervals and supports rolling exposure.
+  Textures are shared between snapshots.
+- Surface, volume and displacement use the active output for Cycles. Surface programs
+  support selected Principled, glass, metallic, translucent, transparent,
+  emission, portal and hair graphs, including procedural noise, ramps, Gabor, wave,
+  normal maps, bump, thin film, dispersion and subsurface inputs. Packed PNG and JPEG
+  textures are decoded on demand in parallel. Volume support includes absorbing glass
+  interiors and constant or selected procedural scattering boxes.
+- A Render Layers → high-quality Fog Glow → Group Output chain runs after denoising,
+  before the display transform. It requires a complete sample range. The TUI renders
+  a standalone one-sample preview before the full frame. Linear output
+  retains Cycles Film Exposure and the compositor effect. The evaluated exporter omits compositing.
+
+The importer does not implement Blender's full dependency graph. Custom normals, bevel
+corner topology, adaptive tessellation, texture coordinate generation, hair frames and
+motion interpolation can differ. External libraries and textures,
+instanced collections, view-layer exclusions, drivers, NLA, constraints, simulations, arbitrary
+Geometry Nodes, shader groups and other compositor graphs require additional evaluation.
+Detected approximations are reported on stderr. A clean diagnostic does not certify parity.
+Use `--evaluated` for the Blender-backed path and `./br export` for its compatibility report.
+Neither path writes to the source's output path.
+
+Run `python3 tests/blend_features.py` after building to compare native linear images and depth
+against separately evaluated scenes and a live Cycles compositor control. The tests invoke
+Blender to generate the fixtures, then launch the Rust renderer with an empty PATH.
+`tests/blend_render.py` additionally exercises the CLI, TUI, saved settings and compression.
+
 ## Read the serialized data without Blender
 
 ```sh

@@ -362,6 +362,9 @@ impl Builder {
             .copied()
             .ok_or_else(|| format!("expected earlier closure {id}"))
     }
+    pub(crate) fn into_values<const N: usize>(self, names: [&str; N]) -> Result<ValueProgram<N>> {
+        ValueBuilder(self).finish(names)
+    }
     pub(crate) fn scalar_register(&self, id: &str) -> Result<u8> {
         self.get(id)?.scalar()
     }

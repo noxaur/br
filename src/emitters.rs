@@ -604,7 +604,7 @@ mod tests {
         };
         let mut s = Scene {
             emission,
-            pixels,
+            pixels: pixels.into(),
             ..Default::default()
         };
         for &(material, closest, uv) in tris {
@@ -719,9 +719,11 @@ mod tests {
         let n = 512;
         let mut s = masked(vec![map([0., 1.], [0., 1.])], &[]);
         // Left half bright, right half dark.
-        s.pixels = (0..n * n)
-            .map(|i| [0., 0., if i % n < n / 2 { 1. } else { 0. }])
-            .collect();
+        s.pixels = std::sync::Arc::new(
+            (0..n * n)
+                .map(|i| [0., 0., if i % n < n / 2 { 1. } else { 0. }])
+                .collect(),
+        );
         let image = Image {
             offset: 0,
             width: n,

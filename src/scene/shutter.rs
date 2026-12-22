@@ -5,6 +5,7 @@ use super::{Parser, Result, Scene};
 use std::{io::BufRead, ops::Range, sync::Arc};
 
 pub struct Shutter {
+    native: Option<super::blend::animation::Motion>,
     base: Vec<String>,
     samples: Vec<Vec<Record>>,
     gpu: bool,
@@ -17,6 +18,19 @@ enum Record {
 }
 
 impl Shutter {
+    pub(super) fn native(
+        motion: super::blend::animation::Motion,
+        rolling: Option<(f64, Vec<f64>)>,
+        count: usize,
+    ) -> Self {
+        Self {
+            native: Some(motion),
+            rolling,
+            gpu: false,
+            base: vec![],
+            samples: (0..count).map(|_| vec![]).collect(),
+        }
+    }
     fn parser(&self) -> Parser {
         Parser {
             object: -1,
@@ -65,9 +79,15 @@ impl Shutter {
         )
     }
 
-    pub(crate) fn evaluate(&self, k: u32, count: u32) -> Result<Scene> {
+    pub(crate) fn evaluate(&self, k: u32, count: u32, source: &Scene, gpu: bool) -> Result<Scene> {
         // For fewer samples than snapshots, choose the midpoint of each bin.
         let index = (2 * k + 1) * self.count() / (2 * count);
+        if let Some(motion) = &self.native {
+            let mut s = source.clone();
+            s.shutter = None;
+            motion.apply(&mut s, index as usize, gpu)?;
+            return Ok(s);
+        }
         self.parse(index as usize)
     }
 }
@@ -103,6 +123,7 @@ pub(super) fn load(header: &str, reader: impl BufRead, gpu: bool) -> Result<Scen
         _ => return Err("invalid shutter header".into()),
     };
     let mut shutter = Shutter {
+        native: None,
         rolling,
         gpu,
         base: Vec::new(),

@@ -18,6 +18,8 @@ pub struct Options {
     pub spp: u32,
     pub depth: u32,
     pub seed: u32,
+    #[serde(default)]
+    pub film: Vec<String>,
 }
 
 #[derive(Default)]
@@ -71,15 +73,17 @@ pub struct Frame {
 }
 
 impl Frame {
-    // PFM is bottom-up, little-endian linear RGB. Exposure only affects the preview.
-    pub fn rgba(&self, width: u32, stops: f64) -> Vec<u8> {
+    // PFM is bottom-up. A completed Blender render may already be display encoded.
+    pub fn rgba(&self, width: u32, stops: f64, display_encoded: bool) -> Vec<u8> {
         let gain = stops.exp2();
         let mut out = Vec::with_capacity(self.pixels.len() / 3);
         for row in self.pixels.chunks_exact(width as usize * 12).rev() {
             for pixel in row.as_chunks::<12>().0 {
                 for channel in pixel.as_chunks::<4>().0 {
                     let v = (gain * f32::from_le_bytes(*channel) as f64).clamp(0., 1.);
-                    let encoded = if v < 0.0031308 {
+                    let encoded = if display_encoded {
+                        v
+                    } else if v < 0.0031308 {
                         12.92 * v
                     } else {
                         1.055 * v.powf(1. / 2.4) - 0.055
@@ -136,17 +140,35 @@ impl Job {
     }
 
     fn spawn(&mut self, o: &Options, done: u32) -> io::Result<()> {
-        // One sample immediately, then at most 31 ranges of the same sequence.
-        self.count = if done == 0 {
+        // Nonlinear transforms, OIDN and adaptive sampling need a complete frame.
+        // Show one sample first, then replace it with the full render.
+        // A native scene may contain large packed images. Avoid loading them
+        // again for every sample range, including when film effects are off.
+        let native = o
+            .scene
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("blend"));
+        let complete = (native || !o.film.is_empty()) && (done > 0 || o.spp == 1);
+        self.count = if complete {
+            o.spp
+        } else if done == 0 {
             1
         } else {
             (o.spp - done).min((o.spp - 1).div_ceil(31))
         };
-        let child = Command::new(&o.launcher)
-            .arg(&o.backend)
-            .arg("--sample-range")
-            .arg(done.to_string())
-            .arg(o.spp.to_string())
+        let mut command = Command::new(&o.launcher);
+        command.arg(&o.backend);
+        if complete {
+            command.args(&o.film);
+        } else if !native {
+            // Native previews are standalone one-sample frames. A saved
+            // compositor cannot apply nonlinear effects to a partial range.
+            command
+                .arg("--sample-range")
+                .arg(done.to_string())
+                .arg(o.spp.to_string());
+        }
+        let child = command
             .arg(&o.scene)
             .arg(self.dir.path().join("part.pfm"))
             .args([o.width, o.height, self.count, o.depth, o.seed].map(|n| n.to_string()))
@@ -187,6 +209,10 @@ impl Job {
             return Err(io::Error::other("Renderer returned an invalid PFM frame"));
         }
         frame.stats.bytes = data.len() as u64;
+        if self.count == o.spp {
+            frame.done = 0;
+            self.sum.clear();
+        }
         frame.done += self.count;
         self.sum.resize(channels, 0.);
         for (sum, channel) in self

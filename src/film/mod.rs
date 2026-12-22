@@ -1,6 +1,8 @@
 //! Sample ranges, shutter integration and output transforms shared by all launchers.
 mod catcher;
+mod glow;
 use crate::{Options, Result, Scene, Vec3};
+pub use glow::FogGlow;
 use std::io::{BufWriter, Write};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -300,7 +302,7 @@ impl Options {
                         (k, count)
                     };
                     let mut scene = if let Some(shutter) = &scene.shutter {
-                        shutter.evaluate(bin, bins)?
+                        shutter.evaluate(bin, bins, &scene, gpu)?
                     } else {
                         scene.clone()
                     };
@@ -327,7 +329,23 @@ impl Options {
                             scene.up = up;
                         }
                     }
+                    // A rolling shutter uses this snapshot only on the selected rows.
+                    let previous_mask = opts.film.converged.clone();
+                    if let Some(rows) = &rows {
+                        let mut mask = if previous_mask.is_empty() {
+                            vec![false; self.width * self.height]
+                        } else {
+                            previous_mask.to_vec()
+                        };
+                        for (row, &sample) in mask.chunks_mut(self.width).zip(rows) {
+                            if sample != index {
+                                row.fill(true);
+                            }
+                        }
+                        opts.film.converged = mask.into();
+                    }
                     let frame = render(scene, &opts)?;
+                    opts.film.converged = previous_mask;
                     if rows.is_none() && (pass == Pass::Depth || count == 1 || opts.spp == self.spp)
                     {
                         return Ok(frame);
@@ -583,6 +601,12 @@ impl Options {
                     }
                 }
                 rgb = filtered;
+            }
+            if let Some(glow) = scene.glow {
+                if self.spp != self.sample_total {
+                    return Err("fog glow requires a complete sample range".into());
+                }
+                glow.apply(&mut rgb, self.width, self.height)?;
             }
             // Blender's view Gamma acts on display values (see film_bridge.py for AgX).
             let inverse = 1. / self.film.gamma;

@@ -102,3 +102,9 @@ if __name__ == "__main__":
         inputs.append(plane)
     result = oidn(w, h, inputs) if mode == "oidn" else agx(inputs[0], sys.argv[4], sys.argv[5], float(sys.argv[6]))
     result.tofile(sys.stdout.buffer)
+    if mode == "oidn":
+        # This one-shot bridge already released the filter and device. On Linux
+        # OIDN 2.5.1 can crash during process teardown after writing a complete
+        # frame. Flush the pipe and let the OS reclaim the native runtime.
+        sys.stdout.buffer.flush()
+        os._exit(0)
