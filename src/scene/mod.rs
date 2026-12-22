@@ -524,6 +524,8 @@ pub struct Scene {
     /// The first `outside_media` entries of `media` are global; the rest are `interior`.
     pub outside_media: usize,
     pub boundaries: HashMap<usize, u8>,
+    /// Volume-only sheets have no surface event or transparent bounce cost.
+    pub volume_sheets: HashMap<usize, u8>,
     pub camera_media: u32,
     /// Closed glass must test actual primary ray origins (lens and shutter).
     pub closed_media: u32,
@@ -1130,6 +1132,7 @@ struct Parser {
     volume_bounces_seen: bool,
     boundaries: Vec<(usize, usize, bool)>,
     closed: Vec<bool>,
+    sheets: Vec<bool>,
     object: i32,
     gpu: bool,
 }
@@ -2028,6 +2031,7 @@ impl Parser {
                 let invalid = || error("invalid medium boundary");
                 let &m = self.materials.get(f.word()).ok_or_else(invalid)?;
                 let slot = f.word().parse::<usize>().map_err(|_| invalid())?;
+                self.sheets.push(f.flag("sheet"));
                 self.closed.push(f.flag("closed"));
                 let camera = f.flag("camera");
                 if !(1..=MAX_INTERIOR_MEDIA).contains(&slot)
@@ -2340,9 +2344,7 @@ impl Parser {
                         }
                     }
                 }
-                if open_sheet
-                    && (m.density.is_some() || m.scatter != V::ZERO || m.emission != V::ZERO)
-                {
+                if open_sheet && m.density.is_none() && m.emission != V::ZERO {
                     return Err(error("open glass requires constant absorption"));
                 }
                 s.media.push(m);
@@ -2783,7 +2785,14 @@ impl Scene {
         // Bit zero is shared by legacy, unbound interiors. It becomes available
         // for individual assignment when all 32 interiors are explicitly bound.
         for (index, (material, ordinal, camera)) in p.boundaries.into_iter().enumerate() {
-            if !matches!(
+            if p.sheets[index] {
+                if !s.shaders[material]
+                    .as_ref()
+                    .is_some_and(|shader| shader.is_sheet_surface())
+                {
+                    return Err("volume sheet requires a transparent surface".into());
+                }
+            } else if !matches!(
                 s.special[material].map(|v| v.kind),
                 Some(Special::Glass { medium: true, .. })
             ) && !s.shaders[material].as_ref().is_some_and(|s| s.has_medium())
@@ -2797,6 +2806,14 @@ impl Scene {
             let slot = ((index + 1) % MAX_INTERIOR_MEDIA + 1) as u8;
             if m.open_sheet && (p.closed[index] || camera) {
                 return Err("open glass cannot enclose the camera or use a closed boundary".into());
+            }
+            if p.sheets[index] {
+                if !m.open_sheet {
+                    return Err("volume sheet requires an open interior".into());
+                }
+                s.volume_sheets.insert(material, slot);
+            } else if m.open_sheet && m.density.is_none() && m.scatter != V::ZERO {
+                return Err("open glass requires constant absorption".into());
             }
             m.boundary = slot;
             s.boundaries.insert(material, slot);

@@ -1017,7 +1017,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
 BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv, BR_VEC fallback,
                                 BR_VEC position, BR_VEC d, ShaderPath path, float dp) {
     auto entry = data[BR_BITS(data[0].w) + ntri + h];
-    if (entry.z == 0) return fallback;
+    if (entry.z <= 0) return fallback;
     auto tri = data + 6 + 4 * h;
     return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
                          BR_BITS(entry.y), uv, position,
