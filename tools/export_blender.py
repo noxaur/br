@@ -1175,6 +1175,11 @@ class ShaderGraph:
                 return Surface(self.emit("closure_mix", factor, off.id, on.id), off.emission or on.emission)
             if socket.type in {"BUNDLE", "MENU"}:
                 raise ValueError("dynamic " + socket.type + " switch")
+            if socket.type == "INT" and not isinstance(self, EvaluatedGraph):
+                # Switch factors are Boolean. Select in wrapping integer lanes
+                # so neither an unmatched zero nor a large input loses bits.
+                delta = self.emit("int_subtract", on, off)
+                return self.emit("int_add", off, self.emit("int_multiply", factor, delta))
             return self.emit("mix", factor, off, on)
 
         if kind == "NodeCombineBundle":
