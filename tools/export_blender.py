@@ -1207,11 +1207,19 @@ class ShaderGraph:
         if default_mapping(node):
             return vector
         m = node.texture_mapping
-        if (m.mapping != "FLAT" or (m.mapping_x, m.mapping_y, m.mapping_z) != ("X", "Y", "Z")
-                or m.use_min or m.use_max or m.vector_type not in {"TEXTURE", "VECTOR", "POINT"}):
+        if m.mapping != "FLAT" or m.vector_type not in {"TEXTURE", "VECTOR", "POINT", "NORMAL"}:
             raise ValueError("unsupported %s mapping" % node.bl_label)
+        # Blender 5.3 get_tex_mapping transfers the projection axes but does
+        # not copy TexMapping's min/max switches to Cycles.
+        axes = m.mapping_x, m.mapping_y, m.mapping_z
+        if axes != ("X", "Y", "Z"):
+            vector = self.emit("combine", *(self.constant(0) if axis == "NONE" else
+                                            self.emit(axis.lower(), vector) for axis in axes))
         location = self.constant(m.translation) if m.vector_type in {"POINT", "TEXTURE"} else None
-        return self.mapping_transform(vector, m.vector_type, self.constant(m.scale), m.rotation, location)
+        scale = tuple(m.scale)
+        if m.vector_type in {"NORMAL", "TEXTURE"}:
+            scale = tuple(math.copysign(max(abs(x), 1e-5), x) for x in scale)
+        return self.mapping_transform(vector, m.vector_type, self.constant(scale), m.rotation, location)
 
     def mapping_transform(self, vector, mode, scale, angles, location):
         if mode == "TEXTURE":
