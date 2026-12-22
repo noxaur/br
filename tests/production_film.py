@@ -191,6 +191,10 @@ def check(args, folder):
     for i, (c, _, _) in enumerate(counts):
         assert c == (32 if i % N == N//2 else 16), (i,c)
     assert rmse(render(EDGE, "--adaptive", ".001"), render(EDGE)) < 1e-5
+    flat = """camera 0 0 1 0 0 0 0 1 0 45
+world 1 1 1
+"""
+    assert all(16 <= p[0] < 4095 for p in render(flat, "--pass", "samples", "--adaptive", ".05", spp=4095))
     # A tiny bright emitter above the camera is only visible after a
     # diffuse bounce. Equal black batches used to stop nearly every pixel.
     rare = """camera 0 0 .3 0 0 0 0 1 0 53.13010235
@@ -203,15 +207,34 @@ tri lamp -.01 -.01 .7 .01 .01 .7 .01 -.01 .7
 tri lamp -.01 -.01 .7 -.01 .01 .7 .01 .01 .7
 """
     path = folder / "rare.br"
-    path.write_text(rare)
-    def rare_frame(*flags):
-        out = folder / ("rare-" + str(len(flags)) + ".pfm")
-        run([args.exe, *flags, path, out, 16, 16, 4096, 3, args.seed])
-        return read_pfm(out, 16, 16)
-    fixed = rare_frame()
-    adaptive = rare_frame("--adaptive", ".05")
-    assert sum(p[0] for p in fixed) > 0
-    assert max(abs(a-b) for p,q in zip(fixed,adaptive) for a,b in zip(p,q)) < .0001
+    image = rare.replace("emission 4000 4000 4000 nomis",
+                         "image_emission 0 4000 0\ntex img 1 1 linear\nrow 3f8000003f8000003f800000")
+    image = "".join(line.rstrip() + " uv img linear_extend .5 .5 .5 .5 .5 .5\n"
+                    if line.startswith("tri lamp") else line for line in image.splitlines(True))
+    for body, seed in ((rare, args.seed), (image, 361)):
+        path.write_text(body)
+        def rare_frame(*flags):
+            out = folder / ("rare-" + str(len(flags)) + ".pfm")
+            run([args.exe, *flags, path, out, 16, 16, 4096, 3, seed])
+            return read_pfm(out, 16, 16)
+        fixed = rare_frame()
+        adaptive = rare_frame("--adaptive", ".05")
+        assert sum(p[0] for p in fixed) > 0
+        assert max(abs(a-b) for p,q in zip(fixed,adaptive) for a,b in zip(p,q)) < .0001
+    # One batch exceeds float32 before the final division by two.
+    path.write_text("""camera 0 0 1 0 0 0 0 1 0 45
+orthographic 2
+mat floor .8 .8 .8
+tri floor -5 -5 0 5 -5 0 5 5 0
+tri floor -5 -5 0 5 5 0 -5 5 0
+point 0 0 .2 3e38 0 0
+""")
+    values = []
+    for flags in ([], ["--adaptive", ".05"]):
+        out = folder / "overflow.pfm"
+        run([args.exe, *flags, path, out, 1, 1, 2, 1, 895])
+        values.append(read_pfm(out, 1, 1)[0][0])
+    assert math.isclose(*values, rel_tol=1e-5), values
     # A near occluder must be clipped in every adaptive batch, including
     # batches where the flat pixels have already converged.
     clipped = EDGE + """clip_start .75

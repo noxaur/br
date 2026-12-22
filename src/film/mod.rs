@@ -224,6 +224,21 @@ impl Options {
         // Cycles sample/pattern.h sample_is_class_A. Keep the global
         // index for every dimension, including shutter and pixel jitter.
         let class_a = |s: u32| (s & 0xaaaa_aaaa).count_ones() & 1 != 0;
+        // Keep intermediate checkpoints aligned to complete four-sample
+        // groups when possible. The last batch includes the exact remainder.
+        let interval = |start: u32, end: u32, i: u32, batches: u32| {
+            let size = end - start;
+            let offset = |n: u32| {
+                let k = (u64::from(size) * u64::from(n) / u64::from(batches)) as u32;
+                start
+                    + if n < batches && size >= 4 * batches {
+                        k & !3
+                    } else {
+                        k
+                    }
+            };
+            offset(i)..offset(i + 1)
+        };
         let mut integrate = |pass,
                              batch: Option<(u32, u32, &[bool], Option<bool>)>|
          -> Result<Image> {
@@ -233,8 +248,8 @@ impl Options {
                 let start = k * total / count;
                 let end = (k + 1) * total / count;
                 let (lo, hi) = if let Some((i, batches, _, _)) = batch {
-                    let offset = |n: u32| ((end - start) as u64 * n as u64 / batches as u64) as u32;
-                    (start + offset(i), start + offset(i + 1))
+                    let range = interval(start, end, i, batches);
+                    (range.start, range.end)
                 } else {
                     (
                         start.max(self.sample_start),
@@ -366,15 +381,20 @@ impl Options {
             let mut samples = 0;
             // Equal black halves give no information about an indirect
             // emitter which a path has yet to find.
-            let indirect = scene.materials.iter().any(|&m| m != Vec3::ZERO)
-                && (scene.emission.iter().any(Option::is_some) || !scene.lights.is_empty());
+            let indirect = scene.shaders.iter().any(Option::is_some)
+                || !scene.media.is_empty()
+                || ((scene.materials.iter().any(|&m| m != Vec3::ZERO)
+                    || scene.special.iter().any(Option::is_some))
+                    && (scene.emission.iter().any(Option::is_some)
+                        || scene.special.iter().flatten().any(|m| {
+                            matches!(m.kind, crate::scene::Special::ImageEmission { .. })
+                        })
+                        || !scene.suns.is_empty()
+                        || !scene.lights.is_empty()));
             for i in 0..batches {
                 let mut weight = [0u32; 2];
                 for k in 0..count {
-                    let start = k * total / count;
-                    let size = (k + 1) * total / count - start;
-                    let offset = |n: u32| start + (size as u64 * n as u64 / batches as u64) as u32;
-                    for s in offset(i)..offset(i + 1) {
+                    for s in interval(k * total / count, (k + 1) * total / count, i, batches) {
                         weight[usize::from(class_a(s))] += 1;
                     }
                 }
@@ -437,6 +457,17 @@ impl Options {
                 }
                 if done.iter().all(|&v| v) {
                     break;
+                }
+            }
+            // A batch mean can exceed f32 even if the full mean fits.
+            // Such pixels never converge. Recover them with fixed sampling
+            // so the backend divides by the full count before conversion.
+            if sum.iter().flatten().any(|x| !x.is_finite()) {
+                let fixed = integrate(Pass::Combined, None)?;
+                for (p, full) in sum.iter_mut().zip(fixed) {
+                    if p.iter().any(|v| !v.is_finite()) {
+                        *p = full.map(|x| f64::from(x) * f64::from(samples));
+                    }
                 }
             }
             sum.into_iter()

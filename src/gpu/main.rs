@@ -1147,16 +1147,18 @@ fn run() -> Result<()> {
             // A single sample or a running sum can overflow even when the
             // resolved mean fits. Replay the identical sequence on the same
             // device with a factor of 2^64 of headroom. Restore the units
-            // after division, retaining genuine overflow and all finite lanes.
+            // after division, retaining genuine overflow and independent finite lanes.
             let gain = 2f32.powi(-64);
             let replay = render(gain)?;
-            for (v, scaled) in pixels
-                .iter_mut()
-                .flatten()
-                .zip(replay.into_iter().flatten())
-            {
-                if !v.is_finite() && scaled.is_finite() {
-                    *v = scaled / gain;
+            // The RGB clamp shares a scale across channels. A single
+            // overflowing channel can drive its finite neighbors to zero.
+            let coupled = scene.hit_clamp.is_some_and(|v| v != [0., 0.]);
+            for (pixel, scaled) in pixels.iter_mut().zip(replay) {
+                let replace_all = coupled && pixel.iter().any(|v| !v.is_finite());
+                for (v, s) in pixel.iter_mut().zip(scaled) {
+                    if (replace_all || !v.is_finite()) && s.is_finite() {
+                        *v = s / gain;
+                    }
                 }
             }
         }

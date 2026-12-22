@@ -230,16 +230,20 @@ impl Medium {
     fn field_proposal(&self) -> bool {
         self.density.is_some()
     }
-    /// The part of [t0, t1] where o + t d lies in the closed box, if it has positive length.
-    /// t1 may be infinite; d need not be normalised.
+    #[cfg(test)]
     pub fn clip(&self, o: V, d: V, t0: f64, t1: f64) -> Option<(f64, f64)> {
-        // The original ray sees the front crossing only. A fresh ray
-        // from a scatter inside the point sees the exit. On a miss
-        // Cycles clears the object volume stack before shading.
+        self.clip_ray(o, d, t0, t1, 1)
+    }
+
+    /// Positive-length part of the ray segment inside this medium.
+    fn clip_ray(&self, o: V, d: V, t0: f64, t1: f64, kind: u8) -> Option<(f64, f64)> {
         if !self.points.is_empty() {
-            let mut exit = 0_f64;
+            // A point does not initialize the camera volume stack. After
+            // crossing its front, Cycles skips the same primitive until
+            // another front is crossed. Then its back can pop the cloud.
             let inv = d.dot(d).recip();
-            let mut enter = t1;
+            let (mut first, mut second, mut back) = (t1, t1, t1);
+            let mut inside = 0_f64;
             for &[x, y, z, r] in &self.points {
                 let delta = V(x, y, z) - o;
                 let center = delta.dot(d) * inv;
@@ -249,24 +253,32 @@ impl Medium {
                     let half = (chord * inv).sqrt();
                     let front = center - half;
                     if front < 0. {
-                        exit = exit.max(center + half);
-                    }
-                    if front >= 0. {
-                        enter = enter.min(front);
+                        inside = inside.max(center + half);
+                    } else if front < first {
+                        second = first;
+                        first = front;
+                        back = center + half;
+                    } else {
+                        second = second.min(front);
                     }
                 }
             }
-            if exit > 0. && self.cull_point_exits {
-                return (t1.is_finite() && t0 < t1).then_some((t0, t1));
+            let mut end = t1;
+            if inside > 0. && kind != 1 {
+                first = 0.;
+                if !self.cull_point_exits {
+                    end = end.min(inside);
+                }
+            } else if !self.cull_point_exits {
+                if second < back {
+                    end = end.min(back);
+                }
+                if inside > first {
+                    end = end.min(inside);
+                }
             }
-            if exit > 0. {
-                return (t0 < exit.min(t1)).then_some((t0, exit.min(t1)));
-            }
-            if !t1.is_finite() {
-                return None;
-            }
-            let start = enter.max(t0);
-            return (start < t1).then_some((start, t1));
+            let start = first.max(t0);
+            return (end.is_finite() && start < end).then_some((start, end));
         }
         // Do not normalize d here. The slab parameters remain world distances.
         let (o, d) = (self.local(o, 1.), self.local(d, 0.));
@@ -435,7 +447,7 @@ fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: boo
         let mut next = f64::INFINITY;
         let mut active = Vec::new();
         for m in media.iter().filter(|m| m.active(inside)) {
-            if let Some((a, b)) = m.clip(o, d, t, tend) {
+            if let Some((a, b)) = m.clip_ray(o, d, t, tend, inside.kind) {
                 if a > t {
                     next = next.min(a);
                 } else {
@@ -495,7 +507,7 @@ fn selection(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, tend: f64) ->
         if s <= 0. {
             continue;
         }
-        let Some((a, b)) = m.clip(o, d, 0., tend) else {
+        let Some((a, b)) = m.clip_ray(o, d, 0., tend, inside.kind) else {
             continue;
         };
         let (l, k) = (b - a, mean(m.extinction()));

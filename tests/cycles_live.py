@@ -830,6 +830,10 @@ def cloud_witness(volume):
     lamp("POINT", (0, 0, 2), 48., shadow_soft_size=0.)
     cloud = bpy.data.pointclouds.new("one")
     points = [((0, 0, 0), .8)]
+    if isinstance(volume, list):
+        scene.camera.data.ortho_scale = .1
+        points = [((0, 0, z), r) for z, r in volume]
+        volume = "absorb"
     if volume == "pair":
         points = [((-.25, 0, .4), .22), ((.25, 0, -.2), .18)]
     cloud.resize(len(points))
@@ -877,6 +881,35 @@ def point_volume_absorption():
 def point_volume_pair():
     """Two different front depths and a vacuum gap in the same point cloud."""
     cloud_witness("pair")
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_overlap():
+    cloud_witness([(0.25, 0.75), (-0.25, 0.75)])
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_nested():
+    cloud_witness([(0, 0.5), (0, 1.0)])
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_separate():
+    cloud_witness([(0.8, 0.5), (-0.8, 0.5)])
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_inside():
+    import bpy
+    cloud_witness([(0, 0.5)])
+    bpy.context.scene.camera.location = (0, 0, 0)
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_inside_overlap():
+    import bpy
+    cloud_witness([(0, 0.5), (-0.7, 0.5)])
+    bpy.context.scene.camera.location = (0, 0, 0)
 
 
 @case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)

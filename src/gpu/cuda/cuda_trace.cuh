@@ -174,7 +174,7 @@ __device__ __forceinline__ P3 cameraNorm(P3 a) {
 #include "camera.inc"
 #undef BR_NORM
 #define BR_NORM norm
-__device__ __forceinline__ bool clipMedium(const V*,P3,P3,float,float&,float&);
+__device__ __forceinline__ bool clipMedium(const V*,P3,P3,float,float&,float&, int kind);
 __device__ __forceinline__ float emissionLength(float,float);
 #define BR_EXP expf
 #define BR_LOG logf
@@ -316,10 +316,10 @@ __device__ __forceinline__ bool clipAxis(float o, float d, float lo, float hi, f
   return true;
 }
 // The part [t0, t1] of [0, tend] where o + t d lies in the closed box m, if it has positive length.
-__device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, float& t0, float& t1) {
+__device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, float& t0, float& t1, int kind) {
   t0 = 0.0f; t1 = tend;
   if (m[4].w < 0 && m[4].y < 0) {
-    P3 interval = pointInterval(m, o, d, tend);
+    P3 interval = pointInterval(m, o, d, tend, kind);
     t0 = interval.x; t1 = interval.y;
     return t0 < t1;
   }
@@ -403,7 +403,7 @@ __device__ __forceinline__ P3 exactQuotient(P3 a, P3 b, P3 d, float pdf) {
 // Selection weight W_i of medium m on [0, tend] (medium.rs sample) and its clipped interval.
 __device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float tend, float& a, float& b, unsigned inside, int kind) {
   float s = m[2].w;
-  if (!(s > 0.0f) || !mediumActive(m, inside,kind) || !clipMedium(m, o, d, tend, a, b)) return 0.0f;
+  if (!(s > 0.0f) || !mediumActive(m, inside,kind) || !clipMedium(m, o, d, tend, a, b,kind)) return 0.0f;
   float l = b - a, k = m[3].w;
   return k * l < 1e-6f ? s * l : s / k * -expm1f(-k * l);
 }

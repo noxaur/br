@@ -22,11 +22,10 @@ BR_FN BR_VEC boxLocal(BR_FRAME m, BR_VEC v, float w) {
                   dot(BR_GET(rows[1]),v)+w*rows[1].w,
                   dot(BR_GET(rows[2]),v)+w*rows[2].w};
 }
-// As in Medium::clip, a fresh ray inside a point can see its exit.
-// A ray entering from outside continues to its next finite surface.
-BR_FN BR_VEC pointInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
+// See Medium::clip_ray for camera initialization and self crossings.
+BR_FN BR_VEC pointInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end, int kind) {
     BR_FRAME points=m+BR_BITS(m[5].w);
-    float inv=1.f/dot(d,d), enter=end, leave=0.f;
+    float inv=1.f/dot(d,d), first=end, second=end, back=end, inside=0.f;
     for(int i=0;i<-int(m[4].y);++i) {
         BR_VEC delta=BR_GET(points[i])-o;
         float center=dot(delta,d)*inv;
@@ -35,13 +34,23 @@ BR_FN BR_VEC pointInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
         if(chord>=0.f) {
             float halfChord=sqrt(chord*inv);
             float front=center-halfChord;
-            if(front<0.f) leave=fmaxf(leave,center+halfChord);
-            else enter=fminf(enter,front);
+            if(front<0.f) inside=fmaxf(inside,center+halfChord);
+            else if(front<first) {
+                second=first;
+                first=front;
+                back=center+halfChord;
+            } else second=fminf(second,front);
         }
     }
-    if(leave>0.f && m[4].w==-2.f) return BR_VEC{end>=3.e38f ? end : 0.f,end,0.f};
-    if(leave>0.f) return BR_VEC{0.f,fminf(leave,end),0.f};
-    return BR_VEC{end>=3.e38f ? end : enter,end,0.f};
+    bool twoSided=m[4].w!=-2.f;
+    if(inside>0.f && kind!=1) {
+        first=0.f;
+        if(twoSided) end=fminf(end,inside);
+    } else if(twoSided) {
+        if(second<back) end=fminf(end,back);
+        if(inside>first) end=fminf(end,inside);
+    }
+    return BR_VEC{end>=3.e38f ? end : first,end,0.f};
 }
 BR_FN BR_VEC hullInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
     BR_FRAME planes=m-int(m[4].w);
@@ -283,7 +292,7 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
         for(int i=0;i<nm;++i) {
             BR_FRAME m=media+6*i;
             float a,b;
-            if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,end,a,b) || b<=t) continue;
+            if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,end,a,b,kind) || b<=t) continue;
             found=true;
             next=fminf(next,a>t ? a : b);
             if(a<=t && BR_BITS(m[5].z)) {
@@ -297,7 +306,7 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
         for(int i=0;i<nm;++i) {
             BR_FRAME m=media+6*i;
             float a,b;
-            if(mediumActive(m,mask,kind) && clipMedium(m,o,d,next,a,b) && b>t) {
+            if(mediumActive(m,mask,kind) && clipMedium(m,o,d,next,a,b,kind) && b>t) {
                 int count=fieldSteps(m,d,next-t,4.f);
                 if(count>n) n=count;
             }
@@ -310,7 +319,7 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
             for(int i=0;i<nm;++i) {
                 BR_FRAME m=media+6*i;
                 float a,b;
-                if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b) || b<=t) continue;
+                if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b,kind) || b<=t) continue;
                 if(i<32 ? (shells&(1u<<i))!=0 : fieldInterval(m,o,d,t).y==0) continue;
                 k=k+coefficient(m,x,1,BR_GET(m[3]));
                 if(offset>=0) source=source+coefficient(m,x,2,BR_GET(media[offset+i]));

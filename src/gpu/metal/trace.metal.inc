@@ -157,7 +157,7 @@ BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float 
 #include "camera.inc"
 #define fminf min
 #define fmaxf max
-BR_SHADER(bool clipMedium(BR_FRAME m,BR_VEC o,BR_VEC d,float tend,thread float &a,thread float &b);)
+BR_SHADER(bool clipMedium(BR_FRAME m,BR_VEC o,BR_VEC d,float tend,thread float &a,thread float &b, int kind);)
 BR_SHADER(float emissionLength(float k,float len);)
 #define BR_EXP exp
 #define BR_LOG log
@@ -504,10 +504,10 @@ bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t
     return true;
 }
 // The part [t0,t1] of [0,tend] where o+t*d lies in the closed box m, if it has positive length.
-bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1) {
+bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1, int kind) {
     t0=0; t1=tend;
     if (m[4].w < 0 && m[4].y < 0) {
-        float3 interval = pointInterval(m, o, d, tend);
+        float3 interval = pointInterval(m, o, d, tend, kind);
         t0 = interval.x; t1 = interval.y;
         return t0 < t1;
     }
@@ -548,7 +548,7 @@ float3 volumeEmission(device const float4 *media,int nm,int offset,float3 o,floa
 // Selection weight W_i of medium m on [0,tend] (medium.rs sample) and its clipped interval.
 float scatterWeight(device const float4 *m,float3 o,float3 d,float tend,thread float &a,thread float &b, unsigned inside, int kind) {
     float s=m[2].w;
-    if(!(s>0) || !mediumActive(m,inside,kind) || !clipMedium(m,o,d,tend,a,b)) return 0;
+    if(!(s>0) || !mediumActive(m,inside,kind) || !clipMedium(m,o,d,tend,a,b,kind)) return 0;
     float l=b-a, k=m[3].w;
     return k*l<1e-6f ? s*l : s/k*-expm1Small(-k*l);
 }

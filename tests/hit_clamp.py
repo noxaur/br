@@ -40,6 +40,13 @@ def check_inputs(render):
     bright = "camera 0 0 1 0 0 0 0 1 0 45\nworld 3e38 2e38 1e38\nhit_clamp 1 0\n"
     pixel, = render(bright, 1, 1, 1, 1, SEED)
     assert max(abs(a - b) for a, b in zip(pixel, (1.5, 1., .5))) < 1e-5, pixel
+    # Red overflows before the shared clamp. Green must keep its ratio.
+    point = """camera 0 0 1 0 0 0 0 1 0 1
+point 0 0 0 0 0 0 radius .25 camera_power 1e38 5e37 0
+hit_clamp 1 0
+"""
+    pixel, = render(point, 1, 1, 1, 1, SEED)
+    assert max(abs(a-b) for a,b in zip(pixel, (2., 1., 0.))) < 1e-5, pixel
     # A representable mean can have an overflowing running sum, or
     # individual point-light samples above float32 range. Compare the
     # same rays with unit power and check the other channels unchanged.
