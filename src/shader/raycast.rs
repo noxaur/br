@@ -1,4 +1,4 @@
-//! Scene-wide triangle queries for shader programs. CPU and device readers use
+//! Scene-wide geometry queries for shader programs. CPU and device readers use
 //! the same preorder layout. Each node stores the distance to its next sibling.
 use crate::{Frame, Result, Scene, Triangle, Vec3 as V};
 use std::sync::Arc;
@@ -12,10 +12,11 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for tri in faces.iter() {
+        let radius = tri.radii[0].max(tri.radii[1]);
         for p in [tri.a, tri.b, tri.c] {
             for (i, x) in p.array().into_iter().enumerate() {
-                lo[i] = lo[i].min(x as f32);
-                hi[i] = hi[i].max(x as f32);
+                lo[i] = lo[i].min(x as f32 - radius);
+                hi[i] = hi[i].max(x as f32 + radius);
             }
         }
     }
@@ -42,8 +43,21 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
             ),
             frame(t.e2, attrs.len() as f32),
         ]);
-        let ns = t.smooth.map_or([t.normal; 3], |i| scene.normals[i]);
-        out.extend(ns.map(|v| frame(v, 0.)));
+        if t.has_radii() {
+            // A curve leaf stores endpoints, radii and the two axes in
+            // the same six frames as a triangle and its corner normals.
+            out[start + 1][3] = 2.;
+            let (tag, [r0, r1, code]) = t.curve_record();
+            let axes = t.curve_tangents.as_deref().copied().unwrap_or([V::ZERO; 2]);
+            out.extend([
+                [r0, r1, code, tag],
+                frame(axes[0], f32::from(t.curve_flags)),
+                frame(axes[1], 0.),
+            ]);
+        } else {
+            let ns = t.smooth.map_or([t.normal; 3], |i| scene.normals[i]);
+            out.extend(ns.map(|v| frame(v, 0.)));
+        }
         for attr in attrs {
             out.extend(*attr);
         }
@@ -79,9 +93,6 @@ pub(crate) fn attach(scene: &mut Scene) -> Result<()> {
         return Ok(());
     };
     let mut faces: Vec<_> = scene.triangles.iter().collect();
-    if faces.iter().any(|t| t.has_radii()) {
-        return Err("shader raycast requires triangle geometry".into());
-    }
     let mut data = Vec::new();
     build(
         &mut data,
@@ -292,21 +303,41 @@ fn cast(
             continue;
         }
         let (a, b, c) = (xyz(f[0]), xyz(f[1]), xyz(f[2]));
-        let (p, s) = (d.cross(c), o - a);
-        let q = s.cross(b);
-        let det = b.dot(p);
-        let (u, v, t) = (s.dot(p) / det, d.dot(q) / det, c.dot(q) / det);
-        if !(u >= 0. && v >= 0. && u + v <= 1. && t > min_t && t < limit) {
-            continue;
-        }
+        let (u, v, t, curve_normal) = if hi[3] == 2. {
+            let curve = Triangle {
+                a,
+                b: a + b,
+                e1: b,
+                radii: [f[3][0], f[3][1]],
+                curve_flags: f[4][3] as u8,
+                curve_tangents: (f[3][3] > 2.).then(|| Box::new([xyz(f[4]), xyz(f[5])])),
+                ..Default::default()
+            };
+            let Some((t, u, v)) = curve.curve_hit(o, d) else {
+                continue;
+            };
+            if !(t > min_t && t < limit) {
+                continue;
+            }
+            (u, 0., t, Some(curve.curve_normal(d, u, v)))
+        } else {
+            let (p, s) = (d.cross(c), o - a);
+            let q = s.cross(b);
+            let det = b.dot(p);
+            let (u, v, t) = (s.dot(p) / det, d.dot(q) / det, c.dot(q) / det);
+            if !(u >= 0. && v >= 0. && u + v <= 1. && t > min_t && t < limit) {
+                continue;
+            }
+            (u, v, t, None)
+        };
         if flags & 4 != 0 {
             return V::splat(1.);
         }
         let interpolate =
             |i: usize| xyz(f[i]) * (1. - u - v) + xyz(f[i + 1]) * u + xyz(f[i + 2]) * v;
         if let Some(ref disk) = disk {
-            let g = b.cross(c).unit();
-            let mut normal = interpolate(3);
+            let g = curve_normal.unwrap_or_else(|| b.cross(c).unit());
+            let mut normal = curve_normal.unwrap_or_else(|| interpolate(3));
             if normal.dot(normal) < 1e-20 {
                 normal = g;
             }
@@ -323,6 +354,7 @@ fn cast(
         result = match field {
             0 => V(1., f64::from(same), t),
             1 => o + d * t,
+            2 if curve_normal.is_some() => curve_normal.unwrap(),
             2 => {
                 let g = b.cross(c);
                 let mut n = interpolate(3);

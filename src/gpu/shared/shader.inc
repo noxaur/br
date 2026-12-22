@@ -352,7 +352,7 @@ BR_FN BR_VEC shaderNormal(float packed, BR_LOCAL const float *r) {
     BR_VEC n = shaderTriple(packed,r);
     return dot(n,n)>1e-30f ? BR_NORM(n) : BR_VEC{};
 }
-// Stackless triangle hierarchy shared with shader/raycast.rs. The escape
+// Stackless geometry hierarchy shared with shader/raycast.rs. The escape
 // offset is measured in frames from this node, including its descendants.
 BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
                                   int object, bool localOnly, int field, float minT,
@@ -383,15 +383,27 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         bool same=BR_BITS(face[0].w)==object;
         if (localOnly ? !same : (int(face[1].w) & (field==20 ? 2 : 1))!=0) continue;
         BR_VEC a=BR_GET(face[0]), b=BR_GET(face[1]), c=BR_GET(face[2]);
-        BR_VEC p=cross(d,c), s=o-a, q=cross(s,b);
-        float det=dot(b,p);
-        if (det==0) continue;
-        float u=dot(s,p)/det, v=dot(d,q)/det, t=dot(c,q)/det;
-        if (!(u>=0 && v>=0 && u+v<=1 && t>minT && t<limit)) continue;
+        bool curve=hi.w==2;
+        BR_VEC curveN={};
+        float u,v,t;
+        if (curve) {
+            BR_VEC radii=BR_GET(face[3]);
+            float tag=face[3].w;
+            BR_VEC hit=ribbonHit(a,a+b,radii,o,d,tag);
+            u=hit.x; v=0; t=hit.z;
+            if (!(t>minT && t<limit)) continue;
+            curveN=ribbonNormal(curveAxis(b,tag,radii.z,u),d,u,hit.y);
+        } else {
+            BR_VEC p=cross(d,c), s=o-a, q=cross(s,b);
+            float det=dot(b,p);
+            if (det==0) continue;
+            u=dot(s,p)/det; v=dot(d,q)/det; t=dot(c,q)/det;
+            if (!(u>=0 && v>=0 && u+v<=1 && t>minT && t<limit)) continue;
+        }
         if (field==20) return BR_VEC{1,1,1};
         if (field==19) {
-            BR_VEC g=BR_NORM(cross(b,c)), delta=o+d*t-center;
-            BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
+            BR_VEC g=curve ? curveN : BR_NORM(cross(b,c)), delta=o+d*t-center;
+            BR_VEC n=curve ? curveN : BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
             if (dot(n,n)<1e-20f) n=g;
             float pdf=prob*fabs(dot(g,d)), cosine=dot(g,normal);
             float falloff=higher(0,safe_div(radius-sqrt(dot(delta,delta)),radius-radial));
@@ -401,6 +413,7 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         limit=t;
         if (field==0) result=BR_VEC{1.f,same ? 1.f : 0.f,t};
         else if (field==1) result=o+d*t;
+        else if (field==2 && curve) result=curveN;
         else if (field==2) {
             BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
             BR_VEC g=cross(b,c);

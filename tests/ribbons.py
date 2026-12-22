@@ -31,6 +31,48 @@ def checks(args, folder, render):
 
     for name, head in (("front", front), ("side", side)):
         compare(name, image(name, head + strand), white, 1e-6)
+    # A shader above the target traces a fixed downward ray. Its first
+    # channel records the hit, its second self membership and its third
+    # distance. Motion must use the pose of each shutter interval.
+    query = front + """mat receiver 0 0 0
+node receiver p position
+node receiver d color 0 0 -1
+node receiver r value 3
+node receiver hit raycast p d r 7 2 0
+node receiver output closure_radiance hit
+bind receiver surface output
+object 7
+patch receiver 0 -2 -2 1 2 -2 1 2 2 1 -2 2 1
+"""
+    compare("query-ribbon", image("query-ribbon", query + "object 8\n" + strand),
+            lambda x,y: (1,0,1) if white(x,y)[0] else (0,0,3), 1e-5)
+    compare("query-hidden", image("query-hidden", query + "object 8 noraycast\n" + strand),
+            lambda x,y: (0,0,3), 1e-5)
+    local = query.replace("r 7 2 0", "r 7 3 0")
+    compare("query-local", image("query-local", local + "object 7 noraycast\n" + strand),
+            lambda x,y: (1,1,1) if white(x,y)[0] else (0,0,3), 1e-5)
+    moving = ("object 8\nasset hair\n" + strand + "\nendasset\n"
+              "instance hair 1 0 0 0 0 1 0 0 0 0 1 0 motion 1 0 0 0 0 1 0 0 0 0 1 -1")
+    compare("query-moving", image("query-moving", query + moving, 4),
+            lambda x,y: (1,0,1.5) if white(x,y)[0] else (0,0,3), 1e-5)
+    for name, geom in (("tube", strand.replace("ribbon", "round")), ("ball", "sphere m 0 0 0 .25")):
+        pixels = image("query-"+name, query + "object 8\n" + geom, 16)
+        center = pixels[16*n+16]
+        assert center[:2] == (1,0) and .75 <= center[2] < .78, (name,center)
+        assert pixels[0] == (0,0,3)
+    # Bevel sees a neighboring round primitive on the same object.
+    # At two samples the moving target visits exactly the two poses
+    # below. Compare against their mean with tolerance for disk sampling.
+    bevel = query.replace("r value 3", "r value .6").replace("raycast p d r 7 2 0", "bevel r 7 32")
+    tube = strand.replace("ribbon", "round").replace("-1 0 .25 0 1 0 .25", "-1 .8 .15 0 1 .8 .15")
+    def pose(x):
+        return f"1 0 0 {x} 0 1 0 0 0 0 1 0"
+    scene = bevel + "asset hair\n" + tube + "\nendasset\ninstance hair "
+    left = image("bevel-left", scene + pose(-.25), 64)
+    right = image("bevel-right", scene + pose(.25), 64)
+    blur = image("bevel-moving", scene + pose(-.5) + " motion " + pose(.5), 2)
+    assert max(abs(p[2]-q[2]) for p,q in zip(left,right)) > .005
+    assert sum(abs(.5*(a[2]+b[2])-c[2]) for a,b,c in zip(left,right,blur))/(n*n) < .02
     # An off-camera strand casts an eight-column shadow under a 45-degree
     # Sun. Its radius projects by sqrt(2) on the receiver. Allow one sample
     # at the two boundaries because of the secondary ray origin offset.
