@@ -174,6 +174,39 @@ accumulates all intersections and skips diffuse and shadow paths. Cycles uses
 path random numbers, a bounded hit reservoir and a minimum PDF test. A linked
 normal receives the difference between the rounded and initial shading normals.
 
+## Finite area light textures
+
+A reflected transform reverses the exported U axis to keep the emitting side
+correct. The light shader reverses U again for the texture lookup so the
+gradient still follows the original local X axis. For straight-alpha sRGB
+TIFF tiles in an external `.tx` file, Cycles associates alpha and filters
+in encoded space. When the Alpha output is connected, it divides the
+filtered color by alpha before decoding sRGB. Packed images use Blender’s
+linear image loader.
+Blender exposes the image buffer already decoded and premultiplied.
+
+The pinned `image_mipmap_area_light` failure came from both effects. Cycles
+5.3.0 (`02f0899d78e3`) sets the UV differentials to zero for sampled lamps
+in `kernel/geom/shader_data.h` (`shader_setup_from_sample`). Its texture
+lookup therefore uses the base level. The [area replay](../tests/area_texture.py)
+checks the original scene and sidecar hashes, renders the authored cache
+setting at three resolutions and repeats the 64-pixel render with the cache
+off. This result applies to finite lights. World and surface lookups
+have different ray footprints.
+
+```sh
+python3 tests/area_texture.py build/br \
+  build/corpus/cache/blender/image_mipmap/image_mipmap_area_light.blend \
+  build/area-replay --seed 237
+```
+
+At 32 spp and 64 × 64, the [previous CPU replay](../tests/shader_domains_replay.json)
+measured 1.39065 RMSE. Mac CPU now measures 0.03603 with the cache off
+and 0.03603 with it on. The cache-on results were 0.06072 at 32 × 32
+and 0.02437 at 128 × 128. The five `mirrored-area` cases in
+[cycles_live](../tests/cycles_live.py) isolate UV orientation on camera
+and diffuse paths, midpoint filtering, linked alpha and packed images.
+
 ## Tabulated inputs
 
 Packed Type C IES with TILT=NONE uses cubic interpolation of the angular

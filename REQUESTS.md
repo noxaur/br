@@ -5,7 +5,6 @@
 - Run the OpenTUI terminal smoke suite on CUDA and Metal workers with the matching GPU renderer and Python pyte installed.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve the 32 spp failure of the 5° disk in `ellipse_light_spread` (RMSE 0.09432 against 0.06492 with MIS on and off). See [paired controls](docs/light-pairs.md).
 
 ## Corpus

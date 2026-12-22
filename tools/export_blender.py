@@ -312,6 +312,12 @@ def external_pixels(source, path, channel):
         bpy.data.images.remove(frame)
 
 
+def straight_tiff_tiles(image):
+    return (image.source == "FILE" and image.filepath.lower().endswith(".tx")
+            and image.file_format == "TIFF" and image.is_float and image.alpha_mode == "STRAIGHT"
+            and image.colorspace_settings.name == "sRGB")
+
+
 def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
@@ -336,6 +342,17 @@ def image_pixels(image, *, environment=False, channel=None):
         except ImportError:
             if space.name not in ("Linear", "Linear Rec.709"):
                 raise ValueError("unsupported color space " + space.name)
+    if channel == "Color" and straight_tiff_tiles(image) and image.packed_file:
+        # Packed float images go through the linear Blender image loader,
+        # which applies the explicit Straight setting to the ImBuf values.
+        rgb *= rgba[:, :, 3:]
+    elif channel == "Encoded" and straight_tiff_tiles(image):
+        # Undo ImBuf's linear association. Cycles filters external TIFF
+        # tiles with premultiplied sRGB values before decoding the sample.
+        alpha = rgba[:, :, 3:]
+        straight = np.divide(rgb, alpha, out=np.zeros_like(rgb), where=alpha > 0)
+        rgb = np.where(straight <= .0031308, 12.92*straight,
+                       1.055*np.maximum(straight, 0)**(1/2.4)-.055) * alpha
     if channel == "Alpha":
         rgb = np.repeat(rgba[:, :, 3:], 3, axis=2)
         encoding = "linear"
@@ -2310,7 +2327,8 @@ class ShaderGraph:
                 return self.emit("x", sample("Alpha"))
             unassociate = (node.outputs["Alpha"].is_linked and image.alpha_mode not in {"NONE", "CHANNEL_PACKED"}
                            and not image.colorspace_settings.is_data)
-            encoded = unassociate and not image.is_float and image.colorspace_settings.name == "sRGB"
+            encoded = (straight_tiff_tiles(image) and not image.packed_file) or (
+                unassociate and not image.is_float and image.colorspace_settings.name == "sRGB")
             color = sample("Encoded" if encoded else "Color")
             if unassociate:
                 alpha = self.emit("x", sample("Alpha"))
@@ -2508,7 +2526,13 @@ class RadianceGraph(ShaderGraph):
             return self.constant((0, 0, 0))
         light = self.ob.data
         if light.type == "AREA":
-            return super().uv(layer)
+            uv = super().uv(layer)
+            # The area record reverses U on reflected transforms to preserve
+            # the emitting side. Cycles UVs still follow the original local X.
+            if self.world.to_3x3().determinant() < 0:
+                u = self.emit("sub", self.constant(1), self.emit("x", uv))
+                return self.emit("combine", u, self.emit("y", uv), self.constant(0))
+            return uv
         try:
             inverse = self.world.to_3x3().inverted()
         except ValueError as error:
