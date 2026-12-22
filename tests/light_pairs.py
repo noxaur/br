@@ -18,7 +18,8 @@ def generate(args):
     import bpy
     bridge = runpy.run_path(str(ROOT / "tools/blender/corpus.py"))
     source = args.source
-    assert hashlib.sha256(source.read_bytes()).hexdigest() == INPUTS[source.stem]
+    if hashlib.sha256(source.read_bytes()).hexdigest() != INPUTS.get(source.stem):
+        raise ValueError("Expected a pinned ellipse_light_spread or light_path_ray_depth blend file")
     bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False)
     scene = bpy.context.scene
     lamps = sorted((o for o in scene.objects if o.type == "LIGHT"), key=lambda o: o.name)
@@ -31,6 +32,8 @@ def generate(args):
         meta = dict(mutations=[], transparent=scene.render.film_transparent)
         bridge["configure"](scene, args, meta)
         bridge["export"](args)
+        meta["lights"] = [ob.name for ob in lamps if not ob.hide_render]
+        meta["filter_glossy"] = scene.cycles.blur_glossy
         bridge["cycles"](scene, args, meta)
         (args.out / "settings.json").write_text(json.dumps(meta))
 
@@ -61,24 +64,54 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--seed", type=int, default=237)
     parser.add_argument("--spp", type=int, default=256)
+    parser.add_argument("--strict", action="store_true", help="fail on any over-limit comparison")
     if "bpy" in sys.modules:
         return generate(parser.parse_args(sys.argv[sys.argv.index("--")+1:]))
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT / "tools"))
-    from corpus_images import compare
     args.out = args.out.resolve()
     subprocess.run(["blender", "-b", "--factory-startup", "--disable-autoexec", "--offline-mode",
                     "-t", "2", "--python-exit-code", "1", "-P", __file__, "--", args.exe,
                     args.source.resolve(), args.out, "--seed", str(args.seed), "--spp", str(args.spp)], check=True)
-    for path in sorted(args.out.glob("*/settings.json")):
+    failures = score(args)
+    if failures:
+        print("Over-limit controls", ", ".join(failures))
+        if args.strict:
+            raise SystemExit(1)
+
+
+def score(args):
+    from corpus import omission_groups
+    from corpus_images import compare
+    failures = []
+    paths = sorted(args.out.glob("*/settings.json"))
+    if len(paths) != 9:
+        raise ValueError("Expected the original and eight controls")
+    for path in paths:
         info = json.loads(path.read_text())
         folder = path.parent
+        report = json.loads((folder / "compatibility.json").read_text())
+        omissions = omission_groups(report["issues"])
+        if omissions:
+            raise ValueError(f"{folder.name} has omissions {sorted(omissions)}")
+        lines = (folder / "scene.br").read_text().splitlines()
+        if folder.name.startswith("lamp-"):
+            lamp, = [line for line in lines if line.startswith("ellipse ")]
+            assert ("nomis" in lamp.split()) == folder.name.endswith("-0")
+        elif folder.name.startswith("filter-"):
+            _, glossy, _, mask = folder.name.split("-")
+            assert sum(line.startswith("spot ") for line in lines) == int(mask).bit_count()
+            assert f"filter_glossy {glossy}" in lines
         flags = ["--transparent"] if info["transparent"] else []
-        subprocess.run([args.exe, *flags, folder/"scene.br", folder/"br.pfm", "64", "64",
+        subprocess.run([args.exe, *flags, folder / "scene.br", folder / "br.pfm", "64", "64",
                         str(args.spp), "9", str(args.seed)], check=True)
-        result = compare(folder/"cycles.pfm", folder/"br.pfm")
-        (folder/"metrics.json").write_text(json.dumps(result))
-        print(folder.name, *(f"{key}={result[key]:.6f}" for key in ("rmse", "limit", "bias")), flush=True)
+        result = compare(folder / "cycles.pfm", folder / "br.pfm")
+        (folder / "metrics.json").write_text(json.dumps(result))
+        if not result["within_limit"]:
+            failures.append(folder.name)
+        print(folder.name, "pass" if result["within_limit"] else "fail",
+              *(f"{key}={result[key]:.6f}" for key in ("rmse", "limit", "bias")), flush=True)
+    return failures
 
 
 if __name__ == "__main__":
