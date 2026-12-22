@@ -634,7 +634,7 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                         &mut data,
                         glass_table,
                         query_table,
-                        *scene.boundaries.get(&i).unwrap_or(&1),
+                        *scene.boundaries.get(&i).unwrap_or(&0),
                         |out, m| mapping(out, m, false),
                     );
                 }
@@ -672,7 +672,15 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                 data[start + i] = [
                     bits(offsets[m]),
                     bits(uv),
-                    if emits { gain } else { 0. },
+                    // Volume-only sheets never emit. Negative entries carry
+                    // the boundary slot for a crossing without a BSDF event.
+                    if let Some(&slot) = scene.volume_sheets.get(&m) {
+                        -f32::from(slot)
+                    } else if emits {
+                        gain
+                    } else {
+                        0.
+                    },
                     pass,
                 ];
             }
@@ -752,7 +760,13 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                     0.,
                     0.,
                 ],
-                [m.hidden as f32, 0., 0., 0.],
+                // Low six bits are visibility. Bit six marks open sheets.
+                [
+                    f32::from(m.hidden | (u8::from(m.open_sheet) << 6)),
+                    0.,
+                    0.,
+                    0.,
+                ],
             ]);
         }
         if volume_emission {

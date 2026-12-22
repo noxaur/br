@@ -185,4 +185,3 @@ python3 tools/render_ledger.py "$BASELINE/scenes.csv" render-jobs.csv \
   --linux linux/*/report.json --mac mac/*/report.json \
   --linux-replay linux-retry/*/report.json --mac-replay mac-retry/*/report.json
 ```
-

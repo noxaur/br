@@ -126,9 +126,9 @@ scan passed the Metal replay.
   A diagnostic render isolated bright differences around spot lighting
   after glossy bounces. The scored run retains the original lights and
   Filter Glossy setting.
-- Implicit Volume exceeds the limit and remains an omission. The sediment
-  plane has degenerate volume bounds and the water has an open boundary.
-  The exporter retains surface shading and reports both limitations.
+- Implicit Volume originally omitted the sediment plane and open water.
+  The [boundary replay](medium-fields.md) now exports both without warnings.
+  The CPU image still exceeds the limit at 32 samples.
 - Raycast Visibility meets its RGB limit and still reports skipped Eevee
   light probes. The warning remains part of the score.
 
@@ -230,3 +230,33 @@ Hiding only the point light in both renderers gave 0.01923 against
 0.03912. Setting only the Glass material's Transmission Dispersion Scale
 to zero gave 0.33786 against 1.25727. Combining the two changes gave
 0.00456 against 0.03906. These controls leave the scored input intact.
+
+### Generated coordinates on subdivided surfaces
+
+With a render stack consisting only of nonadaptive subdivision, the
+evaluated positions before material displacement give the undeformed
+surface. A linearly interpolated point attribute can diverge near curved
+boundaries. Both the displacement field and the surface graph need the
+same coordinates in the original mesh's texture space.
+
+Run `python3 tests/cycles_live.py build/br --seed 237 --only subdivision-generated`.
+Before the fix the surface test measured 0.1471 against 0.2187 in block 9
+and the height test measured 0.7516 against 0.4847 in block 7. Those two cases and a linked-library control now
+pass on Linux CPU. The height test reads the displaced position back
+through an emission shader.
+
+The pinned Linux CPU comparisons at 64 × 64, depth 9 and seed 237 gave
+the following linear RGB errors. Each reference uses the listed sample count.
+
+| Input | Samples | RMSE | Limit |
+|---|---:|---:|---:|
+| `shader/normal_map_displaced` | 32 | 0.04163 | 0.06963 |
+| `shader/normal_map_displaced` | 256 | 0.04098 | 0.06960 |
+| `displacement/bump_glass` | 32 | 0.89812 | 0.72361 |
+| `displacement/bump_glass` | 256 | 0.57278 | 0.74751 |
+
+The displaced normal map previously measured 0.08716 at 256 samples.
+The glass comparison remains open. Its 32-sample replay with explicit
+`sampler cycles_5_3_box` still measured 0.89498. In the unmodified export,
+the pixel at (43, 39) from the lower left accounts for 30.5% of the
+squared error. Its red channel measures 67.68 against 122.63 in Cycles.

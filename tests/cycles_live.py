@@ -248,6 +248,56 @@ def bump_metal_glass_mix():
     link(tree, mix, out)
 
 
+@case(samples=128, abs_tol=.008, rel_tol=.015)
+def subdivision_generated():
+    """The limit positions of a subdivided quad differ from a linear corner field."""
+    import bpy
+    ob = plane(4)
+    mod = ob.modifiers.new("Round corners", "SUBSURF")
+    mod.levels = mod.render_levels = 4
+    tree, out = graph(ob)
+    coord = node(tree, "TexCoord")
+    emit = node(tree, "Emission", Strength=1.)
+    link(tree, coord, emit, "Generated", "Color")
+    link(tree, emit, out)
+
+
+@case(samples=128, abs_tol=.008, rel_tol=.015)
+def subdivision_generated_linked():
+    """The same quad in a read-only library cannot acquire a rest attribute."""
+    import bpy
+    subdivision_generated()
+    ob = bpy.context.object
+    name = ob.name
+    root = Path(sys.argv[sys.argv.index("--") + 1]).resolve()
+    path = str(root / "subdivision-generated-library.blend")
+    bpy.data.libraries.write(path, {ob})
+    bpy.data.objects.remove(ob, do_unlink=True)
+    with bpy.data.libraries.load(path, link=True) as (_, library):
+        library.objects = [name]
+    bpy.context.scene.collection.objects.link(library.objects[0])
+
+
+@case(samples=128, abs_tol=.008, rel_tol=.015)
+def subdivision_generated_height():
+    """Read back the actual displacement from the geometry position."""
+    ob = plane(4)
+    mod = ob.modifiers.new("Round corners", "SUBSURF")
+    mod.levels = mod.render_levels = 4
+    tree, out = graph(ob)
+    ob.active_material.displacement_method = "DISPLACEMENT"
+    height = node(tree, "SeparateXYZ")
+    link(tree, node(tree, "TexCoord"), height, "Generated", 0)
+    move = node(tree, "Displacement", Scale=1., Midlevel=0.)
+    link(tree, height, move, "X", "Height")
+    link(tree, move, out, 0, "Displacement")
+    xyz = node(tree, "SeparateXYZ")
+    link(tree, node(tree, "NewGeometry"), xyz, "Position", 0)
+    emit = node(tree, "Emission", Color=(1., 1., 1.))
+    link(tree, xyz, emit, "Z", "Strength")
+    link(tree, emit, out)
+
+
 @case(samples=512, abs_tol=.02, rel_tol=.06)
 def wireframe_grazing():
     """svm/wireframe.h: a pixel-size Wireframe on a plane seen at a grazing angle (#18)."""
@@ -503,6 +553,35 @@ def nested_absorbing_shells():
         link(tree, absorb, out, 0, "Volume")
 
 
+def glass_bump_width(blur):
+    """Measure the footprint after GGX transmission via a signed bump normal."""
+    import bpy
+    bpy.context.scene.cycles.blur_glossy = blur
+    glass = material(plane(12, (0, 0, 2)), "BsdfGlass", Color=(1., 1., 1.), Roughness=.45, IOR=1.45)
+    glass.distribution = "GGX"
+    tree, out = graph(plane(16))
+    coord = node(tree, "TexCoord")
+    noise = node(tree, "TexNoise", Scale=12., Detail=2.)
+    link(tree, coord, noise, "Object", "Vector")
+    bump = node(tree, "Bump", Strength=1., Distance=.15)
+    link(tree, noise, bump, 0, "Height")
+    emission = node(tree, "Emission", Strength=1.)
+    link(tree, bump, emission, "Normal", "Color")
+    link(tree, emission, out)
+
+
+@case(samples=1024, depth=4)
+def glass_bump_width_zero():
+    """Filter Glossy off preserves the incoming ray spread through rough glass."""
+    glass_bump_width(0.)
+
+
+@case(samples=1024, depth=4)
+def glass_bump_width_one():
+    """At full strength the rough glass broadens the footprint on the second plane."""
+    glass_bump_width(1.)
+
+
 @case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
 def glass_noise_generated():
     """Layered glass with a Noise Bump on Generated coordinates (#47)."""
@@ -518,6 +597,197 @@ def glass_noise_generated():
     link(tree, noise, bump, 0, "Height")
     link(tree, bump, glass, 0, "Normal")
     link(tree, glass, out)
+
+
+def sediment_sheet(reverse=False, scatter=False):
+    world(0., 0., 0.)
+    material(plane(12, (0, 0, -1)), "Emission", Color=(1., 1., 1.), Strength=1.)
+    tree, out = graph(plane(6, rotation=(math.pi if reverse else 0, 0, 0)))
+    volume = node(tree, "VolumeScatter" if scatter else "VolumeAbsorption", Color=(0., .5, 1.), Density=1.)
+    link(tree, volume, out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_sediment_front():
+    sediment_sheet()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_sediment_back():
+    sediment_sheet(True)
+
+
+@case(samples=8192, abs_tol=.02, rel_tol=.05)
+def open_sediment_scatter():
+    sediment_sheet(scatter=True)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_sediment_zero_transparent():
+    import bpy
+    sediment_sheet()
+    bpy.context.scene.cycles.transparent_max_bounces = 0
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_sediment_world():
+    world(1., 1., 1.)
+    tree, out = graph(plane(6))
+    link(tree, node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.), out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_sediment_two():
+    sediment_sheet()
+    tree, out = graph(plane(6, (0, 0, -.5)))
+    link(tree, node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.), out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_sediment_shadow():
+    world(0., 0., 0.)
+    material(plane(12, (0, 0, -1)), "BsdfDiffuse", Color=(1., 1., 1.))
+    lamp("POINT", (0, 0, 2), 100.)
+    tree, out = graph(plane(6))
+    link(tree, node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.), out, 0, "Volume")
+
+
+@case(samples=8192, abs_tol=.02, rel_tol=.05)
+def open_sediment_phase():
+    world(0., 0., 0.)
+    material(plane(12, (0, 0, -1)), "Emission", Color=(1., 1., 1.), Strength=1.)
+    tree, out = graph(plane(6))
+    volume = node(tree, "VolumeScatter", _phase="FOURNIER_FORAND", Color=(.5, .75, 1.),
+                  Density=.3, IOR=3., Backscatter=.1)
+    link(tree, volume, out, 0, "Volume")
+
+
+@case(samples=256, abs_tol=.02, rel_tol=.05)
+def open_water_field():
+    _, tree, out, _ = absorbing_sheet()
+    volume = node(tree, "VolumeCoefficients", _phase="FOURNIER_FORAND",
+                  Scatter_Coefficients=(0., 0., 0.), Emission_Coefficients=(0., 0., 0.))
+    position = node(tree, "NewGeometry")
+    absolute = node(tree, "VectorMath", _operation="ABSOLUTE")
+    link(tree, position, absolute, "Position", 0)
+    link(tree, absolute, volume, 0, "Absorption Coefficients")
+    link(tree, volume, out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03, records=("boundary volume_sheet",))
+def open_sediment_unused_slot():
+    import bpy
+    sediment_sheet()
+    bpy.context.object.data.materials.append(bpy.data.materials.new("Unused"))
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03, records=("boundary volume_sheet",))
+def open_sediment_near():
+    material(plane(12, (0, 0, -.00005)), "Emission", Color=(1., 1., 1.), Strength=1.)
+    tree, out = graph(plane(6))
+    link(tree, node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.), out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03, records=("boundary volume_sheet",))
+def open_sediment_mirror():
+    import bpy
+    camera = bpy.context.scene.camera.data
+    camera.type, camera.ortho_scale = "ORTHO", 2.
+    material(plane(6, rotation=(0, math.pi/4, 0)), "Principled",
+             Base_Color=(1., 1., 1.), Metallic=1., Roughness=0.)
+    lamp("AREA", (4, 0, 0), 50., size=4.).rotation_euler.y = math.pi/2
+    tree, out = graph(plane(6, (2, 0, 0), (0, math.pi/2, 0)))
+    link(tree, node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.), out, 0, "Volume")
+
+
+@case(samples=256, abs_tol=.02, rel_tol=.05)
+def open_water_distant():
+    _, tree, out, _ = absorbing_sheet()
+    volume = node(tree, "VolumeCoefficients", Scatter_Coefficients=(0., 0., 0.),
+                  Emission_Coefficients=(0., 0., 0.))
+    position = node(tree, "NewGeometry")
+    square = node(tree, "VectorMath", _operation="MULTIPLY")
+    for i in (0, 1):
+        link(tree, position, square, "Position", i)
+    link(tree, square, volume, 0, "Absorption Coefficients")
+    link(tree, volume, out, 0, "Volume")
+    material(plane(12, (0, 0, -10000)), "BsdfDiffuse", Color=(1., 1., 1.))
+
+
+def absorbing_sheet(reverse=False, backdrop=True):
+    world(1., 1., 1.)
+    if backdrop:
+        material(plane(12, (0, 0, -1)), "Emission", Color=(1., 1., 1.), Strength=1.)
+    sheet = plane(6, rotation=(math.pi if reverse else 0, 0, 0))
+    tree, out = graph(sheet)
+    absorb = node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.)
+    link(tree, absorb, out, 0, "Volume")
+    glass = node(tree, "BsdfGlass", Color=(1., 1., 1.), Roughness=0., IOR=1.)
+    link(tree, glass, out)
+    return sheet, tree, out, glass
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_mirror():
+    sheet, *_ = absorbing_sheet()
+    sheet.scale.x = -1
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_mixed():
+    _, tree, out, glass = absorbing_sheet()
+    mix = node(tree, "MixShader", Fac=.5)
+    link(tree, glass, mix, 0, 1)
+    link(tree, node(tree, "BsdfTransparent"), mix, 0, 2)
+    link(tree, mix, out)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_volume():
+    import bpy
+    absorbing_sheet(backdrop=False)
+    world(0., 0., 0.)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, -2), scale=(6, 6, 1))
+    tree, out = graph(bpy.context.object)
+    link(tree, node(tree, "VolumeCoefficients", Emission_Coefficients=(1., 1., 1.),
+                         Scatter_Coefficients=(0., 0., 0.), Absorption_Coefficients=(0., 0., 0.)), out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_other_slot():
+    import bpy
+    sheet, *_ = absorbing_sheet()
+    other = plane(2, (12, 0, 0))
+    material(other, "BsdfDiffuse")
+    sheet.select_set(True)
+    bpy.context.view_layer.objects.active = sheet
+    bpy.ops.object.join()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_closed_component():
+    import bpy
+    sheet, *_ = absorbing_sheet()
+    sheet.location.x = 12
+    bpy.ops.mesh.primitive_cube_add(size=4, location=(0, 0, 5))
+    bpy.context.object.data.materials.append(sheet.active_material)
+    sheet.select_set(True)
+    bpy.ops.object.join()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_front():
+    absorbing_sheet()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_back():
+    absorbing_sheet(reverse=True)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_world():
+    absorbing_sheet(backdrop=False)
 
 
 @case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)

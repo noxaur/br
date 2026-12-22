@@ -143,7 +143,7 @@ material has a Volume: when the object holds only that closed glass and the Volu
 exports as "medium ... interior [emission Er Eg Eb]" over the object's world bounds. Only path segments
 inside its named boundary see that volume. The optional camera flag initializes a submerged camera.
 Unsupported volumes warn and are dropped.
-An interior medium requires a closed, consistently wound mesh. Open boundaries retain their surface shading.
+Open, consistently wound glass sheets support uniform absorption after a front-face crossing.
 """
 import math
 import io
@@ -1591,8 +1591,6 @@ class ShaderGraph:
                                             for x, o, d in zip(v.co, origin, size)) + (1.,)
                                       for v in source.vertices]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
-                # Blender propagates rest_position through subdivision and
-                # geometry nodes using the same interpolation as other attributes.
                 evaluated = self.render_mesh or ob.data
                 # Array transforms the undeformed mesh as well as the final
                 # vertices. A generic rest_position layer only gets copied,
@@ -1605,13 +1603,20 @@ class ShaderGraph:
                                       for v in evaluated.vertices]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 rest = evaluated.attributes.get(_rest_sources.get(ob.original, "rest_position"))
-                if (not source.texco_mesh and ob.original in _rest_sources and rest is not None
-                        and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR"
-                        and len(rest.data) == len(evaluated.vertices)):
+                coords = None
+                if subdivision_position(ob.original) and len(ob.data.vertices) == len(evaluated.vertices):
+                    # ob.data precedes displacement on the temporary render
+                    # mesh and remains available on linked, read-only objects.
+                    coords = (v.co for v in ob.data.vertices)
+                elif (not source.texco_mesh and ob.original in _rest_sources and rest is not None
+                      and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR"
+                      and len(rest.data) == len(evaluated.vertices)):
+                    coords = (v.vector for v in rest.data)
+                if coords is not None:
                     origin, size = source.texspace_location, source.texspace_size
                     self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
-                                            for x, o, d in zip(v.vector, origin, size)) + (1.,)
-                                      for v in rest.data]
+                                            for x, o, d in zip(co, origin, size)) + (1.,)
+                                      for co in coords]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 if (not source.texco_mesh and ob.original in _rest_sources and rest is None
                         and any(m.type == "NODES" for m in ob.modifiers)):
@@ -5131,6 +5136,21 @@ def displacement_output(mat):
             return socket
 
 
+def subdivision_position(ob):
+    """Pure subdivision evaluates the undeformed surface at the limit positions.
+
+    A generic point attribute can use linear interpolation instead. Preserve
+    the rest attribute if the stack can change the undeformed positions.
+    """
+    if ob.data.shape_keys or ob.data.texco_mesh or ob in _diced or ob in _diced.values():
+        return False
+    own = _field_groups.get(ob)
+    stack = [m for m in ob.modifiers if m.show_render and not (
+        own and m.type == "NODES" and m.node_group and m.node_group.original == own)]
+    return bool(stack) and all(m.type == "SUBSURF" and not getattr(m, "use_adaptive_subdivision", False)
+                               for m in stack)
+
+
 def vertex_field(group, ob, socket):
     new, link = group.nodes.new, group.links.new
     cache = {}
@@ -5141,12 +5161,16 @@ def vertex_field(group, ob, socket):
         source = ob.data
         if source.texco_mesh or ob not in _rest_sources:
             raise ValueError("no propagated rest coordinates")
-        attr = new("GeometryNodeInputNamedAttribute")
-        attr.data_type = "FLOAT_VECTOR"
-        attr.inputs["Name"].default_value = _rest_sources[ob]
+        if subdivision_position(ob):
+            position = new("GeometryNodeInputPosition").outputs[0]
+        else:
+            attr = new("GeometryNodeInputNamedAttribute")
+            attr.data_type = "FLOAT_VECTOR"
+            attr.inputs["Name"].default_value = _rest_sources[ob]
+            position = attr.outputs["Attribute"]
         transform = new("ShaderNodeVectorMath")
         transform.operation = "MULTIPLY_ADD"
-        link(attr.outputs["Attribute"], transform.inputs[0])
+        link(position, transform.inputs[0])
         scale = Vector([.5 / x if x else 0 for x in source.texspace_size])
         transform.inputs[1].default_value = scale
         transform.inputs[2].default_value = Vector((.5,)*3) - source.texspace_location * scale
@@ -7955,19 +7979,51 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         omitted = Counter()
         boundaries = {n: "glass" for n in names if n in graphs and any(
             op.endswith("_medium") for op, *_ in graphs[n].nodes)}
+        # A flat volume-only mesh has oriented crossings but no extent to
+        # integrate as a closed box. Keep it distinct from an incomplete hull.
+        used = {min(t.material_index, len(names)-1) for t in me.loop_triangles}
+        sheet_slot = next(iter(used)) if len(used) == 1 else None
+        null_sheet = sheet_slot is not None and names[sheet_slot] is None and planar_volume_sheet(me)
+        if null_sheet:
+            mt = ob.material_slots[sheet_slot].material
+            n = "volume_sheet%d" % len(mats)
+            graph = ShaderGraph(images, ob, mw, mt)
+            graph.bindings["surface"] = graph.emit("closure_transparent", graph.constant((1., 1., 1.)))
+            graphs[n], mats[n], names[sheet_slot] = graph, "0 0 0", n
+            boundaries[n] = "glass"
         glass = set(boundaries)
         volume_start = len(lights)
         reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass,
                                  placements if inst.is_instance else None)
-        if boundaries and glass_mesh(ob, me, mw, names, boundaries):
-            alias = interior_medium(ob, me, mw, names, lights, boundaries, mats, tris, images, object_random(inst))
-            if alias:
-                src, dst = alias
-                for table in (graphs, graph_layers, mappings, layers, bumps, normal_layers, mr_layers, coat_layers):
-                    if src in table:
-                        table[dst] = table[src]
-        else:
-            alias = None
+        alias = None
+        sheet_names = {}
+        if boundaries:
+            faces = [t for t in me.loop_triangles if names[min(t.material_index, len(names)-1)] in glass]
+            sheets = glass_mesh(ob, me, mw, faces)
+            if sheets is not None:
+                # A disconnected sheet must not disable lens containment
+                # for a watertight component sharing the same material.
+                original = names.copy()
+                for opened in (False, True):
+                    group = [t for t in faces if (t.index in sheets) == opened]
+                    if not group:
+                        continue
+                    labels = original.copy() if opened else names
+                    alias = interior_medium(ob, me, mw, labels, lights, boundaries, mats, tris, images,
+                                            object_random(inst), group, opened)
+                    if alias:
+                        src, dst = alias
+                        for table in (graphs, graph_layers, mappings, layers, bumps, normal_layers, mr_layers, coat_layers):
+                            if src in table:
+                                table[dst] = table[src]
+                    if opened:
+                        sheet_names = {t.index: labels[min(t.material_index, len(labels)-1)] for t in group}
+        if null_sheet and len(lights) == volume_start:
+            # Empty or unsupported volume. Do not leave a transparent BSDF
+            # consuming a path bounce when there is no boundary to cross.
+            sheet_names.clear()
+            del graphs[names[sheet_slot]], mats[names[sheet_slot]]
+            names[sheet_slot] = None
         # Screen local rays see only this object (Cycles only_local), so tag its triangles.
         tagged = any(layers[n][4] for n in names if n in layers) or any(
             op == "closure_subsurface" and any(mode in args for mode in ("walk", "skin", "legacy"))
@@ -7983,7 +8039,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         # Keep world-space legacy normal and bump frames on their original
         # path. For local assets normals are transformed once at instantiation.
         local = (motion or inst.is_instance or (ob.type == "MESH" and ob.original.data.users > 1))
-        can_instance = (normal_matrix is not None and None not in names and not normal_layers
+        can_instance = (not sheet_names and normal_matrix is not None and None not in names and not normal_layers
                         and not any(bumps.get(n) for n in names)
                         and not (motion and (boundaries or any(" medium" in mats[n] for n in names))))
         if motion and not can_instance and frozen is None:
@@ -7996,7 +8052,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             normal_matrix = Matrix.Identity(3)
         for t in me.loop_triangles:
             slot = min(t.material_index, len(names) - 1)
-            n = names[slot]
+            n = sheet_names.get(t.index, names[slot])
+            if t.index in sheet_names and mw.to_3x3().determinant() < 0:
+                # Reverse both position and corner streams for mirrored instances.
+                from types import SimpleNamespace
+                t = SimpleNamespace(vertices=t.vertices[::-1], loops=t.loops[::-1], index=t.index,
+                                    polygon_index=t.polygon_index, normal=t.normal, use_smooth=t.use_smooth)
             if n is None:
                 omitted[ob.material_slots[slot].material.name] += 1
                 CLAMP_FACTS["omitted"] = True
@@ -8324,21 +8385,22 @@ def visibility_record(n, mats, per_name, flag):
     return name
 
 
-def glass_mesh(ob, me, mw, names, special_layers):
-    """Check the glass faces of this object instance and return True when they can export as glass.
+def planar_volume_sheet(me):
+    """A consistently oriented plane, including triangulated sediment."""
+    if not me.loop_triangles:
+        return False
+    first = me.loop_triangles[0]
+    n = first.normal
+    origin = me.vertices[first.vertices[0]].co
+    return (all(t.normal.dot(n) > 1 - 1e-6 for t in me.loop_triangles)
+            and all(abs((v.co - origin).dot(n)) <= 1e-6 * (v.co - origin).length for v in me.vertices))
 
-    Faces of all glass slots together must form a closed mesh in which every edge (vertices welded by exact
-    position) is shared by exactly one oppositely wound face, so each face's winding tells inside from outside.
-    A closed mesh wound inward is exported as authored with a warning. Otherwise the glass slots of this
-    instance retain surface shading without an interior medium."""
-    glass = {n for n in names if special_layers.get(n) == "glass"}
-    if not glass:
-        return True
+
+def glass_mesh(ob, me, mw, faces):
+    """Return triangles in open components, or None for invalid winding."""
     key = [tuple(v.co) for v in me.vertices]
     edges, volume, count = Counter(), 0.0, 0
-    for t in me.loop_triangles:
-        if names[min(t.material_index, len(names) - 1)] not in glass:
-            continue
+    for t in faces:
         a, b, c = (key[i] for i in t.vertices)
         if a == b or b == c or c == a:
             continue  # a degenerate face bounds nothing
@@ -8350,18 +8412,31 @@ def glass_mesh(ob, me, mw, names, special_layers):
     reason = None
     if not count:
         reason = "no faces"
-    elif any(k != 1 or edges.get((b, a)) != 1 for (a, b), k in edges.items()):
+    elif any(k != 1 for k in edges.values()):
         reason = "the glass faces are not a closed, consistently wound mesh"
-    elif not math.isfinite(volume) or volume == 0 or not math.isfinite(mw.determinant()) or not mw.determinant():
+    elif not math.isfinite(volume) or not math.isfinite(mw.determinant()) or not mw.determinant():
+        reason = "the glass mesh or its transform is degenerate"
+    elif any((b, a) not in edges for a, b in edges):
+        # Flood from rim vertices, welding by exact position as above.
+        neighbours = {}
+        for a, b in edges:
+            neighbours.setdefault(a, []).append(b)
+        rim = {a for a, b in edges if (b, a) not in edges}
+        todo = list(rim)
+        while todo:
+            for v in neighbours.get(todo.pop(), ()):
+                if v not in rim:
+                    rim.add(v)
+                    todo.append(v)
+        return {t.index for t in faces if key[t.vertices[0]] in rim}
+    elif volume == 0:
         reason = "the glass mesh or its transform is degenerate"
     if reason:
         warn("object %s: %s, retaining surface shading without an interior medium" % (ob.name, reason))
-        for n in glass:
-            special_layers[n] = None
-        return False
+        return None
     if volume < 0:
         warn("object %s: glass faces are wound inward, so rays entering it are treated as exiting" % ob.name)
-    return True
+    return set()
 
 
 def append_medium(records, lo, hi, params, interior):
@@ -8393,13 +8468,13 @@ def encloses_camera(points, triangles, origin):
     return abs(math.fsum(angle(t) for t in triangles)) > 2 * math.pi
 
 
-def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, images, random):
-    """Append an interior medium record for the Volume of this object's supported closed glass, or warn why not.
+def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, images, random, faces, opened):
+    """Append an interior medium record for the Volume of this object's supported glass, or warn why not.
 
     The glass faces bound the medium exactly: br applies an interior medium only on path segments that entered
     a `medium` glass boundary, so its box is just the object's world bounds and the surface may be any closed
-    mesh (a wavy water top included). The object must hold that one glass material only."""
-    slots = {min(t.material_index, len(names) - 1) for t in me.loop_triangles}
+    mesh. Open sheets have no enclosing box and start outside. Front crossings activate their volume, including null crossings on volume-only planes."""
+    slots = {min(t.material_index, len(names) - 1) for t in faces}
     glass = {ob.material_slots[i].material for i in slots
              if names[i] is not None and special_layers.get(names[i]) == "glass"}
     volumes = {mt for mt in glass if cycles_volume(mt)}
@@ -8407,15 +8482,25 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
         return
     for mt in volumes:
         try:
-            if len(glass) > 1 or any(names[i] is None or special_layers.get(names[i]) != "glass" for i in slots):
-                raise ValueError("the object also has other materials, so its glass does not bound one medium")
+            if len(glass) > 1:
+                raise ValueError("multiple glass materials do not bound one medium")
             hidden = [a for a in BOX_VISIBILITY if not getattr(ob, a, True)]
             hidden += [a for a in ("is_holdout", "is_shadow_catcher") if getattr(ob, a, False)]
             if hidden:
                 raise ValueError("object ray visibility %s" % ", ".join(hidden))
             points = [mw @ v.co for v in me.vertices]
-            lo = [min(p[k] for p in points) for k in range(3)]
-            hi = [max(p[k] for p in points) for k in range(3)]
+            indices = {i for t in faces for i in t.vertices}
+            lo = [min(points[i][k] for i in indices) for k in range(3)]
+            hi = [max(points[i][k] for i in indices) for k in range(3)]
+            domain = (lo, hi, "")
+            if opened:
+                # Anchor the lattice to the actual boundary. A distant mesh
+                # must not stretch the cells near the water surface.
+                span = max(b-a for a, b in zip(lo, hi))
+                domain = ([a - span*.5 for a in lo], [b + span*.5 for b in hi], "")
+                # A transmitted ray stays in the medium until it exits or
+                # reaches its next hit, even beyond the sheet's own bounds.
+                lo, hi = [-COORD_MAX]*3, [COORD_MAX]*3
             if not all(math.isfinite(a) and math.isfinite(b) and a < b for a, b in zip(lo, hi)) or \
                     max(map(abs, lo + hi)) > COORD_MAX:
                 raise ValueError("bounds are degenerate")
@@ -8423,15 +8508,19 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             try:
                 params = medium_params(mt)
             except ValueError:
-                field_records(ob, mw, mt, images, random, records, (lo, hi, ""), interior=True)
+                field_records(ob, mw, mt, images, random, records, domain, interior=True, opened=opened)
             else:
+                if opened and ((any(params[0]) and not volume_only(mt)) or any(params[4]) or params[5]):
+                    raise ValueError("open glass requires constant absorption")
                 append_medium(records, lo, hi, params, interior=True)
+                if opened and len(records) > before:
+                    records[-1] += " open"
             if len(records) == before:
                 continue
         except ValueError as e:
             warn("object %s: material %s: its Volume is not exported (%s)" % (ob.name, mt.name, e))
             continue
-        # Each closed instance needs an independent boundary, even when several
+        # Each glass instance needs an independent boundary, even when several
         # instances share one Blender material or their world bounds overlap.
         ordinal = sum(r.startswith("medium ") and "interior" in r.split() for r in records)
         name = names[min(slots)]
@@ -8446,9 +8535,10 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             for i in slots:
                 names[i] = name
         camera = bpy.context.scene.camera
-        inside = (camera and all(lo[k] <= camera.matrix_world.translation[k] <= hi[k] for k in range(3))
-                  and encloses_camera(points, me.loop_triangles, camera.matrix_world.translation))
-        tris.append("boundary %s %d closed%s" % (name, ordinal, " camera" if inside else ""))
+        inside = (not opened and camera and all(lo[k] <= camera.matrix_world.translation[k] <= hi[k] for k in range(3))
+                  and encloses_camera(points, faces, camera.matrix_world.translation))
+        kind = " sheet" if volume_only(mt) else "" if opened else " closed"
+        tris.append("boundary %s %d%s%s" % (name, ordinal, kind, " camera" if inside else ""))
         return (original, name) if name != original else None
 
 
@@ -8546,7 +8636,7 @@ def hidden_rays(ob):
     return sum(1 << i for i, key in enumerate(BOX_VISIBILITY) if not getattr(ob, key, True))
 
 
-def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None, interior=False, dg=None):
+def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None, interior=False, dg=None, opened=False):
     """Lower one spatial program, specializing ray-dependent inputs per visibility class."""
     grids, scale = {}, 1.
     if ob.type == "VOLUME":
@@ -8632,6 +8722,8 @@ def field_records(ob, mw, mat, images, random, records, domain=None, fluid=None,
             append_medium(pending, lo, hi, (flags[0], flags[1], g, alpha, flags[2], None), interior)
             if not pending[-1].startswith("medium "):
                 raise ValueError("empty field program")
+            if opened:
+                pending[-1] = pending[-1].replace(" interior", " interior open", 1)
             pending[-1] += geometry + (" hidden %d" % hidden if hidden else "")
             pending[-1] += " field %d %d %d %s %s %s %s" % (*shape, scatter, absorb, emit, " ".join((*params, data)))
     check = lambda r: r.startswith("medium ") and ("interior" in r.split(None, 16)[:16]) == interior

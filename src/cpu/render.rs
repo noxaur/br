@@ -1007,7 +1007,10 @@ impl World<'_> {
             };
             let attenuation = segment(o, h.t, inside, tint, crossings);
             let tri = &s.triangles[h.index];
-            if let Some(Special::Glass {
+            if let Some(&slot) = s.volume_sheets.get(&tri.material) {
+                inside = transport::cross(inside, slot, d.dot(tri.geometric(d)) < 0.);
+                tint = tint * attenuation;
+            } else if let Some(Special::Glass {
                 shadow: Some(t),
                 medium,
                 ..
@@ -1051,6 +1054,9 @@ impl World<'_> {
                 let outputs = shader.evaluate(o + d * h.t, ctx, uv.map(|v| v as f32), |m, u, v| {
                     texture::sample_uv(&s.pixels, m, [u.into(), v.into()])
                 });
+                if let Some(&slot) = s.boundaries.get(&tri.material) {
+                    inside = transport::cross(inside, slot, d.dot(tri.geometric(d)) < 0.);
+                }
                 tint = tint * outputs.transparent * attenuation;
             }
             if tint.largest() <= 0. {
@@ -1100,16 +1106,40 @@ impl World<'_> {
         v: f64,
         origin: V,
         path: PathState,
-    ) -> (usize, V, f64, V) {
+        sheet_scatter: Option<(V, medium::Phase)>,
+    ) -> (usize, V, f64, V, Option<f64>) {
         let (k, u) = table.pick(u);
         let index = table.triangles[k];
         let tri = &self.scene.triangles[index];
-        let (p, u, v) = if tri.curve_flags >= 2 {
+        // A scattering point can lie arbitrarily close to an emitting plane.
+        // Sample the phase directly there, counting misses as zero.
+        let mut phase_weight = None;
+        let n = tri.e1.cross(tri.e2);
+        let area = 0.5 * n.length();
+        let delta = tri.a - origin;
+        let center = delta + (tri.e1 + tri.e2) * (1. / 3.);
+        let (p, u, v) = if let Some((axis, phase)) = sheet_scatter
+            && tri.curve_flags == 0
+            && center.dot(center) < 2. * area
+            && delta.dot(n).abs() < 2. * area * (0.1 * area).sqrt()
+        {
+            let (z, correction) = phase.sample(u);
+            let d = direction_about(axis, z, v);
+            let t = delta.dot(n) / d.dot(n);
+            let w = d * t - delta;
+            let u = w.cross(tri.e2).dot(n) / n.dot(n);
+            let v = tri.e1.cross(w).dot(n) / n.dot(n);
+            if !(t > 0. && u >= 0. && v >= 0. && u + v <= 1.) {
+                return (index, origin, 0., V::ZERO, None);
+            }
+            phase_weight = Some(correction);
+            (origin + d * t, u, v)
+        } else if tri.curve_flags >= 2 {
             let (axis, width) = emitters::cone(tri, origin);
             let delta = width * u;
             let d = direction_polar(axis, 1. - delta, (delta * (2. - delta)).sqrt(), v);
             let Some((r, u, v)) = tri.curve_hit(origin, d).filter(|h| h.0 > 0.) else {
-                return (index, origin, 0., V::ZERO);
+                return (index, origin, 0., V::ZERO, None);
             };
             (origin + d * r, u, v)
         } else {
@@ -1153,14 +1183,19 @@ impl World<'_> {
         (
             index,
             p,
-            emitters::solid_angle_pdf(
-                tri,
-                table.density[k],
-                origin,
-                direction.unit(),
-                direction.length(),
-            ),
+            if phase_weight.is_some() {
+                table.density[k] * area
+            } else {
+                emitters::solid_angle_pdf(
+                    tri,
+                    table.density[k],
+                    origin,
+                    direction.unit(),
+                    direction.length(),
+                )
+            },
             e,
+            phase_weight,
         )
     }
     /// One light sample of the emissive triangles, without the path
@@ -1178,7 +1213,7 @@ impl World<'_> {
     ) -> V {
         let s = self.scene;
         let (u, v) = st.light(si, (1 << 33) + bounce as u64);
-        let (i, p, density, e) = self.emitter_point(&self.emitters, u, v, at.o, at.path);
+        let (i, p, density, e, _) = self.emitter_point(&self.emitters, u, v, at.o, at.path, None);
         if i == at.index || e == V::ZERO {
             return V::ZERO;
         }
@@ -1483,7 +1518,14 @@ impl World<'_> {
             // gets the full area-to-solid-angle estimator, without a second MIS term.
             if !mesh.is_empty() {
                 let (u, v) = st.light(si, (0x2800_0000 + bounce as u64 + offset) & 0xffff_ffff);
-                let (i, p, density, e) = self.emitter_point(mesh, u, v, x, path);
+                let (i, p, density, e, phase_weight) = self.emitter_point(
+                    mesh,
+                    u,
+                    v,
+                    x,
+                    path,
+                    (receiver.is_none() && m.open_sheet).then(|| (d, m.phase_at(x))),
+                );
                 let w = p - x;
                 let r2 = w.dot(w);
                 let [_, group, hidden] = s
@@ -1511,7 +1553,12 @@ impl World<'_> {
                         )
                     {
                         let tr = medium::transmittance(self.media(0), x, dir, r) * pass;
-                        sum = sum + contribution(e * tr * (angular(d.dot(dir)) / density));
+                        sum = sum
+                            + contribution(
+                                e * tr
+                                    * (phase_weight.unwrap_or_else(|| angular(d.dot(dir)))
+                                        / density),
+                            );
                     }
                 }
             }
@@ -2600,7 +2647,10 @@ impl World<'_> {
         let mut path_wavelength = None;
         let strength = s.filter_glossy.unwrap_or_default() as f64;
         let max_crossings = s.transparent_bounces.unwrap_or(8);
-        for step in 0..=depth + max_crossings {
+        let mut sheets = 0;
+        let events = (depth + max_crossings + 1) * (s.volume_sheets.len() + 1);
+        for event in 0..events {
+            let step = event - sheets;
             let crossings = state.path.transparent;
             let bounce = step - crossings;
             let inside = state.inside;
@@ -2673,6 +2723,20 @@ impl World<'_> {
                 .and_then(|h| s.visibility.get(&s.triangles[h.index].object))
                 .map_or(0, |v| v[2]);
             let holdout = primary && role & 32 != 0;
+            let sheet = hit.and_then(|h| {
+                let tri = &s.triangles[h.index];
+                s.volume_sheets
+                    .get(&tri.material)
+                    .map(|&slot| (h, slot, tri.geometric(d)))
+            });
+            if let Some((h, _, _)) = sheet
+                && (guide || s.pass == Pass::Depth)
+            {
+                state.passed_distance = prior_distance + h.t;
+                o = o + d * (h.t + 1e-7);
+                sheets += 1;
+                continue;
+            }
             if matches!(s.pass, Pass::Depth | Pass::Normal) {
                 let Some(h) = hit else { return V::ZERO };
                 if crossings > s.transparent_roulette.unwrap_or(0) + 1 {
@@ -2957,6 +3021,15 @@ impl World<'_> {
                         tend,
                     );
             }
+            if let Some((h, slot, ng)) = sheet {
+                state.inside = transport::cross(inside, slot, d.dot(ng) < 0.);
+                state.passed_distance = prior_distance + h.t;
+                state.analytic = previous_light;
+                dp += h.t * spread;
+                o = o + d * (h.t + 1e-7);
+                sheets += 1;
+                continue;
+            }
             // Cycles records transparency before compensating for this hit's
             // roulette trial. Integrate the trial analytically. Earlier trials
             // cancel against their throughput compensation on surviving paths.
@@ -3149,6 +3222,9 @@ impl World<'_> {
                     continue;
                 }
                 if lobe.pass {
+                    if let Some(&slot) = s.boundaries.get(&tri.material) {
+                        state.inside = transport::cross(inside, slot, geometric.dot(d) < 0.);
+                    }
                     let ng = if geometric.dot(d) < 0. {
                         geometric
                     } else {
@@ -3557,7 +3633,19 @@ impl World<'_> {
                             state.inside = transmitted_media;
                         }
                         dp += h.t * spread;
-                        spread = spread.max(1.);
+                        // Cycles widens the compact differential by the geometric
+                        // mean of the two microfacet widths, scaled by Filter Glossy.
+                        let width = if diffuse {
+                            1.
+                        } else if filter.aspect > 0. && filter.aspect != 1. {
+                            let axis = |a: f64| a.clamp(alpha_floor, 1.);
+                            (axis(alpha as f64 / filter.aspect)
+                                * axis(alpha as f64 * filter.aspect))
+                            .sqrt()
+                        } else {
+                            filter.alpha
+                        };
+                        spread = spread.max(strength.min(1.) * width);
                         o = p + ng
                             * (if reflected { 1e-7 } else { -1e-7 }
                                 * p.map(f64::abs).largest().max(1.));

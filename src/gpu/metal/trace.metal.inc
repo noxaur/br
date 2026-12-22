@@ -505,6 +505,7 @@ bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t
 // The part [t0,t1] of [0,tend] where o+t*d lies in the closed box m, if it has positive length.
 bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1, int kind) {
     t0=0; t1=tend;
+    if(int(m[5].x)&64) return tend>0 && tend<3.e38f;
     if (m[4].w < 0 && m[4].y < 0) {
         float3 interval = pointInterval(m, o, d, tend, kind);
         t0 = interval.x; t1 = interval.y;
@@ -546,6 +547,7 @@ float3 volumeEmission(device const float4 *media,int nm,int offset,float3 o,floa
 }
 // Selection weight W_i of medium m on [0,tend] (medium.rs sample) and its clipped interval.
 float scatterWeight(device const float4 *m,float3 o,float3 d,float tend,thread float &a,thread float &b, unsigned inside, int kind) {
+    if(tend>=3.e38f && (int(m[5].x)&64)) return 0;
     float s=m[2].w;
     if(!(s>0) || !mediumActive(m,inside,kind) || !clipMedium(m,o,d,tend,a,b,kind)) return 0;
     float l=b-a, k=m[3].w;
@@ -682,16 +684,19 @@ float3 lightPass(constant Job &j,device const float4 *tris,
             return incoming;
         } else if(int(data[5].z)&1024) {
             float4 entry=data[as_type<int>(data[0].w)+j.ntri+i];
-            if(entry.w>0) {
+            if(entry.z<0) inside=crossBoundary(inside,-entry.z,dot(d,g)<0);
+            else if(entry.w>0) {
                 if(++crossings+glass>=int(entry.w)) return incoming;
-                tint*=shaderSurface(data+as_type<int>(entry.x),data+as_type<int>(data[4].w),corners,
+                auto surface=shaderSurface(data+as_type<int>(entry.x),data+as_type<int>(data[4].w),corners,
                     as_type<int>(entry.y),uv,o+d*t,
                     shaderContext(tri,corners,as_type<int>(entry.y),uv,d,0,filterPath(path,crossings+glass-1,t,offset || next || world)),
-                    float3(0),0,0,float3(0)).transparent;
+                    float3(0),0,0,float3(0));
+                tint*=surface.transparent;
+                inside=crossBoundary(inside, surface.passBoundary,dot(d,g)<0);
             }
         }
         if(!(max3(tint.x,tint.y,tint.z)>0)) return incoming;
-        o=o+t*d+(dot(d,g)>0 ? g : -g)*1e-4f;
+        o=o+t*d+(dot(d,g)>0 ? g : -g)*(volumeSheet(data,j.ntri,i)>0 ? 1e-6f : 1e-4f);
         limit-=t;
     }
     return incoming;
@@ -887,7 +892,8 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         strata(key,mask,uint(s),0x28000000u+uint(bounce)+shift,u,v);
         int li=sampleEmitter(data+table,u,v,lb,density);
         device const float4 *lt=tris+4*li;
-        EmitterPoint ep=emitterPoint(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,x,lb.x,lb.y,density);
+        ScatterEmitter proposal=scatterEmitter(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,x,lb.x,lb.y,density,m,d,receiver);
+        EmitterPoint ep=proposal.point;
         lb=float2(ep.u,ep.v);
         float3 l=ep.offset;
         float r2=dot(l,l);
@@ -914,7 +920,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
 #endif
                               corners,media,nmAll,nmOut,crossings,x,l,r,inside,0,nullptr,li,false,path,emitterGroup(data,li));
 #endif
-                sum+=volumeClamp(attenuate(e,tr)*((receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))/ep.pdf),pathWeight,cap);
+                sum+=volumeClamp(attenuate(e,tr)*((proposal.phaseWeight>=0 ? proposal.phaseWeight : receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))/ep.pdf),pathWeight,cap);
             }
         }
     }
@@ -1288,6 +1294,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         int lastTrial=0;
         // Analytic light hits only: 1 glossy, 2 transmission, 4 diffuse.
         // A positive PDF competes with a filtered glass light sample.
+        int sheetHits=0;
         int crossings=0;
         float passedDistance=primary.clip;
         int previousExcluded=0;
@@ -1337,6 +1344,17 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 dist=portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance-start,0.f) : INFINITY;
                 i=LINK_RAY(o+d*start,d,dist,-visibilityKind,uv);
                 if(i>=0) dist+=start;
+            }
+#endif
+#if defined(BR_WATER) && defined(BR_MEDIA)
+            float sheet=volumeSheet(data,j.ntri,i);
+            if(sheet==0) sheetHits=0;
+            else if(++sheetHits>j.ntri) break;
+            if(sheet>0 && (camera.w==2 || camera.w>=4 || filmPass==FILM_NORMAL)) {
+                o+=d*dist+d*1e-6f;
+                passedDistance+=dist;
+                --bounce;
+                continue;
             }
 #endif
             int role=filmRole(data,i);
@@ -1509,6 +1527,19 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 }
             }
 #endif
+#if defined(BR_WATER) && defined(BR_MEDIA)
+            if(sheet>0) {
+                inside=crossBoundary(inside,sheet,dot(d,hitNormal(tris+4*i,d))<0);
+                nm=inside ? nmAll : nmOut;
+                o+=d*dist+d*1e-6f;
+                rayDP+=dist*rayDD;
+                lightRay=lightEvent;
+                lightPdf=hitPdf;
+                passedDistance=pathDistance;
+                --bounce;
+                continue;
+            }
+#endif
             // Integrate the last uncompensated transparent roulette trial.
             float matteProbability=1;
             if(filmPass==FILM_MATTE_ALPHA && crossings>data[j.camera_offset+5].x && survival>0) {
@@ -1667,6 +1698,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     if(lobe.crossing) {
                         float3 gn=hitNormal(tris+4*i,d);
+#if defined(BR_WATER) && defined(BR_MEDIA)
+                        inside=crossBoundary(inside, lobe.passBoundary,dot(d,gn)<0);
+                        nm=inside ? nmAll : nmOut;
+#endif
                         weight*=lobe.base;
                         o=o+d*dist+gn*(dot(gn,d)<0 ? -1e-4f : 1e-4f);
                         lightRay=lightEvent;
@@ -1835,7 +1870,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         previousExcluded=excluded;
                         lightRay=gs.diffuse ? 4 : gs.reflect ? 1 : 2;
                         lightPdf=e.pdf;
-                        rayDD=max(rayDD,bumpWiden());
+                        rayDD=max(rayDD,min(1.f,j.filter_glossy)*(gs.diffuse ? 1.f : glassWidth(gf,alpha,alphaFloor)));
                         noMis=true;
                         worldMask=worldVisibility(worldFlags,gs.diffuse ? 32 : gs.reflect ? 64 : 128);
                         if(cameraPath && !gs.diffuse && !gs.reflect && alpha<=glassLimit) ++glassDepth;

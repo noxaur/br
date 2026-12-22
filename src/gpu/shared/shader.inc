@@ -263,7 +263,7 @@ struct ShaderSurface {
     int walkMode;
     int glassFlags;
     BR_VEC sheetTint;
-    float boundary;
+    float boundary, passBoundary;
     bool translucent, toon, glossyToon, ggxRefraction;
     float size, refraction;
     BR_VEC averageNormal;
@@ -736,7 +736,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         float dataWeight = 0;
         bool diffuseOnly = true;
         BR_VEC diffuse = {}, tint = {}, le = {}, holdout = {};
-        float total = 0;
+        float total = 0, passBoundary = 0;
         for (int i = count - 1; i >= 0; --i) {
             BR_VEC w = weights[i];
             float magnitude = higher(w.x,higher(w.y,w.z));
@@ -795,7 +795,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     BR_VEC bounded = {shaderUnit(rgb.x),shaderUnit(rgb.y),shaderUnit(rgb.z)};
                     diffuse = diffuse + (arg.x!=0 ? rgb : bounded)*w;
                 }
-                if (kind == 2) tint = tint + rgb*w;
+                if (kind == 2) { tint = tint + rgb*w; passBoundary = arg.x; }
                 if (kind == 3) {
                     if (arg.y!=0) le=le+BR_VEC{r[int(leaf.y)],r[int(leaf.z)],r[int(leaf.w)]}*w;
                     else le=le+rgb*w*higher(r[int(arg.x)],0);
@@ -821,6 +821,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                            lower(higher(le.z,-1e12f),1e12f)};
         result.transparent = tint;
         result.dataWeight=diffuseOnly ? dataWeight : 0;
+        result.passBoundary = passBoundary;
         result.holdout = holdout;
         result.metallic = -1;
         result.attenuation = white;
@@ -1023,7 +1024,7 @@ BR_FN ShaderSurface shaderSurface(BR_FRAME program, BR_FRAME pixels, BR_FRAME co
 BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv, BR_VEC fallback,
                                 BR_VEC position, BR_VEC d, ShaderPath path, float dp) {
     auto entry = data[BR_BITS(data[0].w) + ntri + h];
-    if (entry.z == 0) return fallback;
+    if (entry.z <= 0) return fallback;
     auto tri = data + 6 + 4 * h;
     return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
                          BR_BITS(entry.y), uv, position,

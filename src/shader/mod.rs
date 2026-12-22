@@ -1151,6 +1151,10 @@ impl Program {
             || self.emission_strength.is_some()
     }
 
+    pub(crate) fn is_sheet_surface(&self) -> bool {
+        matches!(self.surface.as_slice(), [Closure::Transparent(_)])
+    }
+
     pub(crate) fn has_medium(&self) -> bool {
         self.surface
             .iter()

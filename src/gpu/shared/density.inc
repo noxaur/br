@@ -226,6 +226,29 @@ BR_FN float phaseCosine(BR_VEC phase,float u) {
     float z=fminf(1.f,fmaxf(-1.f,1.f-2.f*(1.f-u)*(1.f+g*u)*ratio*ratio));
     return phase.x<0 ? -z : z;
 }
+// With a nearby mesh emitter, sample the phase instead of its area.
+// The phase PDF cancels analytically, even at a sharp forward peak.
+struct ScatterEmitter { EmitterPoint point; float phaseWeight; };
+BR_FN ScatterEmitter scatterEmitter(BR_VEC a,BR_VEC b,BR_VEC c,float tag,BR_VEC origin,
+                                    float u,float v,float density,BR_FRAME m,BR_VEC axis,int receiver) {
+    if(receiver<0 && m && (int(m[5].x)&64) && tag<2) {
+        BR_VEC e1=b-a,e2=c-a,n=cross(e1,e2),delta=a-origin,center=delta+(e1+e2)*(1.f/3.f);
+        float area=.5f*sqrt(dot(n,n)),h=dot(delta,n);
+        if(dot(center,center)<2.f*area && fabs(h)<2.f*area*sqrt(.1f*area)) {
+            BR_VEC phase=phaseAt(m,origin),x=sphereAxis(axis);
+            float z=phaseCosine(phase,u),phi=6.28318530718f*v,g=phase.x,alpha=phase.y;
+            float correction=phase.z<0 ? 1.f : (1+alpha*z*z)/(1+alpha*(1+2*g*g)/3);
+            BR_VEC d=axis*z+(x*cos(phi)+cross(axis,x)*sin(phi))*sqrt(1.f-z*z);
+            float t=h/dot(d,n);
+            BR_VEC w=d*t-delta;
+            float bu=dot(cross(w,e2),n)/dot(n,n),bv=dot(cross(e1,w),n)/dot(n,n);
+            if(!(t>0 && bu>=0 && bv>=0 && bu+bv<=1))
+                return ScatterEmitter{EmitterPoint{BR_VEC{0,0,0},0,0,0},0};
+            return ScatterEmitter{EmitterPoint{d*t,bu,bv,density*area},correction};
+        }
+    }
+    return ScatterEmitter{emitterPoint(a,b,c,tag,origin,u,v,density),-1.f};
+}
 BR_FN BR_VEC scatteringAt(BR_FRAME m, BR_VEC x, BR_VEC d) {
     int offset=BR_BITS(m[5].z);
     BR_VEC direction=offset && m[offset].x!=0 ? d : BR_VEC{1.f,.373f,.511f};
@@ -288,6 +311,28 @@ BR_FN BR_VEC beer(BR_VEC tau) {
 // every other domain on the same subinterval, before advancing throughput.
 BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
     BR_VEC sum={0.f,0.f,0.f}, tr={1.f,1.f,1.f};
+    // Cycles drops unbounded object volumes when the ray escapes.
+    // Clear only open slots, before subdividing at other media's endpoints.
+    if(mask && end>=3.e38f) {
+        for(int i=0;i<nm;++i) {
+            BR_FRAME m=media+6*i;
+            if(!(int(m[5].x)&64) || !mediumActive(m,mask,kind)) continue;
+            if(offset<0) mask=crossBoundary(mask,m[4].x,false);
+            else {
+                // Volume-only emitters can still be reached before escape.
+                float last=0;
+                for(int j=0;j<nm;++j) {
+                    BR_FRAME source=media+6*j;
+                    BR_VEC le=BR_GET(media[offset+j]);
+                    float a,b;
+                    if(!(int(source[5].x)&64) && dot(le,le)>0 && mediumActive(source,mask,kind) && clipMedium(source,o,d,end,a,b,kind))
+                        last=fmaxf(last,b);
+                }
+                end=last;
+                break;
+            }
+        }
+    }
     float t=0;
     while(t<end) {
         unsigned shells=0;
