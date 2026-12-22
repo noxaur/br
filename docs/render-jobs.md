@@ -165,7 +165,8 @@ triangulated mesh and projects them onto the shading plane at each hit.
 
 The `sampler tabulated_film` record selects the first two dimensions of
 Blender 5.3's tabulated Sobol sequence. The exporter uses it for static
-panoramic cameras and scenes without light records, with ordinary
+panoramic cameras and scenes with no light records or a single area
+emitter, with ordinary
 scrambling distance and no explicit jitter. This
 changes film coordinates only. The light and scattering draws still use
 br's path sampler. A range uses the full sample count to define the table
@@ -203,3 +204,25 @@ evaluated clouds and applies authored point velocities in seconds.
 Run `python3 tests/camera_film.py build/br --blender none --seed 646415`
 to reproduce the rotated ellipsoid, directional color, malformed record
 and camera gain checks. Failure artifacts include the input and command.
+
+## Diffuse shading and evaluated coordinates
+
+The OSL adapter recognizes the single Burley diffuse closure with a
+clamped color, roughness and normal. It binds the live sockets to a
+`burley` closure. Both CPU and GPU apply the incident and outgoing
+grazing factors during light evaluation and path continuation. Other
+programs still require their own recognized template.
+
+For Geometry Nodes instances, the exporter looks up supported named
+fields on the evaluated instances point cloud. It uses the persistent
+instance path and checks the world transform before reading a value.
+Nested instances without a matching transform fall back to the existing
+property lookup. Generated coordinates on meshes with only Array
+modifiers use the evaluated texture space when there is no separate
+texture mesh or shape key deformation.
+
+Volume fields can project position into camera and window space, or use
+an explicit object's inverse transform. A volume sample has no surface
+UV interpolation and returns zero for ordinary UV. Direction-dependent
+Normal and Reflection coordinates and panoramic Window projections other
+than equirectangular remain unsupported in these spatial fields.

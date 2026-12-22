@@ -310,6 +310,12 @@ BR_FN float orenG(float c) {
 BR_FN BR_VEC orenWeight(ShaderSurface lobe, BR_VEC n, BR_VEC wo, BR_VEC wl) {
     BR_VEC one={1,1,1};
     if (!lobe.toon || lobe.size>=0) return one;
+    // Negative size tags rough diffuse lobes. Burley uses [-4,-3].
+    if (lobe.size<=-3.f) {
+        float k=(-3.f-lobe.size)*(1.f+dot(wo,wl))-.5f;
+        float a=1.f-shaderUnit(dot(n,wo)), b=1.f-shaderUnit(dot(n,wl));
+        return one*((1.f+k*a*a*a*a*a)*(1.f+k*b*b*b*b*b));
+    }
     float sigma=lower(1.f,higher(0.f,-1-lobe.size));
     float a=1/(3.14159265359f+sigma*(1.57079632679f-.666666667f)), b=sigma*a;
     float nl=higher(dot(n,wl),0.f);
@@ -799,7 +805,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     result.size=shaderUnit(r[int(arg.x)]);
                 } else if (kind==17) {
                     result.toon=true;
-                    result.size=-1-shaderUnit(r[int(arg.x)]);
+                    result.size=(arg.z!=0 ? -3.f : -1.f)-shaderUnit(r[int(arg.x)]);
                     result.roughness=1;
                 } else if (kind==14) {
                     result.ggxRefraction=arg.z!=0;

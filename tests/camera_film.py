@@ -174,6 +174,20 @@ def check(args, folder):
         render(scene=splat, invalid=True)
     splat.write_text(scene)
 
+    # With orthographic incidence at the normal, the Burley response
+    # relative to Lambert depends only on the sun angle and roughness.
+    rough = random.Random(args.seed ^ 0x4255).uniform(.5, .95)
+    diffuse = folder / "diffuse.br"
+    base = ("camera 0 0 5 0 0 0 0 1 0 45\northographic 2\nworld 0 0 0\n"
+            "sun .96 0 .28 0 4 4 4\nmat p .6 .3 .2\n"
+            "tri p -4 -4 0 4 -4 0 0 4 0\n")
+    diffuse.write_text(base)
+    ordinary = sum(render(scene=diffuse, spp=1))
+    diffuse.write_text(base + f"node p c color .6 .3 .2\nnode p r value {rough}\n"
+                       "node p lobe closure_burley c r\nbind p surface lobe\n")
+    actual = sum(render(scene=diffuse, spp=1))
+    assert ordinary > 1 and abs(actual/ordinary - (1+(1.28*rough-.5)*.72**5)) < 2e-5, (ordinary, actual)
+
     # Red and green lights are colocated between parallel diffuse planes.
     # With depth two, a limit of one must reproduce unrestricted sampling.
     # A zero limit must remove only red indirect illumination.

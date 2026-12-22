@@ -550,11 +550,23 @@ fn toon_weight(params: Option<(f64, f64, bool)>, n: V, view: V, l: V) -> f64 {
     };
     falloff / (2. * (1. - limit.cos()) * cosine)
 }
-/// Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h) relative to
-/// cosine-weighted Lambert: pi f / cos(l). `oren` holds sigma and the closure color.
-fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
-    let Some((roughness, color)) = oren else {
-        return V::splat(1.);
+#[derive(Clone, Copy)]
+enum RoughDiffuse {
+    Burley(f64),
+    OrenNayar(f64, V),
+}
+
+/// Energy-conserving Oren-Nayar and Disney diffuse relative to Lambert.
+fn rough_diffuse_weight(oren: Option<RoughDiffuse>, n: V, view: V, dir: V) -> V {
+    let (roughness, color) = match oren {
+        None => return V::splat(1.),
+        Some(RoughDiffuse::OrenNayar(sigma, color)) => (sigma, color),
+        Some(RoughDiffuse::Burley(roughness)) => {
+            // Disney diffuse, relative to Lambert. 2 (L.H)^2 = 1 + L.V.
+            let grazing = roughness * (1. + dir.dot(view)) - 0.5;
+            let factor = |cosine: f64| 1. + grazing * (1. - cosine.clamp(0., 1.)).powi(5);
+            return V::splat(factor(n.dot(dir)) * factor(n.dot(view)));
+        }
     };
     let g = |c: f64| {
         if c < 1e-6 {
@@ -597,7 +609,7 @@ fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
 /// normals, and whether directions below ng are cut off and bump shadowing applies.
 struct Vertex {
     toon: Option<(f64, f64, bool)>,
-    oren: Option<(f64, V)>,
+    oren: Option<RoughDiffuse>,
     path: PathState,
     index: usize,
     o: V,
@@ -1182,7 +1194,7 @@ impl World<'_> {
         let (f, bsdf_pdf) = match bsdf {
             None => (
                 V::splat(FRAC_1_PI * toon_weight(at.toon, at.n, at.view, dir))
-                    * oren_weight(at.oren, at.n, at.view, dir),
+                    * rough_diffuse_weight(at.oren, at.n, at.view, dir),
                 cosine * FRAC_1_PI,
             ),
             Some(b) => b.eval(at.n, at.view, dir),
@@ -3677,7 +3689,11 @@ impl World<'_> {
             }
             let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
             let toon = graph_lobe.and_then(|g| g.toon);
-            let oren = graph_lobe.and_then(|g| g.oren.map(|r| (r, g.color)));
+            let oren = graph_lobe.and_then(|g| {
+                g.burley
+                    .map(RoughDiffuse::Burley)
+                    .or_else(|| g.oren.map(|r| RoughDiffuse::OrenNayar(r, g.color)))
+            });
             let translucent = graph_lobe.is_some_and(|g| g.translucent);
             if translucent {
                 ng = -ng;
@@ -4016,13 +4032,13 @@ impl World<'_> {
                                 * ratio
                                 * FRAC_1_PI
                                 * toon_weight(toon, n, view, dir))
-                            * oren_weight(oren, n, view, dir)
+                            * rough_diffuse_weight(oren, n, view, dir)
                     }
                     None => {
                         throughput
                             * intensity
                             * (cosine / (r2 * PI))
-                            * oren_weight(oren, n, view, dir)
+                            * rough_diffuse_weight(oren, n, view, dir)
                     }
                     Some(b) => {
                         let (value, pdf) = b.eval(n, view, dir);
@@ -4111,7 +4127,9 @@ impl World<'_> {
                     let le = sun.irradiance * domains::sun(s, k, l, path) * (2. / (1. + c));
                     let f = match &bsdf {
                         Some(b) => b.sun(n, view, l),
-                        None => V(1. / PI, 1. / PI, 1. / PI) * oren_weight(oren, n, view, l),
+                        None => {
+                            V(1. / PI, 1. / PI, 1. / PI) * rough_diffuse_weight(oren, n, view, l)
+                        }
                     };
                     let mut direct = throughput * f * le * cosine;
                     if mapped {
@@ -4239,8 +4257,9 @@ impl World<'_> {
                 } else {
                     hemisphere(n, phi * TAU, r2)
                 };
-                throughput =
-                    throughput * toon_weight(toon, n, view, d) * oren_weight(oren, n, view, d);
+                throughput = throughput
+                    * toon_weight(toon, n, view, d)
+                    * rough_diffuse_weight(oren, n, view, d);
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
                 if sphere_mis {

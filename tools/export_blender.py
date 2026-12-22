@@ -445,7 +445,10 @@ class ShaderGraph:
         self.particle_path = False
         self.particle_index = 0
         self.instancer = None
+        self.instance_path = ()
         self.instance_uv = None
+        self.instance_generated = (0., 0., 0.)
+        self.unbounded_coordinates = False
         self.particle_settings = None
         self.strand_random = False
         self.strand_channels = []
@@ -704,6 +707,8 @@ class ShaderGraph:
                 return leaf("transparent", white)
             if kind in {"translucent", "diffuse"}:
                 return leaf(kind, white, *normal)
+            if kind == "burley":
+                return leaf(kind, read(inputs["Color"]), read(inputs["Roughness"]), *normal)
             if kind == "oren_nayar":
                 return leaf(kind, white, read(inputs["Roughness"]), *normal)
             if kind == "microfacet":
@@ -1510,6 +1515,16 @@ class ShaderGraph:
                 # Blender propagates rest_position through subdivision and
                 # geometry nodes using the same interpolation as other attributes.
                 evaluated = self.render_mesh or ob.data
+                # Array transforms the undeformed mesh as well as the final
+                # vertices. A generic rest_position layer only gets copied,
+                # losing the offset of each repetition.
+                if (not source.texco_mesh and not source.shape_keys and ob.modifiers
+                        and all(mod.type == "ARRAY" for mod in ob.modifiers)):
+                    origin, size = evaluated.texspace_location, evaluated.texspace_size
+                    self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
+                                            for x, o, d in zip(v.co, origin, size)) + (1.,)
+                                      for v in evaluated.vertices]
+                    return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 rest = evaluated.attributes.get(_rest_sources.get(ob.original, "rest_position"))
                 if (not source.texco_mesh and ob.original in _rest_sources and rest is not None
                         and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR"
@@ -1816,7 +1831,28 @@ class ShaderGraph:
         if node.type == "ATTRIBUTE" and node.attribute_type in {"OBJECT", "INSTANCER"}:
             owners = (self.ob, mesh)
             if node.attribute_type == "INSTANCER":
-                owners = (self.particle_settings, self.instancer, *owners)
+                # Geometry Nodes stores named fields on the evaluated
+                # instances component, separate from object properties.
+                parent = self.instancer
+                if (parent is not None and self.instance_path and parent.type in {"MESH", "POINTCLOUD", "CURVES"}
+                        and any(m.type == "NODES" for m in parent.modifiers)):
+                    geometry = parent.evaluated_geometry()
+                    points = geometry.instances_pointcloud()
+                    attr = points.attributes.get(node.attribute_name) if points else None
+                    if attr and attr.data_type in {"FLOAT", "FLOAT_VECTOR", "FLOAT_COLOR", "INT", "BOOLEAN"}:
+                        transforms = points.attributes.get("instance_transform")
+                        for index in reversed(self.instance_path):
+                            if not transforms or not 0 <= index < len(attr.data):
+                                continue
+                            transform = parent.matrix_world @ transforms.data[index].value
+                            if any(abs(a-b) > 1e-5 for row, ref in zip(transform, self.world)
+                                   for a,b in zip(row,ref)):
+                                continue
+                            rgba = attribute_value(attr, index)
+                            if socket.identifier == "Alpha":
+                                return self.constant(rgba[3])
+                            return self.constant(sum(rgba[:3])/3 if socket.identifier == "Fac" else rgba[:3])
+                owners = (self.particle_settings, parent, *owners)
             return self.constant(numeric_attribute(owners, node.attribute_name, socket.identifier, "Object"))
         cloud = self.ob.type == "POINTCLOUD"
         if self.ob.type not in {"MESH", "CURVES"} and not cloud:
@@ -2013,6 +2049,7 @@ class ShaderGraph:
         if output == "View Z Depth":
             return self.emit("z", point)
         if output == "Camera":
+            self.unbounded_coordinates = True
             return point
         frame = camera.data.view_frame(scene=scene)
         if camera.data.type == "ORTHO":
@@ -2288,7 +2325,19 @@ class ShaderGraph:
                   "Incoming": "incoming", "Backfacing": "backfacing"}.get(key)
             if op:
                 return self.emit(op)
+        if kind == "TEX_COORD" and node.from_instancer and key == "Generated":
+            self.per_instance = True
+            return self.constant(self.instance_generated)
         if kind == "TEX_COORD" and not node.from_instancer:
+            if key == "Object" and node.object:
+                # Cycles applies the explicitly selected object's inverse
+                # to shading position, even for a world or volume shader.
+                inverse = node.object.matrix_world.inverted()
+                position = self.emit("position")
+                terms = [self.emit("mul", self.emit(axis, position), self.constant(col))
+                         for axis, col in zip("xyz", inverse.to_3x3().col)]
+                return self.emit("add", self.emit("add", *terms[:2]),
+                                 self.emit("add", terms[2], self.constant(inverse.translation)))
             if key in {"Camera", "Window"}:
                 return self.camera_value(key)
             if key == "Reflection":
@@ -4197,9 +4246,9 @@ def material_params(mat, images, graph=None):
                                 # Preserve the public reflectance binding for color
                                 # graphs. Spectral and distance fields can exceed
                                 # one and need an unclipped Lambertian weight.
-                                if n.type == "BSDF_DIFFUSE" and any(
+                                if n.type == "BSDF_DIFFUSE" and (direct_graph.unbounded_coordinates or any(
                                         op[0] in {"blackbody", "ray_length"}
-                                        for op in direct_graph.nodes):
+                                        for op in direct_graph.nodes)):
                                     direct_graph.bindings["diffuse_weight"] = direct_graph.bindings.pop("base_color")
                             except ValueError as reason:
                                 warn("material %s: %s: %s, using default value (%s)" %
@@ -7692,7 +7741,9 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     graphs[n].render_mesh = me
                 if inst.is_instance:
                     graphs[n].instancer = inst.parent
+                    graphs[n].instance_path = tuple(inst.persistent_id)
                     graphs[n].instance_uv = tuple(inst.uv)
+                    graphs[n].instance_generated = tuple(.5*v-.5 for v in inst.orco)
                     if inst.particle_system:
                         graphs[n].particle_settings = inst.particle_system.settings
                         graphs[n].particle_index = inst.persistent_id[0]
@@ -8752,10 +8803,11 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
                          and all(line.startswith(("sun ", "shade sun ")) for line in lights))
         if emission_only or glass or veil or distant_glass or scene.camera.data.type == "CUSTOM":
             lines.append("sampler cycles_5_3_box")
-    # Align panoramic environment lookups and unlit film probes. For
-    # lit perspective views, keep the film and light-selection draws
-    # together until the path dimensions are available too.
-    if ((scene.camera.data.type == "PANO" or not lights)
+    # Match camera coverage of panoramas and finite area emitters. A
+    # single area emitter needs no discrete light selection. For other
+    # lit views keep the native sequence until path dimensions align.
+    area_only = len(lights) == 1 and lights[0].startswith(("area ", "ellipse "))
+    if ((scene.camera.data.type == "PANO" or not lights or area_only)
             and cy.sampling_pattern == "TABULATED_SOBOL" and not getattr(cy, "use_pixel_jitter", False)
             and not scene.render.use_motion_blur and cy.scrambling_distance == 1
             and not cy.auto_scrambling_distance):

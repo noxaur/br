@@ -76,6 +76,23 @@ def create(folder, seed):
     save("refused")
     scene.cycles.shading_system = False
     camera.type = "PERSP"
+    # The second repetition must retain the array offset in Generated,
+    # even with custom texture space and an off-centre source object.
+    location, scale = cube.location.copy(), cube.scale.copy()
+    cube.location.x = -.62
+    cube.scale *= .75
+    repeat = cube.modifiers.new("Repeat", "ARRAY")
+    repeat.count = 2
+    repeat.relative_offset_displace.x = random.Random(seed ^ 0x4152).uniform(1.18, 1.39)
+    cube.data.use_auto_texspace = False
+    cube.data.texspace_size = (.75, .7, .8)
+    coordinates = tree.nodes.new("ShaderNodeTexCoord")
+    tree.links.new(coordinates.outputs["Generated"], light.inputs[0])
+    save("repeated")
+    tree.nodes.remove(coordinates)
+    cube.modifiers.remove(repeat)
+    cube.data.use_auto_texspace = True
+    cube.location, cube.scale = location, scale
     # A separate evaluated drawing with a seeded position over black.
     cube.hide_render = True
     bpy.ops.object.grease_pencil_add(type="EMPTY")
@@ -139,7 +156,7 @@ def check(folder, args):
     cmd = [args.blender, "-b", "--factory-startup", "-Y", "--offline-mode", "-t", "2",
            "--python-exit-code", "1", "-P"]
     run(*cmd, __file__, "--", folder, str(args.seed))
-    for name in ("refused", "layers", "bake", "pinhole", "weighted", "outline", "drawing", "gradient"):
+    for name in ("refused", "layers", "bake", "pinhole", "weighted", "repeated", "outline", "drawing", "gradient"):
         dest = folder / name
         run(*cmd, ROOT / "tools/blender/corpus.py", "--", folder / (name + ".blend"), dest,
             "--root", folder, "--size", "32", "--spp", "32", "--depth", "9", "--seed", str(args.seed),
@@ -169,6 +186,8 @@ def check(folder, args):
             assert all(max(images["No solids", eye]) == 0 for eye in ("left", "right"))
             visible = [img for (layer, _), img in images.items() if layer != "No solids"]
             assert len(visible) == 2 and math.dist(*visible) > 1
+        elif name == "repeated":
+            assert max(next(iter(images.values()))[0::3]) > 1.25
         else:
             assert max(next(iter(images.values()))) > .2
 

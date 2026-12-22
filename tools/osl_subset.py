@@ -11,6 +11,8 @@ ROUGH = "float Roughness = 0.5"
 IOR = "float IOR = 1.5"
 # The default of a float input is overridden by the actual Blender socket.
 CLOSURES = {
+    "burley": (("color Color = 0.8", "float Roughness = 0.0", NORMAL),
+               "burley_diffuse_bsdf(Normal, clamp(Color, 0.0, 1.0), Roughness)"),
     "microfacet": (('string Distribution = "ggx"', NORMAL, "normal Tangent = normalize(dPdu)",
                     "float AlphaX = 0.0", "float AlphaY = 0.0", IOR, "int Refract = 0"),
                    "microfacet(Distribution, Normal, Tangent, AlphaX, AlphaY, IOR, Refract)"),
@@ -51,7 +53,7 @@ def recognize(node):
     for kind, (params, _) in CLOSURES.items():
         if tokens != signature(definition(kind)):
             continue
-        sockets = {"normal": "VECTOR", "float": "VALUE", "int": "INT", "string": "STRING"}
+        sockets = {"color": "RGBA", "normal": "VECTOR", "float": "VALUE", "int": "INT", "string": "STRING"}
         expected = [(p.split()[1], sockets[p.split()[0]]) for p in params]
         output = "Volume" if kind == "isotropic" else "BSDF"
         if (sorted((s.name, s.type) for s in node.inputs) == sorted(expected)
