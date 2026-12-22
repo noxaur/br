@@ -355,13 +355,16 @@ def gpu_load():
 
 def queue_counts():
     counts = {"cpu": 0, "gpu": 0}
+    waiting = counts.copy()
     root = compute_queue.directory()
     with compute_queue.locked(root):
         for path in compute_queue.jobs(root):
             resource = compute_queue.fields(path)[2]
             if resource in counts:
                 counts[resource] += 1
-    return counts
+                if compute_queue.fields(path)[4] == "waiting":
+                    waiting[resource] += 1
+    return counts, waiting
 
 
 def clamp(x):
@@ -375,8 +378,11 @@ def probe():
         missing = None
     except Failure as e:
         backends, missing = [], str(e)
-    report = {"backends": backends, "queue": queue_counts(),
+    counts, waiting = queue_counts()
+    report = {"backends": backends, "queue": counts,
               "load": {"cpu": clamp(cpu_load()), "gpu": clamp(gpu_load())}}
+    if any(waiting.values()):
+        report["waiting"] = waiting
     if missing:
         report["missing"] = missing
     if corpus_host is not None:

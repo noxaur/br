@@ -11,6 +11,8 @@
 
 ## Corpus
 
+- Compare scene outcomes across run directories by scene, backend, snapshot and input digest, flagging incompatible settings and missing coverage.
+- Add a retry command that selects failed or missing scene rows from a run and records new evidence in a separate folder.
 - Match native LuxCore camera, materials, lighting and film before scoring.
 - Give br-metal its own compiled-kernel cache (an `MTLBinaryArchive` under `build/`). Once the user's Metal cache passes the 256 MiB corpus cap, every corpus Metal step recompiles (20–80 s) and can reach `--timeout`.
 

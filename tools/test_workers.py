@@ -398,7 +398,8 @@ def select(sha, suites, changed, everything):
 class Board:
     """Shared queues and results, one queue per backend."""
 
-    def __init__(self, selected):
+    def __init__(self, selected, update):
+        self.update = update
         self.lock = threading.Condition()
         self.pending = {b: len(names) for b, names in selected.items()}
         self.queues = {b: deque(sorted(names, key=lambda n: -WEIGHT.get(n, 1))) for b, names in selected.items()}
@@ -419,6 +420,7 @@ class Board:
                 self.passed.append((backend, name, device))
             else:
                 self.failed.append((backend, name, device, error))
+            self.update(backend, name, device, "fail" if error is not None else "pass", error)
             self.pending[backend] -= 1
             if not self.pending[backend]:
                 self.lock.notify_all()
@@ -431,6 +433,8 @@ def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose, first):
         name, first = first or board.take(backend, cancel), None
         if name is None:
             return
+        with board.lock:
+            board.update(backend, name, device, "running")
         start = time.monotonic()
         try:
             dispatch.run_on(fleet, device, host, sha, backend, ["--fixture", name], timeout, cancel)
@@ -442,6 +446,7 @@ def worker_loop(board, fleet, slot, sha, timeout, cancel, verbose, first):
                                                       or not isinstance(exc, RuntimeError)):
                 with board.lock:
                     board.alive[backend] -= 1
+                    board.update(backend, name, None, "pending")
                     board.queues[backend].appendleft(name)
                     left = board.alive[backend]
                     board.lock.notify_all()
@@ -516,8 +521,8 @@ def recover(target, relay, kinds, board, fleet, cancel, deadline):
     return None
 
 
-def distribute(selected, slots, fleet, sha, timeout, verbose, results):
-    board = Board(selected)
+def distribute(selected, slots, fleet, sha, timeout, verbose, results, update):
+    board = Board(selected, update)
     cancel = threading.Event()
     threads = []
 
@@ -587,6 +592,7 @@ def distribute(selected, slots, fleet, sha, timeout, verbose, results):
 def parse(argv):
     parser = argparse.ArgumentParser(prog="tools/test_workers.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--device", "--worker", action="append", default=[])
+    parser.add_argument("--fixture", action="append", help="only these worker fixtures (repeatable)")
     parser.add_argument("--report", type=Path, help="write Blender-free per-fixture evidence as JSON")
     parser.add_argument("--backend", choices=BACKENDS, help="run the full suite on only this backend")
     parser.add_argument("--all", action="store_true", help="every suite on every backend, not only what changed")
@@ -598,6 +604,28 @@ def parse(argv):
     if not (opt.timeout > 0 and opt.timeout < float("inf")):
         parser.error("--timeout must be a positive number of seconds")
     return opt
+
+
+def write_json(path, data):
+    """Readers must see either the old complete report or the new one."""
+    if path.exists() and not path.is_file():
+        raise OSError(f"expected a regular report file: {path}")
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(data, tmp, indent=2)
+            tmp.write("\n")
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def inventory(devices):
+    env = dict(os.environ)
+    if "BR_WORKERS" not in env and os.path.lexists(LOCAL_WORKERS):
+        env["BR_WORKERS"] = str(LOCAL_WORKERS)
+    fleet = dispatch.Fleet.load(env)
+    return fleet, dispatch.remote_workers(env, fleet, devices)
 
 
 def main(argv=None):
@@ -622,6 +650,13 @@ def main(argv=None):
         selected["cpu"] = list(suites["cpu"])  # nothing ran locally
     elif not opt.all:
         selected.pop("cpu", None)  # make test already ran the cpu checks here
+    if opt.fixture:
+        selected = {b: [n for n in names if n in opt.fixture] for b, names in suites.items()
+                    if not opt.backend or opt.backend == b}
+        missing = set(opt.fixture).difference(*selected.values())
+        if missing:
+            say("unknown worker fixture for selected backend(s): " + ", ".join(sorted(missing)), sys.stderr)
+            return 2
     selected = {b: n for b, n in selected.items() if n}
 
     evidence = {"schema": 1, "snapshot": sha, "live_requested": False, "results": [
@@ -633,7 +668,7 @@ def main(argv=None):
                 backend: dict(Counter(row["status"] for row in evidence["results"] if row["backend"] == backend))
                 for backend in suites if any(row["backend"] == backend for row in evidence["results"])
             }
-            opt.report.write_text(json.dumps(evidence, indent=2) + "\n")
+            write_json(opt.report, evidence)
     report()
     detail = opt.verbose or opt.plan
     if detail:
@@ -669,20 +704,18 @@ def main(argv=None):
     if opt.plan:
         return 0
 
-    env = dict(os.environ)
-    if "BR_WORKERS" not in env and os.path.lexists(LOCAL_WORKERS):
-        env["BR_WORKERS"] = str(LOCAL_WORKERS)  # checked like any workers file: yours, mode 600, no symlink
     try:
-        fleet = dispatch.Fleet.load(env)
-        targets = dispatch.remote_workers(env, fleet, opt.device)
+        fleet, targets = inventory(opt.device)
     except dispatch.DispatchError as exc:
         say("test_workers: %s" % exc, sys.stderr)
         return exc.status
     if not targets:
         evidence["workers"] = {backend: [] for backend in selected}
+        evidence["diagnostic"] = "no remote worker is configured"
         report()
-        if controller:
-            say("FAIL no remote worker is configured. " + CONTROLLER_FIX, sys.stderr)
+        if controller or opt.fixture:
+            fix = CONTROLLER_FIX if controller else "Configure a worker for --fixture."
+            say("FAIL no remote worker is configured. " + fix, sys.stderr)
             return 1
         say("SKIP remote tests (%s): no remote worker is configured; add one to the workers file "
             "(tools/workers.py) or set BR_MAC_HOST" % ", ".join(selected))
@@ -708,10 +741,28 @@ def main(argv=None):
         evidence["unreachable"] = [d for (d, _), i in results.items() if isinstance(i, Exception)]
         evidence["workers"] = {b: [slot[0] for slot in slots if slot[2] == b] for b in selected}
 
+    rows = {(r["backend"], r["fixture"]): r for r in evidence["results"]}
+    for row in rows.values():
+        row["status"] = "pending"
+
+    def update(backend, name, device, status, error=None):
+        # Called under the board lock. A transient write failure must never
+        # strand a slot or prevent its peers from draining the queue.
+        row = rows[backend, name]
+        row.update(status=status, device=device, updated=time.time())
+        if error is not None:
+            row["detail"] = dispatch.summary(error)
+            row["replay"] = shlex.join(["./br", "run", "--device", device, "--backend", backend,
+                                        "--commit", sha, "--fixture", name])
+        try:
+            report()
+        except OSError as exc:
+            say(f"worker progress unavailable: {exc}", sys.stderr)
+
     record_workers()
     report()
     try:
-        board = distribute(selected, slots, fleet, sha, opt.timeout, opt.verbose, results)
+        board = distribute(selected, slots, fleet, sha, opt.timeout, opt.verbose, results, update)
     except KeyboardInterrupt:
         say("test_workers: interrupted; remote jobs were cancelled", sys.stderr)
         return 130
@@ -719,6 +770,11 @@ def main(argv=None):
     skipped = [b for b in selected if not evidence["workers"][b]]
     board.lost = [(b, n) for b, n in board.lost if b not in skipped]
     status = 0
+    if opt.fixture:
+        unserved = set(opt.fixture) - {n for b in selected if b not in skipped for n in selected[b]}
+        if unserved:
+            say("FAIL no worker for: " + ", ".join(sorted(unserved)), sys.stderr)
+            status = 1
     for backend in skipped:
         names = selected.pop(backend)
         if controller and (backend == "cpu" or opt.backend):
@@ -729,6 +785,8 @@ def main(argv=None):
             say("SKIP %s tests (%s): no reachable worker offers %s" % (backend, selection(names), backend))
     outcomes = {(b,n): ("pass",d) for b,n,d in board.passed}
     outcomes.update({(b,n): ("fail",d) for b,n,d,_ in board.failed})
+    for b, name in board.lost:
+        rows[b, name]["detail"] = "all eligible workers lost"
     for row in evidence["results"]:
         row["status"], row["device"] = outcomes.get((row["backend"],row["fixture"]), ("not run",None))
     report()

@@ -365,6 +365,23 @@ class RunTests(Checkout):
         self.assertIn("sensitive build diagnostic omitted", result.stderr)
         self.assertNotIn("hidden-value", result.stderr)
 
+    def test_agent_probe_separates_waiting_from_running(self):
+        release = self.hold("cpu")
+        with subprocess.Popen([sys.executable, str(self.root / "tools/job_worker.py"), "run", "cpu", "30"],
+                              cwd=self.tmp, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    report = json.loads(self.worker("probe").stdout)
+                    if report["queue"]["cpu"] == 2:
+                        self.assertEqual(report["waiting"]["cpu"], 1)
+                        break
+                    self.assertLess(time.monotonic(), deadline, report)
+                    time.sleep(.05)
+            finally:
+                release()
+                job.communicate(timeout=15)
+
     def test_timeout_counts_queue_wait(self):
         self.hold("cpu")
         start = time.monotonic()

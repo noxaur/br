@@ -75,7 +75,7 @@ def index(key):
         return dict(error=str(exc))
 
 
-def batch(out, keys, devices, flags, ingest, log, verbose):
+def batch(out, keys, devices, flags, ingest, log, verbose, report):
     """Run one batch of scenes through tools/corpus.py and file its scenes under the matrix folder out."""
     cmd = [sys.executable, "tools/corpus.py", "run", *keys, "--compact", "--timeout", "900", *flags]
     if ingest:
@@ -92,6 +92,9 @@ def batch(out, keys, devices, flags, ingest, log, verbose):
                               text=True, errors="replace") as proc:
             first = proc.stdout.readline().strip()
             print(first, file=log, flush=True)
+            if Path(first).parent == RUNS and Path(first).name.startswith("run-"):
+                report["active"] = dict(batch=Path(first).name, ids=keys, backends=devices)
+                corpus_images.publish(out, report)
             if verbose:
                 print(first, flush=True)
             for line in proc.stdout:
@@ -309,11 +312,13 @@ def matrix(args, ids, groups, core, out, report, blends, log):
             keys = selection[offset:offset+BATCH]
             for devices, flags in groups:
                 try:
-                    rows, kept = batch(out, keys, devices, flags, ingest, log, args.verbose)
+                    rows, kept = batch(out, keys, devices, flags, ingest, log, args.verbose, report)
                 except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                     problems.append(f"{keys[0]} batch on {devices}: {exc}")
                     print("FAIL", problems[-1], file=log, flush=True)
                     continue
+                finally:
+                    report.pop("active", None)
                 if kept:
                     report.setdefault("kept", []).append(kept)
                 for row in rows:

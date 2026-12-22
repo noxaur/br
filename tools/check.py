@@ -456,7 +456,7 @@ def progress(describe):
         thread.join()
 
 
-def run(check, env, *, log_dir=None, verbose=False):
+def run(check, env, *, log_dir=None, verbose=False, admitted=None):
     """Run one check quietly. Return None on success, else a diagnostic with the replay and log."""
     start = time.monotonic()
     try:
@@ -465,6 +465,8 @@ def run(check, env, *, log_dir=None, verbose=False):
         if check.queue:
             # The step inherits the ticket, so an orphaned renderer still holds the GPU slot.
             with queued(check.queue, notices=verbose) as (ticket, _):
+                if admitted:
+                    admitted()
                 proc = subprocess.run(check.cmd, pass_fds=(ticket.fileno(),), **kw)
         else:
             proc = subprocess.run(check.cmd, **kw)
