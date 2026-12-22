@@ -49,15 +49,16 @@ BR_FN float cameraLampDistance(BR_FRAME light, BR_VEC o, BR_VEC d) {
     if (light[0].w==2 ? x*x+y*y>.25f : (fabs(x)>.5f || fabs(y)>.5f)) return -1.f;
     return t;
 }
+// Delay division by the disk area until after clamping in power units.
+// An otherwise finite point can overflow when converted to radiance.
+BR_FN float cameraLampArea(BR_FRAME light) {
+    if (light[0].w!=0 && light[0].w!=3) return 1.f;
+    float r=diskRadius(light);
+    return 3.14159265359f*r*r;
+}
 BR_FN BR_VEC cameraLampPower(BR_FRAME light,float t) {
-    if (light[0].w==0) {
-        float r=diskRadius(light);
-        return BR_GET(light[2])*(1.f/(3.14159265359f*r*r));
-    }
-    if (light[0].w==3) {
-        float r=diskRadius(light);
-        return BR_GET(light[1])*(1.f/(3.14159265359f*r*r));
-    }
+    if (light[0].w==0) return BR_GET(light[2]);
+    if (light[0].w==3) return BR_GET(light[1]);
     BR_VEC n=cross(BR_GET(light[2]),BR_GET(light[3]));
     float area=sqrt(dot(n,n))*(light[0].w==2 ? .785398163397f : 1.f);
     return BR_GET(light[1])*(areaFalloff(light,t*t)/area);

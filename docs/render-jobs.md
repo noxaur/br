@@ -139,6 +139,23 @@ use diffuse shading and unlit ones use emission.
 
 This approximates Blender's separate drawing composite. Joins, caps, dots,
 material randomization, lighting, partial transparency and painter order
-can differ. Masks, multiple contours of one fill, holdouts and textured
-or gradient paints generate warnings. Run `python3 tests/render_jobs.py
+can differ. Masks, multiple contours of one fill, holdouts, textured
+paints and unsupported gradient stops generate warnings. Linear and radial
+RGB gradients use stroke-space coordinates and a shader ramp. Run `python3 tests/render_jobs.py
 build/br --seed 595210` to replay a thin outline and its filled counterpart.
+
+## Tangent maps and film samples
+
+A Tangent node that explicitly names a missing UV layer returns zero.
+Without any UV maps, an unnamed UV tangent instead uses the vertex positions
+projected onto a sphere. The exporter computes MikkTSpace tangents over the
+triangulated mesh and projects them onto the shading plane at each hit.
+
+The `sampler tabulated_film` record selects the first two dimensions of
+Blender 5.3's tabulated Sobol sequence. The exporter uses it for static
+cameras with ordinary scrambling distance and no explicit jitter. This
+changes film coordinates only. The light and scattering draws still use
+br's path sampler. A range uses the full sample count to define the table
+and each sample's absolute index, including on GPU. Run
+`python3 tests/cycles_sampling.py build/br --seed 646415` to compare a
+position-emitting plane with Cycles at full and partial sample ranges.

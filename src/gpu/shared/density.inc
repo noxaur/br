@@ -1,10 +1,56 @@
 // Positive flags select fields via an integer offset. Negative offsets address box transforms or hulls.
 BR_SHADER(
+// A camera ray leaving a volume-only box passes a coplanar surface.
+// Test the plane of all three corners to keep nearby surfaces visible.
+BR_FN bool boxExit(BR_FRAME media, int nm, BR_FRAME face, BR_VEC p, BR_VEC d) {
+    if(face[1].w>=2.f) return false;
+    for(int k=0;k<nm;++k) {
+        BR_FRAME m=media+6*k;
+        if(m[4].w!=0 || m[4].y!=-1.f || (int(m[5].x)&1)) continue;
+        BR_VEC lo=BR_GET(m[0]), hi=BR_GET(m[1]);
+        BR_VEC a=BR_GET(face[0]), b=BR_GET(face[1]), c=BR_GET(face[2]);
+        bool x=p.x>=lo.x && p.x<=hi.x, y=p.y>=lo.y && p.y<=hi.y, z=p.z>=lo.z && p.z<=hi.z;
+        if(y && z && d.x!=0 && a.x==b.x && a.x==c.x && a.x==(d.x>0 ? hi.x : lo.x)) return true;
+        if(x && z && d.y!=0 && a.y==b.y && a.y==c.y && a.y==(d.y>0 ? hi.y : lo.y)) return true;
+        if(x && y && d.z!=0 && a.z==b.z && a.z==c.z && a.z==(d.z>0 ? hi.z : lo.z)) return true;
+    }
+    return false;
+}
 BR_FN BR_VEC boxLocal(BR_FRAME m, BR_VEC v, float w) {
     BR_FRAME rows=m[4].w>0 ? m+BR_BITS(m[5].w)+1 : m-int(m[4].w);
     return BR_VEC{dot(BR_GET(rows[0]),v)+w*rows[0].w,
                   dot(BR_GET(rows[1]),v)+w*rows[1].w,
                   dot(BR_GET(rows[2]),v)+w*rows[2].w};
+}
+// See Medium::clip_ray for camera initialization and self crossings.
+BR_FN BR_VEC pointInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end, int kind) {
+    BR_FRAME points=m+BR_BITS(m[5].w);
+    float inv=1.f/dot(d,d), first=end, second=end, back=end, inside=0.f;
+    for(int i=0;i<-int(m[4].y);++i) {
+        BR_VEC delta=BR_GET(points[i])-o;
+        float center=dot(delta,d)*inv;
+        BR_VEC perp=delta-d*center;
+        float chord=points[i].w*points[i].w-dot(perp,perp);
+        if(chord>=0.f) {
+            float halfChord=sqrt(chord*inv);
+            float front=center-halfChord;
+            if(front<0.f) inside=fmaxf(inside,center+halfChord);
+            else if(front<first) {
+                second=first;
+                first=front;
+                back=center+halfChord;
+            } else second=fminf(second,front);
+        }
+    }
+    bool twoSided=m[4].w!=-2.f;
+    if(inside>0.f && kind!=1) {
+        first=0.f;
+        if(twoSided) end=fminf(end,inside);
+    } else if(twoSided) {
+        if(second<back) end=fminf(end,back);
+        if(inside>first) end=fminf(end,inside);
+    }
+    return BR_VEC{end>=3.e38f ? end : first,end,0.f};
 }
 BR_FN BR_VEC hullInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
     BR_FRAME planes=m-int(m[4].w);
@@ -246,7 +292,7 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
         for(int i=0;i<nm;++i) {
             BR_FRAME m=media+6*i;
             float a,b;
-            if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,end,a,b) || b<=t) continue;
+            if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,end,a,b,kind) || b<=t) continue;
             found=true;
             next=fminf(next,a>t ? a : b);
             if(a<=t && BR_BITS(m[5].z)) {
@@ -260,7 +306,7 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
         for(int i=0;i<nm;++i) {
             BR_FRAME m=media+6*i;
             float a,b;
-            if(mediumActive(m,mask,kind) && clipMedium(m,o,d,next,a,b) && b>t) {
+            if(mediumActive(m,mask,kind) && clipMedium(m,o,d,next,a,b,kind) && b>t) {
                 int count=fieldSteps(m,d,next-t,4.f);
                 if(count>n) n=count;
             }
@@ -273,7 +319,7 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
             for(int i=0;i<nm;++i) {
                 BR_FRAME m=media+6*i;
                 float a,b;
-                if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b) || b<=t) continue;
+                if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b,kind) || b<=t) continue;
                 if(i<32 ? (shells&(1u<<i))!=0 : fieldInterval(m,o,d,t).y==0) continue;
                 k=k+coefficient(m,x,1,BR_GET(m[3]));
                 if(offset>=0) source=source+coefficient(m,x,2,BR_GET(media[offset+i]));

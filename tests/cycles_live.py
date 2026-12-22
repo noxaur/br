@@ -538,6 +538,72 @@ def conductor_fresnel():
     bsdf.inputs["Extinction"].default_value = (3.0, 3.0, 3.0)
 
 
+@case(size=24, samples=2048, abs_tol=.008, rel_tol=.04)
+def sheen_grazing_tint():
+    """Grazing microfiber sheen, isolated and layered over a dark Principled base."""
+    import bpy
+    sc = bpy.context.scene
+    sc.camera.location = (0, -5, 1)
+    sc.camera.rotation_euler = (math.atan(5), 0, 0)
+    sc.camera.data.type = "ORTHO"
+    sc.camera.data.ortho_scale = 2
+    world(.9, .9, .9)
+    for x, roughness, tint in ((-.5, .32, (.1, .6, .95)), (.5, .72, (.9, .28, .1))):
+        for y in (-3., 3.):
+            ob = plane(1, (x, y, 0))
+            ob.scale.y = 6
+            if y < 0:
+                bsdf = material(ob, "BsdfSheen", Color=tint, Roughness=roughness)
+                bsdf.distribution = "MICROFIBER"
+            else:
+                material(ob, Base_Color=(.06, .04, .08), Specular_IOR_Level=0.,
+                         Sheen_Weight=.9, Sheen_Roughness=roughness, Sheen_Tint=tint)
+
+
+@case(size=24, samples=2048, abs_tol=.008, rel_tol=.04)
+def sheen_grazing_lamp():
+    """A finite lamp probes the angular response of grazing microfiber and Principled sheen."""
+    sheen_grazing_tint()
+    world(0., 0., 0.)
+    lamp("AREA", (0., 4., 2.), 140., size=2.)
+
+
+def photometric_lamp(directional):
+    import bpy
+    world(0., 0., 0.)
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    light = lamp("POINT", (.2, -.1, 1.5), 1., shadow_soft_size=0.)
+    light.data.use_nodes = True
+    tree = light.data.node_tree
+    ies = tree.nodes.new("ShaderNodeTexIES")
+    ies.mode = "INTERNAL"
+    ies.ies = bpy.data.texts.new("calibration.ies")
+    # Type C. The isotropic 177.83 cd reference corresponds to 1 W/sr
+    # at Cycles' D65 luminous efficacy. The second profile has distinct
+    # vertical and horizontal lobes and non-unit calibration factors.
+    if directional:
+        light.rotation_euler = (0., 0., .37)
+        angles = "0 30 60 90 180\n0 90 180 270 360\n"
+        rows = "200 180 130 50 0\n200 350 210 80 0\n200 140 90 40 0\n200 75 50 20 0\n200 180 130 50 0\n"
+        body = "1 2000 1.5 5 5 1 1 0 0 0\n.8 .9 10\n" + angles + rows
+    else:
+        body = "1 2235 1 3 1 1 1 0 0 0\n1 1 10\n0 90 180\n0\n177.83 177.83 177.83\n"
+    ies.ies.write("IESNA:LM-63-1995\nTILT=NONE\n" + body)
+    tree.links.new(ies.outputs["Fac"], tree.nodes.get("Emission").inputs["Strength"])
+
+
+@case(size=24, samples=128, abs_tol=.0003, rel_tol=.01)
+def ies_calibrated():
+    """An isotropic candela reference lights a diffuse receiver."""
+    photometric_lamp(False)
+
+
+@case(size=24, samples=128, abs_tol=.0003, rel_tol=.01)
+def ies_rotated():
+    """Non-axisymmetric Type C photometry follows the point light's local axes."""
+    photometric_lamp(True)
+
+
 @case(samples=512, abs_tol=.01, rel_tol=.05)
 def specular_tint_grazing():
     """kernel/svm/closure.h Principled: Specular Tint scales F0 only, f90 stays white, so a black tint still
@@ -754,14 +820,127 @@ def thin_lens_nested_glass():
     scene.frame_set(1)
 
 
-@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08, open="fog-on-floor")
+def cloud_witness(volume):
+    import bpy
+    scene = bpy.context.scene
+    scene.camera.location = (0, 0, 3)
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 1
+    world(.05, .05, .05)
+    lamp("POINT", (0, 0, 2), 48., shadow_soft_size=0.)
+    cloud = bpy.data.pointclouds.new("one")
+    points = [((0, 0, 0), .8)]
+    if isinstance(volume, list):
+        scene.camera.data.ortho_scale = .1
+        points = [((0, 0, z), r) for z, r in volume]
+        volume = "absorb"
+    if volume == "pair":
+        points = [((-.25, 0, .4), .22), ((.25, 0, -.2), .18)]
+    cloud.resize(len(points))
+    radii = cloud.attributes.new("radius", "FLOAT", "POINT")
+    for i, (position, radius) in enumerate(points):
+        cloud.points[i].co = position
+        radii.data[i].value = radius
+    ob = bpy.data.objects.new("one", cloud)
+    scene.collection.objects.link(ob)
+    tree, out = graph(ob)
+    if volume:
+        if volume in ("absorb", "pair"):
+            medium = node(tree, "VolumeAbsorption", Color=(0., 0., 0.), Density=1.)
+            material(plane(4, (0, 0, -2)), "Emission", Color=(1., 1., 1.))
+        else:
+            medium = node(tree, "VolumePrincipled")
+        if volume == "dense":
+            medium.inputs["Density"].default_value = 8.
+            medium.inputs["Emission Strength"].default_value = 2.
+            material(plane(4, (0, 0, -1)), "Emission", Color=(.15, .4, .7))
+        link(tree, medium, out, 0, "Volume")
+    else:
+        link(tree, node(tree, "BsdfDiffuse"), out)
+
+
+@case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume():
+    """A volume-only point seen against a dim world."""
+    cloud_witness(True)
+
+
+@case(size=16, samples=256, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_dense():
+    """A dense emitting point in front of a colored panel."""
+    cloud_witness("dense")
+
+
+@case(size=16, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_absorption():
+    """The far panel measures the length of a point volume along each camera ray."""
+    cloud_witness("absorb")
+
+
+@case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_pair():
+    """Two different front depths and a vacuum gap in the same point cloud."""
+    cloud_witness("pair")
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_overlap():
+    cloud_witness([(0.25, 0.75), (-0.25, 0.75)])
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_nested():
+    cloud_witness([(0, 0.5), (0, 1.0)])
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_separate():
+    cloud_witness([(0.8, 0.5), (-0.8, 0.5)])
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_inside():
+    import bpy
+    cloud_witness([(0, 0.5)])
+    bpy.context.scene.camera.location = (0, 0, 0)
+
+
+@case(size=4, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_inside_overlap():
+    import bpy
+    cloud_witness([(0, 0.5), (-0.7, 0.5)])
+    bpy.context.scene.camera.location = (0, 0, 0)
+
+
+@case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)
+def point_diffuse():
+    """The same point with a visible diffuse surface."""
+    cloud_witness(False)
+
+
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
 def fog_on_floor():
-    """A scattering box whose bottom face lies in the lit floor. Cycles renders the floor 0.56 on average and
-    br 0.91: the coplanar boundary resolves differently (REQUESTS.md)."""
+    """A volume exit and a lit floor occupy exactly the same plane."""
+    floor_box(1.5)
+
+
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
+def fog_above_floor():
+    """A narrow gap separates the volume exit and the floor."""
+    floor_box(1.501)
+
+
+@case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08)
+def fog_below_floor():
+    """The floor lies just inside the volume."""
+    floor_box(1.499)
+
+
+def floor_box(height):
     import bpy
     world(.05, .05, .05)
     material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
-    bpy.ops.mesh.primitive_cube_add(size=3, location=(0, 0, 1.5))
+    bpy.ops.mesh.primitive_cube_add(size=3, location=(0, 0, height))
     fog = bpy.context.object
     ftree, fout = graph(fog, "Fog")
     scatter = node(ftree, "VolumeScatter", Density=.08)

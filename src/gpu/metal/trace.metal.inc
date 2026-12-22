@@ -157,7 +157,7 @@ BR_SHADER(bool rectSolidAngle(device const float4 *light,float3 p,float u,float 
 #include "camera.inc"
 #define fminf min
 #define fmaxf max
-BR_SHADER(bool clipMedium(BR_FRAME m,BR_VEC o,BR_VEC d,float tend,thread float &a,thread float &b);)
+BR_SHADER(bool clipMedium(BR_FRAME m,BR_VEC o,BR_VEC d,float tend,thread float &a,thread float &b, int kind);)
 BR_SHADER(float emissionLength(float k,float len);)
 #define BR_EXP exp
 #define BR_LOG log
@@ -504,8 +504,13 @@ bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t
     return true;
 }
 // The part [t0,t1] of [0,tend] where o+t*d lies in the closed box m, if it has positive length.
-bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1) {
+bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1, int kind) {
     t0=0; t1=tend;
+    if (m[4].w < 0 && m[4].y < 0) {
+        float3 interval = pointInterval(m, o, d, tend, kind);
+        t0 = interval.x; t1 = interval.y;
+        return t0 < t1;
+    }
     if(m[4].w!=0) {
         if(m[4].w<0 && m[4].y>0) {
             float3 interval=hullInterval(m,o,d,tend);
@@ -543,7 +548,7 @@ float3 volumeEmission(device const float4 *media,int nm,int offset,float3 o,floa
 // Selection weight W_i of medium m on [0,tend] (medium.rs sample) and its clipped interval.
 float scatterWeight(device const float4 *m,float3 o,float3 d,float tend,thread float &a,thread float &b, unsigned inside, int kind) {
     float s=m[2].w;
-    if(!(s>0) || !mediumActive(m,inside,kind) || !clipMedium(m,o,d,tend,a,b)) return 0;
+    if(!(s>0) || !mediumActive(m,inside,kind) || !clipMedium(m,o,d,tend,a,b,kind)) return 0;
     float l=b-a, k=m[3].w;
     return k*l<1e-6f ? s*l : s/k*-expm1Small(-k*l);
 }
@@ -1095,7 +1100,7 @@ float3 capHit(float3 rgb,float cap) {
     // As in CUDA, rescale extreme values before adding. The limit is at most 1e12.
     if(max3(abs(rgb.x),abs(rgb.y),abs(rgb.z))>1e35f) rgb*=0x1p-64f;
     float mean=(abs(rgb.x)+abs(rgb.y)+abs(rgb.z))/3;
-    return mean>cap ? rgb*(cap/mean) : rgb;
+    return mean>cap ? (rgb/mean)*cap : rgb;
 }
 
 // Solid-angle sampling of rectangle lights at Lambert vertices (render.rs rect_solid_angle, cuda_trace.cuh
@@ -1218,9 +1223,11 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.sample_total));
     int begin=j.sample_start+int(slice*uint(j.spp)/split.slices);
     int end=j.sample_start+int((slice+1)*uint(j.spp)/split.slices);
-    for(int s=begin;s<end;s++) {
+    int indices=as_type<int>(data[j.camera_offset+5].w);
+    for(int slot=begin;slot<end;slot++) {
+        int s=indices ? int(data[indices+slot-j.sample_start].x) : slot;
         float jx,jy;
-        bool cyclesBoxMode=j.jitter_offset<0;
+        bool cyclesBoxMode=j.jitter_offset==-1;
         uint sequence=0;
         // kernel/camera/camera.h camera_sample: a pixel filter table maps each draw to a raster offset.
         int filterAt=as_type<int>(data[j.camera_offset+5].z);
@@ -1229,8 +1236,15 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 jitter=s==0 ? float3(.5f) : cyclesDraw(sequence,0);
             jx=filterAt ? filterLookup(data+filterAt,jitter.x) : cyclesBox(jitter.x);
             jy=filterAt ? filterLookup(data+filterAt,jitter.y) : cyclesBox(jitter.y);
+        } else if(j.jitter_offset < -1) {
+            unsigned at=filmIndex(id%j.width,id/j.width,j.seed,j.sample_total,s);
+            float4 pairXY=data[-j.jitter_offset+int(at>>1)];
+            float u=s==0 ? .5f : ((at&1u) ? pairXY.z : pairXY.x);
+            float v=s==0 ? .5f : ((at&1u) ? pairXY.w : pairXY.y);
+            jx=filterAt ? filterLookup(data+filterAt,u) : cyclesBox(u);
+            jy=filterAt ? filterLookup(data+filterAt,v) : cyclesBox(v);
         } else if(j.jitter_offset) {
-            float2 offset=data[j.jitter_offset+s-j.sample_start].xy;
+            float2 offset=data[j.jitter_offset+slot-j.sample_start].xy;
             jx=offset.x;
             jy=offset.y;
         } else {
@@ -1317,6 +1331,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 dist=bounce==0 && portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance,0.f) : INFINITY;
                 i=LINK_RAY(o,d,dist,-visibilityKind,uv);
             }
+#ifdef BR_MEDIA
+            for(int k=0;bounce==0 && i>=0 && k<nm && boxExit(media,nm,tris+4*i,o+d*dist,d);++k) {
+                float start=dist+1e-5f;
+                dist=portals==0 && primary.far<3.0e38f ? max(primary.far-passedDistance-start,0.f) : INFINITY;
+                i=LINK_RAY(o+d*start,d,dist,-visibilityKind,uv);
+                if(i>=0) dist+=start;
+            }
+#endif
             int role=filmRole(data,i);
             bool holdout=cameraPath && (role&32);
             if((camera.w==2 || filmPass==FILM_NORMAL) && i>=0) {
@@ -1359,7 +1381,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t,inside,rayKind));
 #endif
-                    sum+=capHit(weight*le,cap);
+                    float area=cameraLampArea(lamp);
+                    sum+=capHit(weight*le,cap*area)/area;
                 }
             }
             if(lightEvent) {

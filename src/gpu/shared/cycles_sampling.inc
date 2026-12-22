@@ -16,6 +16,26 @@ BR_FN unsigned cyclesPermute(unsigned x,unsigned salt,bool quad) {
     x ^= x*0x05526c56u;
     return x^(x*0x53a22864u);
 }
+// Cycles tabulated Sobol film dimensions, with the shared host table.
+// See cpu/cycles_sampling.rs for the dimension-zero shuffle.
+BR_FN unsigned filmIndex(unsigned x,unsigned y,unsigned seed,unsigned total,unsigned si) {
+    unsigned qx=1103515245u*((x>>1)^y), qy=1103515245u*((y>>1)^x);
+    seed ^= 1103515245u*(qx^(qy>>3));
+    unsigned p=(seed*0xe170893du)^(seed>>16);
+    p ^= ((p&255u)>>4)^(seed>>8);
+    p = (p*0x0929eb3fu)^(seed>>23);
+    p ^= (p&255u)>>1;
+    p *= (1u|(seed>>27))*0x6935fa69u*0x74dcb303u;
+    p = (p^((p&255u)>>2))*0x9e501cc3u;
+    p = ((p^((p&255u)>>2))*0xc860a3dfu)&255u;
+    p ^= p>>5;
+    unsigned salt=(seed^61u)*9u;
+    salt=(salt^(salt>>4))*0x27d4eb2du;
+    unsigned index=BR_REVERSE(cyclesPermute(BR_REVERSE(si),salt,false));
+    unsigned n=256;
+    while(n<total && n<8192) n*=2;
+    return (p*n+(si&~(n-1))+(index&(n-1)))%(256*n);
+}
 BR_FN unsigned cyclesIndex(unsigned x,unsigned y,unsigned seed,unsigned total,unsigned sampleNumber) {
     unsigned code=0;
     for(int k=0;k<16;++k) code=(code<<2)|(((y>>k)&1u)<<1)|((x>>k)&1u);

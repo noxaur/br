@@ -17,6 +17,8 @@ pub struct PrimaryRay {
 }
 
 pub struct Camera<'a> {
+    tabulated: Vec<[f32; 2]>,
+    seed: u32,
     s: &'a Scene,
     fw: V,
     right: V,
@@ -63,6 +65,12 @@ impl<'a> Camera<'a> {
             });
 
         Ok(Self {
+            tabulated: if s.tabulated_film {
+                br::tabulated::film_table(opts.sample_total)
+            } else {
+                Vec::new()
+            },
+            seed: opts.seed as u32,
             s,
             fw,
             right,
@@ -79,6 +87,8 @@ impl<'a> Camera<'a> {
 
     pub fn sample(&self, st: &Sampler, si: u32, x: usize, y: usize) -> PrimaryRay {
         let Self {
+            ref tabulated,
+            seed,
             s,
             fw,
             right,
@@ -93,8 +103,21 @@ impl<'a> Camera<'a> {
         } = *self;
         // kernel/camera/camera.h camera_sample: the filter table maps each draw to a raster offset.
         let filtered = |u: f64| f64::from(br::filter_offset(&s.filter_table, u as f32));
-        let (jx, jy) = if s.cycles_box {
-            let [u, v, _] = if si == 0 { [0.5; 3] } else { st.cycles(si, 0) };
+        let (jx, jy) = if s.cycles_box || s.tabulated_film {
+            let [u, v] = if si == 0 {
+                [0.5; 2]
+            } else if s.tabulated_film {
+                crate::cycles_sampling::tabulated(
+                    tabulated,
+                    x as u32,
+                    h as u32 - 1 - y as u32,
+                    seed,
+                    si,
+                )
+            } else {
+                let [u, v, _] = st.cycles(si, 0);
+                [u, v]
+            };
             if s.filter_table.is_empty() {
                 (
                     crate::cycles_sampling::box_offset(u),
