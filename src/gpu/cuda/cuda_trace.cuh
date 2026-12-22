@@ -1654,7 +1654,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           previousExcluded=excluded;
           lightRay = gs.diffuse ? 4 : gs.reflect ? 1 : 2;
           lightPdf = e.pdf;
-          rayDD = fmaxf(rayDD, bumpWiden());
+          rayDD = fmaxf(rayDD, fminf(1.f, job.filter_glossy) * (gs.diffuse ? 1.f : gf.alpha));
           noMis = true;
           worldMask = worldVisibility(worldFlags, gs.diffuse ? 32 : gs.reflect ? 64 : 128);
           if(cameraPath && !gs.diffuse && !gs.reflect && alpha<=glassLimit) ++glassDepth;

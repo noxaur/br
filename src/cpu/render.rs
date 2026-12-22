@@ -3529,7 +3529,10 @@ impl World<'_> {
                             state.inside = transmitted_media;
                         }
                         dp += h.t * spread;
-                        spread = spread.max(1.);
+                        // Cycles widens the compact differential by the geometric
+                        // mean of the two microfacet widths, scaled by Filter Glossy.
+                        let width = if diffuse { 1. } else { filter.alpha };
+                        spread = spread.max(strength.min(1.) * width);
                         o = p + ng
                             * (if reflected { 1e-7 } else { -1e-7 }
                                 * p.map(f64::abs).largest().max(1.));
