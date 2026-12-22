@@ -18,10 +18,15 @@ build/br-metal: | build
 	cargo build --release --locked --features metal --bin br-gpu --target-dir target/metal
 	@$(call install_exe,target/metal/release/br-gpu,$@)
 
+.PHONY: build/br-tui
+build/br-tui: | build
+	@lib=$$($(PYTHON) tui/native.py) && OPENTUI_LIB_DIR="$$lib" cargo build --release --locked --manifest-path tui/Cargo.toml --target-dir target/tui
+	@$(call install_exe,target/tui/release/br-tui,$@)
+
 # cargo-fmt does not yet understand Cargo's preview edition metadata.
 # RUSTFMT_FLAGS=--check verifies without rewriting (used by make test).
 fmt:
-	rustfmt --edition 2024 $(RUSTFMT_FLAGS) build.rs src/lib.rs src/cpu/main.rs src/gpu/main.rs
+	rustfmt --edition 2024 $(RUSTFMT_FLAGS) build.rs src/lib.rs src/cpu/main.rs src/gpu/main.rs $(wildcard tui/src/main.rs)
 
 build:
 	mkdir -p $@

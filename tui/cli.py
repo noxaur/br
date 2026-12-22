@@ -2,9 +2,10 @@
 import argparse
 import json
 import os
-import re
 from pathlib import Path
-import shutil
+import platform
+import re
+import subprocess
 import sys
 
 
@@ -52,9 +53,21 @@ def launch(args, root, backends):
         parser.error(f"missing output directory: {output.parent}")
     if not sys.stdin.isatty() or not sys.stdout.isatty() or os.getenv("TERM") == "dumb":
         parser.error("use an interactive terminal or run br cpu|metal|cuda for headless rendering")
-    folder = root / "tui"
-    if not shutil.which("bun") or not (folder / "node_modules/@opentui/core").is_dir():
-        parser.error(f"install Bun 1.3.14 or newer and run 'bun install --cwd {folder} --frozen-lockfile'")
-    config = dict(scene=str(opt.scene.absolute()), output=str(output) if hasattr(opt, "output") else os.path.relpath(output), backend=opt.backend, image=opt.image,
-                  width=width, height=height, spp=opt.spp, depth=opt.depth, seed=opt.seed)
-    os.execvp("bun", ["bun", str(folder / "index.ts"), json.dumps(config)])
+    binary = root / "build/br-tui"
+    if not os.access(binary, os.X_OK):
+        parser.error("build the interactive preview first with make build/br-tui")
+    model = platform.processor()
+    if opt.backend == "cpu":
+        try:
+            if sys.platform == "darwin":
+                model = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+            elif sys.platform.startswith("linux"):
+                with open("/proc/cpuinfo") as info:
+                    model = next((line.split(":", 1)[1].strip() for line in info if line.startswith("model name")), model)
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    config = dict(launcher=str(root / "br"), model=model, scene=str(opt.scene.absolute()),
+                  output=str(output) if hasattr(opt, "output") else os.path.relpath(output),
+                  backend=opt.backend, image=opt.image, width=width, height=height,
+                  spp=opt.spp, depth=opt.depth, seed=opt.seed)
+    os.execv(binary, [str(binary), json.dumps(config)])
