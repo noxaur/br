@@ -104,6 +104,13 @@ and image-emission records remain valid CLI inputs. Constant smooth Principled b
 use the compact glass instruction to keep the opaque and refracting fractions in one
 Fresnel and Filter Glossy decision. Linked and layered transmission uses surface closures.
 
+A Mix Shader can choose between two Ray Portal closures with a varying
+fractional factor. The exporter compiles the factor as a graph. The
+[portal test](../tests/portal_mix.py) uses the sign of world X to select
+25% or 75% of a mirrored exit. With seed 33001 it checks both halves of
+the exported image and the Cycles reference against the weighted sums
+of the two tinted emitters. The legacy radial mask is checked separately.
+
 For an Automatic Box camera, a signed radiance program with only emission,
 empty or Lambertian surroundings and no analytic lights can use the Cycles 5.3
 raster sampler. This matters for unbounded arithmetic such as division near
