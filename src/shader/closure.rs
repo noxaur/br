@@ -466,9 +466,13 @@ pub(super) fn interpret(
             }
             let n = super::read_normal(node.normal(), registers).unwrap_or(ctx.normal);
             let sum = weight.iter().sum::<f32>();
-            average_normal = average_normal + n * f64::from(sum);
-            diffuse_only &= matches!(node, Diffuse(..) | Transparent(..));
-            data_weight += sum / 3.;
+            let diffuse_leaf = matches!(node, Diffuse(..) | OrenNayar(..));
+            diffuse_only &= diffuse_leaf || matches!(node, Transparent(..));
+            // Cycles bsdf_alloc drops negligible diffuse closures.
+            if !diffuse_leaf || sum / 3. >= 1e-5 {
+                average_normal = average_normal + n * f64::from(sum);
+                data_weight += sum / 3.;
+            }
         }
     }
     // Integrate emission and straight-through shadows exactly. Sample one

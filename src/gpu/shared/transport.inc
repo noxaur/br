@@ -50,7 +50,9 @@ BR_FN FilmDataHit filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, 
         uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero);
     if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return FilmDataHit{-1,{}};
     float transparency=filmMeanRGB(lobe.transparent);
-    if(threshold>0 && transparency>1-threshold) {
+    BR_VEC t=lobe.transparent;
+    float alpha=filmMeanRGB(BR_VEC{lower(higher(1-t.x,0),1),lower(higher(1-t.y,0),1),lower(higher(1-t.z,0),1)});
+    if(alpha<threshold) {
         if(crossings+1>=int(fabs(entry.w))) return FilmDataHit{-1,{}};
         float probability=lobe.dataWeight>0 ? transparency/lobe.dataWeight : transparency;
         if(u<1-probability) return FilmDataHit{2,{}};

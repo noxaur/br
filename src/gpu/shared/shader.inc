@@ -792,9 +792,12 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 BR_VEC n=shaderNormal(arg.w,r);
                 float normalWeight=nw.x+nw.y+nw.z;
-                avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*normalWeight;
-                diffuseOnly=diffuseOnly && (kind==1 || kind==2);
-                dataWeight+=normalWeight/3;
+                bool diffuseLeaf=kind==1 || kind==17;
+                diffuseOnly=diffuseOnly && (diffuseLeaf || kind==2);
+                if(!diffuseLeaf || normalWeight/3>=1e-5f) {
+                    avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*normalWeight;
+                    dataWeight+=normalWeight/3;
+                }
             }
         }
         result = ShaderSurface{};

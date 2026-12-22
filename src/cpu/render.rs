@@ -2682,7 +2682,10 @@ impl World<'_> {
                     }
                     let threshold = s.pass_alpha_threshold.unwrap_or(0.5);
                     let transparency = data.transparent.dot(V::splat(1. / 3.));
-                    if threshold > 0. && transparency > 1. - f64::from(threshold) {
+                    let alpha = (V::splat(1.) - data.transparent)
+                        .map(|v| v.clamp(0., 1.))
+                        .dot(V::splat(1. / 3.));
+                    if alpha < f64::from(threshold) {
                         if crossings >= max_crossings {
                             return V::ZERO;
                         }
