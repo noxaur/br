@@ -629,6 +629,45 @@ def pixel_filter_box_width():
     material(plane(.35, (-.07, .05, 0)), "Emission", Color=(1, .5, .2), Strength=3.)
 
 
+@case(samples=64, abs_tol=.003, rel_tol=.005, records=("world ",))
+def maketx_environment():
+    """Blender maketx stores linear RGBA as R, channel1, channel2 and channel3."""
+    import bpy
+    import numpy as np
+    import OpenImageIO as oiio
+    root = Path(sys.argv[sys.argv.index("--") + 1])
+    path = root / "sky.exr"
+    spec = oiio.ImageSpec(64, 32, 4, oiio.HALF)
+    spec.channelnames = ("R", "channel1", "channel2", "channel3")
+    spec.tile_width = spec.tile_height = 32
+    spec.attribute("Software", "Blender maketx v0")
+    spec.attribute("blender:SourceColorSpace", "scene_linear")
+    pixels = np.empty((32, 64, 4), dtype=np.float32)
+    pixels[:] = (2., .25, .75, 1.)
+    pixels[:, :, 1] += np.arange(32)[:, None] / 32
+    output = oiio.ImageOutput.create(str(path))
+    if not output.open(str(path), spec) or not output.write_image(pixels) or not output.close():
+        raise RuntimeError(output.geterror())
+    path = path.rename(path.with_suffix(".tx"))
+    scene = bpy.context.scene
+    scene.camera.rotation_euler.x = math.pi/2
+    tree = scene.world.node_tree
+    env = tree.nodes.new("ShaderNodeTexEnvironment")
+    env.image = bpy.data.images.load(str(path))
+    env.image.colorspace_settings.name = "Linear Rec.709"
+    tree.links.new(env.outputs["Color"], tree.nodes["Background"].inputs["Color"])
+
+
+@case(samples=64, abs_tol=.003, rel_tol=.005)
+def maketx_environment_graph():
+    """Ray-dependent strength routes the environment through the shader graph."""
+    import bpy
+    maketx_environment()
+    tree = bpy.context.scene.world.node_tree
+    path = tree.nodes.new("ShaderNodeLightPath")
+    tree.links.new(path.outputs["Is Camera Ray"], tree.nodes["Background"].inputs["Strength"])
+
+
 @case(samples=1024, abs_tol=.02, rel_tol=.08)
 def area_spread():
     """scene/light.cpp normalize_spread, kernel/light/area.h: an area light with a 30 degree Spread lights a

@@ -308,3 +308,19 @@ for path in Path("build").glob("recheck-camera_*/*.pfm"):
         print(path, compare(path.with_name("cycles.pfm"), path))
 PY
 ```
+
+### World sun channel replay
+
+Blender maketx stores this linear EXR tile as R, channel1, channel2 and
+channel3. The Blender pixel buffer repeats R in all three color slots.
+Reading the source channels restores the green and blue environment radiance.
+The live `maketx-environment` case exercises that layout with a vertical
+gradient to check row order.
+
+On Mac CPU the eight 2048 spp pairs above reproduce +7.95% with the grayscale
+export. Using the same Cycles images and renderer seeds, the corrected export
+gives +2.03% (standard error 1.15 percentage points, five positive pairs).
+Mean RGB changes from (0.4722, 0.4722, 0.4722) to (0.4722, 0.4621, 0.4198)
+against (0.4630, 0.4530, 0.4112). RMSE between the two averaged images
+falls from 0.3523 to 0.3249. All eight individual images still exceed the
+existing limit. Keep the world sun request open.
