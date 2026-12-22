@@ -11,6 +11,14 @@ struct GlassFilter {
     float baseIor;
     int sheet; // +1 reflection, -1 transmission, zero ordinary glass
 };
+// Clamp each axis before computing the geometric mean, as in Cycles.
+BR_FN float glassWidth(GlassFilter g, float alpha, float floorAlpha) {
+    if (!(g.aspect>0) || g.aspect==1) return g.alpha;
+    float x=alpha/g.aspect, y=alpha*g.aspect;
+    x=x<floorAlpha ? floorAlpha : x>1 ? 1 : x;
+    y=y<floorAlpha ? floorAlpha : y>1 ? 1 : y;
+    return sqrt(x*y);
+}
 // See spectrum::sample. The observer and illuminant interpolate separately.
 BR_FN float dispersiveFresnel(float f,float eta,float base) {
     if(base==0) return f;

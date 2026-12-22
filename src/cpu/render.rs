@@ -3531,7 +3531,16 @@ impl World<'_> {
                         dp += h.t * spread;
                         // Cycles widens the compact differential by the geometric
                         // mean of the two microfacet widths, scaled by Filter Glossy.
-                        let width = if diffuse { 1. } else { filter.alpha };
+                        let width = if diffuse {
+                            1.
+                        } else if filter.aspect > 0. && filter.aspect != 1. {
+                            let axis = |a: f64| a.clamp(alpha_floor, 1.);
+                            (axis(alpha as f64 / filter.aspect)
+                                * axis(alpha as f64 * filter.aspect))
+                            .sqrt()
+                        } else {
+                            filter.alpha
+                        };
                         spread = spread.max(strength.min(1.) * width);
                         o = p + ng
                             * (if reflected { 1e-7 } else { -1e-7 }

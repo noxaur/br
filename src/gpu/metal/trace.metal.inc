@@ -1833,7 +1833,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         previousExcluded=excluded;
                         lightRay=gs.diffuse ? 4 : gs.reflect ? 1 : 2;
                         lightPdf=e.pdf;
-                        rayDD=max(rayDD,min(1.f,j.filter_glossy)*(gs.diffuse ? 1.f : gf.alpha));
+                        rayDD=max(rayDD,min(1.f,j.filter_glossy)*(gs.diffuse ? 1.f : glassWidth(gf,alpha,alphaFloor)));
                         noMis=true;
                         worldMask=worldVisibility(worldFlags,gs.diffuse ? 32 : gs.reflect ? 64 : 128);
                         if(cameraPath && !gs.diffuse && !gs.reflect && alpha<=glassLimit) ++glassDepth;
