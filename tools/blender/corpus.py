@@ -265,7 +265,7 @@ def export(folder, view):
     original = sys.argv
     try:
         sys.argv = [str(script), "--", str(folder / "scene.br"), "--report",
-                    str(folder / "compatibility.json")]
+                    str(folder / "compatibility.json"), "--grease-pencil"]
         if view:
             sys.argv.extend(["--eye", view])
         runpy.run_path(str(script), run_name="__main__")

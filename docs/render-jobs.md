@@ -126,3 +126,19 @@ with and without hit clamping. The live room and blocker controls run with
 ```sh
 python3 tests/cycles_live.py build/br-metal --only light-max-bounces --only cast-shadow-off --strict
 ```
+
+## Evaluated Grease Pencil layers
+
+The job bridge requests `--grease-pencil` from the exporter. Standalone
+exports without this option retain the skipped-object warning. The option
+turns visible perspective and orthographic drawings into camera-only
+triangles. Simple fills use the drawing's fill IDs. A cyclic outline with
+no fill ID stays hollow. Line radii, vertex colors and opacity come from
+the evaluated drawing, with a smooth opacity fade below a pixel. Lit layers
+use diffuse shading and unlit ones use emission.
+
+This approximates Blender's separate drawing composite. Joins, caps, dots,
+material randomization, lighting, partial transparency and painter order
+can differ. Masks, multiple contours of one fill, holdouts and textured
+or gradient paints generate warnings. Run `python3 tests/render_jobs.py
+build/br --seed 595210` to replay a thin outline and its filled counterpart.

@@ -2004,7 +2004,7 @@ class ShaderGraph:
             return self.emit("z", point)
         if output == "Camera":
             return point
-        frame = camera.data.view_frame(scene=scene)
+        camera_frame = camera.data.view_frame(scene=scene)
         if camera.data.type == "ORTHO":
             a, _, c, _ = frame
             projected = point
@@ -4633,7 +4633,7 @@ def window_checker(scene, socket):
     if pixels.min() < 0:
         raise ValueError("negative checker radiance")
     peak = max(1., float(pixels.max()))
-    frame = camera.data.view_frame(scene=scene)
+    camera_frame = camera.data.view_frame(scene=scene)
     view = camera.matrix_world.normalized().inverted().to_3x3()
     rows = []
     for axis in (0, 1):
@@ -4753,6 +4753,7 @@ def film_settings(scene):
 
 
 STEREO_EYE = None
+PENCIL_GEOMETRY = False
 
 
 def camera_line(scene, endpoints=True, transform=None, film=None):
@@ -5073,7 +5074,7 @@ def dicing_target(scene, modifier, world):
         return lambda p: modifier.adaptive_object_edge_length
     camera = scene.cycles.dicing_camera or scene.camera
     view = camera.matrix_world.normalized().inverted() @ world
-    frame = camera.data.view_frame(scene=scene)
+    camera_frame = camera.data.view_frame(scene=scene)
     left, right = min(v.x for v in frame), max(v.x for v in frame)
     bottom, top = min(v.y for v in frame), max(v.y for v in frame)
     r = scene.render
@@ -5110,7 +5111,7 @@ def dicing_footprint(scene):
     r = scene.render
     width = max(1, r.resolution_x * r.resolution_percentage // 100)
     height = max(1, r.resolution_y * r.resolution_percentage // 100)
-    frame = camera.data.view_frame(scene=scene)
+    camera_frame = camera.data.view_frame(scene=scene)
     left, right = min(v.x for v in frame), max(v.x for v in frame)
     bottom, top = min(v.y for v in frame), max(v.y for v in frame)
     rows = [tuple(row) for row in camera.matrix_world.normalized().inverted()][:3]
@@ -6882,6 +6883,172 @@ def raycast_records(mesh, triangle, names):
             yield " graph_attr " + f(*(x for i in indices[attr.domain] for x in attribute_value(attr, i)))
 
 
+def pencil_geometry(ob, mw, scene, mats, tris):
+    """Tessellate evaluated polygon fills and camera-facing ink ribbons."""
+    from mathutils.geometry import tessellate_polygon
+    from types import SimpleNamespace
+
+    camera = scene.camera
+    if camera.data.type not in {"ORTHO", "PERSP"}:
+        raise ValueError("Grease Pencil needs a perspective or orthographic camera")
+    view = camera.matrix_world.to_3x3().col[2].normalized()
+    eye = camera.matrix_world.translation
+    camera_frame = camera.data.view_frame(scene=scene)
+    pixels = scene.render.resolution_y * scene.render.resolution_percentage / 100
+    density = pixels / (max(v.y for v in camera_frame) - min(v.y for v in camera_frame))
+
+    def coverage(point, radius):
+        # Blender fades ink narrower than one pixel with smoothstep(0, 1, width).
+        width = 2 * radius * density
+        if camera.data.type == "PERSP":
+            width *= abs(camera_frame[0].z) / max(1e-8, (eye - point).dot(view))
+        t = min(1, max(0, width))
+        return t*t*(3 - 2*t)
+
+    rank = 0
+    materials = {}
+
+    def surface(rgb, alpha, lit):
+        key = (*rgb, alpha, lit)
+        if key not in materials:
+            name = "ink%d" % len(mats)
+            materials[key] = name
+            if alpha >= 1:
+                color = f(*rgb)
+                mats[name] = (color if lit else "0 0 0 emission " + color + " nomis novolume") + " noshadow"
+            else:
+                closure = "closure_diffuse ink" if lit else "closure_emission ink one"
+                mats[name] = ("0 0 0 noshadow\n"
+                              f"node {name} ink color {f(*rgb)}\n"
+                              f"node {name} clear color 1 1 1\n"
+                              f"node {name} one value 1\n"
+                              f"node {name} opacity value {f(alpha)}\n"
+                              f"node {name} paint {closure}\n"
+                              f"node {name} veil closure_transparent clear\n"
+                              f"node {name} surface closure_mix opacity veil paint\n"
+                              f"bind {name} surface surface")
+        return materials[key]
+
+    def triangle(mat, a, b, c):
+        if (b-a).cross(c-a).length_squared > 1e-24:
+            tris.append("tri " + mat + " " + f(*a, *b, *c))
+
+    def paint(material, vertex):
+        return tuple(a + (b-a)*vertex[3] for a, b in zip(material[:3], vertex[:3]))
+
+    def vertices(stroke, resolution):
+        controls = list(stroke.points)
+        if stroke.curve_type == 1 or len(controls) < 2:
+            return controls
+        if stroke.curve_type not in {0, 2}:
+            raise ValueError("unsupported Grease Pencil spline")
+        # Sample Catmull-Rom and Bezier spans before building the ribbon.
+        span = len(controls) if stroke.cyclic else len(controls) - 1
+        def point(i):
+            return controls[i % len(controls) if stroke.cyclic else min(max(i, 0), span)]
+        result = []
+        for i in range(span):
+            a, b = point(i), point(i+1)
+            p, q = a.position, b.position
+            if stroke.curve_type == 2:
+                h, k = Vector(a.handle_right.position), Vector(b.handle_left.position)
+            else:
+                h = p + (q - point(i-1).position) / 6
+                k = q - (point(i+2).position - p) / 6
+            for j in range(resolution):
+                t = j / resolution
+                u = 1 - t
+                result.append(SimpleNamespace(
+                    position=p*u**3 + h*(3*u*u*t) + k*(3*u*t*t) + q*t**3,
+                    radius=u*a.radius + t*b.radius, opacity=u*a.opacity + t*b.opacity,
+                    vertex_color=tuple(u*x+t*y for x, y in zip(a.vertex_color, b.vertex_color))))
+        if not stroke.cyclic:
+            result.append(controls[-1])
+        return result
+
+    for layer in ob.data.layers:
+        frame = layer.current_frame()
+        if layer.hide or not frame or not layer.opacity:
+            continue
+        if layer.blend_mode != "REGULAR" or layer.use_masks and layer.mask_layers:
+            raise ValueError("Grease Pencil masks or nonlinear blending")
+        transform = mw @ layer.matrix_local
+        scale = sum(abs(x) for x in transform.to_scale()) / 3
+        fills = set()
+        resolutions = frame.drawing.attributes.get("resolution")
+        for index, stroke in enumerate(frame.drawing.strokes):
+            if not stroke.points:
+                continue
+            slot = ob.material_slots[stroke.material_index] if stroke.material_index < len(ob.material_slots) else None
+            style = slot.material.grease_pencil if slot and slot.material else None
+            if not style:
+                # Geometry Nodes may emit curves without a material slot.
+                style = SimpleNamespace(hide=False, is_fill_visible=False, is_stroke_visible=True, stroke_style="SOLID",
+                                        mode="LINE", color=(0., 0., 0., 1.))
+            if style.hide:
+                continue
+            if getattr(style, "use_stroke_holdout", False) or getattr(style, "use_fill_holdout", False):
+                raise ValueError("Grease Pencil holdout")
+            rank += 1
+            resolution = resolutions.data[index].value if resolutions else 12
+            if not 1 <= resolution <= 1024 or len(stroke.points) * resolution > 1000000:
+                raise ValueError("Grease Pencil resolution exceeds supported range")
+            samples = vertices(stroke, resolution)
+            points = [transform @ v.position for v in samples]
+            if ob.data.stroke_depth_order == "2D":
+                # Maintain painter order for coplanar strokes without
+                # changing their projected coordinates.
+                points = [p + ((eye-p) if camera.data.type == "PERSP" else view) * (2e-6*rank) for p in points]
+            # Since Blender 5.3, the material visibility flags are separate
+            # from the drawing's fill IDs. A zero fill ID is outline-only.
+            if stroke.fill_id and style.is_fill_visible and len(points) >= 3:
+                if stroke.fill_id in fills:
+                    raise ValueError("multi-contour Grease Pencil fill")
+                fills.add(stroke.fill_id)
+                if style.fill_style != "SOLID":
+                    raise ValueError("textured or gradient Grease Pencil fill")
+                rgba = style.fill_color
+                alpha = rgba[3] * layer.opacity * stroke.fill_opacity
+                if alpha > 0:
+                    mat = surface(paint(rgba, stroke.fill_color), alpha, layer.use_lights)
+                    for a,b,c in tessellate_polygon([points]):
+                        triangle(mat, points[a], points[b], points[c])
+            if style.is_stroke_visible:
+                if style.stroke_style != "SOLID" or style.mode not in {"LINE", "DOTS", "BOX"}:
+                    raise ValueError("unsupported Grease Pencil stroke style")
+                if style.mode != "LINE" or len(points) == 1:
+                    right = camera.matrix_world.to_3x3().col[0].normalized()
+                    up = view.cross(right)
+                    count = 4 if style.mode == "BOX" else 12
+                    for center, v in zip(points, samples):
+                        alpha = style.color[3] * layer.opacity * v.opacity
+                        if style.mode != "BOX":
+                            alpha *= coverage(center, scale * v.radius)
+                        if alpha <= 0:
+                            continue
+                        mat = surface(paint(style.color, v.vertex_color), alpha, layer.use_lights)
+                        radius = scale * v.radius * (math.sqrt(2) if count == 4 else 1)
+                        ring = []
+                        for j in range(count):
+                            angle = math.tau*j/count + (math.pi/4 if count == 4 else 0)
+                            ring.append(center + (right*math.cos(angle) + up*math.sin(angle))*radius)
+                        for j in range(count):
+                            triangle(mat, center, ring[j-1], ring[j])
+                    continue
+                for i in range(0 if stroke.cyclic else 1, len(points)):
+                    a,b = points[i-1], points[i]
+                    va, vb = samples[i-1], samples[i]
+                    axis = (b-a).cross(view).normalized()
+                    ra,rb = axis*(scale*va.radius), axis*(scale*vb.radius)
+                    alpha = style.color[3] * layer.opacity * .5 * (
+                        va.opacity * coverage(a, scale * va.radius) +
+                        vb.opacity * coverage(b, scale * vb.radius))
+                    if alpha > 0:
+                        mat = surface(paint(style.color, va.vertex_color), alpha, layer.use_lights)
+                        triangle(mat, a-ra, a+ra, b+rb)
+                        triangle(mat, a-ra, b+rb, b-rb)
+
+
 def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
@@ -7132,6 +7299,19 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
+            if PENCIL_GEOMETRY and ob.type == "GREASEPENCIL":
+                if not layer.use_grease_pencil or not ob.visible_camera:
+                    continue
+                start = len(tris)
+                try:
+                    pencil_geometry(ob, mw, dg.scene_eval, mats, tris)
+                except ValueError as exc:
+                    warn("object %s: %s" % (ob.name, exc))
+                if len(tris) > start:
+                    tris.insert(start, "object %d nodiffuse noglossy notransmission novolume" % objects)
+                    objects += 1
+                    tris.append("object -1")
+                continue
             message = "object %s: Grease Pencil skipped, its strokes are not exported" % ob.name
             if message not in EXPORT_WARNINGS:
                 warn(message)
@@ -8579,6 +8759,8 @@ def compatibility_report(path, scene_path):
         issue("adaptive_sampling", "manual", "Use --adaptive with a relative error target")
     if scene.view_settings.view_transform != "Raw":
         issue("view_transform", "manual", "Linear by default. --view agx uses the base sRGB display without a look")
+    if PENCIL_GEOMETRY and any(ob.type == "GREASEPENCIL" for ob in scene.objects):
+        issue("grease_pencil", "approximated", "Tessellated strokes and fills, approximate joins, lighting and depth ordering")
     if scene.render.use_freestyle:
         issue("freestyle", "unsupported", "Freestyle strokes are not exported")
     if scene.render.use_compositing and scene.use_nodes and getattr(scene, "compositing_node_group", None):
@@ -8635,6 +8817,9 @@ def compatibility_report(path, scene_path):
 if __name__ == "__main__":
     a = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     report = None
+    if "--grease-pencil" in a:
+        PENCIL_GEOMETRY = True
+        a.remove("--grease-pencil")
     if "--eye" in a:
         index = a.index("--eye")
         if index + 1 >= len(a) or a[index + 1] not in {"left", "right"}:
@@ -8648,7 +8833,7 @@ if __name__ == "__main__":
         report = a[index + 1]
         del a[index:index + 2]
     if not a or a[0].startswith("--") or a[1:] not in ([], ["--sample-clamp"]):
-        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp] [--report PATH]")
+        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp] [--grease-pencil] [--report PATH]")
     if report and {os.path.realpath(report), os.path.realpath(report + ".tmp")} & {
             os.path.realpath(a[0]), os.path.realpath(a[0] + ".tmp"), os.path.realpath(bpy.data.filepath)}:
         raise SystemExit("report path must differ from scene paths")

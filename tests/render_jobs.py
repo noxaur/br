@@ -71,6 +71,28 @@ def create(folder, seed):
     save("refused")
     scene.cycles.shading_system = False
     camera.type = "PERSP"
+    # A separate evaluated drawing with a seeded position over black.
+    cube.hide_render = True
+    bpy.ops.object.grease_pencil_add(type="EMPTY")
+    ink = bpy.context.object
+    layer = ink.data.layers[0]
+    layer.use_lights = False
+    drawing = (layer.current_frame() or layer.frames.new(scene.frame_current)).drawing
+    drawing.add_strokes([4])
+    stroke = drawing.strokes[0]
+    stroke.cyclic = True
+    offset = random.Random(seed ^ 0x4750).uniform(-.25, .25)
+    for point, (x, y) in zip(stroke.points, ((-1,-1), (1,-1), (1,1), (-1,1))):
+        point.position = (.6*x + offset, .6*y, 0)
+        point.radius = .03
+    style = ink.material_slots[0].material.grease_pencil
+    style.fill_color = (.8, .2, .1, 1)
+    style.color = (.8, .2, .1, 1)
+    save("outline")
+    stroke.fill_id = 1
+    save("drawing")
+    bpy.data.objects.remove(ink, do_unlink=True)
+    cube.hide_render = False
     scene.camera = None
     bpy.ops.object.select_all(action="DESELECT")
     cube.select_set(True)
@@ -104,7 +126,7 @@ def check(folder, args):
     cmd = [args.blender, "-b", "--factory-startup", "-Y", "--offline-mode", "-t", "2",
            "--python-exit-code", "1", "-P"]
     run(*cmd, __file__, "--", folder, str(args.seed))
-    for name in ("refused", "layers", "bake", "pinhole"):
+    for name in ("refused", "layers", "bake", "pinhole", "outline", "drawing"):
         dest = folder / name
         run(*cmd, ROOT / "tools/blender/corpus.py", "--", folder / (name + ".blend"), dest,
             "--root", folder, "--size", "32", "--spp", "32", "--depth", "9", "--seed", str(args.seed),
