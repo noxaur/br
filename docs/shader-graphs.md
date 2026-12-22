@@ -116,11 +116,11 @@ its defining scope. A direct runtime path, occlusion or geometry iteration count
 Blender's constant-count diagnostic and forwards the initial values. Eevee-only outputs
 are disconnected in Cycles and the exporter reports the affected socket.
 
-## Mesh queries
+## Geometry queries
 
-A surface program may use triangle queries from a normal chain, an emission
-branch or another value expression. The two records below cast a ray from
-the shading point and compute a beveled normal for object 7.
+A surface program may use geometry queries from a normal chain, an emission
+branch or another value expression. The example casts a ray, computes a
+beveled normal and measures ambient occlusion on object 7.
 
 ```text
 node paint p position
@@ -129,6 +129,8 @@ node paint reach value 2
 node paint result raycast p dir reach 7 2 0
 node paint radius value 0.05
 node paint rounded bevel radius 7 8
+node paint axis normal
+node paint ao occlusion reach axis 7 0 16
 ```
 
 `raycast` takes a position, direction, maximum ray parameter, source object
@@ -147,8 +149,16 @@ An object with a trailing `noraycast` is invisible to global queries.
 
 Missing hit data reads as zero. The exporter reserves space for named hit
 attributes together with local attributes within the eight corner slots.
-Queries currently require triangle geometry. They use the exported position
-sample and do not interpolate the hierarchy between shutter samples.
+The hierarchy includes triangles, ribbons, round segments and spheres.
+Each shutter interval uses the evaluated instance poses for that interval.
+Curve hits use the ray parameter even for non-unit directions.
+
+`occlusion` takes a distance, normal, object number, flags and 1–128 samples.
+Bit 0 restricts the query to the same object and bit 1 reverses the normal.
+Global occlusion uses shadow visibility. The returned triple contains the
+fraction of unblocked cosine-weighted rays in each component. The sampler
+uses hit barycentrics to vary the azimuth and elevation at each shading point.
+The originating face is excluded by matching its object and corner positions.
 
 `bevel` takes a scalar radius, object number and 1–128 samples. The interpreter
 projects cubic disk samples along three axes and weights the local intersections

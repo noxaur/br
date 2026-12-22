@@ -22,8 +22,6 @@
 - Match Cycles bump differentials for glass and displaced tangent-space normal maps.
 - Isolate the spot-light contributions after glossy bounces in the Light Path Ray Depth scene with paired Filter Glossy controls.
 - Support volume boundaries on open water surfaces and degenerate volume-only sediment geometry where Cycles defines them.
-- Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
-- Evaluate Ambient Occlusion per hit instead of the vertex bake: `tests/cycles_live.py --only ao-coarse-mesh` gives br 0.915 against Cycles 0.848 on a coarse cube (#27).
 
 ## Cycles correctness
 
