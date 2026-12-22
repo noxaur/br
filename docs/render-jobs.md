@@ -27,6 +27,7 @@ The following records extend the existing camera grammar.
 
 | Record | Meaning |
 | --- | --- |
+| `camera_response R G B dRdu dGdu dBdu dRdv dGdv dBdv` | RGB gain at the lower left and its two raster derivatives |
 | `mirrorball` | Reflect a parallel ray about the visible hemisphere |
 | `equisolid FOV W H F` | Field of view in degrees, sensor dimensions and focal length in mm |
 | `fisheye_polynomial FOV W H K0 K1 K2 K3 K4` | Blender radial polynomial with a constant term and four coefficients |
@@ -48,8 +49,19 @@ It matches internal single-closure shader adapters by tokens and socket
 signature. Supported closures include diffuse, Oren–Nayar, reflection,
 refraction, transparency, translucency and isotropic volume scattering.
 Custom camera support reduces bounded straight-line affine raster arithmetic
-to a centred perspective camera with a fixed axial offset. It rejects
-general calls, external source, traces and programmable depth of field.
+to a centred perspective camera with a fixed axial offset and affine RGB
+throughput. Two closed thin-lens patterns use concentric disk sampling
+with either explicit settings or the camera's focus and aperture attributes.
+The camera compiler checks every branch and parameter before replacing
+the disk helper with a built-in lens. It rejects active procedural swirl,
+general calls, external source and traces.
+
+The optional `camera_response` record uses normalized bottom-up raster
+coordinates. The gain must stay between zero and one million throughout
+the film. The renderer clips negative extrapolated gain outside the film
+and applies it to each Combined sample before tracing. Geometry passes
+do not inherit the gain. Try `python3 tests/camera_film.py build/br
+--blender none --seed 646415` for a seeded pixel-by-pixel replay.
 
 The candidate uses br graph operations and camera records. For these cases
 the reference uses Cycles with trusted OSL templates generated from the
@@ -153,7 +165,8 @@ triangulated mesh and projects them onto the shading plane at each hit.
 
 The `sampler tabulated_film` record selects the first two dimensions of
 Blender 5.3's tabulated Sobol sequence. The exporter uses it for static
-cameras with ordinary scrambling distance and no explicit jitter. This
+panoramic cameras and scenes without light records, with ordinary
+scrambling distance and no explicit jitter. This
 changes film coordinates only. The light and scattering draws still use
 br's path sampler. A range uses the full sample count to define the table
 and each sample's absolute index, including on GPU. Run

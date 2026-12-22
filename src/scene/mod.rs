@@ -464,6 +464,7 @@ pub struct Scene {
     /// Opt into the Cycles 5.3 background Automatic sequence and Box filter.
     pub cycles_box: bool,
     pub tabulated_film: bool,
+    pub camera_response: Option<[V; 3]>,
     pub world: V,
     /// Equirectangular map modulated by world RGB, shared with surface textures.
     pub environment: Option<Image>,
@@ -1302,6 +1303,18 @@ impl Parser {
                     }
                 }
                 self.camera = true;
+            }
+            "camera_response" if s.camera_response.is_none() => {
+                let terms = [f.vec(), f.vec(), f.vec()];
+                let [bias, du, dv] = terms;
+                for corner in [bias, bias + du, bias + dv, bias + du + dv] {
+                    if !corner.array().iter().all(|v| (0.0..=1e6).contains(v)) {
+                        return Err(error(
+                            "camera_response outside the finite nonnegative range",
+                        ));
+                    }
+                }
+                s.camera_response = Some(terms);
             }
             "sampler" => {
                 let mode = f.word();

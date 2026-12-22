@@ -1275,7 +1275,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float3 o=primary.origin,d=primary.direction;
         // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
         float rayDP=primary.dp+primary.clip*primary.dd,rayDD=primary.dd;
-        float3 weight=1;
+        float3 weight=primary.response;
         int worldFlags=int(data[5].z);
         float worldMask=worldVisibility(worldFlags,2);
         float minPdf=3.4e38f;

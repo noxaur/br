@@ -131,6 +131,22 @@ def check(args, folder):
         assert all(map(math.isfinite, pixels))
         return pixels
 
+    # A raster-dependent camera response must scale individual radiance
+    # samples, preserving unweighted geometry and coverage channels.
+    gain = random.Random(args.seed ^ 0xA35).uniform(.25, .85)
+    response = f"camera_response 0 1 {gain} 1 0 0 0 -1 0"
+    weighted = folder / "response.br"
+    weighted.write_text("camera 0 0 1 0 0 0 0 1 0 45 pixel_jitter offset -.5 -.5\n"
+                        "world 1 1 1\n" + response + "\n")
+    pixels = render(scene=weighted, spp=1)
+    for i in range(SIZE*SIZE):
+        y, x = divmod(i, SIZE)
+        expected = ((x+.5)/SIZE, 1-(y+.5)/SIZE, gain)
+        assert math.dist(pixels[3*i:3*i+3], expected) < 2e-6, (i, pixels[3*i:3*i+3], expected)
+    assert render(response, "--pass", "normal") == render("", "--pass", "normal")
+    for invalid in (response+"\n"+response, "camera_response 1 1 1 0 -2 0 0 0 0", "camera_response 0 0"):
+        render(invalid, invalid=True)
+
     # Red and green lights are colocated between parallel diffuse planes.
     # With depth two, a limit of one must reproduce unrestricted sampling.
     # A zero limit must remove only red indirect illumination.

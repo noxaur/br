@@ -2545,7 +2545,13 @@ impl World<'_> {
         let mut survival = 1.;
         let mut glass_depth = 0;
         let mut light = V::ZERO;
-        let mut throughput = V::splat(1.);
+        let mut throughput = match (s.pass, s.camera_response) {
+            (Pass::Combined, Some([base, du, dv])) => {
+                // Wide reconstruction filters can sample beyond the film.
+                (base + du * ray.window.0 + dv * ray.window.1).max(V::ZERO)
+            }
+            _ => V::splat(1.),
+        };
         // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
         let (mut o, mut d, mut spread) = (ray.origin, ray.direction, ray.dd);
         let mut dp = ray.dp + ray.clip * ray.dd;

@@ -4202,11 +4202,18 @@ def material_params(mat, images, graph=None):
                         notes = ["%s, ignoring normal input" % e]
                     # Preserve a complete specialized export (including MikkTSpace).
                     # Before dropping a layer, try the entire typed Normal graph.
-                    if notes and direct_graph is not None:
+                    # The compact noise bump record stores a mesh triangle's
+                    # object-space coordinates. Points instead evaluate the
+                    # complete height graph at the hit and displaced samples.
+                    point_bump = bump and graph is not None and graph.ob.type == "POINTCLOUD"
+                    if (notes or point_bump) and direct_graph is not None:
                         try:
                             direct_graph.bind(n.inputs["Normal"], "normal")
                         except ValueError as reason:
-                            notes[-1] += " (Normal graph: %s)" % reason
+                            if notes:
+                                notes[-1] += " (Normal graph: %s)" % reason
+                            else:
+                                notes.append("point bump graph: %s" % reason)
                         else:
                             normal = bump = None
                             notes = []
@@ -4809,7 +4816,7 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         try:
             model = osl_subset.camera_model(cam, aspect)
             if isinstance(model, dict):
-                height, offset = 2., 0.
+                _, height, offset = model.get("perspective", (2., 2., 0.))
             else:
                 _, height, offset = model
         except (ValueError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
@@ -4835,7 +4842,16 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     if cam.type == "CUSTOM" and isinstance(model, dict):
         if cam.shift_x or cam.shift_y:
             line += " shift " + f(cam.shift_x, cam.shift_y)
-        line += "\ncube_cross " + f(model["cross"])
+        if "cross" in model:
+            line += "\ncube_cross " + f(model["cross"])
+        else:
+            base, du, dv = model["response"]
+            if model.get("resolution_weight"):
+                base = (0., 0., (r.resolution_x + r.resolution_y)*r.resolution_percentage/25600)
+            line += "\ncamera_response " + f(*base, *du, *dv)
+            if model.get("lens"):
+                radius, focus, ratio = model["lens"]
+                line += "\nlens " + f(radius, focus) + " aperture " + f(0, 0, ratio)
     elif cam.shift_x or cam.shift_y:
         # view_frame corners (top right, bottom right, bottom left, top left) already apply shift with
         # sensor fit and frame aspect, so the frame center over its full width and height is the br shift.
@@ -4913,7 +4929,7 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         else:
             line += "\npanorama " + f(*(round(math.degrees(x), 5) for x in (
                 cam.longitude_min, cam.longitude_max, cam.latitude_min, cam.latitude_max)))
-    if cam.dof.use_dof:
+    if cam.dof.use_dof and cam.type != "CUSTOM":
         dof = cam.dof
         focus = dof.focus_distance
         if dof.focus_object:
@@ -8624,9 +8640,13 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         distant_glass = (any(kind.startswith("closure_glass") for kind in closures)
                          and sum(line.startswith("sun ") for line in lights) == 1
                          and all(line.startswith(("sun ", "shade sun ")) for line in lights))
-        if emission_only or glass or veil or distant_glass:
+        if emission_only or glass or veil or distant_glass or scene.camera.data.type == "CUSTOM":
             lines.append("sampler cycles_5_3_box")
-    if (cy.sampling_pattern == "TABULATED_SOBOL" and not getattr(cy, "use_pixel_jitter", False)
+    # Align panoramic environment lookups and unlit film probes. For
+    # lit perspective views, keep the film and light-selection draws
+    # together until the path dimensions are available too.
+    if ((scene.camera.data.type == "PANO" or not lights)
+            and cy.sampling_pattern == "TABULATED_SOBOL" and not getattr(cy, "use_pixel_jitter", False)
             and not scene.render.use_motion_blur and cy.scrambling_distance == 1
             and not cy.auto_scrambling_distance):
         lines.append("sampler tabulated_film")

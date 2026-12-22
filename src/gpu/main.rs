@@ -1006,6 +1006,13 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         scene.radial.map(|x| x as f32),
         scene.stereo.unwrap_or_default().map(|x| x as f32),
     ]);
+    let identity = [Vec3::splat(1.), Vec3::ZERO, Vec3::ZERO];
+    let response = if scene.pass == br::Pass::Combined {
+        scene.camera_response.unwrap_or(identity)
+    } else {
+        identity
+    };
+    data.extend(response.map(frame));
     if !scene.filter_table.is_empty() {
         // The pixel filter table, four entries per frame; its offset sits in the camera frame 5 z.
         let at = count(data.len())?;

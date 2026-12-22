@@ -67,6 +67,11 @@ def create(folder, seed):
     camera.custom_shader = program
     scene.cycles.shading_system = True
     save("pinhole")
+    weighted = program.as_string().replace("direction = normalize",
+        "throughput = color(p.x, 1.0-p.y, .35+p.y*.25); direction = normalize")
+    program.clear()
+    program.write(weighted)
+    save("weighted")
     program.write("\n#include \"untrusted.h\"\n")
     save("refused")
     scene.cycles.shading_system = False
@@ -134,7 +139,7 @@ def check(folder, args):
     cmd = [args.blender, "-b", "--factory-startup", "-Y", "--offline-mode", "-t", "2",
            "--python-exit-code", "1", "-P"]
     run(*cmd, __file__, "--", folder, str(args.seed))
-    for name in ("refused", "layers", "bake", "pinhole", "outline", "drawing", "gradient"):
+    for name in ("refused", "layers", "bake", "pinhole", "weighted", "outline", "drawing", "gradient"):
         dest = folder / name
         run(*cmd, ROOT / "tools/blender/corpus.py", "--", folder / (name + ".blend"), dest,
             "--root", folder, "--size", "32", "--spp", "32", "--depth", "9", "--seed", str(args.seed),

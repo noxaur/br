@@ -1197,7 +1197,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   CameraRay primary=primaryRay(data,data+job.camera_offset,sx,sy,job.width,job.height,lensU,lensV,cyclesBoxMode);
   if(primary.dd<0) return;
   path.window=make_float2(.5f*(1+sx),.5f*(1+sy));
-  P3 o=primary.origin, d=primary.direction, T=mk(1,1,1), L=mk(0,0,0);
+  P3 o=primary.origin, d=primary.direction, T=primary.response, L=mk(0,0,0);
   inside=cameraInteriors(media,nmOut,nmAll,o,inside);
   nm=inside ? nmAll : nmOut;
   // Clip Start moves the origin only. Ray length and the footprint still count from the lens.

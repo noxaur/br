@@ -2,7 +2,7 @@
 // u,v are an independent aperture sample in the unit square.
 BR_SHADER(
 struct CameraRay {
-    BR_VEC origin, direction;
+    BR_VEC origin, direction, response;
     float dp, dd, clip, far;
 };
 // kernel/util/lookup_table.h lookup_table_read on the 1024-entry pixel filter table (four per frame).
@@ -24,6 +24,11 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
     float projection=lens[0].x, radius=lens[0].y, focus=lens[0].z;
     CameraRay result;
     result.origin=eye;
+    result.response=BR_GET(lens[8])+BR_GET(lens[9])*(.5f*(x+1.f))+BR_GET(lens[10])*(.5f*(y+1.f));
+    // Wide reconstruction filters can sample beyond the film.
+    if(result.response.x<0) result.response.x=0;
+    if(result.response.y<0) result.response.y=0;
+    if(result.response.z<0) result.response.z=0;
     result.dp=0;
     result.clip=0;
     // Clip End (lens[5].y, 0 for none) as a distance from the lens: camera depth, or distance for panoramas.
