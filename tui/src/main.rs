@@ -38,21 +38,25 @@ fn protocol(request: &str) -> ImageProtocol {
 
 fn effective_mode(app: &App, requested: ImageProtocol) -> ImageProtocol {
     use ImageProtocol::*;
+    let available = |mode| match mode {
+        Sixel if app.session().resolution().is_none() => Blocks,
+        _ => mode,
+    };
     if requested != Auto {
-        return requested;
+        return available(requested);
     }
     if let Ok(caps) = app.session().capabilities() {
         if caps.multiplexer == opentui::native::Multiplexer::Tmux {
             return Blocks;
         }
         if caps.image_protocol != Auto {
-            return caps.image_protocol;
+            return available(caps.image_protocol);
         }
         if caps.flags.contains(CapabilityFlags::KITTY_GRAPHICS) {
             return Kitty;
         }
         if caps.flags.contains(CapabilityFlags::SIXEL) {
-            return Sixel;
+            return available(Sixel);
         }
     }
     Blocks
@@ -129,10 +133,12 @@ impl Dashboard {
 
 fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let opt: Options = serde_json::from_str(&env::args().nth(1).ok_or("use ./br tui")?)?;
-    let app = App::new(AppOptions {
+    let mut options = AppOptions {
         light_theme: None,
         ..Default::default()
-    })?;
+    };
+    options.host.terminal.mouse = opentui::native::MouseTracking::Off;
+    let app = App::new(options)?;
     let requested = protocol(&opt.image);
     let mode = effective_mode(&app, requested);
     let image = ImageView::new(&app).absolute().protocol(requested);
@@ -159,22 +165,23 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     panel.update(Dashboard::start);
     let timer = panel.clone();
     app.set_interval(Duration::from_millis(40), move |cx| {
-        if timer.with(|d| d.job.is_some()) {
+        let mode = effective_mode(cx.app(), requested);
+        if timer.with(|d| d.job.is_some() || d.mode != mode) {
             timer.update(|d| {
-                d.mode = effective_mode(cx.app(), requested);
+                d.mode = mode;
                 d.tick(cx.app());
             });
         }
     });
     let keys = panel.clone();
     app.on_key(move |cx, key| {
-        if key.matches("q") || key.matches("ctrl+c") {
+        if matches!(key.code, KeyCode::Char('q' | 'Q')) || key.matches("ctrl+c") {
             cx.quit();
             return;
         }
         keys.update(|d| match key.code {
-            KeyCode::Char('c') | KeyCode::Escape => d.job = None,
-            KeyCode::Char('r') if d.job.is_none() => d.start(),
+            KeyCode::Char('c' | 'C') | KeyCode::Escape => d.job = None,
+            KeyCode::Char('r' | 'R') if d.job.is_none() => d.start(),
             KeyCode::Char(ch @ ('+' | '=' | '-')) => {
                 d.exposure = (d.exposure + if ch == '-' { -0.5 } else { 0.5 }).clamp(-12., 12.);
                 d.preview(cx.app());

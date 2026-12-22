@@ -64,6 +64,7 @@ class Display:
 
     def feed(self, chunk):
         # Strip complete graphics commands before passing the text layer to pyte.
+        assert not re.search(rb"\x1b\[\?100[023]h", self.pending + chunk), "mouse tracking enabled"
         self.pending += chunk
         end = self.pending.rfind(b"\x1b[?2026l")
         if end >= 0:
@@ -107,8 +108,8 @@ def terminal(*args, term="xterm-256color", program=""):
         os.close(fd)
 
 
-def quit_view(fd, proc, kitty=False):
-    os.write(fd, b"q")
+def quit_view(fd, proc, kitty=False, key=b"q"):
+    os.write(fd, key)
     reset = bytearray()
     while select.select([fd], [], [], 5)[0]:
         try:
@@ -225,6 +226,19 @@ def main():
         with terminal(*args, "--spp", "3", program="iTerm.app") as (fd, proc, view, expect):
             assert "Sixel" in expect("Complete") and len(set(view.sixels)) > 1
             assert quit_view(fd, proc) == 0
+
+        # Sixel needs pixel dimensions. A late terminal reply can change the
+        # actual image protocol even after the final sample has been saved.
+        for flags in [(), ("--image", "sixel")]:
+            with terminal(*args, "--spp", "1", *flags) as (fd, proc, view, expect):
+                text = expect("Complete")
+                assert "Blocks" in text and ("▀" in text or "▄" in text)
+                os.write(fd, b"\x1b[4;680;1100t\x1b[?1;2;4c")
+                expect("Sixel")
+                os.write(fd, b"=")
+                expect("+0.5 EV")
+                assert view.sixels
+                assert quit_view(fd, proc, key=b"Q") == 0
 
         previous = frame.read_bytes()
         with terminal(*args, "--spp", "32", term="xterm-kitty") as (fd, proc, view, expect):

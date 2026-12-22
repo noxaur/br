@@ -1,4 +1,5 @@
 """Locate or install the native archive matching the pinned OpenTUI Rust crate."""
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -30,7 +31,10 @@ def library():
         sys.exit(f"Unsupported OpenTUI platform {target}. Set OPENTUI_LIB_DIR to a local build.")
     name = f"opentui-native-v{VERSION}-{target}"
     dest = Path("build", name).resolve()
-    if not dest.is_dir():
+    with dest.with_name(name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if dest.is_dir():
+            return dest
         url = f"https://github.com/anomalyco/opentui/releases/download/v{VERSION}/{name}.zip"
         print(f"Downloading {url}", file=sys.stderr)
         with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
