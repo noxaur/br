@@ -694,13 +694,9 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     if(a*a<1e-10f || albedo<1e-5f) albedo=0;
                     f=albedo*shaderUnit(higher(r[int(leaf.y)],higher(r[int(leaf.z)],r[int(leaf.w)])));
                 }
-                BR_VEC spec=white;
-                if(kind==8 && nodes[3*i+2].y!=0) {
-                    spec=BR_VEC{shaderUnit(r[int(leaf.y)]),shaderUnit(r[int(leaf.z)]),shaderUnit(r[int(leaf.w)])};
-                    tr=white;
-                }
+                if(kind==8 && nodes[3*i+2].y!=0) tr=white;
                 weights[int(arg.x)] = weights[int(arg.x)] + w*(white*(1-amount)+tr*(amount*(1-f)));
-                weights[i] = w*spec*(amount*albedo);
+                weights[i] = w*(amount*albedo);
                 if (scatter) total += higher(weights[i].x,higher(weights[i].y,weights[i].z));
             } else if (kind >= 4 || (kind == 1 && arg.w != 0)) {
                 if (kind==5 && (int(arg.z)&8) && ctx.path.depth>0) {
@@ -858,6 +854,10 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 } else if (kind==8 || kind==9) {
                     result.metallic = 0;
                     if (kind==8) {
+                        if(extra.y!=0) {
+                            result.edgeLoss=BR_VEC{1-shaderUnit(r[int(leaf.y)]),1-shaderUnit(r[int(leaf.z)]),
+                                                   1-shaderUnit(r[int(leaf.w)])};
+                        }
                         result.coatIor = lower(higher(r[int(extra.x)],1),1000);
                         result.base = BR_VEC{};
                     } else result.sheen = higher(result.roughness,.001f);
@@ -890,7 +890,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                             float phi = r[kind==11 ? int(extra.y) : int(arg.z)>>16]*6.28318530718f;
                             result.tangent = axis*cos(phi)+cross(n,axis)*sin(phi);
                             float amount = r[kind==11 ? int(extra.x) : (int(arg.z)>>8)&255];
-                            if(kind==5 && !(result.glassFlags&4)) {
+                            if((kind==5 && !(result.glassFlags&4)) || (kind==11 && result.glossy)) {
                                 amount=lower(.99f,higher(-.99f,amount));
                                 result.aspect = amount<0 ? 1+amount : 1/(1-amount);
                             } else result.aspect = sqrt(1-.9f*shaderUnit(amount));

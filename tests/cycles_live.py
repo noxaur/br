@@ -467,12 +467,25 @@ def bump_glossy_terminator():
     bpy.context.object.rotation_euler = (math.radians(80), 0, math.radians(90))
 
 
-@case(samples=512, abs_tol=.01, rel_tol=.05, open="B8")
+@case(samples=512, abs_tol=.01, rel_tol=.05)
 def glossy_fresnel():
     """kernel/svm/closure.h:596: Glossy BSDF has no Fresnel, so a dark Color stays dark at grazing angles. br
-    exports it as a Schlick metal, which brightens toward white at the rim of a sphere under a white world."""
+    should retain that color at the rim of a sphere under a white world."""
     world(1, 1, 1)
     material(sphere(1.4), "BsdfAnisotropic", Color=(.3, .3, .3), Roughness=.2)
+
+
+@case(samples=2048, abs_tol=.02, rel_tol=.06)
+def glossy_anisotropy():
+    """Opposite signs swap the narrow and wide axes of the Glossy highlight."""
+    world(.05, .05, .05)
+    lamp("POINT", (0., -2., 3.), 120., shadow_soft_size=.35)
+    for x, amount in ((-.8, -.55), (.8, .55)):
+        tree, out = graph(sphere(.75, (x, 0, 0)))
+        bsdf = node(tree, "BsdfAnisotropic", Color=(.3, .6, .9), Roughness=.45,
+                    Anisotropy=amount, Rotation=.125, _distribution="GGX")
+        bsdf.inputs["Tangent"].default_value = (1., 0., 0.)
+        link(tree, bsdf, out)
 
 
 @case(samples=1024, abs_tol=.02, rel_tol=.04, step=1, records=("pixel_filter",))
@@ -525,7 +538,7 @@ def conductor_fresnel():
     bsdf.inputs["Extinction"].default_value = (3.0, 3.0, 3.0)
 
 
-@case(samples=512, abs_tol=.01, rel_tol=.05, open="B19")
+@case(samples=512, abs_tol=.01, rel_tol=.05)
 def specular_tint_grazing():
     """kernel/svm/closure.h Principled: Specular Tint scales F0 only, f90 stays white, so a black tint still
     reflects at grazing angles; the metallic F82 edge tint comes from Specular Tint too."""
@@ -773,6 +786,19 @@ def oren_nayar():
     bsdf = node(tree, "BsdfDiffuse", Color=(.3, .7, .9))
     noise = node(tree, "TexNoise", Scale=4.)
     link(tree, noise, bsdf, "Fac", "Roughness")
+    link(tree, bsdf, out)
+
+
+@case(samples=2048, abs_tol=.02, rel_tol=.06, records=("bind ",))
+def principled_diffuse_roughness():
+    """Check both a rough base below a dielectric layer and a linked, specular-free base."""
+    world(.12, .15, .18)
+    sun = lamp("SUN", energy=3., angle=.05)
+    sun.rotation_euler = (math.radians(20), 0, math.radians(10))
+    material(sphere(.75, (-.8, 0, 0)), Base_Color=(.9, .4, .2), Diffuse_Roughness=1.)
+    tree, out = graph(sphere(.75, (.8, 0, 0)))
+    bsdf = node(tree, "BsdfPrincipled", Base_Color=(.3, .7, .9), Specular_IOR_Level=0.)
+    link(tree, node(tree, "TexNoise", Scale=4.), bsdf, "Fac", "Diffuse Roughness")
     link(tree, bsdf, out)
 
 

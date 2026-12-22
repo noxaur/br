@@ -33,9 +33,7 @@
 
 Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
 
-- Give Glossy BSDF a Fresnel-free lobe and its own anisotropy mapping (B8).
 - Render lights with Cast Shadow off or a light Max Bounces on CUDA and Metal. Both GPU renderers refuse them today and name the CPU renderer.
-- Match Specular Tint at grazing angles and the metallic edge tint (B19).
 - Match unnormalized legacy tangent frames (B20). Map Range with equal From values, the 256-entry Constant Ramp table and the Bump strength clamp now match live Cycles.
 - Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.
 - Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
@@ -51,7 +49,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Media and geometry
 
 - Match a volume box whose face lies in a lit surface: `tests/cycles_live.py --only fog-on-floor --strict` gives br 0.91 against Cycles 0.56.
-- Export Principled BSDF Diffuse Roughness as the Oren-Nayar diffuse lobe. The Diffuse BSDF already does (`tests/cycles_live.py --only oren-nayar`); the Principled export still stops on it.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Export Sky Texture worlds whose Background Strength depends on the ray, such as a Light Path factor. A mapped Vector on the Preetham and Hosek-Wilkie skies and a constant linked Strength now bake (`tests/cycles_live.py --only sky-mapped`).
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.

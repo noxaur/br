@@ -714,10 +714,6 @@ class ShaderGraph:
             return ("optics", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), inv_abbe,
                     read(inputs[amount]), read(inputs[rotation]), direction)
 
-        def anisotropic(base, metallic, roughness, amount, rotation):
-            return leaf("anisotropic" + multi, base, metallic, roughness,
-                        read(inputs[amount]), read(inputs[rotation]), tangent_axis(), *normal, *film())
-
         multi = "_multi" if getattr(node, "distribution", None) == "MULTI_GGX" else ""
         medium = "_medium" if cycles_volume(self.material) else ""
         if medium:
@@ -790,12 +786,16 @@ class ShaderGraph:
             if thin and (inputs["Thin Wall"].is_linked or medium or active("Anisotropic") or
                          active("Transmission Dispersion Scale") or active("Subsurface Weight")):
                 raise ValueError("Thin Wall needs a constant switch, isotropic transmission and no volume or SSS")
-            if active("Diffuse Roughness"):
-                raise ValueError("unsupported Principled Diffuse Roughness on %s" % node.name)
+            rough_diffuse = active("Diffuse Roughness")
             base, metallic, rough = (read(inputs[k]) for k in ("Base Color", "Metallic", "Roughness"))
             level = inputs["Specular IOR Level"]
             custom = custom_specular(node)
             diffuse = "diffuse_weight" if inputs["Base Color"].is_linked else "diffuse"
+            def diffuse_lobe():
+                if rough_diffuse:
+                    return leaf("oren_nayar", base, read(inputs["Diffuse Roughness"]), *normal)
+                return leaf(diffuse, base, *normal)
+
             def dielectric(child):
                 eta = read(inputs["IOR"])
                 one = self.constant(1)
@@ -806,24 +806,29 @@ class ShaderGraph:
                 return leaf("specular", child.id, read(inputs["Specular Tint"]), one, rough, eta, *normal)
             # Separate the conductor before transmission and diffusion.
             # They replace only the dielectric portion of the base layer.
-            separate = active("Transmission Weight") or active("Subsurface Weight") or level.default_value == 0 or custom
+            separate = (active("Transmission Weight") or active("Subsurface Weight") or
+                        level.default_value == 0 or custom or rough_diffuse)
             def opaque(m):
+                tint = inputs["Specular Tint"]
+                edge = (("f82", node.distribution.lower(), read(tint))
+                        if tint.is_linked or min(tint.default_value[:3]) < 1 else ())
                 if active("Anisotropic"):
-                    return anisotropic(base, m, rough, "Anisotropic", "Anisotropic Rotation")
-                return leaf("principled" + multi, base, m, rough, *normal, *film())
+                    return leaf("anisotropic" + multi, base, m, rough, read(inputs["Anisotropic"]),
+                                read(inputs["Anisotropic Rotation"]), tangent_axis(), *normal, *edge, *film())
+                return leaf("principled" + multi, base, m, rough, *normal, *edge, *film())
             if separate:
                 if active("Subsurface Weight"):
                     sss = subsurface(base, "Subsurface ", node.subsurface_method)
-                    result = mix(read(inputs["Subsurface Weight"]), leaf(diffuse, base, *normal), sss)
+                    result = mix(read(inputs["Subsurface Weight"]), diffuse_lobe(), sss)
                     if custom:
                         result = dielectric(result)
                     elif level.default_value:
                         result = leaf("coat", result.id, self.constant((1, 1, 1)), self.constant(1), rough,
                                       read(inputs["IOR"]), *normal)
-                elif custom:
-                    result = dielectric(leaf(diffuse, base, *normal))
+                elif custom or (rough_diffuse and level.default_value):
+                    result = dielectric(diffuse_lobe())
                 else:
-                    result = leaf(diffuse, base, *normal) if not level.default_value else opaque(self.constant(0))
+                    result = diffuse_lobe() if not level.default_value else opaque(self.constant(0))
                 if active("Transmission Weight"):
                     if thin:
                         glass = leaf("sheet", base, read(inputs["IOR"]), rough, read(inputs["Specular Tint"]),
@@ -3282,7 +3287,7 @@ def packed_channel(socket, *, require_data=True):
 
 # Principled inputs outside the exported model: the zero-Metallic dielectric layer opts in only when each is at
 # its off value (a constant 0, Alpha a constant 1). Sockets missing from older Blender versions are off.
-UNMODELLED_LAYERS = (("Transmission Weight", 0.0), ("Sheen Weight", 0.0),
+UNMODELLED_LAYERS = (("Diffuse Roughness", 0.0), ("Transmission Weight", 0.0), ("Sheen Weight", 0.0),
                      ("Subsurface Weight", 0.0), ("Thin Film Thickness", 0.0), ("Anisotropic", 0.0),
                      ("Alpha", 1.0))
 

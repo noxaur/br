@@ -33,7 +33,7 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 | B2 (fixed) | Principled GGX alpha has a floor of 0.01 | Highlight peak at roughness 0.05: br 88.4, Cycles 1415 (16×). At 0.03: 123× | Measured |
 | B3 | Direct and indirect clamps apply to each sampled contribution and export by default. Light selection probabilities can still differ outside point-only scenes. | Area and point controls both return 0.2 | Controls |
 | B6 (fixed) | Glossy closures do not raise a shading normal that reflects below the surface | Metal with a 55° tilted normal under a unit world: br 0.002, Cycles about 0.5 | Measured, Cycles value estimated |
-| B8 | Glossy BSDF exports as a Schlick metal | Colour 0.3 at cos 0.2: br 0.53, Cycles 0.30 (+77%) | Source |
+| B8 (fixed) | Glossy uses constant reflectance and signed anisotropy | White-world sphere mean 0.64 in both renderers | Live controls |
 | B10 (fixed) | The pixel filter is never exported | Default Blackman-Harris 1.5 px puts 11.9% of an edge into the next pixel. br puts 0 | Source |
 | B4 (fixed) | `--pass depth` stored ray distance and averaged samples | Plane 5 units away at 90° field of view: br up to 8.29, Cycles 5 | Measured |
 | B5 (fixed) | `--pass normal` stored the triangle's winding normal | Back face seen from +z: br −1, Cycles +1. Smooth and bumped normals are lost too | Measured |
@@ -46,7 +46,7 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 | B17 (fixed) | Translucent scatter counts as a diffuse bounce | Differs when Transmission and Diffuse bounces differ, and leaks a world hidden from transmission | Source |
 | B18 (fixed) | The bump shadowing term scales glossy closures | 30° tilt at cos 0.1: glossy darker by a factor 0.61, Cycles 1 | Source |
 | B9 (fixed) | Polygonal aperture is turned by π/n | Three blades: blur skewness +0.54 in br, −0.54 in Cycles (corner on the opposite side) | Measured |
-| B19 | Specular Tint scales the whole dielectric Fresnel, and metallic edge tint is dropped | Tint 0 at cos 0.1: br 0, Cycles about 0.39 | Likely |
+| B19 (fixed) | Specular Tint controls dielectric F0 and metallic F82 | Grazing spheres mean 0.7532 against 0.7534 at seed 361 | Live control |
 | B12 (fixed) | A spot sphere light applies its cone to points inside the sphere | Floor point inside the sphere, outside the cone: br 0.041, Cycles 0.159 | Measured |
 | B20 (partly fixed) | Small node differences | Scalar Map Range with equal From values: br `to_min`, Cycles 0. Constant Color Ramp switches up to 1/255 early. Legacy tangent normal maps normalize the interpolated normal. Negative Bump strength is not clamped | Source |
 | B21 (partly fixed) | Film and camera gaps | Far clip, denoising albedo and normal definitions, adaptive stopping rule, panorama shift on the short axis, 16-step shutter, aperture blades 1 or 2 rejected | Source |
@@ -58,8 +58,7 @@ pass live Cycles cases in `tests/cycles_live.py` or controls in `tests/cycles_co
 and br 0.7258 (`tests/cycles_correctness_blender.py`). B15 is fixed on CPU; CUDA and Metal refuse Cast Shadow off and light
 Max Bounces with a diagnostic. For B20, live Cycles renders `to_min` for equal From values and clamps a negative Bump
 strength, as br does; the Constant ramp now steps on the 256-entry table; legacy tangent frames remain. For B21, Clip End
-and 1- or 2-blade apertures are fixed. B3, B8, B13, B14, B16 and B19 remain open; `tests/cycles_live.py` reports B8, B14
-and B19 as `OPEN`.
+and 1- or 2-blade apertures are fixed. The live suite now enforces `glossy-fresnel`, `glossy-anisotropy` and `specular-tint-grazing`.
 
 Found and fixed by live Cycles cases in the same pass, on CPU, CUDA and Metal sources:
 
@@ -394,6 +393,6 @@ that two workers agree on rendered pixels.
 - The [high-sample follow-up](corpus-screen.md#eight-independent-sun-pairs) found a persistent brightness error in `image_mipmap/image_mipmap_world_sun`. Its cause remains open.
 - The Metal mismatches of the earlier report and its row-by-row list were not available for comparison.
 - No exporter finding (B8, B10, B11, B14, B15, B19, B20) was executed. Each needs a Blender host: build the node or light, export, and compare with live Cycles.
-- B6 has no exact expected value, and B16, B19 and B21 have no case at all. Their scenes need shader graphs or Blender.
+- B6 has no exact expected value, and B16 and B21 have no closed-form case. Their scenes need shader graphs or Blender.
 - CUDA and Metal ports were compared with CPU only where a case ran or a line is cited.
 - Guiding, light tree selection, OSL, light and shadow linking internals, cryptomatte and shadow catchers were not audited. Holdout and shadow catcher are refused by the exporter.
