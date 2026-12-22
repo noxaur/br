@@ -60,7 +60,8 @@ BR_FN BR_VEC ribbonHit(BR_VEC a, BR_VEC b, BR_VEC radii, BR_VEC o, BR_VEC d, flo
         BR_VEC q=ao+d*t, x=sphereAxis(d);
         float h=r*r-dot(q,q);
         if(h<0) return miss;
-        BR_VEC hit={dot(q,x)/r,dot(q,cross(d,x))/r,t-sqrt(h/dd)};
+        float dt=sqrt(h/dd);
+        BR_VEC hit={dot(q,x)/r,dot(q,cross(d,x))/r,t<dt ? t+dt : t-dt};
         return hit;
     }
     float den=dot(side,side);

@@ -240,6 +240,26 @@ mat light 0 0 0 emission 10000 5000 2500
     check("taper", "strand light 8 2 0 -.04 2 .01 0 .04 2 .03 round", 8/math.pi, 512, .09)
     # Large enough that a BSDF can find it often. This checks both MIS weights.
     check("large-sphere", "sphere light 0 0 2 1", 2500, 1024, 12)
+    check("inside-sphere", "sphere light 0 0 0 3", 10000, 1024, 75)
+    # The solid angle is smaller than the spacing of doubles near one.
+    check("narrow", "strand light 8 2 0 -4e-9 1 1e-9 0 4e-9 1 1e-9 round",
+          16e-14/math.pi, 1024, 2e-15)
+    # A ray below the elbow hits only its spherical join. Its world-space
+    # x exceeds the threshold even though both segment axes end at x=1.
+    join = tmp / "join.br"
+    join.write_text("""camera 1.195 -.015 3 1.195 -.015 2 0 1 0 .01
+world 0 0 0
+mat lamp 0 0 0 emission 1 1 1
+node lamp p position
+node lamp x x p
+node lamp edge value 1.19
+node lamp offset sub x edge
+node lamp mask ceil offset
+bind lamp emission_strength mask
+strand lamp 8 3 0 0 2 .2 1 0 2 .2 1 1 2 .2 round
+""")
+    if any(abs(c-1) > 1e-5 for pixel in render.file(join, 8, 8, 4, 2, seed) for c in pixel):
+        raise AssertionError("round join did not evaluate emission at the ray hit")
     # Red sphere plus a green triangle of area .002, centered near x=.5.
     # The latter projects with two cosine factors, one on each surface.
     mixed = tmp / "mixed.br"
@@ -261,6 +281,11 @@ def frozen(render, g, seed, tmp):
         path = tmp / f"frozen-{state}.br"
         path.write_text(frozen_scene(g, state))
         means[state] = umbra(render.file(path, LINK_SIZE, LINK_SIZE, 256, 4, seed))
+    ribbon = tmp / "linked-ribbon.br"
+    ribbon.write_text(frozen_scene(g, "linked").replace(".35 .2 0 .06\n", ".35 .2 0 .06 ribbon\n"))
+    rgb, _ = umbra(render.file(ribbon, LINK_SIZE, LINK_SIZE, 256, 4, seed))
+    if not all(math.isfinite(c) and c > 0 for c in rgb):
+        raise AssertionError(f"linked ribbon: invalid radiance {rgb}")
     dark("hand-written unlinked scene", means["unlinked"][0])
     close("hand-written linked umbra against no slab", means["linked"][0], means["noslab"][0], .05)
     close("hand-written linked film against no slab", means["linked"][1], means["noslab"][1], .03)

@@ -281,7 +281,7 @@ __device__ __forceinline__ int sampleEmitter(const V* em, float u, float v, floa
 // the radiance, or with a nonzero w (a one-based Map Range, negative when unclamped) Emission Color times
 // the Map Range of the mr texel's blue channel. Out of line so BSDF hits and light samples share one body.
 static __device__ __noinline__ P3 emittedAt(const V* data, const V* corners, int ntri, int h, float2 uv,
-                                             P3 d, ShaderPath path, float dp = 0) {
+                                             P3 position, P3 d, ShaderPath path, float dp = 0) {
   V e = data[__float_as_int(data[1].w) + h];
   P3 le = mk(e);
   if (int k = __float_as_int(e.w)) {
@@ -292,7 +292,7 @@ static __device__ __noinline__ P3 emittedAt(const V* data, const V* corners, int
     if (k > 0) strength = fminf(fmaxf(strength, fminf(m.z, m.w)), fmaxf(m.z, m.w));
     le = le * strength;
   }
-  return (int(data[5].z) & 1024) ? shaderEmission(data, corners, ntri, h, uv, le, d, path, dp) : le;
+  return (int(data[5].z) & 1024) ? shaderEmission(data, corners, ntri, h, uv, le, position, d, path, dp) : le;
 }
 // Area density of light-sampling triangle h, from the emitter table em (ascending triangles); 0 if absent.
 __device__ __forceinline__ float emitterDensity(const V* em, int h) {
@@ -720,7 +720,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
           float strength = fmaxf(gate[0].z, gate[0].y + gate[0].x * float(path.diffuse));
           for (int n=1; n<=2; ++n) strength *= float(path.portals)>gate[n].x ? gate[n].z : gate[n].y;
           e = c*c*strength;
-        } else e = emittedAt(data, corners, job.ntri, li, lb, l, lightPath(path,crossings,r,false));
+        } else e = emittedAt(data, corners, job.ntri, li, lb, x+sample.offset, l, lightPath(path,crossings,r,false));
         P3 tr = transmittance(media, nmOut, x, l, r);
         if (passOn)
           tr = tr * lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, l, r, inside, 0, nullptr, li,false,path,emitterGroup(data,li));
@@ -892,7 +892,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
                   P3 le=mk(0,0,0);
                   if(target<0) {
                       if(!(int(data[5].z)&64)) le=worldRadiance(data,wi)*skyFactor(data,wi,arrival);
-                  } else if(__float_as_int(data[1].w)!=0) le=emittedAt(data,corners,job.ntri,target,uv,wi,arrival);
+                  } else if(__float_as_int(data[1].w)!=0) le=emittedAt(data,corners,job.ntri,target,uv,p+wi*end,wi,arrival);
                   int count=inside ? nmAll : nmOut;
                   P3 light=transmittance(media,count,p,wi,end,inside,4)*le;
                   if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
@@ -1381,7 +1381,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (emitterGroup(data,lamp)!=bit || !__float_as_int(data[1].w)) continue;
       ShaderPath q=path;
       q.distance=pathDistance-t+distance;
-      P3 le=emittedAt(data,corners,job.ntri,lamp,bary,d,q,rayDP+distance*rayDD);
+      P3 le=emittedAt(data,corners,job.ntri,lamp,bary,o+d*distance,d,q,rayDP+distance*rayDD);
       if (em && !noMis) {
         const V* lt=tri+4*lamp;
         float pdf=emitterPdf(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,o-d*(pathDistance-t),d,q.distance,emitterDensity(em,lamp));
@@ -1394,7 +1394,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 beforeEmission=L;
     if(holdout && !hasTint) { coverage-=filmMeanRGB(T); break; }
     if (!holdout && sk >= 0 && __float_as_int(data[1].w)) {
-      P3 le = emittedAt(data, corners, job.ntri, h, uv, d, shaderPath, rayDP + t*rayDD);
+      P3 le = emittedAt(data, corners, job.ntri, h, uv, o+d*t, d, shaderPath, rayDP + t*rayDD);
       if (b > 0 && !noMis && em && fmaxf(le.x, fmaxf(le.y, le.z)) > 0.0f) {
         // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
         // Triangles missing from the table (zero probability) keep full weight.
@@ -2177,7 +2177,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       P3 tl=sample.offset;
       float d2 = dot(tl, tl), dist = sqrtf(d2);
       P3 wl = tl * (dist>0 ? 1.0f / dist : 0.f);
-      P3 e = sample.pdf>0 && li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
+      P3 e = sample.pdf>0 && li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, p+tl, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
       if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
         float c = ms.hair.kind ? 1.0f : dot(n, wl);
         float shadow = mapped && c > 0.0f ? (glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) : 1.0f, ts;

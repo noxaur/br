@@ -430,7 +430,7 @@ int sampleEmitter(device const float4 *em,float u,float v,thread float2 &lb,thre
 // the radiance, or with a nonzero w (a one-based Map Range, negative when unclamped) Emission Color times
 // the Map Range of the mr texel's blue channel. BSDF hits and light samples share it.
 float3 emittedAt(device const float4 *data,device const float4 *corners,int ntri,int h,float2 uv,
-                 float3 d,ShaderPath path,float dp=0) {
+                 float3 position,float3 d,ShaderPath path,float dp=0) {
     float4 e=data[as_type<int>(data[1].w)+h];
     float3 le=e.xyz;
     if(int k=as_type<int>(e.w)) {
@@ -441,7 +441,7 @@ float3 emittedAt(device const float4 *data,device const float4 *corners,int ntri
         if(k>0) strength=clamp(strength,min(m.z,m.w),max(m.z,m.w));
         le*=strength;
     }
-    return (int(data[5].z)&1024) ? shaderEmission(data,corners,ntri,h,uv,le,d,path,dp) : le;
+    return (int(data[5].z)&1024) ? shaderEmission(data,corners,ntri,h,uv,le,position,d,path,dp) : le;
 }
 
 // Box media (medium.rs, contract v1; cuda_trace.cuh has the same code). data[5] =
@@ -904,7 +904,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
                     float strength=max(gate[0].z,gate[0].y+gate[0].x*float(path.diffuse));
                     for(int n=1;n<=2;n++) strength*=float(path.portals)>gate[n].x ? gate[n].z : gate[n].y;
                     e=c*c*strength;
-                } else e=emittedAt(data,maps,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false));
+                } else e=emittedAt(data,maps,j.ntri,li,lb,x+ep.offset,l,lightPath(path,path.transparent,r,false));
                 float3 tr=transmittance(media,nmOut,x,l,r);
 #ifdef BR_WATER
                 tr*=lightPass(j,tris,
@@ -1052,7 +1052,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                             float3 le=float3(0);
                             if(target<0) {
                                 if(!(int(data[5].z)&64)) le=worldRadiance(data,wi)*skyFactor(data,wi,arrival);
-                            } else if(as_type<int>(data[1].w)!=0) le=emittedAt(data,corners,j.ntri,target,uv,wi,arrival);
+                            } else if(as_type<int>(data[1].w)!=0) le=emittedAt(data,corners,j.ntri,target,uv,p+wi*end,wi,arrival);
                             int count=inside ? nmAll : nmOut;
                             float3 light=transmittance(media,count,p,wi,end,inside,4)*le;
                             if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
@@ -1553,7 +1553,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(emitterGroup(data,lamp)!=bit || !as_type<int>(data[1].w)) continue;
                 ShaderPath p=path;
                 p.distance=pathDistance-dist+t;
-                float3 le=emittedAt(data,corners,j.ntri,lamp,bary,d,p,rayDP+t*rayDD);
+                float3 le=emittedAt(data,corners,j.ntri,lamp,bary,o+d*t,d,p,rayDP+t*rayDD);
                 if(em && !noMis) {
                     device const float4 *lt=tris+4*lamp;
                     float pdf=emitterPdf(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,o-d*(pathDistance-dist),d,p.distance,emitterDensity(em,lamp));
@@ -1566,7 +1566,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             float3 beforeEmission=sum;
             if(holdout && !hasTint) { coverage-=filmMeanRGB(weight); break; }
             if(!holdout && as_type<int>(data[1].w)) {
-                float3 le=emittedAt(data,corners,j.ntri,i,uv,d,shaderPath,rayDP+dist*rayDD);
+                float3 le=emittedAt(data,corners,j.ntri,i,uv,o+d*dist,d,shaderPath,rayDP+dist*rayDD);
                 if(bounce>0 && em && !noMis && max3(le.x,le.y,le.z)>0) {
                     // BSDF hit on a light-sampled emitter: weight against its light density in solid angle.
                     // Triangles missing from the table (zero probability) keep full weight.
@@ -2455,7 +2455,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 l=ep.offset;
                 float r2=dot(l,l),r=sqrt(r2);
                 if(r>0) l/=r;
-                float3 e=ep.pdf>0 && li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
+                float3 e=ep.pdf>0 && li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,o+ep.offset,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
                     float cosine=ms.hair.kind ? 1.f : dot(n,l);
                     float shadow=mapped && cosine>0 ? (glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l)) : 1.f;

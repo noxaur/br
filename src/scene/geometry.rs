@@ -150,7 +150,9 @@ impl Triangle {
                 return None;
             }
             let x = sphere_axis(d);
-            return Some((t - (h / dd).sqrt(), q.dot(x) / r0, q.dot(d.cross(x)) / r0));
+            let dt = (h / dd).sqrt();
+            let hit = if t < dt { t + dt } else { t - dt };
+            return Some((hit, q.dot(x) / r0, q.dot(d.cross(x)) / r0));
         }
         if self.curve_flags < 2
             && let Some(tangents) = &self.curve_tangents

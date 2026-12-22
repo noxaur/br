@@ -276,6 +276,9 @@ pub fn cone(t: &Triangle, origin: V) -> (V, f64) {
 }
 
 pub fn solid_angle_pdf(t: &Triangle, density: f64, origin: V, dir: V, distance: f64) -> f64 {
+    if density == 0. {
+        return 0.;
+    }
     if t.curve_flags >= 2 {
         density / (std::f64::consts::TAU * cone(t, origin).1)
     } else {
