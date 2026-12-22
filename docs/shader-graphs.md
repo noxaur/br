@@ -162,7 +162,10 @@ normal receives the difference between the rounded and initial shading normals.
 A reflected transform reverses the exported U axis to keep the emitting side
 correct. The light shader reverses U again for the texture lookup so the
 gradient still follows the original local X axis. For straight-alpha sRGB
-TIFF tiles in a `.tx` file, Cycles associates alpha before decoding sRGB.
+TIFF tiles in an external `.tx` file, Cycles associates alpha and filters
+in encoded space. When the Alpha output is connected, it divides the
+filtered color by alpha before decoding sRGB. Packed images use Blender’s
+linear image loader.
 Blender exposes the image buffer already decoded and premultiplied.
 
 The pinned `image_mipmap_area_light` failure came from both effects. Cycles
@@ -180,12 +183,12 @@ python3 tests/area_texture.py build/br \
   build/area-replay --seed 237
 ```
 
-At 32 spp and 64 × 64, the previous CPU replay measured 1.39065 RMSE. Mac CPU now measures 0.03717
-with the cache off. The cache-on result was 0.03717 at the same size,
-0.06002 at 32 × 32 and 0.02748 at 128 × 128. At 256 spp, Linux and Mac
-CPU both measured 0.01109 at 64 × 64. The two `mirrored-area` cases in
+At 32 spp and 64 × 64, the [previous CPU replay](../tests/shader_domains_replay.json)
+measured 1.39065 RMSE. Mac CPU now measures 0.03603 with the cache off
+and 0.03603 with it on. The cache-on results were 0.06072 at 32 × 32
+and 0.02437 at 128 × 128. The five `mirrored-area` cases in
 [cycles_live](../tests/cycles_live.py) isolate UV orientation on camera
-and diffuse paths without the external fixture.
+and diffuse paths, midpoint filtering, linked alpha and packed images.
 
 ## Tabulated inputs
 
