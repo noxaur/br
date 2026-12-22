@@ -5,7 +5,6 @@
 - Run the OpenTUI terminal smoke suite on CUDA and Metal workers with the matching GPU renderer and Python pyte installed.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve the 32 spp failure of the 5° disk in `ellipse_light_spread` (RMSE 0.09432 against 0.06492 with MIS on and off). See [paired controls](docs/light-pairs.md).
 
@@ -30,7 +29,6 @@
 Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
 
 - Render lights with Cast Shadow off or a light Max Bounces on CUDA and Metal. Both GPU renderers refuse them today and name the CPU renderer.
-- Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
 - Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 
