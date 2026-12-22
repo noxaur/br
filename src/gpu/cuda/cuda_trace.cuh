@@ -938,7 +938,7 @@ static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
   // clamp active and keeps the channel sum and its reciprocal in range.
   if (fmaxf(fabsf(rgb.x), fmaxf(fabsf(rgb.y), fabsf(rgb.z))) > 1e35f) rgb = rgb * 0x1p-64f;
   float mean = (fabsf(rgb.x) + fabsf(rgb.y) + fabsf(rgb.z)) / 3.f;
-  return mean > cap ? rgb * (cap / mean) : rgb;
+  return mean > cap ? (rgb * (1.f / mean)) * cap : rgb;
 }
 
 // Lights hit directly by the segment o + t d, t in (0, tend), that follows a glass event (shade).
@@ -1277,7 +1277,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         P3 le = cameraLampPower(lamp,distance)*lampFactor(data,lamp,k,o,d,distance,path);
         if (lamp[0].w == 3.0f) le = le * spotAt(lamp, o, d * -1.0f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, distance, inside,rayKind));
-        L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap) : T * le);
+        float area = cameraLampArea(lamp);
+        L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap * area) : T * le) * (1.f / area);
       }
     }
     int lightEvent = lightRay;

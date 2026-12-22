@@ -1099,7 +1099,7 @@ float3 capHit(float3 rgb,float cap) {
     // As in CUDA, rescale extreme values before adding. The limit is at most 1e12.
     if(max3(abs(rgb.x),abs(rgb.y),abs(rgb.z))>1e35f) rgb*=0x1p-64f;
     float mean=(abs(rgb.x)+abs(rgb.y)+abs(rgb.z))/3;
-    return mean>cap ? rgb*(cap/mean) : rgb;
+    return mean>cap ? (rgb/mean)*cap : rgb;
 }
 
 // Solid-angle sampling of rectangle lights at Lambert vertices (render.rs rect_solid_angle, cuda_trace.cuh
@@ -1372,7 +1372,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
 #ifdef BR_MEDIA
                     if(nm) le=attenuate(le,transmittance(media,nm,o,d,t,inside,rayKind));
 #endif
-                    sum+=capHit(weight*le,cap);
+                    float area=cameraLampArea(lamp);
+                    sum+=capHit(weight*le,cap*area)/area;
                 }
             }
             if(lightEvent) {
