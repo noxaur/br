@@ -1101,7 +1101,14 @@ class ShaderGraph:
     def scalar_literal(self, value):
         if isinstance(self, EvaluatedGraph):
             return value.item() if value.size == 1 else None
-        return next((float(k[1]) for k, name in self.nodes.items() if name == value and k[0] == "value"), None)
+        for (op, *args), name in self.nodes.items():
+            if name == value:
+                if op == "integer":
+                    return int(args[0])
+                if op == "value":
+                    return float(args[0])
+                break
+        return None
 
     def static_integer(self, socket, path):
         value = self.scalar_literal(self.input(socket, path))
@@ -2796,6 +2803,8 @@ class EvaluatedGraph(ShaderGraph):
 
     def emit(self, op, *args):
         import numpy as np
+        if op == "integer":
+            return np.array([int(args[0])], dtype=np.int32)
         if op == "gamma":
             _, rgb, gamma = args
             return np.where(gamma == 0, 1, np.where(rgb > 0, np.maximum(rgb, 0)**gamma, rgb))
