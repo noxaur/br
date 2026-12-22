@@ -2,9 +2,20 @@
 
 The integrated Linux CPU run passed **760 of 844**, including **86 of 86**
 required scenes. It recorded 48 image failures, 18 omissions, 17 unsupported
-jobs and one ingestion error. The current ledger contains the complete
-Linux CPU group only. The four-backend intersection remains unverified.
-Use `--partial` with the Linux CPU reports to reproduce this interim ledger.
+jobs and one ingestion error. Mac CPU and Metal each passed 757 of 844,
+including 86 of 86 required, with 47 image failures, 17 omissions,
+17 unsupported jobs and six errors each. The superseded CUDA sweep stopped
+after 11 results, ten passing. The ledger keeps all 2,543 original rows
+and 22 replay outcomes. Use `--partial` with the three complete groups
+and four interrupted CUDA batch reports to reproduce this interim ledger.
+
+All six Mac ingestion failures repeated on both backends. The Bevel UVs
+changed by up to 5.96 × 10⁻⁸ between Blender evaluations. The exact replay
+requirement blocked comparison for `texture_coordinate_object`, a prior
+pass on both Mac backends. Metal also lost `denoise_passes_specular`
+at 0.04843 against 0.04736. Subsequent single-area sampling changes
+reduced its targeted Metal error to 0.00827. That measurement belongs
+to a later revision.
 
 See the [first four-backend comparison](render-job-first-run.md) for the earlier 717 shared passes and its separate ledger.
 
@@ -89,7 +100,7 @@ metrics, so the gains and losses can be counted without that artifact.
 
 ```sh
 python3 tools/render_ledger.py "$BASELINE/scenes.csv" render-jobs.csv \
-  --revision 2bc7da97516d4a32ac03f39c8d9b51ccee2cade2 \
+  --partial --revision 2bc7da97516d4a32ac03f39c8d9b51ccee2cade2 \
   --linux linux/*/report.json --mac mac/*/report.json \
   --linux-replay linux-retry/*/report.json --mac-replay mac-retry/*/report.json
 ```
