@@ -104,6 +104,13 @@ and image-emission records remain valid CLI inputs. Constant smooth Principled b
 use the compact glass instruction to keep the opaque and refracting fractions in one
 Fresnel and Filter Glossy decision. Linked and layered transmission uses surface closures.
 
+A Mix Shader can choose between two Ray Portal closures with a varying
+fractional factor. The exporter compiles the factor as a graph. The
+[portal test](../tests/portal_mix.py) uses the sign of world X to select
+25% or 75% of a mirrored exit. With seed 33001 it checks both halves of
+the exported image and the Cycles reference against the weighted sums
+of the two tinted emitters. The legacy radial mask is checked separately.
+
 For an Automatic Box camera, a signed radiance program with only emission,
 empty or Lambertian surroundings and no analytic lights can use the Cycles 5.3
 raster sampler. This matters for unbounded arithmetic such as division near
@@ -196,4 +203,5 @@ differ from direct evaluation.
 - Physical Metallic BSDF graphs carry `conductor DISTRIBUTION ETA K` before any film suffix. ETA and K are RGB nodes. F82 uses `f82 DISTRIBUTION EDGE_TINT` with an RGB tint. Glossy uses `glossy DISTRIBUTION` for constant reflectance. Beckmann and Ashikhmin-Shirley evaluate their own responses with a GGX sampling proposal.
 - Sheen uses the Cycles LTC tables. The directional albedo determines how much light reaches the layers below.
 - Subsurface graphs use `walk`, `legacy` or `skin` before anisotropy, IOR and roughness. Burley omits the walk parameters. The exporter scales Burley and Legacy radii by 0.25/π. Skin computes its radius per channel at the entry point.
-- RGB dispersion and dielectric thin film remain approximations. Metallic films integrate three Airy orders against the Cycles color matching functions. See the [stacked and conductor controls](../tests/surface_optics.py).
+- Principled transmission samples a wavelength from 380 to 780 nm at the first dispersive interface. The path reuses it for subsequent interfaces, including the back of a slab. The refractive index follows the Cauchy formula with the Fraunhofer d, F and C lines. The CIE 1931 observer and D65 illuminant give a signed linear Rec.709 weight. Standalone `closure_glass` with the legacy `optics` suffix still starts a path with a three-band sample. The [optics test](../tests/surface_optics.py) checks the distinct responses of both closures at an oblique edge.
+- Dielectric thin film remains an RGB approximation. Metallic films integrate three Airy orders against the Cycles color matching functions. See the [stacked and conductor controls](../tests/surface_optics.py).

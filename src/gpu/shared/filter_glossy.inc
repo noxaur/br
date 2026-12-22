@@ -8,10 +8,40 @@ struct GlassFilter {
     BR_VEC tangent, film;
     float aspect;
     bool refractionOnly, beckmann;
+    float baseIor;
     int sheet; // +1 reflection, -1 transmission, zero ordinary glass
 };
-BR_FN float dispersedIndex(float ior,float inverseAbbe,int channel) {
-    float wave=channel==0 ? .610f : channel==1 ? .545f : .450f;
+// See spectrum::sample. The observer and illuminant interpolate separately.
+BR_FN float dispersiveFresnel(float f,float eta,float base) {
+    if(base==0) return f;
+    float a=(eta-1)/(eta+1), b=(base-1)/(base+1);
+    float t=(f-a*a)/(1-a*a);
+    t=t<0 ? 0 : t>1 ? 1 : t;
+    return b*b*(1-t)+t;
+}
+struct SpectralDraw { float wave; BR_VEC rgb; };
+BR_FN SpectralDraw spectralDraw(BR_FRAME data,int count,float u,bool principled) {
+    if(!principled) {
+        int i=int(u*3);
+        return SpectralDraw{i==0 ? .610f : i==1 ? .545f : .450f,
+                            BR_VEC{i==0 ? 3.f:0.f,i==1 ? 3.f:0.f,i>=2 ? 3.f:0.f}};
+    }
+    BR_FRAME table=data+BR_BITS(data[0].w)+2*count;
+    float q=.97076333f*u+.021659159f;
+    float pdf=21.713484f*q*(1-q)*.4f/.97076333f;
+    float wave=.55548679f-log(1.f/q-1.f)/21.713484f;
+    wave=wave<.38f ? .38f : wave>.78f ? .78f : wave;
+    float pos=(wave-.38f)*200.f;
+    int i=pos>=80.f ? 79 : int(pos);
+    float f=pos-i;
+    BR_VEC xyz=BR_GET(table[i])*(1-f)+BR_GET(table[i+1])*f;
+    float power=table[i].w*(1-f)+table[i+1].w*f;
+    BR_VEC rgb=BR_VEC{dot(xyz,BR_VEC{3.24097f,-1.537383f,-.498611f}),
+                      dot(xyz,BR_VEC{-.969244f,1.875968f,.041555f}),
+                      dot(xyz,BR_VEC{.05563f,-.203977f,1.056972f})};
+    return SpectralDraw{wave,rgb*(power*.0378552824f/pdf)};
+}
+BR_FN float dispersedIndex(float ior,float inverseAbbe,float wave) {
     float shift=(1/(wave*wave)-1/(.5876f*.5876f))/(1/(.4861f*.4861f)-1/(.6563f*.6563f));
     float n=ior+(ior-1)*shift*inverseAbbe;
     return n<1e-5f ? 1e-5f : n;
@@ -126,7 +156,7 @@ BR_FN BR_VEC glassStretch(GlassFilter g,BR_VEC w) {
 BR_FN BR_VEC glassWeights(GlassFilter g) {
     float nv = dot(g.n,g.view);
     float t = g.transmission, tint = (g.tint.x+g.tint.y+g.tint.z)/3;
-    float fv = g.allowReflect ? glassFresnel(nv,g.ior) : 0.f, fg = glassFresnel(nv,g.eta);
+    float fv = g.allowReflect ? glassFresnel(nv,g.ior) : 0.f, fg = dispersiveFresnel(glassFresnel(nv,g.eta),g.eta,g.baseIor);
     float wd = (1-t)*(1-fv)*dot(g.tint,g.tint)/3, wr = (1-t)*fv;
     float wt = g.principled ? t*(fg+(1-fg)*tint) : t;
     float total = wd+wr+wt;
@@ -176,7 +206,7 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
     if (h2 <= 1e-20f) return e;
     h = BR_NORM(h);
     float vh = fabs(dot(g.view,h)), nh = dot(g.n,h);
-    float f = glassFresnel(vh,g.eta), den = f+(1-f)*tint;
+    float f = dispersiveFresnel(glassFresnel(vh,g.eta),g.eta,g.baseIor), den = f+(1-f)*tint;
     float pr = g.principled && den > 0 ? f/den : f;
     BR_VEC color = g.principled ? BR_VEC{1.f,1.f,1.f} : g.tint;
     // Mask the direct evaluation only. Glass remains eligible if either
@@ -244,7 +274,7 @@ BR_FN GlassSample glassSample(GlassFilter g, float pick, float u, float v, float
     } else w=directionAbout(g.n,z,u)+view;
     BR_VEC h = BR_NORM(glassStretch(g,w));
     float vh = dot(h,g.view), eta = opaque ? g.ior : g.eta;
-    float f = glassFresnel(vh,eta);
+    float f = dispersiveFresnel(glassFresnel(vh,eta),eta,g.baseIor);
     float tint = g.principled ? (g.tint.x+g.tint.y+g.tint.z)/3 : 1.f;
     s.reflect = opaque || choice*(f+(1-f)*tint) < f;
     s.l = s.reflect ? BR_NORM(h*(2*vh)-g.view)

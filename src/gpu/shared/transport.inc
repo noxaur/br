@@ -133,7 +133,7 @@ BR_FN bool mediumActive(BR_FRAME m, unsigned mask, int kind) {
     return (mask & (1u<<(int(m[4].x)-1)))!=0;
 }
 BR_FN float continuation(BR_VEC w) {
-    float m=higher(w.x,higher(w.y,w.z));
+    float m=higher(fabs(w.x),higher(fabs(w.y),fabs(w.z)));
     return sqrt(lower(1.f,higher(m,0.f)));
 }
 )

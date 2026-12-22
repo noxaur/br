@@ -42,8 +42,13 @@ Linked Color, Melanin and Tint are evaluated at each hit. See the [hair checks](
 Curves objects sample Catmull-Rom keys with the first material slot. Small emissive tubes keep
 triangles for mesh light sampling. Point clouds use equal-area triangulated spheres until the
 object exceeds its triangle budget, then switch to `sphere material x y z radius` with optional
-`point_attr r g b a` channels. Native round strands and spheres can emit on hit but do not
-participate in the triangle light distribution.
+`point_attr r g b a` channels. Native round strands and spheres share the triangle light distribution.
+Area and radiance guide selection. A sampled triangle uses uniform area.
+For a sphere or tapered round span, sample uniform solid angle toward its
+bounding sphere and intersect the actual primitive, including any round
+join. A miss contributes zero. The same directional density weights BSDF
+hits. Long thin spans can have many misses. Camera-facing ribbons remain
+hit-only.
 
 Generated coordinates are object coordinates on both. Intercept, Thickness and named point
 attributes interpolate linearly between curve keys. Curve-domain attributes are constant along
