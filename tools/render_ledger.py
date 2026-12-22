@@ -81,6 +81,9 @@ def reports(groups, keys, before, hashes, binaries, partial=False):
                         require(meta["build"] == BLENDER and meta["spp"] == 32 and meta["seed"] == 237
                                 and meta["cycles_max_bounces"] == 8, f"reference mismatch for {key}")
                         require(len(outputs) == len(meta["outputs"]) > 0, f"output count mismatch for {key}")
+                        for output, authored in zip(outputs, meta["outputs"], strict=True):
+                            require(all(output.get(k) == v for k, v in authored.items()),
+                                    f"output identity mismatch for {key}")
                     scores = [item["metrics"]["combined"] for item in outputs] or [score]
                     for measured in scores:
                         rmse, limit = measured["rmse"], measured["limit"]
@@ -97,9 +100,13 @@ def reports(groups, keys, before, hashes, binaries, partial=False):
 
 def evidence(row):
     score = row.get("metrics", {}).get("combined", {})
+    warnings = list(dict.fromkeys(issue["detail"] for issue in row.get("issues", [])
+                                  if issue.get("status") == "warning"))
     return dict(status=row.get("status", ""), stage=row.get("stage", ""), detail=row.get("detail", ""),
                 rmse=score.get("rmse", ""), limit=score.get("limit", ""),
-                exact_replay=row.get("ingestion", {}).get("replay", ""))
+                exact_replay=row.get("ingestion", {}).get("replay", ""),
+                warnings=json.dumps(warnings, separators=(",", ":")) if warnings else "",
+                renderer_sha256=row.get("renderer_sha256", ""), scene_sha256=row.get("scene_sha256", ""))
 
 
 def main():
@@ -139,7 +146,7 @@ def main():
         for scene, status in observed.items():
             key = scene, h, b
             row, prior = current[key], before[key]
-            outputs = [{k: v for k, v in output.items() if k not in {"metrics", "scene_sha256"}}
+            outputs = [{k: v for k, v in output.items() if k != "metrics"}
                        | {k: v for k, v in output.get("metrics", {}).get("combined", {}).items()
                           if k in {"rmse", "limit"}} for output in row.get("outputs", [])]
             rows.append(dict(scene=scene, host=h, backend=b, required=scene in required,
