@@ -689,6 +689,36 @@ class ShaderGraph:
                 params = self.principled_hair(node, path)
             except ValueError as reason:
                 raise ValueError("%s (%s): %s" % (node.name, node.model, reason)) from reason
+            if (node.model == "HUANG" and self.curve_keys and
+                    (inputs["Aspect Ratio"].is_linked or inputs["Aspect Ratio"].default_value != 1)):
+                # The ellipse projects to less than the full circular ribbon.
+                # Mix in a transparent closure outside that projection, including on shadow rays.
+                def dot(a, b):
+                    return self.sum_components(self.emit("mul", a, b))
+
+                def square(a):
+                    return self.emit("mul", a, a)
+
+                axis = self.unit_vector(self.emit("attribute", self.strand_slot("axis")))
+
+                def project(v):
+                    return self.unit_vector(self.emit("sub", v, self.emit("mul", axis, dot(v, axis))))
+
+                major = project(self.emit("attribute", self.strand_slot("major")))
+                view = project(self.emit("incoming"))
+                b = self.emit("clamp", params[2], self.constant(.001), self.constant(1000))
+                b = self.emit("min", b, self.emit("div", self.constant(1), b))
+                e2 = self.emit("sub", self.constant(1), square(b))
+                margin = self.emit("sub", square(dot(view, self.emit("normal"))),
+                                   self.emit("mul", e2, square(dot(view, major))))
+                inside = self.emit("ceil", self.emit("max", margin, self.constant(0)))
+                hair = leaf("hair_huang", *params, major)
+                # With no active lobe Cycles skips Huang setup entirely.
+                active = self.sum_components(self.emit("max", params[5], self.constant(0)))
+                enabled = self.emit("ceil", self.emit("min", active, self.constant(1)))
+                inside = self.emit("mix", enabled, self.constant(1), inside)
+                clear = leaf("transparent", self.constant((1, 1, 1)))
+                return Surface(self.emit("closure_mix", inside, clear.id, hair.id), False)
             return leaf("hair_" + node.model.lower(), *params)
         if node.type == "BSDF_TRANSLUCENT":
             return leaf("translucent", read(inputs["Color"]), *normal)
@@ -6294,6 +6324,43 @@ def sampled_points(inst, frozen, sample):
     return None
 
 
+def curve_major_axes(data):
+    """Evaluate Blender's Normal field on a copy, preserving tilt and the curve's twist mode.
+    The RNA normals collection can be all zero even for valid evaluated curves."""
+    scene = bpy.data.scenes.new("br curve normals")
+    group = bpy.data.node_groups.new("br curve normals", "GeometryNodeTree")
+    copy = data.copy()
+    obj = bpy.data.objects.new("br curve normals", copy)
+    try:
+        scene.collection.objects.link(obj)
+        for direction in ("INPUT", "OUTPUT"):
+            group.interface.new_socket(name="Geometry", in_out=direction, socket_type="NodeSocketGeometry")
+        src = group.nodes.new("NodeGroupInput")
+        dest = group.nodes.new("NodeGroupOutput")
+        store = group.nodes.new("GeometryNodeStoreNamedAttribute")
+        store.domain = "POINT"
+        store.data_type = "FLOAT_VECTOR"
+        store.inputs["Name"].default_value = "br_normal"
+        normal = group.nodes.new("GeometryNodeInputNormal")
+        group.links.new(src.outputs[0], store.inputs["Geometry"])
+        group.links.new(normal.outputs[0], store.inputs["Value"])
+        group.links.new(store.outputs[0], dest.inputs[0])
+        obj.modifiers.new("normals", "NODES").node_group = group
+        with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            # Cycles reads the stored key normal in object space and projects it off world dPdu.
+            # Octahedral encoding maps a zero Free normal to the centre
+            # of the 16-bit grid, just off the positive Z pole.
+            pole = Vector((1, 1, 65533)).normalized()
+            return [p.vector.copy() if p.vector.length_squared else pole
+                    for p in evaluated.data.attributes["br_normal"].data]
+    finally:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.hair_curves.remove(copy)
+        bpy.data.node_groups.remove(group)
+        bpy.data.scenes.remove(scene)
+
+
 def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_attributes):
     # Blender's modern Curves data is not a Mesh. Cycles reads its control points as Catmull-Rom keys with
     # per-point radii and shades every curve with the first material slot (blender/curves.cpp). Legacy beveled
@@ -6309,6 +6376,7 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_
     name = hair_material(ob, mat, mats, images, graph)
     graphs[name] = graph
     CLAMP_FACTS["surfaces"][name] = "curves on " + ob.name
+    major = curve_major_axes(data) if "major" in graph.strand_channels else None
     radii = data.attributes.get("radius")
     segments = sum(max(c.points_length - 1, 0) for c in data.curves)
     # Preserve small emissive tube meshes and their existing shading normals.
@@ -6393,6 +6461,17 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_
                                      for a, b, t in samples])
             elif field == "intercept":
                 channels.append([(v, v, v, 1) for v in intercepts])
+            elif field == "major":
+                values = []
+                for j, (a, b, t) in enumerate(samples):
+                    n = major[a].lerp(major[b], t)
+                    axis = Vector(channels[graph.strand_channels.index("axis")][j][:3])
+                    if axis.cross(n).length_squared < 1e-12:
+                        # Cycles make_orthonormals for missing or parallel Free normals.
+                        n = Vector((-1, 1, 1) if axis.x == axis.y == axis.z else (1, 1, 1))
+                        n = axis.cross(n.cross(axis)).normalized()
+                    values.append((*n, 1))
+                channels.append(values)
             else:
                 channels.append([(*(mw.to_3x3() @ (Vector(points[min(j+1, len(points)-1)][:3]) -
                                                      Vector(points[max(0, j-1)][:3]))).normalized(), 1)

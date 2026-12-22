@@ -35,6 +35,10 @@ at a bend. Without either suffix, the side count selects a tessellated tube.
 
 Curves Info reads zero on mesh geometry, as in Cycles. The emitter of a hair system often shares its material.
 Hair BSDF, Chiang and Huang follow the strand axis, including on tessellated tubes.
+For noncircular Huang hair on modern Curves, the exporter samples Blender’s point normals,
+including tilt. The optional final vector of `closure_hair_huang` gives the major axis.
+The exporter mixes in transparency where the circular strand extends past the projected ellipse.
+The [hair checks](../tests/hair.py) compare three tilts against Cycles at an oblique viewing angle.
 Linked Color, Melanin and Tint are evaluated at each hit. See the [hair checks](../tests/hair.py).
 
 ## Curves and point clouds

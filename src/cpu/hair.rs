@@ -184,18 +184,28 @@ impl Hair {
         let z = x.cross(y).unit();
         if lobe.kind == 3 {
             let b = p[1].clamp(0.001, 1000.);
+            let b = b.min(b.recip());
+            let projected = lobe.major - x * lobe.major.dot(x);
+            let major = if b != 1. && projected.dot(projected) > 1e-12 {
+                projected.unit()
+            } else {
+                y
+            };
+            let ix = major.dot(view);
+            let iz = major.cross(x).dot(view);
+            let radius = (1. - (1. - b * b) * ix * ix / (ix * ix + iz * iz).max(1e-20)).sqrt();
             return Some(Self {
                 kind: 3,
                 weights: lobe.tangent.max(V::ZERO),
                 color,
                 tangent: x,
-                normal: y,
+                normal: major,
                 a: p[0].max(blur).clamp(0.001, 1.),
-                b: b.min(b.recip()),
+                b,
                 offset: -p[4],
                 eta: p[3].max(0.001),
-                m0: coverage.max(1e-6),
-                h: across.map_or_else(|| -normal.dot(y), |v| -v).clamp(-1., 1.),
+                m0: coverage.max(1e-6) / radius,
+                h: (across.map_or_else(|| -normal.dot(y), |v| -v) / radius).clamp(-1., 1.),
             });
         }
         let pow = |v: f64, n: i32| v.powi(n);

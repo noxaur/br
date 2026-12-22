@@ -32,7 +32,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Media and geometry
 
 - Resolve the CUDA `sequence1.br` timeout in `tests/medium_fields.py --seed 7519` on the RTX 5060 at 16 × 16, 256 spp, depth 4, without raising the 120-second limit.
-- Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 
 ## Workers
 

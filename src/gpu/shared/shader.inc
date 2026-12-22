@@ -268,7 +268,7 @@ struct ShaderSurface {
     float size, refraction;
     BR_VEC averageNormal;
     int hairKind;
-    BR_VEC hairParams;
+    BR_VEC hairParams, hairMajor;
     float hairIor, hairOffset;
     BR_FRAME hairTable;
     BR_VEC etaMetal, kMetal;
@@ -286,6 +286,14 @@ BR_FN Hair surfaceHair(ShaderSurface lobe, BR_VEC albedo, BR_VEC n, BR_VEC ng, B
     if(hair.kind==4) {
         hair.table=lobe.hairTable;
         hair.m0=coverage>1e-6f ? coverage : 1e-6f;
+        BR_VEC major=lobe.hairMajor-hair.tangent*dot(lobe.hairMajor,hair.tangent);
+        if(hair.b!=1 && dot(major,major)>1e-12f) {
+            hair.normal=BR_NORM(major);
+            float ix=dot(hair.normal,view), iz=dot(cross(hair.normal,hair.tangent),view);
+            float radius=sqrt(1-(1-hair.b*hair.b)*ix*ix/higher(ix*ix+iz*iz,1e-20f));
+            hair.m0/=radius;
+            hair.h=hairClamp(hair.h/radius);
+        }
     }
     return hair;
 }
@@ -862,7 +870,11 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     if (int(extra.w)>=2) result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                     bool huang = result.hairKind==4;
                     result.hairParams = BR_VEC{r[int(arg.x)],r[int(arg.y)],huang ? 0.f : r[int(arg.z)]};
-                    if(huang) result.hairTable=nodes+3*selected-BR_BITS(arg.z);
+                    if(huang) {
+                        result.hairTable=nodes+3*selected-BR_BITS(arg.z);
+                        result.hairMajor=result.normal;
+                        result.normal=BR_VEC{};
+                    }
                     result.hairIor = r[int(extra.x)];
                     result.hairOffset = r[int(extra.y)];
                     result.tangent = shaderTriple(extra.z,r);
