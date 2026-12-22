@@ -2,6 +2,7 @@
 
 ## Next
 
+- Run the OpenTUI terminal smoke suite on CUDA and Metal workers with the matching GPU renderer and Python pyte installed.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.

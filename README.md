@@ -27,14 +27,18 @@ For [lossless ingestion](docs/ingestion.md), run `./br ingest capture input.blen
 
 ## Interactive render
 
-With Bun 1.3.14+ and a local build, run
+Build the local renderer and the optional [OpenTUI](https://opentui.com/docs/bindings/rust/) Rust interface.
 
 ```sh
-bun install --cwd tui --frozen-lockfile
+make build/br build/br-tui
 ./br tui scenes/room.br --size 640x480 --spp 32 -o build/room.pfm
 ```
 
-Use `c` to cancel, `r` to rerun, `+/-` for preview exposure and `q` to quit. Only completion replaces the PFM.
+The first TUI build downloads and verifies the matching native OpenTUI archive for Linux or macOS. Set `OPENTUI_LIB_DIR` to an extracted OpenTUI 0.9.19 release to use a local copy. Headless builds skip this dependency.
+
+Use `c` to cancel, `r` to rerun, `+/-` for preview exposure and `q` to quit. Only completion replaces the PFM. Use `--image kitty|sixel|blocks` to override terminal detection.
+
+With Python’s `pyte` installed, run `python3 tests/tui_smoke.py` to check the interactive controls, terminal graphics and saved frame.
 
 ## Repository map
 

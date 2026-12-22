@@ -4,6 +4,12 @@
 The [exporter](tools/export_blender.py), [inventory](tools/shader_coverage.py) and GPL-marked Blender scripts use [GPL-3.0-or-later](licenses/GPL-3.0-or-later.txt).
 Preserve their notices and corresponding source rights. The standalone renderer reads exported scenes independently.
 
+## Interactive render
+
+The optional Rust interface uses [OpenTUI 0.9.19](https://github.com/anomalyco/opentui/releases/tag/v0.9.19).
+See [Rust TUI dependency notices](licenses/TUI-dependencies.txt). The default build statically links the native release, which includes FFmpeg.
+Keep the native archive’s notices and source and relinking instructions with distributions of `br-tui`, including `LICENSE-*` and `FFMPEG-SOURCE.md` from `build/opentui-native-v0.9.19-*/`.
+
 ## Cycles
 
 [Blender 5.3.0 Cycles](https://github.com/blender/blender/tree/v5.3.0/intern/cycles), [Apache-2.0](licenses/Apache-2.0.txt).

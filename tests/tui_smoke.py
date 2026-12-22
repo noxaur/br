@@ -187,6 +187,20 @@ def main():
         actual, expected = read_pfm(frame, 64, 48), read_pfm(reference, 64, 48)
         assert max(abs(x - y) for a, b in zip(actual, expected) for x, y in zip(a, b)) < 1e-6
 
+        # The first sample, two-sample ranges and a shorter final range must
+        # contribute in proportion to their sample counts, even after changing EV.
+        with terminal(*args, "--spp", "34", "--seed", "83", term="xterm-kitty") as (fd, proc, view, expect):
+            expect("1 / 34 spp")
+            os.write(fd, b"-")
+            expect("-0.5 EV")
+            expect("Complete")
+            actual = read_pfm(frame, 64, 48)
+            assert view.frames[-1] == display_rgb(actual, -.5)
+            assert quit_view(fd, proc, kitty=True) == 0
+        subprocess.run([BR, "cpu", scene, reference, "64", "48", "34", "4", "83"], check=True)
+        expected = read_pfm(reference, 64, 48)
+        assert max(abs(x - y) for a, b in zip(actual, expected) for x, y in zip(a, b)) < 1e-6
+
         if gpu:
             with terminal(*args, "--backend", gpu, "--spp", "3", term="xterm-kitty") as (fd, proc, view, expect):
                 text = expect("Complete")
