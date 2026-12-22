@@ -40,7 +40,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Media and geometry
 
-- Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 - Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
 
