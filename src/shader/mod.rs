@@ -529,7 +529,7 @@ impl Builder {
                     "toon" | "toon_glossy" | "refraction_ggx" | "refraction_beckmann",
                     [_, _, _, n],
                 )
-                | ("oren_nayar", [_, _, n])
+                | ("oren_nayar" | "burley", [_, _, n])
                 | (
                     "glass"
                     | "glass_beckmann"
@@ -565,6 +565,7 @@ impl Builder {
                     normal,
                     kind == "toon_glossy",
                 ),
+                ("burley", [c, a]) => Closure::Burley(color(c)?, scalar(a)?, normal),
                 ("oren_nayar", [c, a]) => Closure::OrenNayar(color(c)?, scalar(a)?, normal),
                 ("refraction_beckmann" | "refraction_ggx", [c, a, b]) => Closure::Refraction(
                     color(c)?,
@@ -1115,6 +1116,7 @@ impl Program {
                         | Closure::Translucent(_, Some(_))
                         | Closure::Toon(_, _, _, Some(_), _)
                         | Closure::OrenNayar(_, _, Some(_))
+                        | Closure::Burley(_, _, Some(_))
                         | Closure::Refraction(_, _, _, Some(_), _)
                         | Closure::Glass(_, _, _, Some(_), _)
                         | Closure::Anisotropic(_, _, _, _, Some(_), ..)

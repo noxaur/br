@@ -2,6 +2,7 @@
 pub mod emitters;
 mod film;
 pub mod spectrum;
+pub mod tabulated;
 pub use film::{Film, Pass};
 mod materials;
 pub use materials::{GlassEnergy, coat, ggx_energy, pack_glass_table, sheen_ltc};

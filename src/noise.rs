@@ -1,5 +1,5 @@
 //! Blender 3D fBM shared by surface textures and volume density.
-fn gradient([i, j, k]: [i32; 3], [x, y, z]: [f32; 3]) -> f32 {
+pub(crate) fn hash3([i, j, k]: [i32; 3]) -> u32 {
     // Jenkins lookup3 finalizer at the integer lattice point.
     let seed = 0xdeadbeefu32 + 25;
     let [mut a, mut b, mut c] = [i, j, k].map(|v| seed.wrapping_add(v as u32));
@@ -10,7 +10,11 @@ fn gradient([i, j, k]: [i32; 3], [x, y, z]: [f32; 3]) -> f32 {
     c = step(c, b, 16);
     a = step(a, c, 4);
     b = step(b, a, 14);
-    let h = step(c, b, 24) & 15;
+    step(c, b, 24)
+}
+
+fn gradient(point: [i32; 3], [x, y, z]: [f32; 3]) -> f32 {
+    let h = hash3(point) & 15;
     let u = if h < 8 { x } else { y };
     let v = match h {
         0..=3 => y,

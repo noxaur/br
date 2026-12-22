@@ -79,6 +79,7 @@ pub(super) fn compile(
         values: vec![],
         indices: vec![],
         shape: fine,
+        partitioned: m.density.as_ref().is_some_and(|g| g.partitioned),
         shell: m.density.take().map_or_else(Vec::new, |g| g.shell),
         mean: 1.,
         coefficients: vec![],

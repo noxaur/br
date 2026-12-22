@@ -22,11 +22,11 @@ import subprocess
 import sys
 import tempfile
 
-import cold_call
 
 SCRIPT = Path(__file__).resolve()
 REPO = SCRIPT.parents[1]
 if "bpy" not in sys.modules:
+    import cold_call
     from cycles_parity import read_pfm
 
 W, H = 28, 20

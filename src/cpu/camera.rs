@@ -93,8 +93,15 @@ impl<'a> Camera<'a> {
         } = *self;
         // kernel/camera/camera.h camera_sample: the filter table maps each draw to a raster offset.
         let filtered = |u: f64| f64::from(br::filter_offset(&s.filter_table, u as f32));
-        let (jx, jy) = if s.cycles_box {
-            let [u, v, _] = if si == 0 { [0.5; 3] } else { st.cycles(si, 0) };
+        let (jx, jy) = if s.cycles_box || s.tabulated_film {
+            let [u, v] = if si == 0 {
+                [0.5; 2]
+            } else if s.tabulated_film {
+                st.tabulated(si, 0)
+            } else {
+                let [u, v, _] = st.cycles(si, 0);
+                [u, v]
+            };
             if s.filter_table.is_empty() {
                 (
                     crate::cycles_sampling::box_offset(u),
@@ -145,6 +152,39 @@ impl<'a> Camera<'a> {
                 }
                 4 => fw + right * ((u - 0.5) * PI / 2.).tan() + up * ((v - 0.5) * PI / 2.).tan(),
                 5 => horizontal + up * pitch,
+                9 => {
+                    let (x, y) = (u * 4. * l, v * 3. * l);
+                    let (a, b) = (x.fract() - 0.5, y.fract() - 0.5);
+                    match (x.floor() as i32, y.floor() as i32) {
+                        (0, 1) => right * -0.5 + up * b + fw * a,
+                        (1, 1) => right * a + up * b + fw * 0.5,
+                        (2, 1) => right * 0.5 + up * b - fw * a,
+                        (3, 1) => right * -a + up * b - fw * 0.5,
+                        (1, 2) => right * a + up * 0.5 - fw * b,
+                        (1, 0) => right * a - up * 0.5 + fw * b,
+                        _ => V::ZERO,
+                    }
+                }
+                6..=8 => {
+                    let (x, y) = ((u - 0.5) * r, (v - 0.5) * b);
+                    let radius = x.hypot(y);
+                    let angle = if s.projection == 8 {
+                        let [k1, k2, k3, k4] = s.radial;
+                        -(t + radius * (k1 + radius * (k2 + radius * (k3 + radius * k4))))
+                    } else {
+                        2. * (radius / (2. * t)).asin()
+                    };
+                    if !angle.is_finite() || angle.abs() > l * 0.5 {
+                        V::ZERO
+                    } else {
+                        let tangent = if radius == 0. {
+                            up
+                        } else {
+                            (right * x + up * y) * (1. / radius)
+                        };
+                        fw * angle.cos() + tangent * angle.sin()
+                    }
+                }
                 _ => horizontal * pitch.cos() + up * pitch.sin(),
             }
         } else if s.ortho_height.is_some() {
@@ -198,6 +238,29 @@ impl<'a> Camera<'a> {
             let disk = (right * (dx / ratio) + up * dy) * (radius * v.sqrt());
             eye = eye + disk;
             dir = dir - disk * focus.recip();
+        }
+        if let Some([offset, distance, start, end]) = s.stereo
+            && dir != V::ZERO
+        {
+            let displacement = if start < 0. {
+                right * offset
+            } else {
+                dir = dir.unit();
+                let vertical = V(0., 0., 1.);
+                let latitude = dir.dot(vertical).abs().min(1.).asin();
+                let factor = if latitude <= start {
+                    1.
+                } else if latitude >= end {
+                    0.
+                } else {
+                    (PI * 0.5 * (latitude - start) / (end - start)).cos()
+                };
+                dir.cross(vertical).unit() * (offset * factor)
+            };
+            eye = eye + displacement;
+            if distance > 0. {
+                dir = dir - displacement * distance.recip();
+            }
         }
         let n = dir.unit();
         let step = |e| ((dir + e).unit() - n).length();

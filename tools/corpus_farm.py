@@ -54,7 +54,7 @@ FARMED = host.FARM_BACKENDS
 REQUIRED = ("tools/corpus.py", "tools/corpus_catalog.py", "tools/corpus_images.py", "tools/corpus_host.py",
             "tools/check.py", "tools/dispatch.py", "tools/workers.py", "tools/split_render.py",
             "tools/compute_queue.py", "tools/contention.py", "tools/hrid.py", "tools/blender/corpus.py", "tools/export_blender.py",
-            "tools/volume_export.py", "corpus/sources.json")
+            "tools/volume_export.py", "tools/osl_subset.py", "tools/blender/uv_bake.py", "corpus/sources.json")
 FORBIDDEN = ("build/*", "results/*", "assets/*", "target/*", "*.blend", "*.blend[0-9]*", "*.exr", ".env*",
              "*.pem", "*.key")
 BUILD_ALLOWANCE = 1800

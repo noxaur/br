@@ -60,6 +60,8 @@ static int render(Job job, Buffers buffers, bool grouped) noexcept try {
         MTLCompileOptions *options=nil;
         int32_t hitLimits=0;
         if (count>5) memcpy(&hitLimits,&data[5].w,sizeof hitLimits);
+        // A bounce-only table must keep the unclamped shader variant.
+        if (hitLimits && data[hitLimits].x==0 && data[hitLimits].y==0) hitLimits=0;
         // gpu.rs writes {outside media count, shadow glass} just before the media whenever either
         // shadow glass or media exist. BR_WATER compiles the shadow glass walk and interior media
         // only for scenes that use them, so every other scene keeps its exact kernel.

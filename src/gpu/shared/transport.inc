@@ -24,7 +24,7 @@ BR_FN int excludedLights(BR_FRAME data,int triangle) {
     return (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-triangle].x)<<4 : 0;
 }
 BR_FN int shadowGroup(BR_FRAME lamp) {
-    int n=(int(lamp[3].w)>>20)&7;
+    int n=(lampFlags(lamp)>>20)&7;
     return n ? 1<<(n-1) : 0;
 }
 BR_FN int unblocked(BR_FRAME data,int i) {
@@ -47,7 +47,7 @@ BR_FN FilmDataHit filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, 
     if(!code) return FilmDataHit{0,{}};
     BR_VEC zero={};
     ShaderSurface lobe=shaderSurface(data+code,data+BR_BITS(data[4].w),corners,BR_BITS(entry.y),
-        uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero);
+        uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero,u,true,true);
     if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return FilmDataHit{-1,{}};
     float transparency=filmMeanRGB(lobe.transparent);
     BR_VEC t=lobe.transparent;
@@ -55,7 +55,9 @@ BR_FN FilmDataHit filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, 
     if(alpha<threshold) {
         if(crossings+1>=int(fabs(entry.w))) return FilmDataHit{-1,{}};
         float probability=lobe.dataWeight>0 ? transparency/lobe.dataWeight : transparency;
-        if(u<1-probability) return FilmDataHit{2,{}};
+        bool pass=lobe.dataWeight>0 ? u>=1-probability :
+            (int(data[code+3].w)>0 ? lobe.crossing : u<transparency);
+        if(!pass) return FilmDataHit{2,{}};
         return FilmDataHit{1,lobe.transparent*(1.f/probability)};
     }
     return FilmDataHit{0,{}};
@@ -85,7 +87,7 @@ BR_FN float lampVisibility(int hidden, bool principled, BR_VEC base, float metal
 // Area proposal transformed to solid angle. A BSDF hit uses its
 // complementary power weight. Delta and visibility-masked lamps use NEE.
 BR_FN float localLightWeight(BR_FRAME light, float projection, BR_VEC wi, float dist, float pdf) {
-    if (!finiteLight(light) || (int(light[3].w)&5)) return 1;
+    if (!finiteLight(light) || (lampFlags(light)&5)) return 1;
     float projected;
     if (light[0].w==0 || light[0].w==3) {
         projected=3.14159265359f*diskRadius(light)*diskRadius(light)*projection;

@@ -149,6 +149,17 @@ impl Triangle {
 
     /// Shared device representation for path and shader intersections.
     pub fn curve_record(&self) -> (f32, [f32; 3]) {
+        if let Some(&(_, x, y, opacity)) = self.gaussian.as_deref() {
+            // Between the sphere tag and the first encoded ribbon.
+            return (
+                2.5,
+                [
+                    Self::curve_direction(x) as f32,
+                    Self::curve_direction(y) as f32,
+                    opacity as f32,
+                ],
+            );
+        }
         let (tag, code) =
             self.curve_tangents
                 .as_ref()
@@ -171,6 +182,23 @@ impl Triangle {
         let ao = o - self.a;
         let dd = d.dot(d);
         let [r0, r1] = self.radii.map(f64::from);
+        if let Some(&(scale, x, y, opacity)) = self.gaussian.as_deref() {
+            // Cycles gsplat_intersect_test, Blender Foundation (2026), Apache-2.0.
+            // Closest approach in the Gaussian's unit frame, not in world space.
+            let z = x.cross(y);
+            let local = |p: V| V(p.dot(x) / scale.0, p.dot(y) / scale.1, p.dot(z) / scale.2);
+            let v = local(d);
+            let t = -local(ao).dot(v) / v.dot(v);
+            let q = o + d * t;
+            let offset = q - self.a;
+            if offset.dot(offset) > r0 * r0 {
+                return None;
+            }
+            let w = local(offset);
+            let alpha = opacity * (-0.5 * w.dot(w)).exp();
+            let random = crate::noise::hash3(q.array().map(|v| (v as f32).to_bits() as i32));
+            return (f64::from(random) / f64::from(u32::MAX) <= alpha).then_some((t, 0., 0.));
+        }
         if self.curve_flags == 4 {
             let t = -ao.dot(d) / dd;
             let q = ao + d * t;
@@ -269,6 +297,16 @@ impl Triangle {
         direction.cross(self.e1).unit()
     }
     pub fn curve_normal(&self, direction: V, u: f64, across: f64) -> V {
+        if let Some(&(s, x, y, _)) = self.gaussian.as_deref() {
+            let n = if s.0 <= s.1.min(s.2) {
+                x
+            } else if s.1 <= s.2 {
+                y
+            } else {
+                x.cross(y)
+            };
+            return if n.dot(direction) > 0. { -n } else { n };
+        }
         if self.curve_flags == 4 {
             let x = sphere_axis(direction);
             return x * u + direction.cross(x) * across
@@ -298,6 +336,9 @@ impl Instance {
                 dst.curve_tangents = Some(Box::new(
                     tangents.map(|v| (a * v.0 + b * v.1 + c * v.2).unit()),
                 ));
+            }
+            if src.gaussian.is_some() {
+                return Err("Gaussian splats require world-space coordinates".into());
             }
             if src.has_radii() {
                 let [a, b, c] = m.axes();
@@ -471,7 +512,7 @@ impl Parser {
                 instance.apply(&mut s.triangles, &mut s.normals, 0.)?;
                 s.geometry.instances.push(instance);
             }
-            "strand" | "sphere" | "patch" => {
+            "strand" | "sphere" | "splat" | "patch" => {
                 let name = f.word();
                 let material = *self
                     .materials
@@ -528,13 +569,46 @@ impl Parser {
                 };
                 if kind == "strand" {
                     strand(f, &mut emit)?;
-                } else if kind == "sphere" {
+                } else if matches!(kind, "sphere" | "splat") {
                     let center = f.vec();
-                    let radius = f.bounded(1e9, "invalid sphere radius")?;
+                    let mut gaussian = None;
+                    let radius = if kind == "splat" {
+                        let (scale, x, y) = (f.vec(), f.vec(), f.vec());
+                        let opacity = f.bounded(1., "invalid splat opacity")?;
+                        if !scale.array().iter().all(|v| (1e-10..=1e8).contains(v))
+                            || opacity <= 0.01
+                            || opacity > 1.
+                            || (x.dot(x) - 1.).abs() > 1e-5
+                            || (y.dot(y) - 1.).abs() > 1e-5
+                            || x.dot(y).abs() > 1e-5
+                        {
+                            return Err("invalid Gaussian splat".into());
+                        }
+                        let x = x.unit();
+                        gaussian = Some(Box::new((
+                            scale,
+                            x,
+                            (y - x * x.dot(y)).unit(),
+                            f64::from(opacity),
+                        )));
+                        (scale.largest() * (2. * (100. * f64::from(opacity)).ln()).sqrt()) as f32
+                    } else {
+                        f.bounded(1e9, "invalid sphere radius")?
+                    };
                     if radius <= 0. {
                         return Err("invalid sphere radius".into());
                     }
                     let mut attrs = Vec::new();
+                    if gaussian.is_some() && f.flag("harmonics") {
+                        // Three world-to-object rows, then sixteen RGB coefficients.
+                        let mut frames = [[[0.; 4]; 3]; 7];
+                        for rgb in frames.iter_mut().flatten().take(19) {
+                            for v in &mut rgb[..3] {
+                                *v = f.bounded(1e15, "invalid splat harmonics")?;
+                            }
+                        }
+                        attrs.extend(frames);
+                    }
                     while attrs.len() < 8 && f.flag("point_attr") {
                         let mut value = [0.; 4];
                         for channel in &mut value {
@@ -543,6 +617,7 @@ impl Parser {
                         attrs.push([value; 3]);
                     }
                     emit([(center, V::ZERO, [0.; 2]); 3], attrs, [radius; 2], 4)?;
+                    s.triangles.last_mut().unwrap().gaussian = gaussian;
                 } else {
                     patch(f, &mut |c| emit(c, Vec::new(), [0.; 2], 0))?;
                 }

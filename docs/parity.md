@@ -5,6 +5,8 @@ Neither gives a universal parity percentage. A shader node can pass one route wh
 
 ## Scene compatibility report
 
+See [render job validation](render-job-results.md) for the pinned 844-scene comparison and per-backend replays.
+
 Use [br diagnose](diagnose.md) to reduce a persistent linear-image discrepancy and replay it from a packed Blender file.
 
 `./br export scene.blend scene.br --report scene.json` records manual settings, approximations, unsupported features and warnings.

@@ -35,7 +35,10 @@ impl Primitive {
         for k in 0..3 {
             let a = t[0][k];
             let b = t[1][k];
-            let range = if t[1][3] >= 2. {
+            let range = if t[1][3] == 2.5 {
+                let r = t[1][0].max(t[1][1]).max(t[1][2]) * (2. * (100. * t[2][2]).ln()).sqrt();
+                [a - r, a + r]
+            } else if t[1][3] >= 2. {
                 [
                     (a - t[2][0]).min(b - t[2][1]),
                     (a + t[2][0]).max(b + t[2][1]),

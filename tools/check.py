@@ -278,6 +278,10 @@ def public_checks(exe, suffix="", queue=""):
         out.append(Check("cycles-live" + suffix, [PY, "tests/cycles_live.py", exe], ["blender-cli"],
                          "a Blender scene rendered by br diverged from live Cycles; rerun python3 "
                          "tests/cycles_live.py %s --only CASE --keep DIR" % exe, 5400, queue=queue))
+    if (ROOT / "tests/render_jobs.py").is_file():
+        out.append(Check("render-jobs" + suffix, [PY, "tests/render_jobs.py", exe], ["blender-cli"],
+                         "replay the authored outputs with python3 tests/render_jobs.py "
+                         "%s --seed 595210" % exe, 1800, queue=queue))
     if (ROOT / "tests/cycles_passes.py").is_file():
         out.append(Check("cycles-passes" + suffix, [PY, "tests/cycles_passes.py", exe], ["blender-cli"],
                          "a depth or normal pass diverged from live Cycles; rerun python3 tests/cycles_passes.py "

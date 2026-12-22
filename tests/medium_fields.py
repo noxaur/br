@@ -55,6 +55,17 @@ def checks(args, folder, render):
         for p in image(f"sparse{i}", CAM + sparse):
             near(p[0], math.exp(-1.5*a*b))
             near(p[1], 1)
+    # A cap welded inside an otherwise closed boundary. Looking down,
+    # crossing the +Z cap re-enters an occupied medium. Looking up, the
+    # same cap exits early. Test both extinction and integrated emission.
+    split = random.Random(args.seed ^ 0xCA9).uniform(-.6, .6)
+    cap = " ".join(line.split(" ", 2)[2] for line in plane("fog", split))
+    partition = ("medium -4 -4 -1 4 4 1 0 0 0 .7 0 0 0 0 emission 0 .5 0 shell 14 partitioned "
+                 + shell((-4,-4,-1), (4,4,1)) + " " + cap + "\n")
+    for name, camera, length in (("down", CAM, 2), ("up", CAM.replace("0 0 2 ", "0 0 -2 "), 1+split)):
+        for p in image("partition-" + name, camera + partition):
+            near(p[0], math.exp(-.7*length))
+            near(p[1], 1 + .5*length)
     # More placements than material definitions, with coincident and
     # mirrored instances. Every chord contributes in world units.
     transforms = ["1 0 0 0 0 1 0 0 0 0 %g 0" % (.5 if i%2 else -1) for i in range(33)]

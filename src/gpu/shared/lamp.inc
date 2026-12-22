@@ -1,6 +1,16 @@
 // Shared local-light proposal for surface, transmission and volume vertices.
 // A point with radius samples the projected disk facing the shading point.
 BR_SHADER(
+// Only the direct sampling proposal is gated. Rays that hit a lamp
+// continue to see its radiance regardless of the sampling limit.
+BR_FN bool beyondLightLimit(BR_FRAME data, int index, int depth) {
+    int header=BR_BITS(data[5].w);
+    if(!header || data[header].w==0) return false;
+    float limit=data[header+1+index].x;
+    return limit>=0 && depth>limit;
+}
+BR_FN bool castsShadow(BR_FRAME light) { return BR_BITS(light[3].w)>=0; }
+BR_FN int lampFlags(BR_FRAME light) { return int(fabs(light[3].w)); }
 BR_FN float areaFalloff(BR_FRAME light, float d2) {
     float smoothing = light[1].w;
     return smoothing > 0 ? d2/(d2+smoothing) : 1.f;
@@ -123,7 +133,7 @@ BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool sol
 // Otherwise return the density at t. A zero density means the proposal does not apply.
 struct Equiangular { float t, pdf; };
 BR_FN bool volumeLocalLight(BR_FRAME light) {
-    return (light[0].w==0 || light[0].w==3) && !(int(light[3].w)&8);
+    return (light[0].w==0 || light[0].w==3) && !(lampFlags(light)&8);
 }
 BR_FN Equiangular equiangular(BR_FRAME light, BR_VEC o, BR_VEC d, float a, float b, float t, float u, bool draw) {
     Equiangular e={0.f,0.f};

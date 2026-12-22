@@ -76,6 +76,7 @@ __device__ __forceinline__ void sobol2(unsigned key, unsigned mask, unsigned i, 
 #define BR_FN __device__ inline
 #define BR_NOINLINE BR_FN
 #define BR_VEC P3
+#define BR_BITS(x) __float_as_int(x)
 #include "triangle.inc"
 
 __device__ inline P3 triNormal(const V* t) {
@@ -142,7 +143,6 @@ __device__ __forceinline__ float decodeSRGB(float c) {
 #include "principled.inc"
 #undef BR_MS_PARAM
 #define BR_INT_BITS(x) __int_as_float(x)
-#define BR_BITS(x) __float_as_int(x)
 __device__ __forceinline__ P3 sampleImage(const V* pixels, const V* m, float2 hit);
 static __device__ __noinline__ bool rectSolidAngle(const V* light, P3 p, float u, float v, P3& tl, float& ratio);
 #include "cycles_directions.inc"
@@ -515,7 +515,7 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
             next->pick = pick;
             next->inside = inside;
             next->crossings = crossings;
-            next->weight = exactQuotient(scatteringAt(media + 6 * pick, next->x), tint, transmittance(media, nm, o, d, dist, inside,16), pdf);
+            next->weight = exactQuotient(scatteringAt(media + 6 * pick, next->x,d), tint, transmittance(media, nm, o, d, dist, inside,16), pdf);
           }
         }
       }
@@ -587,13 +587,14 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     bool spot = light[0].w == 3, area = light[0].w && !spot;
     float lu = 0, lv = 0;
     if (finiteLight(light)) sobol2(key, mask, (unsigned)s, 0x08000000u + dm, lu, lv);
-    LampTarget target = lampTarget(light, x, lu, lv, false);
+    LampTarget target = lampTarget(light, x, lu, lv, true);
     P3 tl = target.w;
-    if (int(light[3].w)&excluded) return false;
+    if ((lampFlags(light)&excluded) || beyondLightLimit(data,int((light-lit)/5),path.depth)) return false;
     float d2 = dot(tl, tl);
     dist = sqrtf(d2);
     wl = tl * (1.0f / dist);
     float g = area ? target.projection*fmaxf(0.0f, dot(mk(light[4]), wl))*areaFalloff(light,d2) : spot ? target.projection*spotOnce(light, x, wl * -1.0f) : target.projection;
+    if (target.ratio>0 && g>0) g=target.ratio*d2*areaFalloff(light,d2);
     if (!(d2 > 0.0f && isfinite(d2) && g > 0.0f)) return false;
     q = g * angular(dot(d, wl)) / d2;
     f = (mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)) * q;
@@ -612,9 +613,9 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       float dist, q;
       bool ok = term(light, dim, wl, dist, f, q);
       dim += step(light);
-      if (!ok || (!shadowGroup(light) && occluded(scene, x, wl, dist * (1.0f - 1e-4f)))) continue;
+      if (!ok || (castsShadow(light) && !shadowGroup(light) && occluded(scene, x, wl, dist * (1.0f - 1e-4f)))) continue;
       P3 tr = transmittance(media, nmOut, x, wl, dist);
-      if (passOn) tr = tr * pass(x, wl, dist * (1.0f - 1e-4f), shadowGroup(light));
+      if (passOn && castsShadow(light)) tr = tr * pass(x, wl, dist * (1.0f - 1e-4f), shadowGroup(light));
       // Balance the distance draw against the light-centered proposal of inScatter.
       float share = balance(light);
       sum = sum + volumeClamp((hugeTerm(f) ? exactProduct((mk(light[1])*lampFactor(data,light,int((light-lit)/5),x,wl,dist,path)), tr, q, mk(1, 1, 1)) : attenuate(f, tr)) * share,pathWeight,cap);
@@ -694,7 +695,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
       P3 l = sunDirection(mk(sun[0]), sun[0].w, su, sv);
       if (sun[2].z || !occluded(scene, x, l, INFINITY)) {
         P3 tr = transmittance(media, nmOut, x, l, INFINITY);
-        if (passOn) tr = tr * pass(x, l, INFINITY, int(sun[2].z));
+        if (passOn && sun[2].z>=0) tr = tr * pass(x, l, INFINITY, int(sun[2].z));
         sum = sum + volumeClamp(mk(sun[1]) * sunTint(data + job.sun_offset, k, l)*skyFactor(data,l,path,1+job.nlight+k) * tr * (2.0f / (1.0f + cosf(0.5f * sun[0].w)) * angular(dot(d, l))),pathWeight,cap);
       }
     }
@@ -769,7 +770,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   P3 weight = mk(1, 1, 1), axis = d;
   P3 initialWeight=mk(0,0,0);
   if(sampleCap>0 || indirectCap>0)
-    initialWeight=exactQuotient(scatteringAt(m,x),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
+    initialWeight=exactQuotient(scatteringAt(m,x,d),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
   const V* current = m;
   P3 centered = mk(0, 0, 0);
   float segA = 0, segB = 0, distancePdf = 0;
@@ -790,7 +791,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     bool passOn = sglass || (inside && nmAll > nmOut);
     for (int n = 0; n < job.nlight && segB > segA; ++n) {
       const V* light = lit + 5 * n;
-      if (!volumeLocalLight(light)) continue;
+      if (!volumeLocalLight(light) || beyondLightLimit(data,n,path.depth)) continue;
       unsigned dm = (unsigned)b + 128u * (unsigned)n;
       float u, v;
       sobol2(key, mask, (unsigned)s, 0x6a000000u + dm, u, v);
@@ -809,9 +810,9 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
       float q = g / d2;
       P3 power=mk(light[1])*lampFactor(data,light,n,xb,wl,dist,shadowPath);
       P3 f = power * q;
-      if (!shadowGroup(light) && occluded(scene, xb, wl, dist * (1.0f - 1e-4f))) continue;
+      if (castsShadow(light) && !shadowGroup(light) && occluded(scene, xb, wl, dist * (1.0f - 1e-4f))) continue;
       P3 tr = transmittance(media, nmOut, xb, wl, dist);
-      if (passOn)
+      if (passOn && castsShadow(light))
         tr = tr * lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, xb, wl,
                             dist * (1.0f - 1e-4f), inside, 0, nullptr, -1, false, shadowPath, shadowGroup(light));
       P3 local = mk(0, 0, 0);
@@ -822,7 +823,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         float len = c - a, k = mi[3].w;
         float pa = w / total * (k * len < 1e-6f ? 1 / len : k * expf(-k * (e.t - a)) / -expm1f(-k * len));
         if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,o,d,a,c,-1,e.t).y;
-        local = local + scatteringAt(mi, xb) * (phaseEval(mi,xb, dot(d, wl)) / (e.pdf + pa));
+        local = local + scatteringAt(mi, xb,d) * (phaseEval(mi,xb, dot(d, wl)) / (e.pdf + pa));
       }
       P3 value = hugeTerm(f) ? exactProduct(power, tr, q, mk(1, 1, 1)) : attenuate(f, tr);
       centered = centered + volumeClamp(value * local * transmittance(media, nm, o, d, e.t, initial,kind),throughput,sampleCap);
@@ -914,7 +915,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
                           next.x=p+wi*dist;
                           next.inside=inside;
                           next.crossings=crossings;
-                          next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
+                          next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x,wi),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
                           dir=wi;
                           ++path.depth;
                           ++path.glossy;
@@ -937,7 +938,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     current = media + 6 * next.pick;
   }
   if (sum.x == 0.0f && sum.y == 0.0f && sum.z == 0.0f) return centered;
-  return centered + exactQuotient(scatteringAt(m, o + d * t), sum, transmittance(media, nm, o, d, t, initial,kind), pdf);
+  return centered + exactQuotient(scatteringAt(m, o + d * t,d), sum, transmittance(media, nm, o, d, t, initial,kind), pdf);
 }
 
 static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
@@ -965,7 +966,7 @@ static __device__ __noinline__ P3 glassLightHits(Scene scene, const V* data, int
   for (int j = 0; j < nlight; ++j) {
     const V* light = lit + 5 * j;
     float kind = light[0].w;
-    if ((int(light[3].w) & (8388608 | excluded | (event == 8 ? 5 : event)))) continue;
+    if ((lampFlags(light) & (8388608 | excluded | (event == 8 ? 5 : event)))) continue;
     float stop=tend;
     if (shadowGroup(light) && isfinite(tend)) {
       float2 uv;
@@ -1146,7 +1147,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   if (indices) s = int(data[indices + localSample].x);
   unsigned key = sobolKey((unsigned)job.seed, (unsigned)pix);
   float jx, jy;
-  bool cyclesBoxMode = job.jitter_offset < 0;
+  bool cyclesBoxMode = job.jitter_offset == -1;
   unsigned sequence = 0;
   // kernel/camera/camera.h camera_sample: a pixel filter table maps each draw to a raster offset.
   int filterAt = __float_as_int(data[job.camera_offset + 5].z);
@@ -1155,6 +1156,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     P3 jitter = s==0 ? mk(.5f,.5f,.5f) : cyclesDraw(sequence,0);
     jx = filterAt ? filterLookup(data + filterAt, jitter.x) : cyclesBox(jitter.x);
     jy = filterAt ? filterLookup(data + filterAt, jitter.y) : cyclesBox(jitter.y);
+  } else if(job.jitter_offset < -1) {
+      unsigned at=tabulatedIndex(x,y,job.seed,job.sample_total,s,0);
+      V pairXY=data[-job.jitter_offset+int(at>>1)];
+      float u=s==0 ? .5f : ((at&1u) ? pairXY.z : pairXY.x);
+      float v=s==0 ? .5f : ((at&1u) ? pairXY.w : pairXY.y);
+      jx=filterAt ? filterLookup(data+filterAt,u) : cyclesBox(u);
+      jy=filterAt ? filterLookup(data+filterAt,v) : cyclesBox(v);
   } else if (job.jitter_offset) {
     V offset = data[job.jitter_offset + localSample];
     jx = offset.x;
@@ -1198,7 +1206,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   CameraRay primary=primaryRay(data,data+job.camera_offset,sx,sy,job.width,job.height,lensU,lensV,cyclesBoxMode);
   if(primary.dd<0) return;
   path.window=make_float2(.5f*(1+sx),.5f*(1+sy));
-  P3 o=primary.origin, d=primary.direction, T=mk(1,1,1), L=mk(0,0,0);
+  P3 o=primary.origin, d=primary.direction, T=primary.response, L=mk(0,0,0);
   inside=cameraInteriors(media,nmOut,nmAll,o,inside);
   nm=inside ? nmAll : nmOut;
   // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
@@ -1321,7 +1329,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float ha = 0.5f * sun[0].w;
         if ((int(sun[1].w) & (lightRay|previousExcluded)) || !(ha > 0.0f) || dot(d, mk(sun[0])) < cosf(ha)) continue;
         if (h >= 0) {
-          int group = int(sun[2].z);
+          int group = max(0, int(sun[2].z));
           float stop;
           float2 unused;
           if (!(unblocked(data,h)&group) || linkedHit(scene,data,job.ntri,o,d,INFINITY,group,stop,unused)>=0) continue;
@@ -1637,8 +1645,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             const V* lamp = sun ? data + job.sun_offset + 1 + 3*idx : lit + 5*k;
             float u, v, ts;
             sobol2(key, mask, s, (sun ? 0x70000000u + (unsigned(idx)<<16) : 129u + 128u*k) + b, u, v);
-            int hidden = int(lamp[sun ? 1 : 3].w);
-            if (hidden&excluded) continue;
+            int hidden = (sun ? int(lamp[1].w) : lampFlags(lamp));
+            if ((hidden&excluded) || (!sun && beyondLightLimit(data,idx,path.depth))) continue;
             if ((hidden & 3) == 3 && gf.transmission == 1) continue;
             if (cyclesBoxMode && !sun) {
               P3 lightDraw = cyclesDraw(sequence,17+16*(b+crossings));
@@ -1651,12 +1659,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             P3 origin = o + d*t + ng*(dot(ng,src.l)<0 ? -1e-4f : 1e-4f);
             float limit = src.dist*(1-1e-4f);
             int group=sun ? int(lamp[2].z) : shadowGroup(lamp);
-            if (group || trace(scene, origin, src.l, limit, true, ts, uv, true) < 0) {
+            if ((!sun && !castsShadow(lamp)) || group || trace(scene, origin, src.l, limit, true, ts, uv, true) < 0) {
               Principled e = glassEvalVisible(gf, src.l, hidden);
               P3 value = T * src.power * e.f * misPower(1.f, e.pdf * src.invPdf);
               if (nmOut) value = value * transmittance(media, nmOut, origin, src.l, src.dist);
               unsigned shadowMedia = dot(ng, src.l) < 0 ? crossBoundary(inside, sp.z, enter) : inside;
-              if (sglass || (shadowMedia && nmAll > nmOut))
+              if ((sun ? group>=0 : castsShadow(lamp)) && (sglass || (shadowMedia && nmAll > nmOut)))
                 value = value * lightPass(scene, job.ntri, crossings, tri, corners, media, nmAll, nmOut, origin, src.l, limit, shadowMedia,0,nullptr,-1,false,path,group);
               L = L + capHit(value,sampleCap);
             }
@@ -2060,7 +2068,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float u = 0, v = 0;
         if (cyclesBoxMode) { u=lightDraw.x; v=lightDraw.y; }
         else if (finiteLight(light)) {
-          sobol2(key, mask, s, dim, u, v);
+          if(job.jitter_offset < -1 && job.nlight==1 && area) {
+              unsigned at=tabulatedIndex(x,y,job.seed,job.sample_total,s,17+16*(b+crossings));
+              V xy=data[-job.jitter_offset+int(at>>1)];
+              u=(at&1u) ? xy.z : xy.x;
+              v=(at&1u) ? xy.w : xy.y;
+          } else sobol2(key, mask, s, dim, u, v);
           dim += 128u;
         }
         LampTarget target = lampTarget(light, p, u, v, !principled, cyclesBoxMode);
@@ -2078,8 +2091,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (spot && c > 0.0f) c *= spotOnce(light, p, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
-        if (int(light[3].w)&excluded) continue;
-        c *= toonWeight(lobe,n,wo,wl) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl, ms);
+        if ((lampFlags(light)&excluded) || beyondLightLimit(data,l,path.depth)) continue;
+        c *= toonWeight(lobe,n,wo,wl) * lampVisibility(lampFlags(light), principled, alb, metallic, a2, n, wo, wl, ms);
         if (principled && (worldFlags & 2048))
           c *= localLightWeight(light, target.projection, wl, dist, BR_SURFACE_EVAL(wl).pdf);
         if (!principled && sphereMis)
@@ -2090,13 +2103,13 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           lightCap = sel * pointCap;
           if (!(lightCap > 0.0f)) continue;  // never selected (or p * limit underflows): zero
         }
-        if (!shadowGroup(light) && trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) >= 0) continue;
+        if (castsShadow(light) && !shadowGroup(light) && trace(scene, p, wl, dist * (1.0f - 1e-4f), true, ts, uv, true) >= 0) continue;
         // c holds every geometric factor (n.wl, emitter facing, spot cone, bump shadowing); the
         // surface supplies f(wo, wl) without the cosine. Media attenuate the light over the full
         // distance. They scale an input, not the sum, so scenes without media keep their FMAs.
         P3 power = mk(light[1])*lampFactor(data,light,l,p,wl,dist,path);
         if (nmOut) power = attenuate(power, transmittance(media, nmOut, p, wl, dist));
-        if (sglass || (inside && nmAll > nmOut)) power = power * lightPass(scene, job.ntri, crossings, tri, corners, media, nmAll, nmOut, p, wl, dist * (1.0f - 1e-4f), inside,0,nullptr,-1,false,path,shadowGroup(light));
+        if (castsShadow(light) && (sglass || (inside && nmAll > nmOut))) power = power * lightPass(scene, job.ntri, crossings, tri, corners, media, nmAll, nmOut, p, wl, dist * (1.0f - 1e-4f), inside,0,nullptr,-1,false,path,shadowGroup(light));
         // Point clamp scenes are Lambert only (scene.rs), so the clamped term is the legacy one.
         if (lightCap > 0.0f) L = L + capHit(T * alb * orenWeight(lobe, n, wo, wl) * power * (c * invPi / d2), lightCap);
         else if (principled) L = L + capHit(T * BR_SURFACE_EVAL(wl).f * power * (c / d2),sampleCap);
@@ -2124,8 +2137,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           const V* light = lit + 5 * l;
           float d2, c, ts;
           if (!lightGeometry(light, p, n, ng, ns, index, mapped, ms.hair.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
-          if (int(light[3].w)&excluded) continue;
-          c *= toonWeight(lobe,n,wo,wl[j]) * lampVisibility(int(light[3].w), principled, alb, metallic, a2, n, wo, wl[j], ms);
+          if ((lampFlags(light)&excluded) || beyondLightLimit(data,l,path.depth)) continue;
+          c *= toonWeight(lobe,n,wo,wl[j]) * lampVisibility(lampFlags(light), principled, alb, metallic, a2, n, wo, wl[j], ms);
           if (principled && (worldFlags & 2048)) {
             P3 center = mk(light[0]) - p;
             float projection = sqrtf(dot(center, center)) / dist[j];
@@ -2201,7 +2214,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           P3 direct = T * f * mk(sun[1]) * sunTint(data + job.sun_offset, k, wl)*skyFactor(data,wl,path,1+job.nlight+k) * (2.0f / (1.0f + c) * cosine);
           if (mapped) direct = direct * (glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl));
           if (nmOut) direct = direct * transmittance(media, nmOut, p, wl, INFINITY);
-          if (sglass || (inside && nmAll > nmOut)) direct = direct * pass(p, wl, INFINITY, int(sun[2].z));
+          if (sun[2].z>=0 && (sglass || (inside && nmAll > nmOut))) direct = direct * pass(p, wl, INFINITY, int(sun[2].z));
           L = L + capHit(direct,sampleCap);
         }
       }

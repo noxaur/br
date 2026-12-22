@@ -183,7 +183,7 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
         float nh=dot(g.n,h),vh=dot(g.view,h),lh=dot(l,h);
         if(nh<=0 || vh<=0 || lh>=0) return e;
         float a2=g.alpha*g.alpha, c2=nh*nh;
-        float D=g.beckmann ? exp((1-1/c2)/a2)*.318309886f/(a2*c2*c2) : coatD(a2,g.n,h,nh);
+        float D=g.beckmann ? exp((1-1/c2)/a2)*.318309886f/(a2*c2*c2) : isotropicGGX(a2,g.n,h,nh);
         float jac=-g.eta*g.eta*lh/h2;
         float G=g.beckmann ? 1/(1+beckmannLambda(nv,g.alpha)+beckmannLambda(-nl,g.alpha))
                            : 1/(1+glassLambda(g,nv,g.view)+glassLambda(g,nl,l));
@@ -196,7 +196,7 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
         if((nl>0)!=mirror || (mirror ? !g.allowReflect || (hidden&1) : !g.allowRefract || (hidden&2))) return e;
         if(!mirror) l=l-g.n*(2*nl);
         BR_VEC h=BR_NORM(g.view+l);
-        float common=.25f*coatD(g.alpha*g.alpha,g.n,h,dot(g.n,h))/nv;
+        float common=.25f*isotropicGGX(g.alpha*g.alpha,g.n,h,dot(g.n,h))/nv;
         float mask=1+glassLambda(g,nv,g.view);
         e.f=g.tint*(common/(mask+glassLambda(g,nl,l)));
         e.pdf=common/mask;
@@ -228,7 +228,7 @@ BR_FN Principled glassEvalVisible(GlassFilter g, BR_VEC l, int hidden) {
     }
     float prob = nl < 0 ? weights.z*(1-pr) : weights.y+weights.z*pr;
     float jac = nl < 0 ? g.eta*g.eta*vh*fabs(dot(l,h))/h2 : .25f;
-    float common = jac*coatD(g.alpha*g.alpha,g.n,h,nh)/nv;
+    float common = jac*isotropicGGX(g.alpha*g.alpha,g.n,h,nh)/nv;
     if(g.aspect>0 && g.aspect!=1) {
         float den=principledEllipse(g.n,h,g.tangent,g.aspect)+g.alpha*g.alpha*nh*nh;
         common=jac*g.alpha*g.alpha/(3.14159265f*nv*den*den);

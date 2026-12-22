@@ -36,6 +36,8 @@ class VolumeValues:
 
     def emit(self, op, *args):
         # Host fields use scalar registers and never enter device shader code.
+        if op == "window":
+            raise ValueError("volume Window requires a spatial camera projection")
         if op == "clamp" and args[0] in args[1:]:
             if args[1:] == (self.nodes.get(("value", "0")), self.nodes.get(("value", "1"))):
                 return args[0]
@@ -105,7 +107,10 @@ class VolumeValues:
             return self.constant(int(self.ray == flag))
         if node.type == "NEW_GEOMETRY" and socket.identifier != "Position":
             raise ValueError("unsupported volume geometry " + socket.name)
-        if node.type == "TEX_COORD" and socket.identifier not in {"Generated", "Object"}:
+        if node.type == "TEX_COORD" and socket.identifier == "UV" and not node.from_instancer:
+            # PRIMITIVE_VOLUME has no interpolated surface UV layer.
+            return self.constant((0., 0., 0.))
+        if node.type == "TEX_COORD" and socket.identifier not in {"Generated", "Object", "Camera", "Window"}:
             raise ValueError("unsupported volume coordinates " + socket.name)
         if node.type in {"BSDF_DIFFUSE", "BSDF_TRANSPARENT", "BSDF_GLOSSY"}:
             raise ValueError("unexpected surface closure in volume")
@@ -202,6 +207,8 @@ class VolumeValues:
                               (inputs[2], path, mul(factor, weight))))
             elif n.type == "EMISSION":
                 source = add(source, mul(mul(read("Color"), positive(read("Strength"))), weight))
+            elif n.type == "SCRIPT" and self.script_kind(n) == "isotropic":
+                phase(0., 0., mul(val((1., 1., 1.)), weight))
             elif n.type == "PRINCIPLED_VOLUME":
                 density = positive(read("Density"))
                 color = read("Color")

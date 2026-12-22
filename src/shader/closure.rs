@@ -20,6 +20,7 @@ pub(super) enum Closure {
     Toon([u8; 3], u8, u8, Normal, bool),
     // Color, roughness sigma: Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h).
     OrenNayar([u8; 3], u8, Normal),
+    Burley([u8; 3], u8, Normal),
     Refraction([u8; 3], u8, u8, Normal, bool),
     Transparent([u8; 3]),
     Portal([u8; 3], [u8; 3], [u8; 3]),
@@ -112,6 +113,7 @@ impl Closure {
             | Translucent(_, n)
             | Toon(_, _, _, n, _)
             | OrenNayar(_, _, n)
+            | Burley(_, _, n)
             | Refraction(_, _, _, n, _)
             | Principled(_, _, _, _, n)
             | Glass(_, _, _, n, _)
@@ -134,6 +136,7 @@ impl Closure {
             Translucent(c, _) => (12, c, 0, 0, 0),
             Toon(c, a, b, _, variant) => (13, c, a, b, variant.into()),
             OrenNayar(c, a, _) => (17, c, a, 0, 0),
+            Burley(c, a, _) => (17, c, a, 0, 1),
             Refraction(c, a, b, _, variant) => (14, c, a, b, variant.into()),
             Portal(c, p, d) => {
                 extra[0] = super::pack_normal(Some(p));
@@ -259,6 +262,7 @@ pub struct Scattering {
     pub ggx_refraction: bool,
     /// Oren-Nayar roughness sigma, with `color` as the albedo.
     pub oren: Option<f64>,
+    pub burley: Option<f64>,
     pub refraction: Option<f64>,
     pub attenuation: Vec3,
     pub medium: bool,
@@ -443,6 +447,7 @@ pub(super) fn interpret(
             | Translucent(..)
             | Toon(..)
             | OrenNayar(..)
+            | Burley(..)
             | Refraction(..)
             | Glass(..)
             | Principled(..)
@@ -464,7 +469,8 @@ pub(super) fn interpret(
             | Glass(c, ..)
             | Refraction(c, ..)
             | Toon(c, ..)
-            | OrenNayar(c, ..) = node
+            | OrenNayar(c, ..)
+            | Burley(c, ..) = node
             {
                 for j in 0..3 {
                     weight[j] *= read(c[j]).max(0.);
@@ -472,7 +478,7 @@ pub(super) fn interpret(
             }
             let n = super::read_normal(node.normal(), registers).unwrap_or(ctx.normal);
             let sum = weight.iter().sum::<f32>();
-            let diffuse_leaf = matches!(node, Diffuse(..) | OrenNayar(..));
+            let diffuse_leaf = matches!(node, Diffuse(..) | OrenNayar(..) | Burley(..));
             diffuse_only &= diffuse_leaf || matches!(node, Transparent(..));
             // Cycles bsdf_alloc drops negligible diffuse closures.
             if !diffuse_leaf || sum / 3. >= 1e-5 {
@@ -550,6 +556,11 @@ pub(super) fn interpret(
                         }
                         _ => selected.translucent = true,
                     }
+                }
+                Burley(c, a, n) => {
+                    normal = n;
+                    selected.color = c.map(unit).into();
+                    selected.burley = Some(unit(a) as f64);
                 }
                 OrenNayar(c, a, n) => {
                     normal = n;

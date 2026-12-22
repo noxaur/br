@@ -67,7 +67,8 @@ BR_FN BR_VEC hullInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
 BR_FN BR_VEC shellCrossing(BR_FRAME grid, BR_VEC o, BR_VEC d, float t) {
     int count=-int(grid[0].w);
     float nearest=3.4e38f;
-    bool exiting=false;
+    bool exiting=false, entered=false;
+    float previous=-3.4e38f;
     for(int i=0;i<count;++i) {
         BR_FRAME face=grid+4+3*i;
         BR_VEC q=o-BR_GET(face[0]), e=BR_GET(face[1]), f=BR_GET(face[2]);
@@ -78,9 +79,10 @@ BR_FN BR_VEC shellCrossing(BR_FRAME grid, BR_VEC o, BR_VEC d, float t) {
         if(x>=0 && y>=0 && x+y<=1) {
             float hit=dot(f,r)/det;
             if(hit>t && hit<nearest) {nearest=hit; exiting=det<0;}
+            if(grid[0].x!=0 && hit<=t && hit>previous) {previous=hit; entered=det>0;}
         }
     }
-    return BR_VEC{nearest,exiting ? 1.f : 0.f,0.f};
+    return BR_VEC{nearest,(grid[0].x!=0 ? entered : exiting) ? 1.f : 0.f,0.f};
 }
 BR_FN unsigned cameraInteriors(BR_FRAME media, int outside, int count, BR_VEC o, unsigned mask) {
     for(int i=outside;i<count;++i) {
@@ -247,8 +249,10 @@ BR_FN ScatterEmitter scatterEmitter(BR_VEC a,BR_VEC b,BR_VEC c,float tag,BR_VEC 
     }
     return ScatterEmitter{emitterPoint(a,b,c,tag,origin,u,v,density),-1.f};
 }
-BR_FN BR_VEC scatteringAt(BR_FRAME m, BR_VEC x) {
-    return coefficient(m,x,0,BR_GET(m[2]))*fieldInterval(m,x,BR_VEC{1.f,.373f,.511f},0).y;
+BR_FN BR_VEC scatteringAt(BR_FRAME m, BR_VEC x, BR_VEC d) {
+    int offset=BR_BITS(m[5].z);
+    BR_VEC direction=offset && m[offset].x!=0 ? d : BR_VEC{1.f,.373f,.511f};
+    return coefficient(m,x,0,BR_GET(m[2]))*fieldInterval(m,x,direction,0).y;
 }
 BR_FN int fieldSteps(BR_FRAME m, BR_VEC d, float length, float rate) {
     if(m[4].w<=0 || (!m[5].y && BR_BITS(m[5].z))) return 1;

@@ -1,0 +1,52 @@
+{
+  "revision": "7b938bb04a17215ff07d4a04e0ec161ae52f5813",
+  "blender": "5.3.0 02f0899d78e3",
+  "seed": 595210,
+  "reference_seed": 7,
+  "spp": 64,
+  "alpha_threshold": 0.5,
+  "pixel_xy_from_bottom_left": [
+    36,
+    33
+  ],
+  "observations": {
+    "cuda": {
+      "command": "python3 tests/cycles_passes.py build/br-cuda --seed 595210 --keep build/veil-cuda",
+      "scene_sha256": "052b5b251dbaa33c77a18743486f015b371e83eb027bcd910349905128e8544a",
+      "cycles": [
+        0.2754364311695099,
+        -0.8904113173484802,
+        0.3623579144477844
+      ],
+      "candidate": [
+        0.2711327075958252,
+        -0.8764986395835876,
+        0.35669606924057007
+      ],
+      "matched_seed": [
+        0.2754364013671875,
+        -0.8904113173484802,
+        0.3623579144477844
+      ]
+    },
+    "metal": {
+      "command": "python3 tests/cycles_passes.py build/br-metal --seed 595210 --keep build/veil-metal",
+      "scene_sha256": "a5675d69ad33f26f8f14b838c5c8029d6cf9667a1a6fa5d49eb52797bf333e7d",
+      "cycles": [
+        0.2754364311695099,
+        -0.8904113173484802,
+        0.3623579144477844
+      ],
+      "candidate": [
+        0.2711327075958252,
+        -0.8764986395835876,
+        0.35669609904289246
+      ],
+      "matched_seed": [
+        0.2754364013671875,
+        -0.8904113173484802,
+        0.3623579442501068
+      ]
+    }
+  }
+}

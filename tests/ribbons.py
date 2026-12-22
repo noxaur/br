@@ -65,7 +65,15 @@ patch receiver 0 -2 -2 1 2 -2 1 2 2 1 -2 2 1
     fixed = query.replace("p position", "p color 0 0 .75").replace("d color 0 0 -1", "d color 0 0 -2")
     compare("query-scaled", image("query-scaled", fixed + "object 8\n" + strand),
             lambda x,y: (1,0,.375), 1e-5)
+    # A fully opaque center is hit at closest approach, independent of
+    # the extent used to bound the ellipsoid during traversal.
+    z = random.Random(args.seed ^ 0x5350).uniform(-.3, .3)
+    splat = f"object 8\nsplat m 0 0 {z} .17 .08 .04 1 0 0 0 1 0 1"
+    compare("query-splat", image("query-splat", fixed + splat, 1),
+            lambda x,y: (1,0,(.75-z)/2), 1e-5)
     fixed = fixed.replace("r 7 2 0", "r 7 2 2")
+    compare("query-splat-normal", image("query-splat-normal", fixed + splat, 1),
+            lambda x,y: (0,0,1), 1e-5)
     compare("query-sphere-normal", image("query-sphere-normal", fixed + "object 8\nsphere m 0 0 0 .25"),
             lambda x,y: (0,0,1), 1e-5)
     join = fixed.replace("p color 0 0 .75", "p color .125 -.125 1")

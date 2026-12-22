@@ -131,6 +131,83 @@ def check(args, folder):
         assert all(map(math.isfinite, pixels))
         return pixels
 
+    # A raster-dependent camera response must scale individual radiance
+    # samples, preserving unweighted geometry and coverage channels.
+    gain = random.Random(args.seed ^ 0xA35).uniform(.25, .85)
+    response = f"camera_response 0 1 {gain} 1 0 0 0 -1 0"
+    weighted = folder / "response.br"
+    weighted.write_text("camera 0 0 1 0 0 0 0 1 0 45 pixel_jitter offset -.5 -.5\n"
+                        "world 1 1 1\n" + response + "\n")
+    pixels = render(scene=weighted, spp=1)
+    for i in range(SIZE*SIZE):
+        y, x = divmod(i, SIZE)
+        expected = ((x+.5)/SIZE, 1-(y+.5)/SIZE, gain)
+        assert math.dist(pixels[3*i:3*i+3], expected) < 2e-6, (i, pixels[3*i:3*i+3], expected)
+    assert render(response, "--pass", "normal") == render("", "--pass", "normal")
+    for invalid in (response+"\n"+response, "camera_response 1 1 1 0 -2 0 0 0 0", "camera_response 0 0"):
+        render(invalid, invalid=True)
+
+    # A rotated Gaussian under an orthographic camera. The degree-one
+    # coefficient changes red alone, independent of stochastic coverage.
+    theta = random.Random(args.seed ^ 0x5350).uniform(.18, .48)
+    c, s = math.cos(theta), math.sin(theta)
+    axes = f"{c} {s} 0 {-s} {c} 0"
+    harmonics = "1 0 0 0 1 0 0 0 1 " + "0 0 0 "*2 + ".5 0 0 " + "0 0 0 "*13
+    splat = folder / "splat.br"
+    scene = ("camera 0 0 5 0 0 0 0 1 0 45\northographic 4\nworld 0 0 0\n"
+             "mat g 0 0 0 emission 1 1 1\nnode g sh splat_color\nbind g emission_color sh\n"
+             f"splat g 0 0 0 .54 .16 .04 {axes} .85 harmonics {harmonics}\n")
+    splat.write_text(scene)
+    rgb = render(scene=splat, spp=64)
+    mass = along = across = 0.
+    for i, green in enumerate(rgb[1::3]):
+        y, x = divmod(i, SIZE)
+        u, v = (x+.5)/SIZE-.5, (y+.5)/SIZE-.5
+        mass += green
+        along += green*(u*c+v*s)**2
+        across += green*(v*c-u*s)**2
+        assert abs(rgb[3*i] - green*(1-.488602512)) < 2e-5
+    assert 5 < mass < 12 and along > 6*across, (mass, along, across)
+    for bad in (scene.replace(axes, "1 0 0 1 0 0"), scene.replace(".54 .16", "0 .16"),
+                scene.replace(".85 harmonics", "1.5 harmonics"), scene.rstrip().rsplit(" ", 1)[0]):
+        splat.write_text(bad)
+        render(scene=splat, invalid=True)
+    splat.write_text(scene)
+
+    # With orthographic incidence at the normal, the Burley response
+    # relative to Lambert depends only on the sun angle and roughness.
+    rough = random.Random(args.seed ^ 0x4255).uniform(.5, .95)
+    diffuse = folder / "diffuse.br"
+    base = ("camera 0 0 5 0 0 0 0 1 0 45\northographic 2\nworld 0 0 0\n"
+            "sun .96 0 .28 0 4 4 4\nmat p .6 .3 .2\n"
+            "tri p -4 -4 0 4 -4 0 0 4 0\n")
+    diffuse.write_text(base)
+    ordinary = sum(render(scene=diffuse, spp=1))
+    diffuse.write_text(base + f"node p c color .6 .3 .2\nnode p r value {rough}\n"
+                       "node p lobe closure_burley c r\nbind p surface lobe\n")
+    actual = sum(render(scene=diffuse, spp=1))
+    assert ordinary > 1 and abs(actual/ordinary - (1+(1.28*rough-.5)*.72**5)) < 2e-5, (ordinary, actual)
+
+    # Red and green lights are colocated between parallel diffuse planes.
+    # With depth two, a limit of one must reproduce unrestricted sampling.
+    # A zero limit must remove only red indirect illumination.
+    room = """camera 0 0 1 0 0 0 0 1 0 38
+world 0 0 0
+mat wall .8 .8 .8
+tri wall -12 -12 0 12 -12 0 0 12 0
+tri wall -12 -12 2 0 12 2 12 -12 2
+"""
+    x = random.Random(args.seed).uniform(-.3, .3)
+    for clamp in ("", "hit_clamp 5 5\n"):
+        frames = []
+        for limit in ("", " max_bounces 1", " max_bounces 0"):
+            source = folder / f"bounce-{len(frames)}.br"
+            source.write_text(room + clamp + f"point {x} 0 1 1 0 0{limit}\npoint {x} 0 1 0 1 0\n")
+            frames.append(render(scene=source, spp=64))
+        full, one, direct = frames
+        assert full == one and direct[1::3] == full[1::3]
+        assert sum(direct[::3]) < .95 * sum(full[::3])
+        assert min(direct[::3]) > 0 and full[::3] == full[1::3]
     ortho = "orthographic 4"
     mask = [float(6 <= x < 18 and 6 <= y < 18) for y in range(SIZE) for x in range(SIZE)]
     for name, rgb in (("alpha", (1, 1, 1)), ("normal", (0, 0, 1)), ("depth", (5, 5, 5)),
@@ -206,6 +283,39 @@ tri veil -3 -3 1 3 3 1 -3 3 1
         frame = render(projection, "--pass", "alpha", spp=128)[::3]
         assert area[0] < sum(frame) < area[1], (projection, sum(frame))
         assert frame[0] == 0 and frame[12*SIZE+12] == 1
+    # The four equatorial faces and two poles fill exactly half the film.
+    # Only the front face sees the square. Its projected width and height
+    # are one fifth of the face dimensions at any uncropped scale.
+    scales = [1., random.Random(args.seed).uniform(.65, .95)]
+    for scale in scales:
+        cross = f"cube_cross {scale}"
+        alpha = render(cross, "--pass", "alpha", spp=256)[::3]
+        area = SIZE ** 2 / (12 * 25 * scale ** 2)
+        assert abs(sum(alpha) - area) < .25, (scale, sum(alpha), area)
+        assert all(abs((i % SIZE + .5)*scale/SIZE - .375) < .06
+                   for i, a in enumerate(alpha) if a), scale
+    pixels = render("cube_cross 1")[::3]
+    assert sum(v > .05 for v in pixels) == SIZE ** 2 // 2
+    for record in ("cube_cross 0", "cube_cross -1", "cube_cross 1\nmirrorball"):
+        render(record, invalid=True)
+    # Equivalent radial laws, including a saved near-edge aperture replay.
+    # The polynomial gives theta = pi*r/2 on a two-unit square sensor.
+    for lens, equivalent in (("mirrorball", "equisolid 360 2 2 .5"),
+                              ("fisheye 180", "fisheye_polynomial 180 2 2 0 -1.57079632679 0 0 0")):
+        for extra in ("", "\nlens .035 3\nstereo .04 3 .6 1.4"):
+            a, b = (render(l + extra, "--pass", "alpha", spp=64) for l in (lens, equivalent))
+            assert max(abs(x-y) for x, y in zip(a, b)) <= 1/64, (lens, extra)
+            assert max(a) > 0 and min(a) == 0
+    for invalid in ("equisolid 180 36 24 0", "stereo .1 -1 0 1", "stereo .1 2 1 .5",
+                    "mirrorball\nequisolid 90 36 24 12", "fisheye_polynomial 180 2 2 0 -1 0 0"):
+        render(invalid, invalid=True)
+    rng = random.Random(args.seed)
+    for _ in range(3):
+        separation = rng.uniform(.1, .5)
+        eyes = [render(f"stereo {sign*separation} 0 -1 -1", "--pass", "alpha")[::3]
+                for sign in (-1, 1)]
+        centers = [sum((i % SIZE)*x for i, x in enumerate(eye))/sum(eye) for eye in eyes]
+        assert abs(centers[0]-centers[1] - 2*separation*SIZE/5) < .25, centers
     for sign in (-1, 1):
         path = folder / f"mirror-{sign}.br"
         path.write_text(SCENE.replace("0 0 5 0 0 0", "1 0 5 1 0 0") + ortho

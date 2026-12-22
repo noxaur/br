@@ -153,6 +153,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import volume_export
+    import osl_subset
 finally:
     sys.path.pop(0)
 from collections import Counter, namedtuple
@@ -429,9 +430,43 @@ def active_link(socket):
 Surface = namedtuple("Surface", "id emission", defaults=(False,))
 
 
+PARAMETRIC, POINTINESS = object(), object()
 GENERATED_POSITION, OBJECT_NORMAL = object(), object()
 # Point Info on a point cloud: the world center with the world radius as alpha, and the per-point random number.
-POINT_CENTER, POINT_RANDOM = object(), object()
+POINT_CENTER, POINT_RANDOM, SPLAT_RADIANCE = object(), object(), object()
+
+
+# CIE 1931 2-degree observer, 380–780 nm in 5 nm steps.
+# https://doi.org/10.25039/CIE.DS.xvudnb9b (rounded as in Cycles kernel/tables.h).
+CIE_1931 = (
+  (0.0014, 0.0000, 0.0065), (0.0022, 0.0001, 0.0105), (0.0042, 0.0001, 0.0201),
+  (0.0076, 0.0002, 0.0362), (0.0143, 0.0004, 0.0679), (0.0232, 0.0006, 0.1102),
+  (0.0435, 0.0012, 0.2074), (0.0776, 0.0022, 0.3713), (0.1344, 0.0040, 0.6456),
+  (0.2148, 0.0073, 1.0391), (0.2839, 0.0116, 1.3856), (0.3285, 0.0168, 1.6230),
+  (0.3483, 0.0230, 1.7471), (0.3481, 0.0298, 1.7826), (0.3362, 0.0380, 1.7721),
+  (0.3187, 0.0480, 1.7441), (0.2908, 0.0600, 1.6692), (0.2511, 0.0739, 1.5281),
+  (0.1954, 0.0910, 1.2876), (0.1421, 0.1126, 1.0419), (0.0956, 0.1390, 0.8130),
+  (0.0580, 0.1693, 0.6162), (0.0320, 0.2080, 0.4652), (0.0147, 0.2586, 0.3533),
+  (0.0049, 0.3230, 0.2720), (0.0024, 0.4073, 0.2123), (0.0093, 0.5030, 0.1582),
+  (0.0291, 0.6082, 0.1117), (0.0633, 0.7100, 0.0782), (0.1096, 0.7932, 0.0573),
+  (0.1655, 0.8620, 0.0422), (0.2257, 0.9149, 0.0298), (0.2904, 0.9540, 0.0203),
+  (0.3597, 0.9803, 0.0134), (0.4334, 0.9950, 0.0087), (0.5121, 1.0000, 0.0057),
+  (0.5945, 0.9950, 0.0039), (0.6784, 0.9786, 0.0027), (0.7621, 0.9520, 0.0021),
+  (0.8425, 0.9154, 0.0018), (0.9163, 0.8700, 0.0017), (0.9786, 0.8163, 0.0014),
+  (1.0263, 0.7570, 0.0011), (1.0567, 0.6949, 0.0010), (1.0622, 0.6310, 0.0008),
+  (1.0456, 0.5668, 0.0006), (1.0026, 0.5030, 0.0003), (0.9384, 0.4412, 0.0002),
+  (0.8544, 0.3810, 0.0002), (0.7514, 0.3210, 0.0001), (0.6424, 0.2650, 0.0000),
+  (0.5419, 0.2170, 0.0000), (0.4479, 0.1750, 0.0000), (0.3608, 0.1382, 0.0000),
+  (0.2835, 0.1070, 0.0000), (0.2187, 0.0816, 0.0000), (0.1649, 0.0610, 0.0000),
+  (0.1212, 0.0446, 0.0000), (0.0874, 0.0320, 0.0000), (0.0636, 0.0232, 0.0000),
+  (0.0468, 0.0170, 0.0000), (0.0329, 0.0119, 0.0000), (0.0227, 0.0082, 0.0000),
+  (0.0158, 0.0057, 0.0000), (0.0114, 0.0041, 0.0000), (0.0081, 0.0029, 0.0000),
+  (0.0058, 0.0021, 0.0000), (0.0041, 0.0015, 0.0000), (0.0029, 0.0010, 0.0000),
+  (0.0020, 0.0007, 0.0000), (0.0014, 0.0005, 0.0000), (0.0010, 0.0004, 0.0000),
+  (0.0007, 0.0002, 0.0000), (0.0005, 0.0002, 0.0000), (0.0003, 0.0001, 0.0000),
+  (0.0002, 0.0001, 0.0000), (0.0002, 0.0001, 0.0000), (0.0001, 0.0000, 0.0000),
+  (0.0001, 0.0000, 0.0000), (0.0001, 0.0000, 0.0000), (0.0000, 0.0000, 0.0000)
+)
 
 
 class ShaderGraph:
@@ -445,7 +480,7 @@ class ShaderGraph:
 
     arithmetic = {"ADD": "add", "SUBTRACT": "sub", "MULTIPLY": "mul", "DIVIDE": "div",
                   "MINIMUM": "min", "MAXIMUM": "max", "MODULO": "mod",
-                  "FLOORED_MODULO": "floor_mod", "POWER": "pow"}
+                  "FLOORED_MODULO": "floor_mod", "POWER": "pow", "ARCTAN2": "atan2"}
     unary = {"FLOOR": "floor", "CEIL": "ceil", "FRACT": "fract", "FRACTION": "fract",
              "SQRT": "sqrt", "SINE": "sin", "COSINE": "cos"}
 
@@ -459,7 +494,10 @@ class ShaderGraph:
         self.particle_path = False
         self.particle_index = 0
         self.instancer = None
+        self.instance_path = ()
         self.instance_uv = None
+        self.instance_generated = (0., 0., 0.)
+        self.unbounded_coordinates = False
         self.particle_settings = None
         self.strand_random = False
         self.strand_channels = []
@@ -481,7 +519,7 @@ class ShaderGraph:
         # Match Builder's byte addresses before committing an export. Texture
         # instructions store three components even for a scalar result.
         triples = {"occlusion", "bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
-                   "window", "attribute", "image", "tangent_normal", "bump", "uv", "position", "combine",
+                   "window", "attribute", "splat_color", "image", "tangent_normal", "bump", "uv", "position", "combine",
                    "fractal_color", "fractal4_color", "gabor", "voronoi_color", "voronoi_position",
                    "voronoi1_color", "voronoi1_w", "voronoi4_color", "voronoi4_position",
                    "box_weights", "project_uv", "magic", "white_noise", "brick", "gamma", "rotate",
@@ -711,6 +749,31 @@ class ShaderGraph:
                 normal = (read(inputs["Normal"]),)
             except ValueError as reason:
                 raise ValueError("unsupported Normal on %s (%s)" % (node.name, reason)) from reason
+        if node.type == "SCRIPT":
+            kind = osl_subset.recognize(node)
+            white = self.constant((1, 1, 1))
+            if kind == "transparent":
+                return leaf("transparent", white)
+            if kind in {"translucent", "diffuse"}:
+                return leaf(kind, white, *normal)
+            if kind == "burley":
+                return leaf(kind, read(inputs["Color"]), read(inputs["Roughness"]), *normal)
+            if kind == "oren_nayar":
+                return leaf(kind, white, read(inputs["Roughness"]), *normal)
+            if kind == "microfacet":
+                # OSL exposes alpha directly. The graph squares perceptual roughness.
+                rough = self.constant(math.sqrt(inputs["AlphaX"].default_value))
+                dist = inputs["Distribution"].default_value
+                mode = inputs["Refract"].default_value
+                if mode == 0:
+                    return leaf("principled", white, self.constant(1), rough, *normal, "glossy", dist)
+                closure = "refraction_" + dist if mode == 1 else ("glass" if dist == "ggx" else "glass_beckmann")
+                return leaf(closure, white, read(inputs["IOR"]), rough, *normal)
+            if kind == "reflection":
+                return leaf("principled", white, self.constant(1), self.constant(0), *normal, "glossy", "ggx")
+            if kind == "refraction":
+                return leaf("refraction_ggx", white, read(inputs["IOR"]), self.constant(0), *normal)
+            raise ValueError("expected a surface OSL closure")
         if node.type == "BSDF_HAIR":
             # Cycles follows the curve, or dPdv of a triangle, without a Tangent link.
             tangent = (read(inputs["Tangent"]),) if inputs["Tangent"].is_linked else ()
@@ -1122,7 +1185,14 @@ class ShaderGraph:
     def scalar_literal(self, value):
         if isinstance(self, EvaluatedGraph):
             return value.item() if value.size == 1 else None
-        return next((float(k[1]) for k, name in self.nodes.items() if name == value and k[0] == "value"), None)
+        for (op, *args), name in self.nodes.items():
+            if name == value:
+                if op == "integer":
+                    return int(args[0])
+                if op == "value":
+                    return float(args[0])
+                break
+        return None
 
     def static_integer(self, socket, path):
         value = self.scalar_literal(self.input(socket, path))
@@ -1189,6 +1259,11 @@ class ShaderGraph:
                 return Surface(self.emit("closure_mix", factor, off.id, on.id), off.emission or on.emission)
             if socket.type in {"BUNDLE", "MENU"}:
                 raise ValueError("dynamic " + socket.type + " switch")
+            if socket.type == "INT" and not isinstance(self, EvaluatedGraph):
+                # Switch factors are Boolean. Select in wrapping integer lanes
+                # so neither an unmatched zero nor a large input loses bits.
+                delta = self.emit("int_subtract", on, off)
+                return self.emit("int_add", off, self.emit("int_multiply", factor, delta))
             return self.emit("mix", factor, off, on)
 
         if kind == "NodeCombineBundle":
@@ -1408,6 +1483,44 @@ class ShaderGraph:
             t = self.smooth(t, mode == "SMOOTHERSTEP")
         return self.emit("add", lo, self.emit("mul", t, self.emit("sub", hi, lo)))
 
+    def working_rgb(self, rgb):
+        # Scene-linear Rec.709 to the built-in scene primaries (AP1 uses
+        # the D65 to D60 chromatic adaptation of the bundled OCIO config).
+        matrices = {
+            "lin_ap1_scene": ((.613097, .070194, .020616), (.339523, .916354, .109570),
+                              (.047380, .013452, .869815)),
+            "lin_rec2020_scene": ((.627404, .069097, .016391), (.329283, .919540, .088013),
+                                  (.043313, .011362, .895595)),
+        }
+        columns = matrices.get(bpy.data.colorspace.working_space_interop_id) if bpy else None
+        if not columns:
+            return rgb
+        x, y, z = (self.emit("mul", self.emit(axis, rgb), self.constant(column))
+                   for axis, column in zip("xyz", columns))
+        return self.emit("add", self.emit("add", x, y), z)
+
+    def wavelength(self, nm):
+        import numpy as np
+        key = ("cie1931",)
+        if key not in self.images:
+            # Interpolate the signed linear response before gamut clipping.
+            xyz = np.asarray(CIE_1931)
+            rgb = xyz @ np.array([[3.240454, -.969266, .055643],
+                                  [-1.537139, 1.876011, -.204026],
+                                  [-.498531, .041556, 1.057225]]) / 2.52
+            pixels = ((rgb + 1) / 3)[None].astype(">f4")
+            self.images[key] = ("t%d" % len(self.images), ("linear", pixels))
+        u = self.emit("div", self.emit("sub", nm, self.constant(377.5)), self.constant(405))
+        uv = self.emit("combine", u, self.constant(.5), self.constant(0))
+        sample = self.emit("image", self.images[key][0], "linear_extend", uv)
+        rgb = self.working_rgb(self.emit("sub", self.emit("mul", sample, self.constant(3)), self.constant(1)))
+        # The upper endpoint is exclusive. Outside the visible range
+        # the color is black, regardless of the texture extension mode.
+        zero = self.constant(0)
+        inside = self.emit("ceil", self.saturate(self.emit("sub", self.constant(780), nm)))
+        below = self.emit("ceil", self.saturate(self.emit("sub", self.constant(380), nm)))
+        return self.emit("mul", self.emit("max", rgb, zero), self.emit("sub", inside, below))
+
     def color_ramp(self, node, socket, read):
         ramp = node.color_ramp
         if ((ramp.color_mode in {"HSV", "HSL"} and ramp.interpolation == "LINEAR")
@@ -1479,6 +1592,16 @@ class ShaderGraph:
                                       for v in source.vertices]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 evaluated = self.render_mesh or ob.data
+                # Array transforms the undeformed mesh as well as the final
+                # vertices. A generic rest_position layer only gets copied,
+                # losing the offset of each repetition.
+                if (not source.texco_mesh and not source.shape_keys and ob.modifiers
+                        and all(mod.type == "ARRAY" for mod in ob.modifiers)):
+                    origin, size = evaluated.texspace_location, evaluated.texspace_size
+                    self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
+                                            for x, o, d in zip(v.co, origin, size)) + (1.,)
+                                      for v in evaluated.vertices]
+                    return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 rest = evaluated.attributes.get(_rest_sources.get(ob.original, "rest_position"))
                 coords = None
                 if subdivision_position(ob.original) and len(ob.data.vertices) == len(evaluated.vertices):
@@ -1781,13 +1904,39 @@ class ShaderGraph:
         strength = self.emit("max", strength, self.constant(0))
         return self.unit_vector(self.emit("mix", strength, self.displaced_normal or self.emit("normal"), self.unit_vector(v)))
 
+    def splat_color(self):
+        if self.ob.data.attributes.get("radiance:sh_0"):
+            return self.emit("srgb_to_linear", "0", self.emit("splat_color"))
+        return self.emit("attribute", self.attribute_slot(SPLAT_RADIANCE))
+
     def attribute(self, node, socket):
         self.per_instance = True
         mesh = self.ob.data
         if node.type == "ATTRIBUTE" and node.attribute_type in {"OBJECT", "INSTANCER"}:
             owners = (self.ob, mesh)
             if node.attribute_type == "INSTANCER":
-                owners = (self.particle_settings, self.instancer, *owners)
+                # Geometry Nodes stores named fields on the evaluated
+                # instances component, separate from object properties.
+                parent = self.instancer
+                if (parent is not None and self.instance_path and parent.type in {"MESH", "POINTCLOUD", "CURVES"}
+                        and any(m.type == "NODES" for m in parent.modifiers)):
+                    geometry = parent.evaluated_geometry()
+                    points = geometry.instances_pointcloud()
+                    attr = points.attributes.get(node.attribute_name) if points else None
+                    if attr and attr.data_type in {"FLOAT", "FLOAT_VECTOR", "FLOAT_COLOR", "INT", "BOOLEAN"}:
+                        transforms = points.attributes.get("instance_transform")
+                        for index in reversed(self.instance_path):
+                            if not transforms or not 0 <= index < len(attr.data):
+                                continue
+                            transform = parent.matrix_world @ transforms.data[index].value
+                            if any(abs(a-b) > 1e-5 for row, ref in zip(transform, self.world)
+                                   for a,b in zip(row,ref)):
+                                continue
+                            rgba = attribute_value(attr, index)
+                            if socket.identifier == "Alpha":
+                                return self.constant(rgba[3])
+                            return self.constant(sum(rgba[:3])/3 if socket.identifier == "Fac" else rgba[:3])
+                owners = (self.particle_settings, parent, *owners)
             return self.constant(numeric_attribute(owners, node.attribute_name, socket.identifier, "Object"))
         cloud = self.ob.type == "POINTCLOUD"
         if self.ob.type not in {"MESH", "CURVES"} and not cloud:
@@ -1801,6 +1950,28 @@ class ShaderGraph:
                 raise ValueError("unsupported Attribute source %s" % node.attribute_type)
             name = node.attribute_name
         attr = mesh.attributes.get(name)
+        if cloud and getattr(mesh, "type", "") == "GAUSSIAN_SPLAT" and name == "radiance" and not attr:
+            if socket.identifier == "Alpha":
+                return self.constant(1)
+            value = self.splat_color()
+            return self.emit("div", self.sum_components(value), self.constant(3)) if socket.identifier == "Fac" else value
+        if not attr and self.ob.type == "MESH" and node.type == "ATTRIBUTE":
+            # Cycles synthesizes the standard tangent and sign from the
+            # render UV map, and exposes layer-specific frames by suffix.
+            prefix, _, semantic = name.rpartition(".")
+            if semantic in {"tangent", "tangent_sign", "undisplaced_tangent", "undisplaced_tangent_sign"}:
+                layers = mesh.uv_layers
+                layer = layers.get(prefix) if prefix else next((v for v in layers if v.active_render), layers.active)
+                if layer:
+                    if semantic.startswith("undisplaced") and self.displaced_normal:
+                        raise ValueError("undisplaced tangent attribute on displaced geometry")
+                    slot = self.attribute_slot((layer.name, "sign" if semantic.endswith("_sign") else "tangent"))
+                    if socket.identifier == "Alpha":
+                        return self.constant(1)
+                    value = self.emit("attribute", slot)
+                    if socket.identifier == "Fac":
+                        return self.emit("div", self.sum_components(value), self.constant(3))
+                    return value
         if not attr:
             warn("%s %s: missing shader attribute %r, using zero" % ("point cloud" if cloud else "mesh", mesh.name, name))
             return self.constant(0 if socket.type == "VALUE" else (0, 0, 0))
@@ -1825,7 +1996,7 @@ class ShaderGraph:
     def attribute_slot(self, name):
         if self.particle_path:
             raise ValueError("mesh attributes unavailable on particle paths")
-        if self.ob.type == "POINTCLOUD" and not (isinstance(name, str) or name in (POINT_CENTER, POINT_RANDOM)):
+        if self.ob.type == "POINTCLOUD" and not (isinstance(name, str) or name in (POINT_CENTER, POINT_RANDOM, SPLAT_RADIANCE)):
             raise ValueError("mesh attributes unavailable on point clouds")
         if name not in self.attributes:
             if len(self.attributes) >= 8:
@@ -1835,6 +2006,14 @@ class ShaderGraph:
 
     def attribute_records(self, mesh, triangle, frames, corners, normal_matrix):
         for name in self.attributes:
+            if name is PARAMETRIC:
+                yield " graph_attr 1 0 0 1 0 1 0 1 0 0 0 1"
+                continue
+            if name is POINTINESS:
+                if not hasattr(self, "curvature"):
+                    self.curvature = mesh_pointiness(mesh)
+                yield " graph_attr " + f(*(x for i in triangle.vertices for x in ((self.curvature[i],)*3 + (1,))))
+                continue
             if name is OBJECT_NORMAL:
                 normals = [(corners[i].vector if corners else mesh.loops[i].normal)
                            if triangle.use_smooth else triangle.normal for i in triangle.loops]
@@ -1863,6 +2042,11 @@ class ShaderGraph:
                     per_loop, data = frame
                     for j, loop in enumerate(triangle.loops):
                         t, sign = data[loop if per_loop else 3 * triangle.index + j]
+                        if axis in {"sign", "tangent"}:
+                            # Attribute outputs stay in mesh space. A Normal
+                            # Map instead requires the transformed basis below.
+                            values.extend((*t, 1) if axis == "tangent" else (sign, sign, sign, 1))
+                            continue
                         n = triangle.normal
                         if triangle.use_smooth:
                             n = corners[loop].vector if corners else mesh.loops[loop].normal
@@ -1913,6 +2097,7 @@ class ShaderGraph:
         if output == "View Z Depth":
             return self.emit("z", point)
         if output == "Camera":
+            self.unbounded_coordinates = True
             return point
         frame = camera.data.view_frame(scene=scene)
         if camera.data.type == "ORTHO":
@@ -2084,7 +2269,9 @@ class ShaderGraph:
                 return direction
             return self.sum_components(self.emit("mul", direction, self.unit_vector(read(inputs[0]))))
         if kind == "BLACKBODY":
-            return self.emit("blackbody", "0", read(inputs[0]))
+            return self.working_rgb(self.emit("blackbody", "0", read(inputs[0])))
+        if kind == "WAVELENGTH":
+            return self.wavelength(read(inputs[0]))
         if kind == "GAMMA":
             return self.emit("gamma", "0", *map(read, inputs))
         if kind == "INVERT":
@@ -2163,16 +2350,47 @@ class ShaderGraph:
             if node.direction_type == "RADIAL":
                 return self.radial_tangent(node.axis)
             if node.direction_type == "UV_MAP":
+                if self.ob and self.ob.type == "MESH":
+                    self.per_instance = True
+                    layers = self.ob.data.uv_layers
+                    if node.uv_map and not layers.get(node.uv_map):
+                        # svm_node_tangent returns a zero vector for an absent named frame.
+                        return self.constant((0, 0, 0))
+                    if not layers:
+                        # With no active map Cycles derives a Mikk frame from
+                        # spherical vertex coordinates, then projects it at the hit.
+                        slot = self.attribute_slot((None, 0))
+                        t = self.emit("attribute", slot)
+                        n = self.emit("normal")
+                        along = self.sum_components(self.emit("mul", t, n))
+                        return self.unit_vector(self.emit("sub", t, self.emit("mul", n, along)))
                 self.uv(node.uv_map)
                 return self.emit("tangent")
         if kind == "NEW_GEOMETRY":
+            if key in {"Parametric", "Pointiness"} and self.ob and self.ob.type == "MESH":
+                self.per_instance = True
+                field = PARAMETRIC if key == "Parametric" else POINTINESS
+                rgb = self.emit("attribute", self.attribute_slot(field))
+                return self.emit("x", rgb) if field is POINTINESS else rgb
             if key == "Tangent":
                 return self.radial_tangent("Z")
             op = {"Position": "position", "Normal": "normal", "True Normal": "geometric",
                   "Incoming": "incoming", "Backfacing": "backfacing"}.get(key)
             if op:
                 return self.emit(op)
+        if kind == "TEX_COORD" and node.from_instancer and key == "Generated":
+            self.per_instance = True
+            return self.constant(self.instance_generated)
         if kind == "TEX_COORD" and not node.from_instancer:
+            if key == "Object" and node.object:
+                # Cycles applies the explicitly selected object's inverse
+                # to shading position, even for a world or volume shader.
+                inverse = node.object.matrix_world.inverted()
+                position = self.emit("position")
+                terms = [self.emit("mul", self.emit(axis, position), self.constant(col))
+                         for axis, col in zip("xyz", inverse.to_3x3().col)]
+                return self.emit("add", self.emit("add", *terms[:2]),
+                                 self.emit("add", terms[2], self.constant(inverse.translation)))
             if key in {"Camera", "Window"}:
                 return self.camera_value(key)
             if key == "Reflection":
@@ -2723,6 +2941,8 @@ class EvaluatedGraph(ShaderGraph):
 
     def emit(self, op, *args):
         import numpy as np
+        if op == "integer":
+            return np.array([int(args[0])], dtype=np.int32)
         if op == "gamma":
             _, rgb, gamma = args
             return np.where(gamma == 0, 1, np.where(rgb > 0, np.maximum(rgb, 0)**gamma, rgb))
@@ -2827,6 +3047,36 @@ def numeric_attribute(owners, name, output, domain):
     raise ValueError("missing numeric View Layer attribute %r" % name)
 
 
+def mesh_pointiness(mesh):
+    """Cycles two-ring curvature on the evaluated mesh, welding split normals."""
+    from collections import defaultdict
+    vertices = mesh.vertices
+    welded = {}
+    ids = [welded.setdefault(tuple(v.co), v.index) for v in vertices]
+    normals = defaultdict(lambda: Vector((0, 0, 0)))
+    adjacent = defaultdict(set)
+    for v in vertices:
+        normals[ids[v.index]] += v.normal
+    for edge in mesh.edges:
+        a, b = (ids[i] for i in edge.vertices)
+        if a != b:
+            adjacent[a].add(b)
+            adjacent[b].add(a)
+    angles = {}
+    for i, normal in normals.items():
+        ring = adjacent[i]
+        if not ring:
+            angles[i] = 0.
+            continue
+        origin = vertices[i].co
+        direction = sum(((vertices[j].co-origin).normalized() for j in ring), Vector())
+        cosine = direction.dot(normal.normalized()) / len(ring)
+        angles[i] = math.acos(max(-1., min(1., cosine))) / math.pi
+    blurred = {i: (angle + sum(angles[j] for j in adjacent[i])) / (1 + len(adjacent[i]))
+               for i, angle in angles.items()}
+    return [blurred[i] for i in ids]
+
+
 def attribute_value(attr, index):
     """One attribute element as the four numbers of a graph_attr corner."""
     item = attr.data[index]
@@ -2834,6 +3084,8 @@ def attribute_value(attr, index):
         return tuple(item.color)
     if attr.data_type == "QUATERNION":
         return tuple(item.value)
+    if attr.data_type == "FLOAT4":
+        return tuple(item.vector)
     if attr.data_type in {"FLOAT_VECTOR", "FLOAT2"}:
         return (*item.vector, *([0] * (3-len(item.vector))), 1)
     return (float(item.value),) * 3 + (1,)
@@ -3261,7 +3513,14 @@ def triangle_tangents(me, basis, corners):
     co = [0.0] * (3 * len(me.vertices))
     me.vertices.foreach_get("co", co)
     uv = [0.0] * (2 * len(me.loops))
-    me.uv_layers[basis].data.foreach_get("uv", uv)
+    if basis is None:
+        for i, loop in enumerate(me.loops):
+            p = me.vertices[loop.vertex_index].co
+            if p.length:
+                uv[2*i] = .5 - math.atan2(p.x, p.y) / math.tau if p.x or p.y else 0.
+                uv[2*i+1] = 1 - math.acos(max(-1., min(1., p.z / p.length))) / math.pi
+    else:
+        me.uv_layers[basis].data.foreach_get("uv", uv)
     if corners is not None:
         normals = [0.0] * (3 * len(me.loops))
         corners.foreach_get("vector", normals)
@@ -3292,6 +3551,8 @@ def triangle_tangents(me, basis, corners):
 
 def mesh_tangents(me, basis, corners):
     """Return (per_loop, frames): MikkTSpace frames indexed by loop or by loop triangle corner."""
+    if basis is None:
+        return False, triangle_tangents(me, basis, corners)
     try:
         me.calc_tangents(uvmap=basis)
         return True, [(loop.tangent.copy(), loop.bitangent_sign) for loop in me.loops]
@@ -3971,7 +4232,7 @@ def material_params(mat, images, graph=None):
                     (shader.type == "EMISSION" and shader.inputs["Color"].is_linked and
                      shader.inputs["Color"].links[0].from_node.type == "VECT_MATH") or
                     (graph.displaced_normal and shader.type in {"BSDF_DIFFUSE", "BSDF_PRINCIPLED"}) or shader.type in {
-                    "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
+                    "SCRIPT", "BSDF_TRANSLUCENT", "BSDF_TOON", "BSDF_REFRACTION", "BSDF_HAIR", "BSDF_HAIR_PRINCIPLED",
                     "BSDF_GLASS", "BSDF_RAY_PORTAL", "BSDF_METALLIC", "BSDF_GLOSSY", "BSDF_SHEEN", "SUBSURFACE_SCATTERING"}):
                 try:
                     boundary = graph.smooth_boundary(shader) if graph.render_mesh is not None else None
@@ -4042,6 +4303,13 @@ def material_params(mat, images, graph=None):
                         else:
                             try:
                                 direct_graph.bind(s, "base_color")
+                                # Preserve the public reflectance binding for color
+                                # graphs. Spectral and distance fields can exceed
+                                # one and need an unclipped Lambertian weight.
+                                if n.type == "BSDF_DIFFUSE" and (direct_graph.unbounded_coordinates or any(
+                                        op[0] in {"blackbody", "ray_length"}
+                                        for op in direct_graph.nodes)):
+                                    direct_graph.bindings["diffuse_weight"] = direct_graph.bindings.pop("base_color")
                             except ValueError as reason:
                                 warn("material %s: %s: %s, using default value (%s)" %
                                      (mat.name, s.name, e, reason))
@@ -4053,11 +4321,18 @@ def material_params(mat, images, graph=None):
                         notes = ["%s, ignoring normal input" % e]
                     # Preserve a complete specialized export (including MikkTSpace).
                     # Before dropping a layer, try the entire typed Normal graph.
-                    if notes and direct_graph is not None:
+                    # The compact noise bump record stores a mesh triangle's
+                    # object-space coordinates. Points instead evaluate the
+                    # complete height graph at the hit and displaced samples.
+                    point_bump = bump and graph is not None and graph.ob.type == "POINTCLOUD"
+                    if (notes or point_bump) and direct_graph is not None:
                         try:
                             direct_graph.bind(n.inputs["Normal"], "normal")
                         except ValueError as reason:
-                            notes[-1] += " (Normal graph: %s)" % reason
+                            if notes:
+                                notes[-1] += " (Normal graph: %s)" % reason
+                            else:
+                                notes.append("point bump graph: %s" % reason)
                         else:
                             normal = bump = None
                             notes = []
@@ -4368,6 +4643,11 @@ def sky_sun(world, node, strength):
     size, elevation, rotation = node.sun_size, node.sun_elevation, node.sun_rotation
     if not (getattr(node, "sun_disc", False) and size > 0 and node.sun_intensity > 0 and strength > 0):
         return None
+    # Blender stores elevation as a full rotation. Fold it into the
+    # latitude interval and rotate the meridian when crossing a pole.
+    if math.cos(elevation) < 0:
+        rotation += math.pi
+    elevation = math.asin(math.sin(elevation))
     if not (size <= math.pi and abs(elevation) <= math.pi / 2):
         raise ValueError("unsupported Sky Texture Sun size or elevation")
     half = 0.5 * size
@@ -4459,7 +4739,8 @@ def sky_world(scene, node, strength, images):
         for kind in ("camera", "diffuse", "glossy", "transmission", "scatter"):
             setattr(world.cycles_visibility, kind, True)
         disc = getattr(copy, "sun_disc", False)
-        sun = sky_sun(world, copy, strength)
+        # Only the scattering models have a separate solar disc.
+        sun = sky_sun(world, copy, strength) if copy.sky_type in {"SINGLE_SCATTERING", "MULTIPLE_SCATTERING", "NISHITA"} else None
         if disc:
             copy.sun_disc = False
         sky = sky_render(world, SKY_SIZE, (-math.pi, math.pi), (-math.pi / 2, math.pi / 2))
@@ -4538,7 +4819,7 @@ def world_rgb(scene, images=None, compile_surface=None):
             background = active_link(output.inputs["Surface"]).from_node
             if background.type == "TEX_SKY":
                 return sky_world(scene, background, 1.0, images)
-            if background.type != "BACKGROUND":
+            if background.type not in {"BACKGROUND", "EMISSION"}:
                 return tuple(map(float, EvaluatedGraph().read(output.inputs["Surface"])))
         except ValueError as error:
             if compile_surface and compile_surface(output):
@@ -4631,14 +4912,19 @@ def film_settings(scene):
             scene.cycles.film_exposure, scene.render.film_transparent)
 
 
+STEREO_EYE = None
+PENCIL_GEOMETRY = False
+
+
 def camera_line(scene, endpoints=True, transform=None, film=None):
     ob = scene.camera
     if ob is None:
         raise SystemExit("export_blender: scene has no active camera")
     cam = ob.data
-    if cam.type not in {"PERSP", "ORTHO", "PANO"} or (
+    if cam.type not in {"PERSP", "ORTHO", "PANO", "CUSTOM"} or (
             cam.type == "PANO" and cam.panorama_type not in {
-                "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}):
+                "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "MIRRORBALL", "FISHEYE_EQUISOLID",
+                "FISHEYE_LENS_POLYNOMIAL", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}):
         raise SystemExit("export_blender: expected perspective, orthographic or equirectangular camera")
     frame = cam.view_frame(scene=scene)
     tv = abs((frame[0].y - frame[1].y) / (2 * frame[0].z))
@@ -4646,8 +4932,49 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     eye = m.translation
     fwd = (m.to_3x3() @ Vector((0, 0, -1))).normalized()
     up = (m.to_3x3() @ Vector((0, 1, 0))).normalized()
+    if cam.type == "CUSTOM":
+        r = scene.render
+        aspect = r.resolution_x * r.pixel_aspect_x / (r.resolution_y * r.pixel_aspect_y)
+        try:
+            model = osl_subset.camera_model(cam, aspect)
+            if isinstance(model, dict):
+                _, height, offset = model.get("perspective", (2., 2., 0.))
+            else:
+                _, height, offset = model
+        except (ValueError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
+            raise SystemExit("export_blender: unsupported custom camera (%s)" % exc) from exc
+        tv = height / 2
+        eye = eye + fwd * offset
     line = "camera " + f(*eye, *(eye + fwd), *up, math.degrees(2 * math.atan(tv)))
-    if cam.shift_x or cam.shift_y:
+    stereo_line = ""
+    if STEREO_EYE:
+        stereo = cam.stereo
+        if stereo.convergence_mode == "TOE" or cam.type == "ORTHO":
+            raise SystemExit("export_blender: unsupported stereo convergence")
+        pivot = {"LEFT": 0, "CENTER": .5, "RIGHT": 1}[stereo.pivot]
+        offset = (int(STEREO_EYE == "right") - pivot) * stereo.interocular_distance
+        convergence = 0 if stereo.convergence_mode == "PARALLEL" else stereo.convergence_distance
+        poles = (-1, -1)
+        if stereo.use_spherical_stereo:
+            # Cycles spherical stereo always uses a centred eye pair, even
+            # for a perspective lens or a rig with an asymmetric pivot.
+            offset = (.5 if STEREO_EYE == "right" else -.5) * stereo.interocular_distance
+            poles = (stereo.pole_merge_angle_from, stereo.pole_merge_angle_to) if stereo.use_pole_merge else (2, 2)
+        stereo_line = "\nstereo " + f(offset, convergence, *poles)
+    if cam.type == "CUSTOM" and isinstance(model, dict):
+        if cam.shift_x or cam.shift_y:
+            line += " shift " + f(cam.shift_x, cam.shift_y)
+        if "cross" in model:
+            line += "\ncube_cross " + f(model["cross"])
+        else:
+            base, du, dv = model["response"]
+            if model.get("resolution_weight"):
+                base = (0., 0., (r.resolution_x + r.resolution_y)*r.resolution_percentage/25600)
+            line += "\ncamera_response " + f(*base, *du, *dv)
+            if model.get("lens"):
+                radius, focus, ratio = model["lens"]
+                line += "\nlens " + f(radius, focus) + " aperture " + f(0, 0, ratio)
+    elif cam.shift_x or cam.shift_y:
         # view_frame corners (top right, bottom right, bottom left, top left) already apply shift with
         # sensor fit and frame aspect, so the frame center over its full width and height is the br shift.
         width, height = frame[0].x - frame[3].x, frame[0].y - frame[1].y
@@ -4678,6 +5005,7 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
             line += " guided"
         else:
             warn("Pixel Jitter update timing approximated by a single batch after the first sample")
+    line += stereo_line
     aspect, gain, transparent = film or film_settings(scene)
     if aspect != 1:
         line += "\npixel_aspect " + f(aspect)
@@ -4700,6 +5028,19 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
     if cam.type == "PANO":
         if cam.panorama_type == "FISHEYE_EQUIDISTANT":
             line += "\nfisheye " + f(min(360, math.degrees(cam.fisheye_fov)))
+        elif cam.panorama_type == "MIRRORBALL":
+            line += "\nmirrorball"
+        elif cam.panorama_type in {"FISHEYE_EQUISOLID", "FISHEYE_LENS_POLYNOMIAL"}:
+            render = scene.render
+            aspect = render.resolution_x * render.pixel_aspect_x / (render.resolution_y * render.pixel_aspect_y)
+            sensor = cam.sensor_height if cam.sensor_fit == "VERTICAL" else cam.sensor_width
+            horizontal = cam.sensor_fit == "HORIZONTAL" or (cam.sensor_fit == "AUTO" and aspect >= 1)
+            width = sensor if horizontal else sensor * aspect
+            bounds = (min(360, math.degrees(cam.fisheye_fov)), width, width / aspect)
+            if cam.panorama_type == "FISHEYE_EQUISOLID":
+                line += "\nequisolid " + f(*bounds, cam.fisheye_lens)
+            else:
+                line += "\nfisheye_polynomial " + f(*bounds, *(getattr(cam, f"fisheye_polynomial_k{i}") for i in range(5)))
         elif cam.panorama_type == "EQUIANGULAR_CUBEMAP_FACE":
             line += "\nequiangular"
         elif cam.panorama_type == "CENTRAL_CYLINDRICAL":
@@ -4710,7 +5051,7 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         else:
             line += "\npanorama " + f(*(round(math.degrees(x), 5) for x in (
                 cam.longitude_min, cam.longitude_max, cam.latitude_min, cam.latitude_max)))
-    if cam.dof.use_dof:
+    if cam.dof.use_dof and cam.type != "CUSTOM":
         dof = cam.dof
         focus = dof.focus_distance
         if dof.focus_object:
@@ -6361,8 +6702,27 @@ def point_keys(ob):
     return coords, point_topology(ob)
 
 
-def sampled_points(inst, frozen, sample):
+def sampled_points(inst, frozen, sample, motion_keys=None):
     ob = inst.object
+    if frozen is not None and ob.type == "POINTCLOUD":
+        key = ("velocity_points", instance_key(inst))
+        if motion_keys is None:
+            velocity = ob.data.attributes.get("velocity")
+            if velocity and velocity.domain == "POINT" and velocity.data_type == "FLOAT_VECTOR":
+                import numpy as np
+                coords, topology = point_keys(ob)
+                speed = np.empty(3*topology, dtype=np.float32)
+                velocity.data.foreach_get("vector", speed)
+                frozen[key] = coords, speed.reshape(-1,3)
+        elif key in frozen:
+            coords, speed = frozen[key]
+            if len(coords) == len(ob.data.points):
+                result = coords.copy()
+                if ob.cycles.use_motion_blur and ob.cycles.use_deform_motion:
+                    render = bpy.context.scene.render
+                    seconds = (motion_keys.t-.5)*(motion_keys.end-motion_keys.start)*render.fps_base/render.fps
+                    result[:,:3] += speed*seconds
+                return result
     if frozen is not None and not (getattr(ob.cycles, "use_motion_blur", True)
                                    and getattr(ob.cycles, "use_deform_motion", True)):
         key = ("point_keys", instance_key(inst))
@@ -6588,10 +6948,91 @@ def cull_point_exits():
         release(device)
 
 
+def gaussian_geometry(inst, mw, mats, tris, images, graphs, objects, options, positions):
+    """Lower Cycles Gaussian points into independent anisotropic ray primitives."""
+    from mathutils import Quaternion
+    ob = inst.object
+    cloud = ob.data
+    mat = ob.material_slots[0].material if ob.material_slots else None
+    graph = ShaderGraph(images, ob, mw, mat)
+    graph.random = object_random(inst)
+    attrs = cloud.attributes
+    harmonics = []
+    for j in range(15):
+        coefficient = attrs.get("radiance:sh_%d" % j)
+        if not coefficient:
+            break
+        harmonics.append(coefficient)
+    if harmonics:
+        graph.attributes.extend([None]*7)
+        inverse = mw.to_3x3().inverted()
+    if mat:
+        name = hair_material(ob, mat, mats, images, graph, "gaussian")
+    else:
+        name = "gaussian%d" % len(mats)
+        mats[name] = "0 0 0 emission 1 1 1"
+        graph.bindings["emission_color"] = graph.splat_color()
+    graphs[name] = graph
+    CLAMP_FACTS["surfaces"][name] = "Gaussian cloud " + ob.name
+    if options:
+        tris.append("object %d" % objects + options)
+    def linear(x):
+        c = .5 + .28209479177387814*x
+        return max(c, 0)/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4
+    for i, p in enumerate(cloud.points):
+        def field(key, default):
+            attr = attrs.get(key)
+            if attr is None:
+                return default
+            item = attr.data[i]
+            if attr.data_type == "FLOAT_COLOR":
+                return tuple(item.color)
+            if attr.data_type == "QUATERNION":
+                return tuple(item.value)
+            return tuple(item.vector)
+        center = mw @ (Vector(positions[i,:3]) if positions is not None else p.co)
+        base = field("radiance:base", (0, 0, 0, .5))
+        scale = field("scale", (.001,)*3)
+        rotation = Quaternion(field("rotation", (1,0,0,0))).normalized().to_matrix()
+        axes = mw.to_3x3() @ rotation
+        widths = [abs(s)*v.length for s,v in zip(scale,axes.col)]
+        opacity = base[3]
+        if opacity <= .01 or min(widths) == 0:
+            continue
+        x, y, z = (v.normalized() for v in axes.col)
+        if max(abs(x.dot(y)), abs(x.dot(z)), abs(y.dot(z))) > 1e-5:
+            raise ValueError("sheared Gaussian point transform")
+        line = "splat %s " % name + f(*center, *widths, *x, *y, opacity)
+        if harmonics:
+            coeff = [base[:3], *(a.data[i].vector for a in harmonics)]
+            coeff.extend([(0.,)*3]*(16-len(coeff)))
+            line += " harmonics " + f(*(v for row in (*inverse, *coeff) for v in row))
+        for key in graph.attributes:
+            if key is None:
+                continue
+            if key is SPLAT_RADIANCE:
+                values = (*map(linear,base[:3]), 1.)
+            elif key is POINT_CENTER:
+                values = (*center, max(widths)*math.sqrt(2*math.log(100*opacity)))
+            elif key is POINT_RANDOM:
+                values = (index_random(i),)*3 + (1.,)
+            else:
+                values = attribute_value(attrs[key], i)
+            line += " point_attr " + f(*values)
+        tris.append(line)
+    if options:
+        tris.append("object -1")
+    return objects + int(bool(options))
+
+
 def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions, lights):
     # Cycles renders each point of a point cloud as a sphere shaded by the first material slot.
     ob = inst.object
     cloud = ob.data
+    if getattr(cloud, "type", "") == "GAUSSIAN_SPLAT":
+        if motion:
+            warn("point cloud %s: continuous Gaussian transform motion unavailable" % ob.name)
+        return gaussian_geometry(inst, mw, mats, tris, images, graphs, objects, options, positions)
     spheres = []
     for i, p in enumerate(cloud.points):
         center, radius = ((Vector(positions[i, :3]), float(positions[i, 3])) if positions is not None
@@ -6839,6 +7280,232 @@ def raycast_records(mesh, triangle, names):
             yield " graph_attr " + f(*(x for i in indices[attr.domain] for x in attribute_value(attr, i)))
 
 
+def pencil_geometry(ob, mw, scene, mats, tris):
+    """Tessellate evaluated polygon fills and camera-facing ink ribbons."""
+    from mathutils.geometry import tessellate_polygon
+    from types import SimpleNamespace
+
+    camera = scene.camera
+    if camera.data.type not in {"ORTHO", "PERSP"}:
+        raise ValueError("Grease Pencil needs a perspective or orthographic camera")
+    view = camera.matrix_world.to_3x3().col[2].normalized()
+    eye = camera.matrix_world.translation
+    camera_frame = camera.data.view_frame(scene=scene)
+    pixels = scene.render.resolution_y * scene.render.resolution_percentage / 100
+    density = pixels / (max(v.y for v in camera_frame) - min(v.y for v in camera_frame))
+
+    def coverage(point, radius):
+        # Blender fades ink narrower than one pixel with smoothstep(0, 1, width).
+        width = 2 * radius * density
+        if camera.data.type == "PERSP":
+            width *= abs(camera_frame[0].z) / max(1e-8, (eye - point).dot(view))
+        t = min(1, max(0, width))
+        return t*t*(3 - 2*t)
+
+    rank = 0
+    materials = {}
+
+    def surface(rgb, alpha, lit):
+        key = (*rgb, alpha, lit)
+        if key not in materials:
+            name = "ink%d" % len(mats)
+            materials[key] = name
+            if alpha >= 1:
+                color = f(*rgb)
+                mats[name] = (color if lit else "0 0 0 emission " + color + " nomis novolume") + " noshadow"
+            else:
+                closure = "closure_diffuse ink" if lit else "closure_emission ink one"
+                mats[name] = ("0 0 0 noshadow\n"
+                              f"node {name} ink color {f(*rgb)}\n"
+                              f"node {name} clear color 1 1 1\n"
+                              f"node {name} one value 1\n"
+                              f"node {name} opacity value {f(alpha)}\n"
+                              f"node {name} paint {closure}\n"
+                              f"node {name} veil closure_transparent clear\n"
+                              f"node {name} surface closure_mix opacity veil paint\n"
+                              f"bind {name} surface surface")
+        return materials[key]
+
+    def triangle(mat, a, b, c):
+        if (b-a).cross(c-a).length_squared > 1e-24:
+            tris.append("tri " + mat + " " + f(*a, *b, *c))
+
+    def paint(material, vertex):
+        return tuple(a + (b-a)*vertex[3] for a, b in zip(material[:3], vertex[:3]))
+
+    def gradient(style, stroke, samples, drawing, index, opacity, lit):
+        from mathutils.geometry import normal
+        from mathutils import Matrix
+        def field(key, default):
+            attr = drawing.attributes.get(key)
+            if not attr:
+                return default
+            value = attr.data[index]
+            return value.value if key == "uv_rotation" else value.vector
+
+        # Blender stores each fill's transform relative to the first edge
+        # and the plane normal, independently of the object's world matrix.
+        controls = [p.position for p in stroke.points]
+        origin = controls[0]
+        x = (controls[1] - origin).normalized()
+        y = normal(controls).cross(x).normalized()
+        scale = field("uv_scale", (1., 1.))
+        offset = Vector(field("uv_translation", (0., 0.)))
+        rotation = Matrix.Rotation(field("uv_rotation", 0.), 2)
+        material_rotation = Matrix.Rotation(-style.texture_angle, 2)
+        if not all(scale) or not all(style.texture_scale) or not x.length or not y.length:
+            raise ValueError("degenerate Grease Pencil gradient frame")
+        coords = []
+        for sample in samples:
+            d = sample.position - origin
+            local = Vector((d.dot(x) / scale[0], d.dot(y) / scale[1]))
+            uv = material_rotation @ (rotation @ local + offset + style.texture_offset)
+            coords.append((.5 + uv.x / style.texture_scale.x, .5 + uv.y / style.texture_scale.y, 0., 1.))
+
+        ramp = style.gradient
+        if (ramp.color_mode != "RGB" or ramp.interpolation not in {"LINEAR", "EASE", "CONSTANT"}
+                or any(stop.color[3] != 1 for stop in ramp.elements) or opacity != 1 or stroke.fill_color[3]):
+            raise ValueError("unsupported Grease Pencil gradient stops or opacity")
+        graph = ShaderGraph({}, ob, mw)
+        uv = graph.emit("attribute", "0")
+        if style.gradient_type == "RADIAL":
+            delta = graph.emit("sub", graph.emit("mul", uv, graph.constant(2)), graph.constant((1, 1, 0)))
+            t = graph.emit("sqrt", graph.sum_components(graph.emit("mul", delta, delta)))
+        else:
+            t = graph.emit("x", uv)
+        node = SimpleNamespace(color_ramp=ramp, inputs={"Fac": None})
+        color = graph.color_ramp(node, SimpleNamespace(identifier="Color"), lambda _: t)
+        graph.bindings["base_color" if lit else "emission_color"] = color
+        name = "ink%d" % len(mats)
+        base = "1 1 1" if lit else "0 0 0 emission 1 1 1 nomis novolume"
+        mats[name] = base + " noshadow\n" + "\n".join(graph.records(name))
+        return name, coords
+
+    def vertices(stroke, resolution):
+        controls = list(stroke.points)
+        if stroke.curve_type == 1 or len(controls) < 2:
+            return controls
+        if stroke.curve_type not in {0, 2}:
+            raise ValueError("unsupported Grease Pencil spline")
+        # Sample Catmull-Rom and Bezier spans before building the ribbon.
+        span = len(controls) if stroke.cyclic else len(controls) - 1
+        def point(i):
+            return controls[i % len(controls) if stroke.cyclic else min(max(i, 0), span)]
+        result = []
+        for i in range(span):
+            a, b = point(i), point(i+1)
+            p, q = a.position, b.position
+            if stroke.curve_type == 2:
+                h, k = Vector(a.handle_right.position), Vector(b.handle_left.position)
+            else:
+                h = p + (q - point(i-1).position) / 6
+                k = q - (point(i+2).position - p) / 6
+            for j in range(resolution):
+                t = j / resolution
+                u = 1 - t
+                result.append(SimpleNamespace(
+                    position=p*u**3 + h*(3*u*u*t) + k*(3*u*t*t) + q*t**3,
+                    radius=u*a.radius + t*b.radius, opacity=u*a.opacity + t*b.opacity,
+                    vertex_color=tuple(u*x+t*y for x, y in zip(a.vertex_color, b.vertex_color))))
+        if not stroke.cyclic:
+            result.append(controls[-1])
+        return result
+
+    for layer in ob.data.layers:
+        frame = layer.current_frame()
+        if layer.hide or not frame or not layer.opacity:
+            continue
+        if layer.blend_mode != "REGULAR" or layer.use_masks and layer.mask_layers:
+            raise ValueError("Grease Pencil masks or nonlinear blending")
+        transform = mw @ layer.matrix_local
+        scale = sum(abs(x) for x in transform.to_scale()) / 3
+        fills = set()
+        resolutions = frame.drawing.attributes.get("resolution")
+        for index, stroke in enumerate(frame.drawing.strokes):
+            if not stroke.points:
+                continue
+            slot = ob.material_slots[stroke.material_index] if stroke.material_index < len(ob.material_slots) else None
+            style = slot.material.grease_pencil if slot and slot.material else None
+            if not style:
+                # Blender material_default_gpencil_init adds .6 to the black ink default.
+                style = SimpleNamespace(hide=False, is_fill_visible=False, is_stroke_visible=True, stroke_style="SOLID",
+                                        mode="LINE", color=(.6, .6, .6, 1.))
+            if style.hide:
+                continue
+            if getattr(style, "use_stroke_holdout", False) or getattr(style, "use_fill_holdout", False):
+                raise ValueError("Grease Pencil holdout")
+            rank += 1
+            resolution = resolutions.data[index].value if resolutions else 12
+            if not 1 <= resolution <= 1024 or len(stroke.points) * resolution > 1000000:
+                raise ValueError("Grease Pencil resolution exceeds supported range")
+            samples = vertices(stroke, resolution)
+            points = [transform @ v.position for v in samples]
+            if ob.data.stroke_depth_order == "2D":
+                # Maintain painter order for coplanar strokes without
+                # changing their projected coordinates.
+                points = [p + ((eye-p) if camera.data.type == "PERSP" else view) * (2e-6*rank) for p in points]
+            # Since Blender 5.3, the material visibility flags are separate
+            # from the drawing's fill IDs. A zero fill ID is outline-only.
+            if stroke.fill_id and style.is_fill_visible and len(points) >= 3:
+                if stroke.fill_id in fills:
+                    raise ValueError("multi-contour Grease Pencil fill")
+                fills.add(stroke.fill_id)
+                alpha = layer.opacity * stroke.fill_opacity
+                coords = None
+                if style.fill_style == "GRADIENT":
+                    mat, coords = gradient(style, stroke, samples, frame.drawing, index, alpha, layer.use_lights)
+                elif style.fill_style == "SOLID":
+                    rgba = style.fill_color
+                    alpha *= rgba[3]
+                    if alpha > 0:
+                        mat = surface(paint(rgba, stroke.fill_color), alpha, layer.use_lights)
+                else:
+                    raise ValueError("textured Grease Pencil fill")
+                if alpha > 0:
+                    for a, b, c in tessellate_polygon([points]):
+                        before = len(tris)
+                        triangle(mat, points[a], points[b], points[c])
+                        if coords and len(tris) > before:
+                            tris[-1] += " graph_attr " + f(*coords[a], *coords[b], *coords[c])
+            hidden = frame.drawing.attributes.get("hide_stroke")
+            if hidden and hidden.data[index].value:
+                continue
+            if style.is_stroke_visible:
+                if style.stroke_style != "SOLID" or style.mode not in {"LINE", "DOTS", "BOX"}:
+                    raise ValueError("unsupported Grease Pencil stroke style")
+                if style.mode != "LINE" or len(points) == 1:
+                    right = camera.matrix_world.to_3x3().col[0].normalized()
+                    up = view.cross(right)
+                    count = 4 if style.mode == "BOX" else 12
+                    for center, v in zip(points, samples):
+                        alpha = style.color[3] * layer.opacity * v.opacity
+                        if style.mode != "BOX":
+                            alpha *= coverage(center, scale * v.radius)
+                        if alpha <= 0:
+                            continue
+                        mat = surface(paint(style.color, v.vertex_color), alpha, layer.use_lights)
+                        radius = scale * v.radius * (math.sqrt(2) if count == 4 else 1)
+                        ring = []
+                        for j in range(count):
+                            angle = math.tau*j/count + (math.pi/4 if count == 4 else 0)
+                            ring.append(center + (right*math.cos(angle) + up*math.sin(angle))*radius)
+                        for j in range(count):
+                            triangle(mat, center, ring[j-1], ring[j])
+                    continue
+                for i in range(0 if stroke.cyclic else 1, len(points)):
+                    a,b = points[i-1], points[i]
+                    va, vb = samples[i-1], samples[i]
+                    axis = (b-a).cross(view).normalized()
+                    ra,rb = axis*(scale*va.radius), axis*(scale*vb.radius)
+                    alpha = style.color[3] * layer.opacity * .5 * (
+                        va.opacity * coverage(a, scale * va.radius) +
+                        vb.opacity * coverage(b, scale * vb.radius))
+                    if alpha > 0:
+                        mat = surface(paint(style.color, va.vertex_color), alpha, layer.use_lights)
+                        triangle(mat, a-ra, a+ra, b+rb)
+                        triangle(mat, a-ra, b+rb, b-rb)
+
+
 def collect(dg, poses=None, frozen=None, motion_keys=None):
     """Collect materials, shader and triangle records, and the trailing records (point, spot, ellipse and area lights, and media)
     from an evaluated depsgraph."""
@@ -6869,7 +7536,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         ob = inst.object
         if ob.original in _grid_probes or ob.original in _diced.values():
             continue
-        particles = inst.show_particles and ob.type == "MESH" and bool(ob.particle_systems)
+        layer = dg.view_layer_eval
+        particles = layer.use_strand and inst.show_particles and ob.type == "MESH" and bool(ob.particle_systems)
         if (not inst.show_self and not particles) or (ob.hide_render and not trust_depsgraph):
             continue
         if ob.type == "MESH" and inst.is_instance and ob.name in curve_names:
@@ -6934,6 +7602,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                 if sum(r.startswith("sun ") for r in lights) >= SUN_MAX:
                     warn("Sun %s ignored: br accepts at most %d Suns" % (ob.name, SUN_MAX))
                     continue
+                if not light.use_shadow:
+                    linked += " noshadow"
                 for issue in sun_issues(ob):
                     warn("Sun %s: %s" % (ob.name, issue))
                 # The float32 maximum of pi is just over pi.
@@ -7046,7 +7716,13 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             write_instance(tris, start, assets, mw, motion)
             if not inst.show_self:
                 continue
+        if ob.type == "CURVES" and not layer.use_strand:
+            continue
+        if ob.type in {"MESH", "CURVE", "SURF", "META", "FONT", "POINTCLOUD"} and not layer.use_solid:
+            continue
         if ob.type == "VOLUME":
+            if not layer.use_volumes:
+                continue
             try:
                 if not cycles_volume(ob.active_material):
                     raise ValueError("no linked volume material")
@@ -7084,13 +7760,26 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             objects = linked_instance(tris, start, assets, mw, motion, objects, options)
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
+            if PENCIL_GEOMETRY and ob.type == "GREASEPENCIL":
+                if not layer.use_grease_pencil or not ob.visible_camera:
+                    continue
+                start = len(tris)
+                try:
+                    pencil_geometry(ob, mw, dg.scene_eval, mats, tris)
+                except ValueError as exc:
+                    warn("object %s: %s" % (ob.name, exc))
+                if len(tris) > start:
+                    tris.insert(start, "object %d nodiffuse noglossy notransmission novolume" % objects)
+                    objects += 1
+                    tris.append("object -1")
+                continue
             message = "object %s: Grease Pencil skipped, its strokes are not exported" % ob.name
             if message not in EXPORT_WARNINGS:
                 warn(message)
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
-                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample), lights)
+                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample, motion_keys), lights)
             continue
         if ob.type == "LIGHT_PROBE":
             message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name
@@ -7110,8 +7799,29 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if not me.polygons:
             owner.to_mesh_clear()
             continue
-        if frozen is not None and (not getattr(ob.cycles, "use_motion_blur", True)
-                                   or not getattr(ob.cycles, "use_deform_motion", True)):
+        velocity_key = ("velocity_mesh", instance_key(inst))
+        if frozen is not None and motion_keys is None and ob.type == "MESH":
+            velocity = me.attributes.get("velocity")
+            if velocity and velocity.domain == "POINT" and velocity.data_type == "FLOAT_VECTOR":
+                # Velocity describes the frame mesh, even if remeshing changes
+                # topology at every subframe. Keep an owned mesh, never an
+                # evaluated pointer across dependency graph updates.
+                import numpy as np
+                coords = np.empty(3 * len(me.vertices), dtype=np.float32)
+                speeds = np.empty_like(coords)
+                me.vertices.foreach_get("co", coords)
+                velocity.data.foreach_get("vector", speeds)
+                frozen[velocity_key] = me.copy(), coords, speeds
+        if frozen is not None and velocity_key in frozen:
+            if motion_keys is not None:
+                me, coords, speeds = frozen[velocity_key]
+                if ob.cycles.use_motion_blur and ob.cycles.use_deform_motion:
+                    render = dg.scene_eval.render
+                    seconds = (motion_keys.t - .5) * (motion_keys.end - motion_keys.start) * render.fps_base / render.fps
+                    me.vertices.foreach_set("co", coords + speeds * seconds)
+                    me.update()
+        elif frozen is not None and (not getattr(ob.cycles, "use_motion_blur", True)
+                                     or not getattr(ob.cycles, "use_deform_motion", True)):
             # Never retain evaluated RNA references across frame_set. Deformation
             # disabled still allows animated instances to move rigidly.
             mesh_key = ("positions", instance_key(inst))
@@ -7177,7 +7887,9 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     graphs[n].render_mesh = me
                 if inst.is_instance:
                     graphs[n].instancer = inst.parent
+                    graphs[n].instance_path = tuple(inst.persistent_id)
                     graphs[n].instance_uv = tuple(inst.uv)
+                    graphs[n].instance_generated = tuple(.5*v-.5 for v in inst.orco)
                     if inst.particle_system:
                         graphs[n].particle_settings = inst.particle_system.settings
                         graphs[n].particle_index = inst.persistent_id[0]
@@ -7543,8 +8255,6 @@ def default_light_nodes(tree):
 def sun_issues(ob):
     """Sun settings the sun record cannot represent, each as a warning phrase."""
     light, issues = ob.data, []
-    if not getattr(light, "use_shadow", True):
-        issues.append("Cast Shadow off is not represented; it casts shadows")
     if getattr(light.cycles, "max_bounces", 1024) < 1024:
         issues.append("Max Bounces is not represented; every bounce samples it")
     return issues
@@ -7838,14 +8548,38 @@ def medium_hull(triangles, co, mirrored, force_shell=False):
         raise ValueError("expected 4 to 262144 boundary triangles")
     faces = [tuple(t.vertices) for t in triangles]
     edges = Counter((face[i-1], face[i]) for face in faces for i in range(3))
-    if any(n != 1 or edges.get((b, a)) != 1 for (a, b), n in edges.items()):
-        raise ValueError("the mesh is not closed")
+    partitioned = any(n != 1 or edges.get((b, a)) != 1 for (a, b), n in edges.items())
     points = [co[i] for i in {i for t in faces for i in t}]
     lo = [min(p[i] for p in points) for i in range(3)]
     hi = [max(p[i] for p in points) for i in range(3)]
     if any(not -1e15 <= a < b <= 1e15 for a, b in zip(lo, hi)):
         raise ValueError("degenerate volume bounds")
     tolerance = BOX_TOL * max(b - a for a, b in zip(lo, hi))
+    if partitioned:
+        # A welded mirror seam can retain the cap of the source volume.
+        # Require a complete, convex oriented exterior and an internal
+        # sheet whose entire rim is welded to it. Keep the sheet in the
+        # ray sweep, since an exit there changes the volume stack.
+        if len(faces) > 256:
+            raise ValueError("the mesh is not closed")
+        exterior, internal = Counter(), Counter()
+        for face in faces:
+            a, b, c = (co[i] for i in face)
+            normal = (b - a).cross(c - a).normalized()
+            if mirrored:
+                normal.negate()
+            distances = [normal.dot(p - a) for p in points]
+            if min(distances) >= -tolerance:
+                raise ValueError("the mesh is not closed")
+            group = internal if max(distances) > tolerance else exterior
+            group.update((face[i-1], face[i]) for i in range(3))
+        if (not exterior or not internal
+                or any(n != 1 or exterior[b, a] != 1 for (a, b), n in exterior.items())
+                or any(n != 1 or internal[b, a] + exterior[b, a] != 1
+                       for (a, b), n in internal.items())
+                or not any(edge in exterior for edge in internal)):
+            raise ValueError("the mesh is not closed")
+
     def shell():
         # The chord sweep expects consistently outward crossings.
         triangles = [(co[i], co[k], co[j]) if mirrored else (co[i], co[j], co[k]) for i, j, k in faces]
@@ -7854,9 +8588,10 @@ def medium_hull(triangles, co, mirrored, force_shell=False):
         ref = triangles[0][0]
         if math.fsum((a-ref).dot((b-ref).cross(c-ref)) for a, b, c in triangles) <= 0:
             raise ValueError("inward-facing boundary")
-        return lo, hi, " shell %d " % len(faces) + " ".join(f(*p) for t in triangles for p in t)
+        tag = "partitioned " if partitioned else ""
+        return lo, hi, " shell %d " % len(faces) + tag + " ".join(f(*p) for t in triangles for p in t)
 
-    if force_shell or len(faces) > 256:
+    if partitioned or force_shell or len(faces) > 256:
         return shell()
     planes = []
     for face in faces:
@@ -7871,7 +8606,27 @@ def medium_hull(triangles, co, mirrored, force_shell=False):
 
 
 class FieldGraph(volume_export.VolumeValues, ShaderGraph):
+    def lower(self, node, socket, path):
+        # A spatially constant mesh attribute has the same value throughout
+        # the closed volume, independent of which boundary face was hit.
+        if (node.type == "ATTRIBUTE" and node.attribute_type == "GEOMETRY"
+                and self.ob.type == "MESH" and not self.grids):
+            attr = self.ob.data.attributes.get(node.attribute_name)
+            if attr and len(attr.data) and attr.data_type in {
+                    "FLOAT", "INT", "BOOLEAN", "FLOAT_COLOR", "BYTE_COLOR",
+                    "FLOAT_VECTOR", "FLOAT2", "FLOAT4", "QUATERNION"}:
+                rgba = attribute_value(attr, 0)
+                if any(attribute_value(attr, i) != rgba for i in range(1, len(attr.data))):
+                    raise ValueError("nonuniform mesh attribute inside volume " + attr.name)
+                if socket.name == "Alpha":
+                    return self.constant(rgba[3])
+                if socket.identifier == "Fac":
+                    return self.constant(sum(rgba[:3]) / 3)
+                return self.constant(rgba[:3])
+        return super().lower(node, socket, path)
+
     link = staticmethod(active_link)
+    script_kind = staticmethod(osl_subset.recognize)
     uniform = EvaluatedGraph
 
 
@@ -8280,19 +9035,32 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     lines = ["world " + f(*world) + world_flags]
     # Total path depth remains a br CLI setting. Export the independent Cycles lobe limits.
     cy = scene.cycles
-    # A camera sample can land arbitrarily close to a pole of a signed
-    # radiance expression. Use the Cycles raster draws for emission programs
-    # with only Lambertian surroundings, where the sampler covers every BSDF.
-    # Dispersive highlights also need aligned camera, wavelength and glass draws.
     if (cy.pixel_filter_type == "BOX" and cy.sampling_pattern == "AUTOMATIC"
             and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur):
-        emission_only = not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())
-        if emission_only:
-            closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
-            emission_only = "closure_radiance" in closures and closures <= {
-                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}
-        if emission_only or has_dispersion(tris):
+        closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
+        # The Cycles draws cover Lambertian emission programs and GGX
+        # transmission with a single spherical emitter (no tree selection).
+        emission_only = (not lights and "closure_radiance" in closures and closures <= {
+            "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}
+            and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values()))
+        glass = (closures == {"closure_glass"} and len(lights) == 1
+                 and lights[0].startswith("point ") and "sphere" in lights[0].split())
+        # A single distant emitter also has deterministic selection. Keep
+        # the path dimensions aligned for refracted rays, including sun shaders.
+        distant_glass = (any(kind.startswith("closure_glass") for kind in closures)
+                         and sum(line.startswith("sun ") for line in lights) == 1
+                         and all(line.startswith(("sun ", "shade sun ")) for line in lights))
+        if emission_only or has_dispersion(tris) or glass or distant_glass or scene.camera.data.type == "CUSTOM":
             lines.append("sampler cycles_5_3_box")
+    # Match camera coverage of panoramas and finite area emitters. A
+    # single area emitter needs no discrete light selection. For other
+    # lit views keep the native sequence until path dimensions align.
+    area_only = len(lights) == 1 and lights[0].startswith(("area ", "ellipse "))
+    if ((scene.camera.data.type == "PANO" or not lights or area_only)
+            and cy.sampling_pattern == "TABULATED_SOBOL" and not getattr(cy, "use_pixel_jitter", False)
+            and not scene.render.use_motion_blur and cy.scrambling_distance == 1
+            and not cy.auto_scrambling_distance):
+        lines.append("sampler tabulated_film")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:
         lines.append("transparent_roulette %d" % cy.min_transparent_bounces)
@@ -8324,7 +9092,7 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     if media and not source:
         emitters = {name for name, record in mats.items() if " emission " in record and " novolume" not in record}
         source = emitters and any(line.split(None, 2)[1] in emitters for line in tris
-                                  if line.startswith(("tri ", "strand ", "sphere ", "patch ")))
+                                  if line.startswith(("tri ", "strand ", "sphere ", "splat ", "patch ")))
     # A lamp hidden from direct phase sampling can still illuminate a
     # diffuse receiver along a phase ray.
     indirect = bool(mats) and (any(world) or any(
@@ -8419,11 +9187,14 @@ class MotionKeys:
             ob = inst.object
             key = instance_key(inst)
             if step == 0:
-                intervals = 2 ** getattr(ob.cycles, "motion_steps", 1)
-                if intervals > 16 and getattr(ob.cycles, "use_motion_blur", True):
-                    warn("object %s: limiting %d motion intervals to 16" % (ob.name, intervals))
-                steps[key] = min(16, intervals)
-            if key not in steps or step % (16 // steps[key]):
+                # Cycles Object::MAX_MOTION_STEPS includes both endpoints.
+                exponent = getattr(ob.cycles, "motion_steps", 1)
+                if inst.is_instance and inst.parent:
+                    exponent = max(exponent, getattr(inst.parent.cycles, "motion_steps", 1))
+                steps[key] = 2 ** min(7, max(1, exponent))
+            # All key times are exact binary fractions. Different objects
+            # share evaluations whenever their authored key times coincide.
+            if key not in steps or (step * steps[key]) % 1:
                 continue
             coords = indices = None
             if (ob.type == "MESH" and getattr(ob.cycles, "use_deform_motion", True)
@@ -8448,14 +9219,13 @@ class MotionKeys:
     def load(self, scene, i):
         if i in self.keys:
             return
-        set_time(scene, self.start + (self.end - self.start) * i / 16)
+        set_time(scene, self.start + (self.end - self.start) * i)
         self.cameras[i] = scene.camera.name_full, scene.camera.matrix_world.copy()
         self.keys[i] = evaluate_render(scene, lambda dg: self.capture(dg, i, self.steps))
 
     def bracket(self, steps):
-        stride = 16 // steps
         i = min(steps - 1, int(self.t * steps))
-        return i * stride, (i + 1) * stride, self.t * steps - i
+        return i / steps, (i + 1) / steps, self.t * steps - i
 
     def prepare(self, scene, time):
         self.t = (time - self.start) / (self.end - self.start)
@@ -8494,17 +9264,20 @@ class MotionKeys:
 def write_shutter(fh, scene, sample_clamp):
     global _shutter_layouts
     _shutter_layouts = {}
+    frozen = {}
     try:
-        return write_shutter_samples(fh, scene, sample_clamp)
+        return write_shutter_samples(fh, scene, sample_clamp, frozen)
     finally:
         _shutter_layouts = None
+        for key, value in frozen.items():
+            if isinstance(key, tuple) and key[0] == "velocity_mesh":
+                bpy.data.meshes.remove(value[0])
 
 
-def write_shutter_samples(fh, scene, sample_clamp):
+def write_shutter_samples(fh, scene, sample_clamp, frozen):
     original = scene.frame_current + scene.frame_subframe
     # Each stratum sees the same dependency graph time for geometry, camera,
     # object attributes, shader sockets, light parameters and volume bounds.
-    frozen = {}
     base = io.StringIO()
     counts = write_scene(base, scene, sample_clamp, frozen)
     times = list(shutter_quantiles(scene, 16))
@@ -8568,6 +9341,8 @@ def compatibility_report(path, scene_path):
         issue("adaptive_sampling", "manual", "Use --adaptive with a relative error target")
     if scene.view_settings.view_transform != "Raw":
         issue("view_transform", "manual", "Linear by default. --view agx uses the base sRGB display without a look")
+    if PENCIL_GEOMETRY and any(ob.type == "GREASEPENCIL" for ob in scene.objects):
+        issue("grease_pencil", "approximated", "Tessellated strokes and fills, approximate joins, lighting and depth ordering")
     if scene.render.use_freestyle:
         issue("freestyle", "unsupported", "Freestyle strokes are not exported")
     if scene.render.use_compositing and scene.use_nodes and getattr(scene, "compositing_node_group", None):
@@ -8623,6 +9398,15 @@ def compatibility_report(path, scene_path):
 if __name__ == "__main__":
     a = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     report = None
+    if "--grease-pencil" in a:
+        PENCIL_GEOMETRY = True
+        a.remove("--grease-pencil")
+    if "--eye" in a:
+        index = a.index("--eye")
+        if index + 1 >= len(a) or a[index + 1] not in {"left", "right"}:
+            raise SystemExit("expected --eye left|right")
+        STEREO_EYE = a[index + 1]
+        del a[index:index + 2]
     if "--report" in a:
         index = a.index("--report")
         if index + 1 >= len(a):
@@ -8630,7 +9414,7 @@ if __name__ == "__main__":
         report = a[index + 1]
         del a[index:index + 2]
     if not a or a[0].startswith("--") or a[1:] not in ([], ["--sample-clamp"]):
-        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp] [--report PATH]")
+        raise SystemExit("usage: blender -b file.blend -P tools/export_blender.py -- out.br [--sample-clamp] [--grease-pencil] [--report PATH]")
     if report and {os.path.realpath(report), os.path.realpath(report + ".tmp")} & {
             os.path.realpath(a[0]), os.path.realpath(a[0] + ".tmp"), os.path.realpath(bpy.data.filepath)}:
         raise SystemExit("report path must differ from scene paths")

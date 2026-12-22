@@ -59,7 +59,8 @@ static int render(Job job, Buffers buffers, bool grouped) {
   // offset as bits, since small offsets are subnormal floats.
   unsigned hitOffset;
   std::memcpy(&hitOffset, &data[5].w, sizeof hitOffset);
-  bool clampHits = hitOffset != 0;
+  // A per-lamp bounce table can also have a header, without a hit clamp.
+  bool clampHits = hitOffset && (data[hitOffset].x > 0 || data[hitOffset].y > 0);
   bool dense = nodeCount != 0;
   stage(dense ? "bvh-launch" : "linear-launch");
   if (dense) {

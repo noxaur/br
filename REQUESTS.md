@@ -9,6 +9,9 @@
 
 ## Corpus
 
+- Add named linear AOV and Cryptomatte comparisons for each authored view layer and eye.
+- Trace UV bake margins through adjacent mesh faces and compare discontinuous tangent frames across seams.
+- Add camera-free AO and Combined bake jobs with independent surface and visibility queries.
 - Compare scene outcomes across run directories by scene, backend, snapshot and input digest, flagging incompatible settings and missing coverage.
 - Add a retry command that selects failed or missing scene rows from a run and records new evidence in a separate folder.
 - Match native LuxCore camera, materials, lighting and film before scoring.
@@ -25,9 +28,7 @@
 
 Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
 
-- Render lights with Cast Shadow off or a light Max Bounces on CUDA and Metal. Both GPU renderers refuse them today and name the CPU renderer.
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
-- Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 
 ## Media and geometry
 

@@ -153,6 +153,19 @@ def create(folder, seed):
     light = tree.nodes.new("ShaderNodeEmission")
     tree.links.new(paint.outputs["Color"], light.inputs["Color"])
     tree.links.new(light.outputs[0], tree.nodes.new("ShaderNodeOutputMaterial").inputs[0])
+    # Authored velocities are local units per second. Decouple their
+    # magnitude from the FPS and from the number of object motion keys.
+    panel.cycles.motion_steps = 7
+    speed = random.Random(seed).uniform(5, 9)
+    velocity = panel.data.attributes.new("velocity", "FLOAT_VECTOR", "POINT")
+    for point in velocity.data:
+        point.vector = (speed, -speed * .5, 0)
+    save("velocity")
+    panel.cycles.use_motion_blur = False
+    save("velocity_off")
+    panel.cycles.use_motion_blur = True
+    panel.cycles.motion_steps = 2
+    panel.data.attributes.remove(velocity)
     panel.shape_key_add(name="Basis")
     key = panel.shape_key_add(name="Fold")
     for pt in key.data:
@@ -320,7 +333,7 @@ def live(args, folder, render):
     assert "emit tri " not in text, "stationary geometry drifted during exposure"
     frame = render.file(scene, N, N, 16, 2, args.seed)
     assert max(map(max, frame)) > .6, "stationary mesh disappeared"
-    for name in ("fold", "armature", "generated", "rest_topology", "optics"):
+    for name in ("velocity", "velocity_off", "fold", "armature", "generated", "rest_topology", "optics"):
         scene = folder / (name + ".br")
         run(name, scene.with_suffix(".blend"), "-P", ROOT / "tools/export_blender.py", "--", scene)
         text = scene.read_text()

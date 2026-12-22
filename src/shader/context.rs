@@ -152,6 +152,40 @@ impl<'a> Context<'a> {
                 self.normal * (2. * self.normal.dot(self.incoming)) - self.incoming
             }
             Field::Window => path.window,
+            Field::SplatColor => {
+                // Object-space real spherical harmonics, degree 0 through 3.
+                if self.attributes.len() < 7 {
+                    return 0.;
+                }
+                let vector = |j: usize| {
+                    let [x, y, z, _] = self.attributes[j / 3][j % 3];
+                    V(x.into(), y.into(), z.into())
+                };
+                let d = -self.incoming;
+                let V(x, y, z) = V(vector(0).dot(d), vector(1).dot(d), vector(2).dot(d)).unit();
+                let basis = [
+                    0.282094792,
+                    -0.488602512 * y,
+                    0.488602512 * z,
+                    -0.488602512 * x,
+                    1.092548431 * x * y,
+                    -1.092548431 * y * z,
+                    0.315391565 * (3.0 * z * z - 1.0),
+                    -1.092548431 * x * z,
+                    0.546274215 * (x * x - y * y),
+                    -0.590043589 * y * (3.0 * x * x - y * y),
+                    2.890611442 * y * x * z,
+                    -0.457045799 * y * (5.0 * z * z - 1.0),
+                    0.373176332 * z * (5.0 * z * z - 3.0),
+                    -0.457045799 * x * (5.0 * z * z - 1.0),
+                    1.445305721 * z * (x * x - y * y),
+                    -0.5900435899 * x * (x * x - 3.0 * y * y),
+                ];
+                basis
+                    .into_iter()
+                    .enumerate()
+                    .fold(V::splat(0.5), |sum, (j, b)| sum + vector(3 + j) * b)
+            }
             Field::PixelWidth => {
                 let projected = |v: V| (v - self.incoming * v.dot(self.incoming)).length();
                 return ((projected(self.dpdx) + projected(self.dpdy)) * 0.5) as f32;
@@ -220,12 +254,14 @@ pub(super) enum Field {
     PortalDepth,
     PixelWidth,
     Window,
+    SplatColor,
 }
 
 impl Field {
     pub(super) fn parse(op: &str) -> Option<Self> {
         use Field::*;
         Some(match op {
+            "splat_color" => SplatColor,
             "normal" => Normal,
             "geometric" => Geometric,
             "incoming" => Incoming,
@@ -254,7 +290,8 @@ impl Field {
         })
     }
     pub(super) fn vector(self) -> bool {
-        (self as u8) <= Self::Reflection as u8 || matches!(self, Self::Attribute | Self::Window)
+        (self as u8) <= Self::Reflection as u8
+            || matches!(self, Self::Attribute | Self::Window | Self::SplatColor)
     }
 }
 

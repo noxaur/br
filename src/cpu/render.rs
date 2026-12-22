@@ -563,11 +563,23 @@ fn toon_weight(params: Option<(f64, f64, bool)>, n: V, view: V, l: V) -> f64 {
     };
     falloff / (2. * (1. - limit.cos()) * cosine)
 }
-/// Cycles' energy-conserving Oren-Nayar (kernel/closure/bsdf_oren_nayar.h) relative to
-/// cosine-weighted Lambert: pi f / cos(l). `oren` holds sigma and the closure color.
-fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
-    let Some((roughness, color)) = oren else {
-        return V::splat(1.);
+#[derive(Clone, Copy)]
+enum RoughDiffuse {
+    Burley(f64),
+    OrenNayar(f64, V),
+}
+
+/// Energy-conserving Oren-Nayar and Disney diffuse relative to Lambert.
+fn rough_diffuse_weight(oren: Option<RoughDiffuse>, n: V, view: V, dir: V) -> V {
+    let (roughness, color) = match oren {
+        None => return V::splat(1.),
+        Some(RoughDiffuse::OrenNayar(sigma, color)) => (sigma, color),
+        Some(RoughDiffuse::Burley(roughness)) => {
+            // Disney diffuse, relative to Lambert. 2 (L.H)^2 = 1 + L.V.
+            let grazing = roughness * (1. + dir.dot(view)) - 0.5;
+            let factor = |cosine: f64| 1. + grazing * (1. - cosine.clamp(0., 1.)).powi(5);
+            return V::splat(factor(n.dot(dir)) * factor(n.dot(view)));
+        }
     };
     let g = |c: f64| {
         if c < 1e-6 {
@@ -610,7 +622,7 @@ fn oren_weight(oren: Option<(f64, V)>, n: V, view: V, dir: V) -> V {
 /// normals, and whether directions below ng are cut off and bump shadowing applies.
 struct Vertex {
     toon: Option<(f64, f64, bool)>,
-    oren: Option<(f64, V)>,
+    oren: Option<RoughDiffuse>,
     path: PathState,
     index: usize,
     o: V,
@@ -1247,7 +1259,7 @@ impl World<'_> {
         let (f, bsdf_pdf) = match bsdf {
             None => (
                 V::splat(FRAC_1_PI * toon_weight(at.toon, at.n, at.view, dir))
-                    * oren_weight(at.oren, at.n, at.view, dir),
+                    * rough_diffuse_weight(at.oren, at.n, at.view, dir),
                 cosine * FRAC_1_PI,
             ),
             Some(b) => b.eval(at.n, at.view, dir),
@@ -1328,7 +1340,7 @@ impl World<'_> {
             o,
             d,
             sc.t,
-        ) * m.scattering_at(x);
+        ) * m.scattering_at(x, d);
         let initial = throughput * scattering * sc.pdf.recip();
         // Test the full path weight before the common factors are taken
         // outside the sum. Each sampled connection has its own clamp.
@@ -1422,7 +1434,14 @@ impl World<'_> {
                 } else {
                     (0., 0.)
                 };
-                let LampTarget { w, projection, .. } = lamp_target(l, x, u, v, false, false);
+                // A nearby rectangle can subtend almost a hemisphere inside a
+                // medium. Sample its solid angle to include the distance and
+                // emitter cosine in the proposal density.
+                let LampTarget {
+                    w,
+                    projection,
+                    solid,
+                } = lamp_target(l, x, u, v, true, false);
                 let intensity = if matches!(l.shape, Shape::Rectangle | Shape::Ellipse) {
                     l.area_power(w.dot(w)) * PI.recip()
                 } else {
@@ -1436,7 +1455,8 @@ impl World<'_> {
                 let geometry = match l.shape {
                     Shape::Point => projection,
                     Shape::Spot => projection * l.spot_at(x, -w),
-                    _ => projection * (l.back.dot(w) / r).max(0.),
+                    _ if l.back.dot(w) <= 0. => 0.,
+                    _ => solid.map_or_else(|| projection * (l.back.dot(w) / r), |ratio| ratio * r2),
                 };
                 if !(r2 > 0. && r2.is_finite() && geometry > 0.) {
                     continue;
@@ -1476,7 +1496,7 @@ impl World<'_> {
                         path,
                         o: x,
                         d: dir,
-                        tmax: f64::INFINITY,
+                        tmax: if sun.shadow { f64::INFINITY } else { 0. },
                         inside,
                         crossings,
                     },
@@ -1710,7 +1730,7 @@ impl World<'_> {
                                         inside,
                                         m,
                                         tint * tr
-                                            * m.scattering_at(o + dir * sc.t)
+                                            * m.scattering_at(o + dir * sc.t, dir)
                                             * sc.pdf.recip(),
                                     ));
                                 }
@@ -1866,7 +1886,7 @@ impl World<'_> {
                                                 * medium::transmittance_active(
                                                     media, ray, p, wi, sc.t,
                                                 )
-                                                * material.scattering_at(point)
+                                                * material.scattering_at(point, wi)
                                                 * sc.pdf.recip(),
                                         ));
                                     }
@@ -1999,7 +2019,7 @@ impl World<'_> {
                         if (a..=b).contains(&t) {
                             let m = &media[i];
                             scattering = scattering
-                                + m.scattering_at(x)
+                                + m.scattering_at(x, d)
                                     * (m.phase_at(x).eval(d.dot(dir)) / (proposal + pdf(t)));
                         }
                     },
@@ -2611,7 +2631,13 @@ impl World<'_> {
         let mut survival = 1.;
         let mut glass_depth = 0;
         let mut light = V::ZERO;
-        let mut throughput = V::splat(1.);
+        let mut throughput = match (s.pass, s.camera_response) {
+            (Pass::Combined, Some([base, du, dv])) => {
+                // Wide reconstruction filters can sample beyond the film.
+                (base + du * ray.window.0 + dv * ray.window.1).max(V::ZERO)
+            }
+            _ => V::splat(1.),
+        };
         // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
         let (mut o, mut d, mut spread) = (ray.origin, ray.direction, ray.dd);
         let mut dp = ray.dp + ray.clip * ray.dd;
@@ -2735,11 +2761,21 @@ impl World<'_> {
                         length: prior_distance + h.t,
                         ..state.path
                     };
-                    let data = shader.evaluate(
+                    let pick = if s.cycles_box {
+                        st.cycles(si, 19 + 16 * crossings as u32)[2]
+                    } else {
+                        st.light(si, 0x5d00_0000 + step as u64).0
+                    };
+                    let data = shader.evaluate_hit(
                         p,
                         self.shader_context(h, d, dp + h.t * spread, path),
                         uv.map(|x| x as f32),
                         |m, u, v| texture::sample_uv(&s.pixels, m, [u.into(), v.into()]),
+                        br::ClosureSample {
+                            pick: pick as f32,
+                            scatter: true,
+                            pass: true,
+                        },
                     );
                     if data.holdout == V::splat(1.) {
                         return V::ZERO;
@@ -2763,14 +2799,13 @@ impl World<'_> {
                         } else {
                             transparency
                         };
-                        // PRNG_SURFACE_BSDF.z selects the closure. Put the
-                        // transparent interval after the diffuse contribution.
-                        let pick = if s.cycles_box {
-                            st.cycles(si, 19 + 16 * crossings as u32)[2]
+                        let pass = if data.data_weight > 0. {
+                            pick >= 1. - probability
                         } else {
-                            st.light(si, 0x5d00_0000 + step as u64).0
+                            data.scattering
+                                .map_or(pick < transparency, |lobe| lobe.pass)
                         };
-                        if pick < 1. - probability {
+                        if !pass {
                             if s.pass == Pass::Depth {
                                 let delta = p - s.eye;
                                 return V::splat(if s.panorama.is_some() {
@@ -3555,7 +3590,7 @@ impl World<'_> {
                             light = light
                                 + direct(
                                     toward,
-                                    f64::INFINITY,
+                                    if sun.shadow { f64::INFINITY } else { 0. },
                                     sun.irradiance
                                         * domains::sun(s, k, toward, path)
                                         * (2. / (1. + cos)),
@@ -3822,7 +3857,11 @@ impl World<'_> {
             }
             let (mut ng, mut ns, mut n) = (ng, ns, graph_normal.unwrap_or(n));
             let toon = graph_lobe.and_then(|g| g.toon);
-            let oren = graph_lobe.and_then(|g| g.oren.map(|r| (r, g.color)));
+            let oren = graph_lobe.and_then(|g| {
+                g.burley
+                    .map(RoughDiffuse::Burley)
+                    .or_else(|| g.oren.map(|r| RoughDiffuse::OrenNayar(r, g.color)))
+            });
             let translucent = graph_lobe.is_some_and(|g| g.translucent);
             if translucent {
                 ng = -ng;
@@ -4099,7 +4138,17 @@ impl World<'_> {
                 let (u, v) = if let Some([u, v, _]) = light_draw {
                     (u, v)
                 } else if finite_light(l) {
-                    let pair = st.light(si, dim);
+                    // A single area light has deterministic selection. Use
+                    // PRNG_LIGHT.xy while keeping other path dimensions stable.
+                    let pair = if s.tabulated_film
+                        && s.lights.len() == 1
+                        && matches!(l.shape, Shape::Rectangle | Shape::Ellipse)
+                    {
+                        let [u, v] = st.tabulated(si, 17 + 16 * step as u32);
+                        (u, v)
+                    } else {
+                        st.light(si, dim)
+                    };
                     dim += 128;
                     pair
                 } else {
@@ -4161,13 +4210,13 @@ impl World<'_> {
                                 * ratio
                                 * FRAC_1_PI
                                 * toon_weight(toon, n, view, dir))
-                            * oren_weight(oren, n, view, dir)
+                            * rough_diffuse_weight(oren, n, view, dir)
                     }
                     None => {
                         throughput
                             * intensity
                             * (cosine / (r2 * PI))
-                            * oren_weight(oren, n, view, dir)
+                            * rough_diffuse_weight(oren, n, view, dir)
                     }
                     Some(b) => {
                         let (value, pdf) = b.eval(n, view, dir);
@@ -4240,7 +4289,7 @@ impl World<'_> {
                             path,
                             o,
                             d: l,
-                            tmax: f64::INFINITY,
+                            tmax: if sun.shadow { f64::INFINITY } else { 0. },
                             inside,
                             crossings,
                         },
@@ -4256,7 +4305,9 @@ impl World<'_> {
                     let le = sun.irradiance * domains::sun(s, k, l, path) * (2. / (1. + c));
                     let f = match &bsdf {
                         Some(b) => b.sun(n, view, l),
-                        None => V(1. / PI, 1. / PI, 1. / PI) * oren_weight(oren, n, view, l),
+                        None => {
+                            V(1. / PI, 1. / PI, 1. / PI) * rough_diffuse_weight(oren, n, view, l)
+                        }
                     };
                     let mut direct = throughput * f * le * cosine;
                     if mapped {
@@ -4392,8 +4443,9 @@ impl World<'_> {
                 } else {
                     hemisphere(n, phi * TAU, r2)
                 };
-                throughput =
-                    throughput * toon_weight(toon, n, view, d) * oren_weight(oren, n, view, d);
+                throughput = throughput
+                    * toon_weight(toon, n, view, d)
+                    * rough_diffuse_weight(oren, n, view, d);
                 let pdf = n.dot(d) * FRAC_1_PI;
                 state.mesh_pdf = Some(pdf);
                 if sphere_mis {
@@ -4464,6 +4516,11 @@ pub fn valid_specular_normal(ng: V, i: V, n: V) -> V {
     x * (1. - nz2).max(0.).sqrt() + ng * nz2.max(0.).sqrt()
 }
 pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
+    let table = if s.tabulated_film {
+        br::tabulated::film_table(opts.sample_total)
+    } else {
+        Vec::new()
+    };
     let world = World {
         scene: s,
         bvh,
@@ -4519,7 +4576,8 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                     y,
                     opts.sample_total,
                     opts.depth,
-                    s.cycles_box.then_some(opts.height - 1 - y),
+                    opts.height - 1 - y,
+                    &table,
                 );
                 let mut color = V::ZERO;
                 // Global sample indices of this range; the mean stays over its own spp samples.

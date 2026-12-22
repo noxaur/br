@@ -2,7 +2,7 @@
 // u,v are an independent aperture sample in the unit square.
 BR_SHADER(
 struct CameraRay {
-    BR_VEC origin, direction;
+    BR_VEC origin, direction, response;
     float dp, dd, clip, far;
 };
 // kernel/util/lookup_table.h lookup_table_read on the 1024-entry pixel filter table (four per frame).
@@ -24,6 +24,11 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
     float projection=lens[0].x, radius=lens[0].y, focus=lens[0].z;
     CameraRay result;
     result.origin=eye;
+    result.response=BR_GET(lens[8])+BR_GET(lens[9])*(.5f*(x+1.f))+BR_GET(lens[10])*(.5f*(y+1.f));
+    // Wide reconstruction filters can sample beyond the film.
+    if(result.response.x<0) result.response.x=0;
+    if(result.response.y<0) result.response.y=0;
+    if(result.response.z<0) result.response.z=0;
     result.dp=0;
     result.clip=0;
     // Clip End (lens[5].y, 0 for none) as a distance from the lens: camera depth, or distance for panoramas.
@@ -32,7 +37,29 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         x+=dot(center-axis,right)/dot(right,right);
         y+=dot(center-axis,up)/dot(up,up);
         BR_VEC a=BR_NORM(right), b=BR_NORM(up);
-        if(projection==3 || projection==4) {
+        if(projection==9) {
+            float p=(1+x)*2.f*lens[1].x, q=(1+y)*1.5f*lens[1].x;
+            float i=floor(p), j=floor(q), s=p-i-.5f, t=q-j-.5f;
+            if(i==0 && j==1) ray=a*(-.5f)+b*t+axis*s;
+            else if(i==1 && j==1) ray=a*s+b*t+axis*.5f;
+            else if(i==2 && j==1) ray=a*.5f+b*t-axis*s;
+            else if(i==3 && j==1) ray=a*(-s)+b*t-axis*.5f;
+            else if(i==1 && j==2) ray=a*s+b*.5f-axis*t;
+            else if(i==1 && j==0) ray=a*s-b*.5f+axis*t;
+            else {result.dd=-1;result.direction=axis;return result;}
+        } else if(projection>=6) {
+            x*=lens[1].y*.5f;
+            y*=lens[1].z*.5f;
+            float r=sqrt(x*x+y*y), k=lens[1].w, angle;
+            if(projection==8) {
+                angle=-(k+r*(lens[6].x+r*(lens[6].y+r*(lens[6].z+r*lens[6].w))));
+            } else {
+                if(r>2*k) {result.dd=-1;result.direction=axis;return result;}
+                angle=2.f*asin(r/(2*k));
+            }
+            if(!(fabs(angle)<=lens[1].x*.5f)) {result.dd=-1;result.direction=axis;return result;}
+            ray=axis*cos(angle)+(r==0 ? b : (a*x+b*y)*(1.f/r))*sin(angle);
+        } else if(projection==3 || projection==4) {
             if(projection==3) {
                 float r=sqrt(x*x+y*y), theta=r*lens[1].x*.5f;
                 if(r>1) {result.dd=-1;result.direction=axis;return result;}
@@ -79,6 +106,22 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         BR_VEC disk=(apertureU*(dx/ratio)+apertureV*dy)*(radius*sqrt(v));
         result.origin=result.origin+disk;
         ray=ray-disk*(1.f/focus);
+    }
+    if(lens[7].x!=0) {
+        float offset=lens[7].x, distance=lens[7].y, start=lens[7].z, end=lens[7].w;
+        BR_VEC displacement=BR_NORM(right)*offset;
+        if(start>=0) {
+            ray=BR_NORM(ray);
+            BR_VEC vertical={0.f,0.f,1.f};
+            float yabs=fabs(ray.z);
+            float latitude=asin(yabs>1 ? 1.f : yabs);
+            float factor=latitude<=start ? 1.f : latitude>=end ? 0.f :
+                cos(1.57079632679f*(latitude-start)/(end-start));
+            BR_VEC side=cross(ray,vertical);
+            displacement=dot(side,side)>0 ? BR_NORM(side)*(offset*factor) : side;
+        }
+        result.origin=result.origin+displacement;
+        if(distance>0) ray=ray-displacement*(1.f/distance);
     }
     result.direction=BR_NORM(ray);
     BR_VEC ex=BR_NORM(ray+right*(2.f/width))-result.direction;

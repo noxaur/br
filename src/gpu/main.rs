@@ -107,13 +107,6 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     Ok(index)
 }
 fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<Frame>> {
-    // The device light record has no room for these flags yet; refuse rather than ignore them.
-    if scene.lights.iter().any(|l| !l.shadow) {
-        return Err("lights with noshadow need the CPU renderer".into());
-    }
-    if scene.lights.iter().any(|l| l.max_bounces != usize::MAX) {
-        return Err("lights with max_bounces need the CPU renderer".into());
-    }
     let has_sun_disk = scene.has_sun_disk();
     let local_mis = scene.local_light_mis();
     // Change radiometric units only after building sampling distributions
@@ -484,6 +477,9 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             let (tag, radii) = t.curve_record();
             b[3] = tag;
             c[..3].copy_from_slice(&radii);
+            if let Some(&(scale, ..)) = t.gaussian.as_deref() {
+                b[..3].copy_from_slice(&frame(scale)[..3]);
+            }
         }
         data.extend([a, b, c, color]);
         if !scene.exclusions.is_empty() {
@@ -549,6 +545,11 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             + (l.link << 4) as f32
             + ((32 - l.blocker.leading_zeros()) << 20) as f32
             + ((u32::from(l.no_mis)) << 23) as f32;
+        // All 24 magnitude bits are in use. Preserve negative zero for an
+        // otherwise unrestricted light with Cast Shadow disabled.
+        if !l.shadow {
+            v[3] = -v[3];
+        }
         if l.shape == Shape::Point {
             power[3] = l.radius as f32;
         }
@@ -849,7 +850,12 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                 }
                 if !grid.shell.is_empty() {
                     data[at + 5][2] = bits(count(data.len() - at)?);
-                    data.push([0., 0., 0., -(grid.shell.len() as f32)]);
+                    data.push([
+                        u8::from(grid.partitioned) as f32,
+                        0.,
+                        0.,
+                        -(grid.shell.len() as f32),
+                    ]);
                     data.extend([[0.; 4]; 3]);
                     for &face in &grid.shell {
                         data.extend(face.map(frame));
@@ -894,17 +900,34 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         let header = data[5][0].to_bits() as usize - 2;
         data[header][0] = volume;
     }
-    // data[5].w points at the hit limits {direct, indirect, point mode, 0}. Keep the original
+    // data[5].w points at {direct, indirect, point mode, has light limits}. Keep the original
     // layout when both are off. Point mode (scene.rs PointClamp): 0 per contribution, 1 uniform,
     // 2 tree; br_render also clamps each sampled point light at selection probability * limit.
-    if let Some([direct, indirect]) = scene.hit_clamp.filter(|v| *v != [0., 0.]) {
+    let light_limits = scene.lights.iter().any(|l| l.max_bounces != usize::MAX);
+    let [direct, indirect] = scene.hit_clamp.unwrap_or_default();
+    if light_limits || direct != 0. || indirect != 0. {
         data[5][3] = bits(count(data.len())?);
         let mode = match scene.point_clamp {
             None => 0.,
             Some(PointClamp::Uniform) => 1.,
             Some(PointClamp::Tree) => 2.,
         };
-        data.push([direct as f32 * gain, indirect as f32 * gain, mode, 0.]);
+        data.push([
+            direct as f32 * gain,
+            indirect as f32 * gain,
+            mode,
+            u8::from(light_limits) as f32,
+        ]);
+        if light_limits {
+            for lamp in &scene.lights {
+                let limit = if lamp.max_bounces == usize::MAX {
+                    -1.
+                } else {
+                    lamp.max_bounces as f32
+                };
+                data.push([limit, 0., 0., 0.]);
+            }
+        }
     }
     // Suns: {count, has powered disk, has a disc profile} then {direction, angle}, {irradiance, glass mask},
     // {volume, camera} each. With a profile, {bottom, horizon}, {top, present} per Sun follow the last Sun.
@@ -929,7 +952,7 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             let flags = [
                 sun.volume as u8 as f32,
                 sun.camera as u8 as f32,
-                sun.blocker as f32,
+                if sun.shadow { sun.blocker as f32 } else { -1. },
                 0.,
             ];
             data.extend([direction, irradiance, flags]);
@@ -992,7 +1015,16 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             0.,
             0.,
         ],
+        scene.radial.map(|x| x as f32),
+        scene.stereo.unwrap_or_default().map(|x| x as f32),
     ]);
+    let identity = [Vec3::splat(1.), Vec3::ZERO, Vec3::ZERO];
+    let response = if scene.pass == br::Pass::Combined {
+        scene.camera_response.unwrap_or(identity)
+    } else {
+        identity
+    };
+    data.extend(response.map(frame));
     if !scene.filter_table.is_empty() {
         // The pixel filter table, four entries per frame; its offset sits in the camera frame 5 z.
         let at = count(data.len())?;
@@ -1005,8 +1037,16 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         );
     }
     if scene.cycles_box {
-        // Negative selects procedural, per-pixel jitter. Positive is a packed table.
+        // -1 selects procedural, per-pixel jitter. Positive is a packed table.
         job.jitter_offset = -1;
+    } else if scene.tabulated_film {
+        // Values below -1 encode the base of the two-coordinate film table.
+        job.jitter_offset = -count(data.len())?;
+        let film = br::tabulated::film_table(job.sample_total as u32);
+        data.extend(
+            film.chunks_exact(2)
+                .map(|p| [p[0][0], p[0][1], p[1][0], p[1][1]]),
+        );
     } else if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
         for s in job.sample_start..job.sample_start + job.spp {
@@ -1074,7 +1114,7 @@ fn run() -> Result<()> {
         };
         let grouped_lights = opts.grouped_lights
             && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
-            && !scene.lights.iter().any(|l| l.blocker != 0);
+            && !scene.lights.iter().any(|l| l.blocker != 0 || !l.shadow);
         let mut data = pack(scene, &mut job, &opts.film.adaptive_indices, gain)?;
         if !opts.film.adaptive_indices.is_empty() {
             data[job.camera_offset as usize + 5][3] = f32::from_bits(count(data.len())? as u32);

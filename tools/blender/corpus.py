@@ -135,27 +135,64 @@ def inspect_scene(scene, root, meta, cached_particles):
         raise Unsupported("blocked executable content required by scene")
     color = bpy.data.colorspace
     meta.update(working_space=color.working_space, ocio_source=color.ocio_config_source)
-    if color.ocio_config_source != "BLENDER" or color.working_space_interop_id != "lin_rec709_scene":
-        raise Unsupported("expected built-in linear Rec.709 working space")
-    if "ShaderNodeScript" in nodes or scene.cycles.shading_system or any(
-            camera.type == "CUSTOM" for camera in bpy.data.cameras):
-        raise Unsupported("OSL disabled")
+    if color.ocio_config_source != "BLENDER" or color.working_space_interop_id not in {
+            "lin_rec709_scene", "lin_ap1_scene", "lin_rec2020_scene"}:
+        raise Unsupported("unsupported scene-linear working space")
+    meta["working_space_id"] = color.working_space_interop_id
+    # Built-in nodes can use the OSL backend without user-supplied code.
+    scripts = []
+    custom = [camera for camera in bpy.data.cameras if camera.type == "CUSTOM"]
+    if "ShaderNodeScript" in nodes or custom:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        try:
+            import osl_subset
+            scripts = [n for tree in trees for n in tree.nodes if n.bl_idname == "ShaderNodeScript"]
+            if custom:
+                if not scene.camera or custom != [scene.camera.data] or render.use_multiview or render.use_motion_blur:
+                    raise Unsupported("unsupported custom camera rig")
+                aspect = render.resolution_x * render.pixel_aspect_x / (render.resolution_y * render.pixel_aspect_y)
+                meta["osl_camera"] = osl_subset.camera_model(custom[0], aspect)
+            meta["osl_closures"] = [osl_subset.recognize(n) for n in scripts]
+        except (ValueError, ImportError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
+            raise Unsupported(str(exc)) from exc
+        finally:
+            sys.path.pop(0)
     if not scene.camera or scene.camera.type != "CAMERA":
-        raise Unsupported("no active camera")
+        import uv_bake
+        try:
+            meta["bake"] = uv_bake.describe(scene)
+        except ValueError as exc:
+            raise Unsupported(str(exc)) from exc
+        meta["outputs"] = [dict(layer=bpy.context.view_layer.name, view=None, bake=meta["bake"]["kind"])]
+        meta["transparent"] = False
+        return scripts
     camera = scene.camera.data
     if camera.type == "PANO" and camera.panorama_type not in {
-            "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}:
+            "EQUIRECTANGULAR", "FISHEYE_EQUIDISTANT", "MIRRORBALL", "FISHEYE_EQUISOLID",
+                "FISHEYE_LENS_POLYNOMIAL", "EQUIANGULAR_CUBEMAP_FACE", "CENTRAL_CYLINDRICAL"}:
         raise Unsupported(f"unsupported panorama projection {camera.panorama_type}")
-    if len(scene.view_layers) != 1 or not bpy.context.view_layer.use:
-        raise Unsupported("expected one active view layer")
+    layers = [layer for layer in scene.view_layers if layer.use]
+    if not layers:
+        raise Unsupported("no enabled view layers")
+    views = [None]
     if render.use_multiview:
-        raise Unsupported("multiple views")
+        views = [view.name for view in render.views if view.use]
+        if render.views_format != "STEREO_3D" or not views or set(views) - {"left", "right"}:
+            raise Unsupported("unsupported multiview camera rig")
+        if camera.stereo.convergence_mode == "TOE" or camera.type == "ORTHO":
+            raise Unsupported("unsupported stereo convergence")
+    meta["outputs"] = [dict(layer=layer.name, view=view, authored_combined=layer.use_pass_combined)
+                       for layer in layers for view in views]
+    return scripts
 
 
 def configure(scene, args, meta):
     r, c = scene.render, scene.cycles
-    scale = args.size / max(r.resolution_x, r.resolution_y)
-    width, height = round(r.resolution_x * scale), round(r.resolution_y * scale)
+    dimensions = meta["bake"]["size"] if "bake" in meta else (r.resolution_x, r.resolution_y)
+    scale = args.size / max(dimensions)
+    width, height = (round(value * scale) for value in dimensions)
+    if "bake" in meta and (args.aux or args.mutation != "none"):
+        raise Unsupported("unsupported auxiliary pass or mutation on UV bake")
     if min(width, height) < 4:
         raise Unsupported("short edge below Blender's four pixel minimum")
     r.engine, r.resolution_x, r.resolution_y, r.resolution_percentage = "CYCLES", width, height, 100
@@ -188,14 +225,49 @@ def configure(scene, args, meta):
                 pixel_filter=c.pixel_filter_type, view_layer=bpy.context.view_layer.name)
 
 
-def export(args):
+def export_job(scene, args, meta):
+    if "bake" in meta:
+        import uv_bake
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        try:
+            uv_bake.export(scene, args.out / "scene.br")
+        except ValueError as exc:
+            raise Unsupported(str(exc)) from exc
+        finally:
+            sys.path.pop(0)
+        return
+    window = bpy.context.window
+    previous = window.view_layer
+    enabled = [(layer, layer.use) for layer in scene.view_layers]
+    multi = scene.render.use_multiview
+    try:
+        # The reference engine renders the complete job. The collection
+        # engine evaluates each layer separately, without stereo duplication.
+        scene.render.use_multiview = False
+        for i, output in enumerate(meta["outputs"]):
+            window.view_layer = scene.view_layers[output["layer"]]
+            for layer, _ in enabled:
+                layer.use = layer == window.view_layer
+            folder = args.out / f"output-{i}" if i else args.out
+            folder.mkdir(exist_ok=True)
+            export(folder, output["view"])
+    finally:
+        for layer, use in enabled:
+            layer.use = use
+        window.view_layer = previous
+        scene.render.use_multiview = multi
+
+
+def export(folder, view):
     script = Path(__file__).resolve().with_name("export_blender.py")
     if not script.is_file():
         script = script.parent.parent / script.name
     original = sys.argv
     try:
-        sys.argv = [str(script), "--", str(args.out / "scene.br"), "--report",
-                    str(args.out / "compatibility.json")]
+        sys.argv = [str(script), "--", str(folder / "scene.br"), "--report",
+                    str(folder / "compatibility.json"), "--grease-pencil"]
+        if view:
+            sys.argv.extend(["--eye", view])
         runpy.run_path(str(script), run_name="__main__")
     except SystemExit as exc:
         # The public exporter rejects some camera and shutter inputs via SystemExit.
@@ -218,33 +290,48 @@ def pfm(path, pixels, meta):
 
 
 def cycles(scene, args, meta):
+    if "bake" in meta:
+        import uv_bake
+        pixels = uv_bake.reference(scene, meta["width"], meta["height"])
+        pfm(args.out / "cycles.pfm", pixels, meta)
+        return
     import OpenEXR
 
-    layer = bpy.context.view_layer
-    layer.use_pass_combined = layer.use_pass_z = layer.use_pass_normal = True
+    for layer in scene.view_layers:
+        if layer.use:
+            layer.use_pass_combined = layer.use_pass_z = layer.use_pass_normal = True
     im = scene.render.image_settings
     im.media_type = "MULTI_LAYER_IMAGE"
     im.file_format, im.color_depth, im.color_mode = "OPEN_EXR_MULTILAYER", "32", "RGBA"
     im.color_management = "FOLLOW_SCENE"
+    if scene.render.use_multiview:
+        im.views_format = "MULTIVIEW"
+        # Multipart EXRs split views into separate files in Blender 5.3.
+        im.use_exr_interleave = True
     exr = args.out / "cycles.exr"
     try:
-        if "FINISHED" not in bpy.ops.render.render(write_still=False):
+        if "FINISHED" not in bpy.ops.render.render(write_still=scene.render.use_multiview):
             raise RuntimeError("Cycles render cancelled")
-        bpy.data.images["Render Result"].save_render(str(exr), scene=scene)
+        if not scene.render.use_multiview:
+            bpy.data.images["Render Result"].save_render(str(exr), scene=scene)
         with OpenEXR.File(str(exr), separate_channels=True) as frame:
             # Blender 5.3 can write each render pass in a separate EXR part.
             channels = {name: channel for part in frame.parts for name, channel in part.channels.items()}
 
-            def read(name):
-                return channels[layer.name + "." + name].pixels
+            for i, output in enumerate(meta["outputs"]):
+                folder = args.out / f"output-{i}" if i else args.out
 
-            pfm(args.out / "cycles.pfm", np.stack([read("Combined." + c) for c in "RGB"], -1), meta)
-            if not args.aux:
-                return
-            pfm(args.out / "cycles-alpha.pfm", read("Combined.A"), meta)
-            z = read("Depth.Z")
-            pfm(args.out / "cycles-depth.pfm", np.where(z >= 1e10, 0, z), meta)
-            pfm(args.out / "cycles-normal.pfm", np.stack([read("Normal." + c) for c in "XYZ"], -1), meta)
+                def read(name):
+                    group, component = name.split(".")
+                    key = [output["layer"], group, output["view"], component]
+                    return channels[".".join(part for part in key if part)].pixels
+
+                pfm(folder / "cycles.pfm", np.stack([read("Combined." + c) for c in "RGB"], -1), meta)
+                if args.aux:
+                    pfm(folder / "cycles-alpha.pfm", read("Combined.A"), meta)
+                    z = read("Depth.Z")
+                    pfm(folder / "cycles-depth.pfm", np.where(z >= 1e10, 0, z), meta)
+                    pfm(folder / "cycles-normal.pfm", np.stack([read("Normal." + c) for c in "XYZ"], -1), meta)
     finally:
         exr.unlink(missing_ok=True)
 
@@ -336,17 +423,23 @@ def main():
         if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False):
             raise RuntimeError("load cancelled")
         scene = bpy.context.scene
-        inspect_scene(scene, root, meta, cached_particles)
+        scripts = inspect_scene(scene, root, meta, cached_particles)
         configure(scene, args, meta)
         if not args.preflight:
             meta["stage"] = "export"
             save()
-            export(args)
+            export_job(scene, args, meta)
             if not args.export_only:
                 meta["stage"] = "cycles"
                 save()
                 # Keep the authored switch visible to the exporter and its omission report.
                 scene.render.use_freestyle = False
+                if scripts:
+                    from osl_subset import prepare_reference
+                    prepare_reference(scripts)
+                if "osl_camera" in meta:
+                    from osl_subset import reference_camera
+                    reference_camera(scene.camera.data, meta["osl_camera"])
                 cycles(scene, args, meta)
                 if args.baseline:
                     try:

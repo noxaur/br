@@ -48,11 +48,18 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
             // the same six frames as a triangle and its corner normals.
             out[start + 1][3] = 2.;
             let (tag, [r0, r1, code]) = t.curve_record();
-            let axes = t.curve_tangents.as_deref().copied().unwrap_or([V::ZERO; 2]);
+            let axes = if let Some(&(scale, x, y, _)) = t.gaussian.as_deref() {
+                // A splat has coincident endpoints. Store its widths in
+                // the second endpoint, retaining the visibility bits.
+                out[start + 3] = frame(scale, out[start + 3][3]);
+                [x, y]
+            } else {
+                t.curve_tangents.as_deref().copied().unwrap_or([V::ZERO; 2])
+            };
             out.extend([
                 [r0, r1, code, tag],
                 frame(axes[0], f32::from(t.curve_flags)),
-                frame(axes[1], 0.),
+                frame(axes[1], t.radii[0]),
             ]);
         } else {
             let ns = t.smooth.map_or([t.normal; 3], |i| scene.normals[i]);
@@ -324,13 +331,20 @@ fn cast(
         }
         let (b, c) = (b - a, c - a);
         let (u, v, t, curve_normal) = if hi[3] == 2. {
+            let gaussian = (f[3][3] == 2.5)
+                .then(|| Box::new((xyz(f[1]), xyz(f[4]), xyz(f[5]), f64::from(f[3][2]))));
             let curve = Triangle {
                 a,
                 b: a + b,
                 e1: b,
-                radii: [f[3][0], f[3][1]],
+                radii: if gaussian.is_some() {
+                    [f[5][3]; 2]
+                } else {
+                    [f[3][0], f[3][1]]
+                },
+                gaussian,
                 curve_flags: f[4][3] as u8,
-                curve_tangents: (f[3][3] > 2.).then(|| Box::new([xyz(f[4]), xyz(f[5])])),
+                curve_tangents: (f[3][3] >= 3.).then(|| Box::new([xyz(f[4]), xyz(f[5])])),
                 ..Default::default()
             };
             let len = d.length();

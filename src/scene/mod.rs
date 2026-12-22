@@ -92,6 +92,8 @@ pub struct Triangle {
     pub radii: [f32; 2],
     /// Bit 0 closes an interior join, bit 1 selects a round tube, 4 is a sphere.
     pub curve_flags: u8,
+    /// Gaussian standard deviations, first two principal axes and peak opacity.
+    pub gaussian: Option<Box<(V, V, V, f64)>>,
     /// Shared cross sections on either side of a bend.
     pub curve_tangents: Option<Box<[V; 2]>>,
     pub a: V,
@@ -292,6 +294,7 @@ pub struct Light {
 /// rays and rays leaving glass see as Cycles does; a zero angle is a delta no ray sees.
 #[derive(Clone, Copy)]
 pub struct Sun {
+    pub shadow: bool,
     pub blocker: u32,
     pub link: u32,
     pub direction: V,
@@ -438,6 +441,8 @@ pub struct Scene {
     pub pixel_aspect: Option<f64>,
     pub mirror_x: bool,
     pub projection: u8,
+    pub radial: [f64; 4],
+    pub stereo: Option<[f64; 4]>,
     pub panorama: Option<[f64; 4]>,
     pub lens: Option<[f64; 2]>,
     pub aperture: Option<[f64; 3]>,
@@ -462,6 +467,8 @@ pub struct Scene {
     pub filter_table: Vec<f32>,
     /// Opt into the Cycles 5.3 background Automatic sequence and Box filter.
     pub cycles_box: bool,
+    pub tabulated_film: bool,
+    pub camera_response: Option<[V; 3]>,
     pub world: V,
     /// Equirectangular map modulated by world RGB, shared with surface textures.
     pub environment: Option<Image>,
@@ -1264,14 +1271,14 @@ impl Parser {
         if self.asset.is_some()
             && !matches!(
                 kind,
-                "" | "tri" | "strand" | "sphere" | "patch" | "endasset"
+                "" | "tri" | "strand" | "sphere" | "splat" | "patch" | "endasset"
             )
         {
             return Err(error("expected asset geometry or endasset"));
         }
         let s = &mut self.scene;
         match kind {
-            "asset" | "endasset" | "instance" | "strand" | "sphere" | "patch" => {
+            "asset" | "endasset" | "instance" | "strand" | "sphere" | "splat" | "patch" => {
                 self.geometry_record(kind, &mut f).map_err(|e| error(&e))?;
             }
             "" => return Ok(()),
@@ -1306,11 +1313,31 @@ impl Parser {
                 }
                 self.camera = true;
             }
-            "sampler" => {
-                if s.cycles_box || f.word() != "cycles_5_3_box" || !f.word().is_empty() {
-                    return Err(error("expected one sampler cycles_5_3_box"));
+            "camera_response" if s.camera_response.is_none() => {
+                let terms = [f.vec(), f.vec(), f.vec()];
+                let [bias, du, dv] = terms;
+                for corner in [bias, bias + du, bias + dv, bias + du + dv] {
+                    if !corner.array().iter().all(|v| (0.0..=1e6).contains(v)) {
+                        return Err(error(
+                            "camera_response outside the finite nonnegative range",
+                        ));
+                    }
                 }
-                s.cycles_box = true;
+                s.camera_response = Some(terms);
+            }
+            "sampler" => {
+                let mode = f.word();
+                if s.cycles_box
+                    || s.tabulated_film
+                    || !matches!(mode, "cycles_5_3_box" | "tabulated_film")
+                    || !f.word().is_empty()
+                {
+                    return Err(error(
+                        "expected one sampler cycles_5_3_box or tabulated_film",
+                    ));
+                }
+                s.cycles_box = mode == "cycles_5_3_box";
+                s.tabulated_film = mode == "tabulated_film";
             }
             "pixel_aspect" if s.pixel_aspect.is_none() => {
                 let ratio = f.number();
@@ -1340,8 +1367,16 @@ impl Parser {
                 }
                 s.clip_end = far;
             }
+            "stereo" if s.stereo.is_none() => {
+                let [offset, distance, start, end] = f.numbers();
+                if distance < 0. || start > end || (start < 0. && [start, end] != [-1., -1.]) {
+                    return Err(error("invalid stereo convergence or pole merge"));
+                }
+                s.stereo = Some([offset, distance, start, end]);
+            }
             "mirror_x" if !s.mirror_x => s.mirror_x = true,
-            mode @ ("fisheye" | "equiangular" | "cylindrical")
+            mode @ ("cube_cross" | "mirrorball" | "equisolid" | "fisheye_polynomial"
+            | "fisheye" | "equiangular" | "cylindrical")
                 if s.ortho_height.is_none() && s.panorama.is_none() =>
             {
                 let (kind, bounds) = match mode {
@@ -1351,6 +1386,30 @@ impl Parser {
                             return Err(error("invalid fisheye angle"));
                         }
                         (3, [fov.to_radians(), 0., 0., 0.])
+                    }
+                    "cube_cross" => {
+                        let scale = f.number();
+                        if !(scale > 0. && scale <= 1000.) {
+                            return Err(error("invalid cube cross scale"));
+                        }
+                        (9, [scale, 0., 0., 0.])
+                    }
+                    "mirrorball" => (6, [std::f64::consts::PI * 2., 2., 2., 0.5]),
+                    "equisolid" | "fisheye_polynomial" => {
+                        let [angle, width, height, k] = f.numbers();
+                        if !(angle > 0. && angle <= 360. && width > 0. && height > 0.) {
+                            return Err(error("invalid fisheye sensor or angle"));
+                        }
+                        let kind = if mode == "equisolid" {
+                            if k <= 0. {
+                                return Err(error("invalid equisolid lens"));
+                            }
+                            7
+                        } else {
+                            s.radial = f.numbers();
+                            8
+                        };
+                        (kind, [angle.to_radians(), width, height, k])
                     }
                     "equiangular" => (4, [0.; 4]),
                     _ => {
@@ -1898,6 +1957,7 @@ impl Parser {
                 s.suns.push(Sun {
                     link: f.link(),
                     blocker: f.blocker(),
+                    shadow: !f.flag("noshadow"),
                     direction: direction * length.recip(),
                     angle,
                     irradiance,
@@ -2196,6 +2256,7 @@ impl Parser {
                         shape,
                         mean: sum / size as f64,
                         shell: vec![],
+                        partitioned: false,
                     })
                 } else if f.flag("shell") {
                     let count = f.number();
@@ -2207,6 +2268,7 @@ impl Parser {
                     } else {
                         (min, max)
                     };
+                    let partitioned = f.flag("partitioned");
                     let mut shell = Vec::new();
                     for _ in 0..count as usize {
                         let (v, b, c) = (f.vec(), f.vec(), f.vec());
@@ -2223,6 +2285,7 @@ impl Parser {
                     Some(crate::medium::Density {
                         coefficients: vec![],
                         shell,
+                        partitioned,
                         indices: vec![],
                         values: vec![],
                         shape: [2; 3],
@@ -2661,8 +2724,8 @@ impl Scene {
             return Err("unbound volume_node".into());
         }
         let mut s = p.scene;
-        if s.cycles_box && s.pixel_jitter.is_some() {
-            return Err("sampler cycles_5_3_box conflicts with pixel_jitter".into());
+        if (s.cycles_box || s.tabulated_film) && s.pixel_jitter.is_some() {
+            return Err("sampler conflicts with pixel_jitter".into());
         }
         for &m in s
             .world_program
