@@ -140,7 +140,7 @@ impl Closure {
                 extra[1] = super::pack_normal(Some(d));
                 (18, c, 0, 0, 0)
             }
-            Transparent(c) => (2, c, 0, 0, 0),
+            Transparent(c) => (2, c, boundary, 0, 0),
             Emission(c, s) => (3, c, s.unwrap_or_default(), u8::from(s.is_none()), 0),
             Principled(c, m, r, flags, _) => {
                 extra[3] = super::pack_normal(flags.film);
@@ -148,7 +148,7 @@ impl Closure {
             }
             Glass(c, ior, r, _, flags) => {
                 extra[0] = glass_offset;
-                extra[1] = f32::from(boundary);
+                extra[1] = f32::from(boundary.max(1));
                 if let Some((spec, thickness, index)) = flags.sheet {
                     extra[0] = super::pack_normal(Some(spec));
                     extra[2] = f32::from(thickness);

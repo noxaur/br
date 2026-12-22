@@ -538,11 +538,13 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
       V entry = data[__float_as_int(data[0].w) + ntri + h];
       if (entry.w > 0) {
         if (++crossings + glass >= int(entry.w)) return incoming;
-        tint = tint * shaderSurface(data + __float_as_int(entry.x), data + __float_as_int(data[4].w), corners,
+        auto surface = shaderSurface(data + __float_as_int(entry.x), data + __float_as_int(data[4].w), corners,
                                    __float_as_int(entry.y), uv, o + d * t,
                                    shaderContext(tr, corners, __float_as_int(entry.y), uv, d, 0,
                                                  filterPath(path,crossings+glass-1,t,offset || next || world)),
-                                   mk(0,0,0), 0, 0, mk(0,0,0)).transparent;
+                                   mk(0,0,0), 0, 0, mk(0,0,0));
+        tint = tint * surface.transparent;
+        inside = crossBoundary(inside, surface.passBoundary, dot(d,g)<0);
       }
     }
     if (!(fmaxf(tint.x, fmaxf(tint.y, tint.z)) > 0.0f)) return incoming;
@@ -1478,6 +1480,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         }
         if (lobe.crossing) {
           P3 gn = hitNormal(tri+4*h,d);
+          inside = crossBoundary(inside, lobe.passBoundary, dot(d,gn)<0);
+          nm = inside ? nmAll : nmOut;
           T = T * lobe.base;
           o = o + d*t + gn*(dot(gn,d)<0 ? -1e-4f : 1e-4f);
           lightRay = lightEvent;

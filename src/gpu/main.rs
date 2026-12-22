@@ -633,7 +633,7 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                         &mut data,
                         glass_table,
                         query_table,
-                        *scene.boundaries.get(&i).unwrap_or(&1),
+                        *scene.boundaries.get(&i).unwrap_or(&0),
                         |out, m| mapping(out, m, false),
                     );
                 }

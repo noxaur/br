@@ -445,6 +445,20 @@ pub fn emission_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, ten
 // Both queries use identical boundaries, abscissae and optical depths.
 // In particular j == sigma_t against unit white remains exactly white.
 fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: bool) -> V {
+    // A volume-only emitter can end a finite segment before world escape.
+    // Keep the sheet active up to the last finite source in that integral.
+    let tend =
+        if emitting && tend.is_infinite() && media.iter().any(|m| m.open_sheet && m.active(inside))
+        {
+            media
+                .iter()
+                .filter(|m| m.emission != V::ZERO && m.active(inside))
+                .filter_map(|m| m.clip_ray(o, d, 0., tend, inside.kind))
+                .map(|(_, end)| end)
+                .fold(0., f64::max)
+        } else {
+            tend
+        };
     let (mut t, mut tr, mut sum) = (0., V::splat(1.), V::ZERO);
     loop {
         let mut next = f64::INFINITY;

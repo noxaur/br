@@ -263,7 +263,7 @@ struct ShaderSurface {
     int walkMode;
     int glassFlags;
     BR_VEC sheetTint;
-    float boundary;
+    float boundary, passBoundary;
     bool translucent, toon, glossyToon, ggxRefraction;
     float size, refraction;
     BR_VEC averageNormal;
@@ -718,7 +718,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         weights[count - 1] = white;
         BR_VEC avgN = {};
         BR_VEC diffuse = {}, tint = {}, le = {}, holdout = {};
-        float total = 0;
+        float total = 0, passBoundary = 0;
         for (int i = count - 1; i >= 0; --i) {
             BR_VEC w = weights[i];
             float magnitude = higher(w.x,higher(w.y,w.z));
@@ -777,7 +777,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     BR_VEC bounded = {shaderUnit(rgb.x),shaderUnit(rgb.y),shaderUnit(rgb.z)};
                     diffuse = diffuse + (arg.x!=0 ? rgb : bounded)*w;
                 }
-                if (kind == 2) tint = tint + rgb*w;
+                if (kind == 2) { tint = tint + rgb*w; passBoundary = arg.x; }
                 if (kind == 3) {
                     if (arg.y!=0) le=le+BR_VEC{r[int(leaf.y)],r[int(leaf.z)],r[int(leaf.w)]}*w;
                     else le=le+rgb*w*higher(r[int(arg.x)],0);
@@ -796,6 +796,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
                            lower(higher(le.z,-1e12f),1e12f)};
         result.transparent = tint;
+        result.passBoundary = passBoundary;
         result.holdout = holdout;
         result.metallic = -1;
         result.attenuation = white;

@@ -289,7 +289,21 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
     if(mask && end>=3.e38f) {
         for(int i=0;i<nm;++i) {
             BR_FRAME m=media+6*i;
-            if(int(m[5].x)&64) mask=crossBoundary(mask,m[4].x,false);
+            if(!(int(m[5].x)&64) || !mediumActive(m,mask,kind)) continue;
+            if(offset<0) mask=crossBoundary(mask,m[4].x,false);
+            else {
+                // Volume-only emitters can still be reached before escape.
+                float last=0;
+                for(int j=0;j<nm;++j) {
+                    BR_FRAME source=media+6*j;
+                    BR_VEC le=BR_GET(media[offset+j]);
+                    float a,b;
+                    if(dot(le,le)>0 && mediumActive(source,mask,kind) && clipMedium(source,o,d,end,a,b,kind))
+                        last=fmaxf(last,b);
+                }
+                end=last;
+                break;
+            }
         }
     }
     float t=0;
