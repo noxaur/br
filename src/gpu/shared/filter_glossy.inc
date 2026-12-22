@@ -21,7 +21,8 @@ BR_FN SpectralDraw spectralDraw(BR_FRAME data,int count,float u,bool principled)
     BR_FRAME table=data+BR_BITS(data[0].w)+2*count;
     float q=.97076333f*u+.021659159f;
     float pdf=21.713484f*q*(1-q)*.4f/.97076333f;
-    float wave=lower(.78f,higher(.38f,.55548679f-log(1.f/q-1.f)/21.713484f));
+    float wave=.55548679f-log(1.f/q-1.f)/21.713484f;
+    wave=wave<.38f ? .38f : wave>.78f ? .78f : wave;
     float pos=(wave-.38f)*200.f;
     int i=pos>=80.f ? 79 : int(pos);
     float f=pos-i;
