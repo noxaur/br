@@ -312,6 +312,36 @@ def external_pixels(source, path, channel):
         bpy.data.images.remove(frame)
 
 
+def maketx_environment(image, rgba):
+    """Recover Blender maketx's channel order when ImBuf expanded R to grayscale."""
+    import numpy as np
+    if (image.source != "FILE" or image.packed_file or image.is_dirty
+            or image.file_format != "OPEN_EXR" or not image.filepath.lower().endswith(".tx")
+            or image.colorspace_settings.name != "Linear Rec.709"
+            or not np.array_equal(rgba[:, :, 0], rgba[:, :, 1])
+            or not np.array_equal(rgba[:, :, 0], rgba[:, :, 2])):
+        return rgba
+    import OpenImageIO as oiio
+    source = oiio.ImageInput.open(bpy.path.abspath(image.filepath, library=image.library))
+    if source is None:
+        raise ValueError("cannot read environment tile channels")
+    try:
+        spec = source.spec()
+        if (spec.getattribute("Software") != "Blender maketx v0"
+                or spec.getattribute("blender:SourceColorSpace") != "scene_linear"
+                or tuple(spec.channelnames) != ("R", "channel1", "channel2", "channel3")
+                or (spec.height, spec.width) != rgba.shape[:2]):
+            return rgba
+        pixels = source.read_image(format=oiio.FLOAT)
+        if pixels is None or pixels.shape != rgba.shape:
+            raise ValueError("invalid environment tile channels")
+        # OpenImageIO starts at the top, while the exporter starts at the bottom.
+        pixels = pixels[::-1]
+        return pixels if np.array_equal(pixels[:, :, 0], rgba[:, :, 0]) else rgba
+    finally:
+        source.close()
+
+
 def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
@@ -320,6 +350,8 @@ def image_pixels(image, *, environment=False, channel=None):
         raise ValueError("missing or unreadable image")
     rgba = np.empty((h, w, 4), dtype=np.float32)
     image.pixels.foreach_get(rgba.ravel())
+    if environment:
+        rgba = maketx_environment(image, rgba)
     rgba = texture_limited(image, rgba)
     rgb = np.ascontiguousarray(rgba[:, :, :3])
     # Blender exposes float buffers in scene space, but byte buffers retain
