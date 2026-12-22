@@ -366,7 +366,6 @@ pub(super) fn interpret(
                 };
                 for j in 0..3 {
                     let tint = if spec {
-                        weights[i][j] *= unit(c[j]);
                         1.
                     } else if ior.is_some() {
                         unit(c[j]).powf(depth)
@@ -551,7 +550,10 @@ pub(super) fn interpret(
                         ..Default::default()
                     };
                 }
-                Layer(_, c, _, r, ior, n, _) => {
+                Layer(_, c, _, r, ior, n, spec) => {
+                    if spec {
+                        selected.edge = Some(c.map(unit).into());
+                    }
                     normal = n;
                     selected.metallic = Some(0.);
                     selected.roughness = unit(r);
@@ -588,6 +590,10 @@ pub(super) fn interpret(
                 Principled(c, m, r, multi, n) | Anisotropic(c, m, r, multi, n, ..) => {
                     if let Anisotropic(_, _, _, _, _, a, rot, tangent) = node {
                         (selected.tangent, selected.aspect) = axis(n, tangent, a, rot);
+                        if multi.glossy && selected.aspect > 0. {
+                            let a = read(a).clamp(-0.99, 0.99) as f64;
+                            selected.aspect = if a < 0. { 1. + a } else { (1. - a).recip() };
+                        }
                     }
                     normal = n;
                     selected.color = c.map(unit).into();

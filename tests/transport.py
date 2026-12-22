@@ -344,6 +344,7 @@ def controls(args, render):
     # is .25 and a hit clamp of .125 halves the unclamped mean.
     rr = CAM + "world 1 1 1\nmat x .0625 .0625 .0625 glass 1\n" + plane("x", 2) + "hit_clamp .125 .125\n"
     check(rr + "roulette 0\n", (.03125,)*3, 1024)
+    check(rr + "roulette 0 after_emission\n", (.0625,)*3, 1024)
     check(rr + "roulette 1\n", (.0625,)*3, 1024)
     for bad in ("object 2 unblock 128", "object 2 blocker 0", "object 2 blocker 8",
                 "point 0 0 2 1 1 1 blocker 8", "point 0 0 2 1 1 1 camera_power 0 1 0",

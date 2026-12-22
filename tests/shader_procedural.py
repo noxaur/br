@@ -198,7 +198,9 @@ def controls(args, folder, run, read_pfm):
               for got, ref in zip(pixel, cases[i % 8 + 8 * (i // 32)][2], strict=True)]
     assert all(e < .00025 for e in errors), max(errors)
     print("procedural controls max absolute Cycles error", max(errors))
-    for index, (expr, reason) in enumerate((("int_add s", "invalid operation or arity"),
+    for index, (expr, reason) in enumerate((("integer 2147483648", "invalid integer"),
+                                           ("integer -2147483649", "invalid integer"),
+                                           ("int_add s", "invalid operation or arity"),
                                            ("int_gcd p s", "expected scalar"),
                                            ("voronoi4_w 4 p s f r l r l j t", "invalid mode"),
                                            ("voronoi1 32 p s f r l r l j", "invalid mode"),
@@ -243,6 +245,27 @@ def check(args, folder):
     run("integer-cli", args.exe, src, dst, "6", "3", "4", "1", str(args.seed))
     for got, ref in zip(read_pfm(dst, 6, 3), expected, strict=True):
         assert max(abs(v - ref) for v in got) < .0001, (got, ref)
+    # Exact constants, a wide intermediate and a negative bit pattern that
+    # would be a NaN if interpreted as a floating-point number.
+    src.write_text("""camera 0 0 2 0 0 0 0 1 0 28
+mat m 0 0 0 emission 1 1 1
+node m a integer 16777217
+node m b integer 16777216
+node m two integer 2
+node m four integer 4
+node m minus integer -1
+node m x int_subtract a b
+node m sum int_add a two
+node m y int_modulo sum four
+node m z int_negate minus
+node m rgb combine x y z
+node m light closure_radiance rgb
+bind m surface light
+tri m -4 -4 0 4 -4 0 0 4 0
+""")
+    run("wide-integers", args.exe, src, dst, "2", "2", "4", "1", str(args.seed))
+    for pixel in read_pfm(dst, 2, 2):
+        assert tuple(pixel) == (1., 3., 1.), pixel
     if args.blender == "none":
         return
     blender = [args.blender, "-b", "-Y", "--factory-startup", "--python-exit-code", "1"]
@@ -256,8 +279,17 @@ def check(args, folder):
         run(chart+"-render", args.exe, scene, frame, "8", "8", "4", "1", str(args.seed))
         got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
         target = struct.unpack("<192f", (out / "cycles.rgb").read_bytes())
-        # Explicit emission clamps negative colors. A numeric surface preserves sign.
+        # Voronoi Position is signed. Also replay the same chart with
+        # clipped color bindings to preserve the original controls.
         if chart != "integer":
+            positions = (49, 53, 57, 61) if chart == "original" else (56, 57, 58, 61, 62, 63)
+            for pixel in positions:
+                for i in range(3*pixel, 3*pixel+3):
+                    assert abs(got[i]-target[i]) < .00025, (chart, i, got[i], target[i])
+            clipped = out / "clipped.br"
+            clipped.write_text(scene.read_text().replace(" emission_vector ", " emission_color "))
+            run(chart+"-clipped", args.exe, clipped, frame, "8", "8", "4", "1", str(args.seed))
+            got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
             target = [max(0, v) for v in target]
         errors = [abs(a-b) for a, b in zip(got, target, strict=True)]
         for row in range(SIZE):

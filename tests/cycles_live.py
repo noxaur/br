@@ -467,12 +467,25 @@ def bump_glossy_terminator():
     bpy.context.object.rotation_euler = (math.radians(80), 0, math.radians(90))
 
 
-@case(samples=512, abs_tol=.01, rel_tol=.05, open="B8")
+@case(samples=512, abs_tol=.01, rel_tol=.05)
 def glossy_fresnel():
     """kernel/svm/closure.h:596: Glossy BSDF has no Fresnel, so a dark Color stays dark at grazing angles. br
-    exports it as a Schlick metal, which brightens toward white at the rim of a sphere under a white world."""
+    should retain that color at the rim of a sphere under a white world."""
     world(1, 1, 1)
     material(sphere(1.4), "BsdfAnisotropic", Color=(.3, .3, .3), Roughness=.2)
+
+
+@case(samples=2048, abs_tol=.02, rel_tol=.06)
+def glossy_anisotropy():
+    """Opposite signs swap the narrow and wide axes of the Glossy highlight."""
+    world(.05, .05, .05)
+    lamp("POINT", (0., -2., 3.), 120., shadow_soft_size=.35)
+    for x, amount in ((-.8, -.55), (.8, .55)):
+        tree, out = graph(sphere(.75, (x, 0, 0)))
+        bsdf = node(tree, "BsdfAnisotropic", Color=(.3, .6, .9), Roughness=.45,
+                    Anisotropy=amount, Rotation=.125, _distribution="GGX")
+        bsdf.inputs["Tangent"].default_value = (1., 0., 0.)
+        link(tree, bsdf, out)
 
 
 @case(samples=1024, abs_tol=.02, rel_tol=.04, step=1, records=("pixel_filter",))
@@ -525,7 +538,7 @@ def conductor_fresnel():
     bsdf.inputs["Extinction"].default_value = (3.0, 3.0, 3.0)
 
 
-@case(samples=512, abs_tol=.01, rel_tol=.05, open="B19")
+@case(samples=512, abs_tol=.01, rel_tol=.05)
 def specular_tint_grazing():
     """kernel/svm/closure.h Principled: Specular Tint scales F0 only, f90 stays white, so a black tint still
     reflects at grazing angles; the metallic F82 edge tint comes from Specular Tint too."""
@@ -776,6 +789,19 @@ def oren_nayar():
     link(tree, bsdf, out)
 
 
+@case(samples=2048, abs_tol=.02, rel_tol=.06, records=("bind ",))
+def principled_diffuse_roughness():
+    """Check both a rough base below a dielectric layer and a linked, specular-free base."""
+    world(.12, .15, .18)
+    sun = lamp("SUN", energy=3., angle=.05)
+    sun.rotation_euler = (math.radians(20), 0, math.radians(10))
+    material(sphere(.75, (-.8, 0, 0)), Base_Color=(.9, .4, .2), Diffuse_Roughness=1.)
+    tree, out = graph(sphere(.75, (.8, 0, 0)))
+    bsdf = node(tree, "BsdfPrincipled", Base_Color=(.3, .7, .9), Specular_IOR_Level=0.)
+    link(tree, node(tree, "TexNoise", Scale=4.), bsdf, "Fac", "Diffuse Roughness")
+    link(tree, bsdf, out)
+
+
 @case(samples=16, size=16, abs_tol=.002, rel_tol=.002, step=1, records=("camera ",))
 def pixel_jitter_offset():
     """blender/sync.cpp override_pixel_jitter_sample: a two-float scene property replaces the Halton Pixel
@@ -838,7 +864,35 @@ def sky_mapped_hosek_texture():
 
 
 
-@case(samples=16, abs_tol=.002, rel_tol=.002, open="#15")
+@case(depth=4, samples=1024, abs_tol=.02, rel_tol=.08, records=("shade world ",))
+def sky_ray_strength():
+    """A mapped sky is dark on camera rays but still lights the diffuse ground and sphere."""
+    import bpy
+    mapped_sky("PREETHAM", "VECTOR")
+    tree = bpy.context.scene.world.node_tree
+    path = tree.nodes.new("ShaderNodeLightPath")
+    background = next(n for n in tree.nodes if n.type == "BACKGROUND")
+    tree.links.new(path.outputs["Is Diffuse Ray"], background.inputs["Strength"])
+
+
+@case(depth=4, samples=1024, abs_tol=.02, rel_tol=.08, records=("shade world ", "shade sun "))
+def sky_ray_disc():
+    """A scattering sky and its separate disc light the ground only on diffuse paths."""
+    import bpy
+    scene = bpy.context.scene
+    tree = scene.world.node_tree
+    background = tree.nodes["Background"]
+    sky = tree.nodes.new("ShaderNodeTexSky")
+    sky.sky_type = "SINGLE_SCATTERING"
+    sky.sun_disc = True
+    sky.sun_size, sky.sun_elevation = .15, 1.
+    tree.links.new(sky.outputs["Color"], background.inputs["Color"])
+    path = tree.nodes.new("ShaderNodeLightPath")
+    tree.links.new(path.outputs["Is Diffuse Ray"], background.inputs["Strength"])
+    material(plane(2.5), "BsdfDiffuse", Color=(.8, .5, .3))
+
+
+@case(samples=16, abs_tol=.002, rel_tol=.002)
 def exact_integers():
     """Integer nodes keep 32-bit values beyond float32's 2^24: 16777217 - 16777216 is 1 and 16777219 mod 4 is
     3, where float arithmetic would give 0 and 0 (#15)."""
