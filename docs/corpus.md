@@ -162,3 +162,40 @@ python3 tools/corpus.py preflight blender/shader/texture_coordinate_camera --ing
 On other glibc distributions, preload that distribution's libc instead, such as `/usr/lib/libc.so.6` on Arch Linux. With it, the eight `shader/texture_coordinate_*` inputs replay exactly with Blender 5.3.0; without it they replay within tolerance and the corpus row stops at ingestion.
 
 Set the variable in the process running the corpus on each participating worker. The controller does not forward environment variables. The override applies only to ingestion. The worker continues to use its regular Blender for export and Cycles. The report records the ingestion build and rejects an override that does not match the pinned Blender revision. Keep the allocator local to the launcher. It uses glibc-specific symbols and can increase virtual memory use.
+
+## Native LuxCore camera control
+
+The pinned `3-spheres` scene lets us test framing and linear film independently
+of scattering. Run the optional check in a Python environment with
+`pyluxcore==2.11.2` on Linux. Use a fresh output directory and the shared
+compute queue.
+
+```sh
+python3 tests/luxcore_camera.py build/br build/corpus/cache/luxcore/scenes/3-spheres build/lux-camera-237 --seed 237
+```
+
+The test verifies the source and three ASCII PLY files before making a
+separate scene with the original camera and triangles. It replaces glass
+with red, green and blue emitters and leaves out the fog and point light.
+It supplies its own PATHCPU, Sobol and box filter settings. The original
+configuration's output paths and batch directives are never read.
+LuxCore's raw RGB film and br's linear PFM must both peak at 1, 2 and 4
+in the corresponding channels. Each intensity centroid must agree to
+0.1 pixel on each axis. The usual image error limit also applies.
+
+For this perspective camera and default screen window the specified field
+of view spans the longer image dimension. Convert it to a vertical angle
+by multiplying the tangent of the half angle by `min(1, height / width)`.
+The br vertical shift is `1 / height`. At 64 × 48, seed 237, using the
+source angle directly gave RMSE 0.441. Converting the angle alone gave
+0.190 and including the shift gave 0.0082. Replays at 64 × 48, 96 × 72,
+64 × 64 and 48 × 64 with seeds 237 and 1237 on Linux CPU had maximum
+centroid error below 0.023 pixel. Native sampling can overshoot the
+32-sample stop condition between updates, so retain the reference,
+settings and metrics from each run.
+
+This control does not score either native input. The three spheres still
+need the homogeneous exterior, dispersive glass interiors, point source
+and bidirectional transport. LuxCore 2.11.2 warns about the legacy
+`cauchyc` properties. LuxBall also needs its own thin lens, Disney and
+glossy2 materials, mapped textures, area emitters and film settings.
