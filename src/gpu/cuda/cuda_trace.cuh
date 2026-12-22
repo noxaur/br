@@ -1206,7 +1206,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   for (int b = 0;; ++b) {
     // The first over-limit ray can still hit lights and escape to the world.
     bool canScatter = b < job.depth && scatterAllowed(path, job.max_diffuse, job.max_glossy, job.max_transmission);
-    if (!cyclesBoxMode && path.depth > job.roulette && path.depth > lastTrial) {
+    if (!cyclesBoxMode && job.roulette>=0 && path.depth > job.roulette && path.depth > lastTrial) {
       lastTrial = path.depth;
       float u, v, probability = continuation(T);
       sobol2(key, mask, (unsigned)s, 0x61000000u + (unsigned)path.depth, u, v);
@@ -1391,7 +1391,14 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     }
     // Emission along this segment has already been accumulated. Roulette
     // decides only whether to shade and continue from the new surface.
-    if (cyclesBoxMode && path.depth > job.roulette && path.depth > lastTrial) {
+    if (!cyclesBoxMode && job.roulette<0 && path.depth > ~job.roulette && path.depth > lastTrial) {
+      lastTrial = path.depth;
+      float u, v, probability = continuation(T);
+      sobol2(key, mask, (unsigned)s, 0x61000000u + (unsigned)path.depth, u, v);
+      if (u >= probability) break;
+      T = T * (1.f / probability);
+    }
+    if (cyclesBoxMode && path.depth > (job.roulette<0 ? ~job.roulette : job.roulette) && path.depth > lastTrial) {
       lastTrial = path.depth;
       float probability = continuation(T);
       if (cyclesDraw(sequence,16*(1+b+crossings)).x >= probability) break;

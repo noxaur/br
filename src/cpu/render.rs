@@ -2532,6 +2532,7 @@ impl World<'_> {
             };
             if bounce > depth
                 || !s.cycles_box
+                    && !s.roulette_after_emission
                     && !state.survive(s, &mut throughput, |n| {
                         st.light(si, 0x6100_0000 + n as u64).0
                     })
@@ -2935,9 +2936,13 @@ impl World<'_> {
                 break;
             }
             // Cycles keeps incoming emission and applies roulette to the next scatter.
-            if s.cycles_box
-                && !state.survive(s, &mut throughput, |_| {
-                    st.cycles(si, 16 + 16 * step as u32)[0]
+            if (s.cycles_box || s.roulette_after_emission)
+                && !state.survive(s, &mut throughput, |n| {
+                    if s.cycles_box {
+                        st.cycles(si, 16 + 16 * step as u32)[0]
+                    } else {
+                        st.light(si, 0x6100_0000 + n as u64).0
+                    }
                 })
             {
                 break;

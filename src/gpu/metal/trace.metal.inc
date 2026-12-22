@@ -1287,7 +1287,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         for(int bounce=0;bounce<=last || (lightRay && bounce<=j.depth);bounce++) {
             // The first over-limit ray can still hit lights and escape to the world.
             bool canScatter=bounce<j.depth && scatterAllowed(path,j.max_diffuse,j.max_glossy,j.max_transmission);
-            if(!cyclesBoxMode && path.depth>j.roulette && path.depth>lastTrial) {
+            if(!cyclesBoxMode && j.roulette>=0 && path.depth>j.roulette && path.depth>lastTrial) {
                 lastTrial=path.depth;
                 float u,v,probability=continuation(weight);
                 strata(key,mask,uint(s),0x61000000u+uint(path.depth),u,v);
@@ -1561,7 +1561,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             }
             // Specials (scene.rs Special): color.w a negative one-based triplet into corners, {params, kind}.
             int special=as_type<int>(tris[4*i+3].w);
-            if(cyclesBoxMode && path.depth>j.roulette && path.depth>lastTrial) {
+            if(!cyclesBoxMode && j.roulette<0 && path.depth>~j.roulette && path.depth>lastTrial) {
+                lastTrial=path.depth;
+                float u,v,probability=continuation(weight);
+                strata(key,mask,uint(s),0x61000000u+uint(path.depth),u,v);
+                if(u>=probability) break;
+                weight/=probability;
+            }
+            if(cyclesBoxMode && path.depth>(j.roulette<0 ? ~j.roulette : j.roulette) && path.depth>lastTrial) {
                 lastTrial=path.depth;
                 float probability=continuation(weight);
                 if(cyclesDraw(sequence,16*(1+bounce+crossings)).x>=probability) break;

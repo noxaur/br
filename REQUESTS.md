@@ -22,8 +22,6 @@
 - Support volume boundaries on open water surfaces and degenerate volume-only sediment geometry where Cycles defines them.
 - Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
 
-- Preserve mesh Emission Sampling None so the mesh_nomis clamp replay distinguishes it from mesh_mis.
-- Regenerate the roulette_on clamp replay with the Cycles roulette setting and check the survivor weights against both seeds.
 - Check grazing Charlie sheen and tint against microfiber.
 - Preserve exact 32-bit integer values across shader nodes beyond float32 precision. Cycles keeps integer sockets as int bits; br rounds the exported integer constants and every integer result to float32, so `tests/cycles_live.py --only exact-integers --strict` gives 16777217 - 16777216 = 0 and 16777219 mod 4 = 0 where Cycles gives 1 and 3.
 - Match embedded texture remapping, clipping and normal transforms.

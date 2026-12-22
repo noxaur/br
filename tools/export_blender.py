@@ -44,9 +44,10 @@ Format (whitespace separated, one record per line, '#' comments):
       (1 - 0.6 (1 - sqrt(1 - (2a / angle)^2))), y = (e - axis elevation) / angle + 1/2, and is zero for
       e <= horizon radians. The sky around it is the world's environment texture)
   mat name r g b [principled metallic roughness [multiscatter] [coat weight roughness ior r g b [nospecular]]] [emission Er Eg Eb [blue from_min from_max to_min
-      to_max clamp] [novolume]] [noshadow]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled
+      to_max clamp] [nomis] [novolume]] [noshadow]  (before use; metallic, roughness finite in [0, 1]; multiscatter when the Principled
       BSDF distribution is Multiscatter GGX, absent for GGX; emission is two-sided radiance Color x Strength, or with
       blue the Emission Color times a Map Range of the blue channel of each triangle's mr texel.
+      nomis disables direct sampling but retains emission on ray hits.
       novolume disables emission into volume scattering. Use noshadow on a
       NAME_noshadow copy for objects with Ray Visibility > Shadow off, which then cast no shadows)
   node name id operation [arguments...]  (see docs/shader-graphs.md)
@@ -96,7 +97,7 @@ Format (whitespace separated, one record per line, '#' comments):
   glass_caustics R T (allow glossy reflection and refraction after diffuse scattering, each 0 or 1, default 1)
   filter_glossy amount (Cycles Filter Glossy in [0, 10], zero or absent disables)
   transparent_bounces N (Cycles transparent crossings including tinted shadows, 0..1024)
-  roulette N (begin Russian roulette after N guaranteed surface scatters, 0..1024)
+  roulette N [after_emission] (N guaranteed scatters, 0..1024; optionally retain incoming emission before the trial)
   boundary MATERIAL N [closed] [camera] (bind a glass material to the Nth interior, one-based)
   surface_bounces D G T (Cycles diffuse, glossy and transmission limits, each 0..1024)
   volume_bounces N (Cycles volume bounces, 0..1024, for illuminated scattering media)
@@ -6960,6 +6961,8 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
                     mats[n] += " principled " + f(*principled[0]) + (" multiscatter" if principled[2] else "") + suffix
                     packed[n] = principled[1]
                 mats[n] += emission
+                if emission and mt and mt.cycles.emission_sampling == "NONE":
+                    mats[n] += " nomis"
             if not getattr(ob, "visible_volume_scatter", True) and " emission " in mats[n]:
                 n = visibility_record(n, mats, (mappings, normals, bumps, packed, coats, graphs), "novolume")
             if not getattr(ob, "visible_shadow", True):
@@ -7962,7 +7965,7 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         lines.append("transparent_roulette %d" % cy.min_transparent_bounces)
     # The first reflection or transmission is guaranteed in Cycles.
     if cy.min_light_bounces or sample_clamp:
-        lines.append("roulette %d" % max(1, cy.min_light_bounces))
+        lines.append("roulette %d" % max(1, cy.min_light_bounces) + (" after_emission" if sample_clamp else ""))
     lines.append("surface_bounces %d %d %d" % (cy.diffuse_bounces, cy.glossy_bounces, cy.transmission_bounces))
     lines.append("filter_glossy " + f(cy.blur_glossy))
     # Cycles applies both switches to every glossy and refractive closure after a diffuse scatter, so
