@@ -49,7 +49,7 @@ Ordered by how many real scenes each item changes and by how far the pixels move
 | B19 (fixed) | Specular Tint controls dielectric F0 and metallic F82 | Grazing spheres mean 0.7532 against 0.7534 at seed 361 | Live control |
 | B12 (fixed) | A spot sphere light applies its cone to points inside the sphere | Floor point inside the sphere, outside the cone: br 0.041, Cycles 0.159 | Measured |
 | B20 (partly fixed) | Small node differences | Scalar Map Range with equal From values: br `to_min`, Cycles 0. Constant Color Ramp switches up to 1/255 early. Legacy tangent normal maps normalize the interpolated normal. Negative Bump strength is not clamped | Source |
-| B21 (partly fixed) | Film and camera gaps | Far clip, denoising albedo and normal definitions, adaptive stopping rule, panorama shift on the short axis, 16-step shutter, aperture blades 1 or 2 rejected | Source |
+| B21 (partly fixed) | Film and camera gaps | Far clip, denoising albedo and normal definitions, panorama shift on the short axis, 16-step shutter, aperture blades 1 or 2 rejected | Source |
 
 Corrections should land with the matching case moved from `OPEN` to `CONTROLS` in the [test](../tests/cycles_correctness.py).
 
@@ -396,3 +396,7 @@ that two workers agree on rendered pixels.
 - B6 has no exact expected value, and B16 and B21 have no closed-form case. Their scenes need shader graphs or Blender.
 - CUDA and Metal ports were compared with CPU only where a case ran or a line is cited.
 - Guiding, light tree selection, OSL, light and shadow linking internals, cryptomatte and shadow catchers were not audited. Holdout and shadow catcher are refused by the exporter.
+
+### Adaptive stopping (B21)
+
+The film compares the full RGB sum with twice the class A sum, using Cycles' alternating-bit sample parity, film exposure and intensity normalization. It also keeps the variance guard for partial coverage. Equal black halves cannot establish convergence in a lit scene with scattering surfaces. The rare-light case in `tests/production_film.py` uses a 0.02-unit emitter with emission 4000 above a diffuse floor. At seed 873 on Linux CPU, the former adaptive result was 0.02136 against the 4096-sample mean 0.32959. The new result matches that mean. The existing edge check still stops flat pixels at 16 and samples the edge through 32.

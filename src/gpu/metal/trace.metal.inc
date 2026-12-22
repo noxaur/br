@@ -1222,7 +1222,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
     uint key=strataKey(uint(j.seed),id), mask=strataMask(uint(j.sample_total));
     int begin=j.sample_start+int(slice*uint(j.spp)/split.slices);
     int end=j.sample_start+int((slice+1)*uint(j.spp)/split.slices);
-    for(int s=begin;s<end;s++) {
+    int indices=as_type<int>(data[j.camera_offset+5].w);
+    for(int slot=begin;slot<end;slot++) {
+        int s=indices ? int(data[indices+slot-j.sample_start].x) : slot;
         float jx,jy;
         bool cyclesBoxMode=j.jitter_offset<0;
         uint sequence=0;
@@ -1234,7 +1236,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             jx=filterAt ? filterLookup(data+filterAt,jitter.x) : cyclesBox(jitter.x);
             jy=filterAt ? filterLookup(data+filterAt,jitter.y) : cyclesBox(jitter.y);
         } else if(j.jitter_offset) {
-            float2 offset=data[j.jitter_offset+s-j.sample_start].xy;
+            float2 offset=data[j.jitter_offset+slot-j.sample_start].xy;
             jx=offset.x;
             jy=offset.y;
         } else {

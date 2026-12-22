@@ -1133,6 +1133,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   int pix = y * job.width + x;
   int stopped = __float_as_int(data[job.camera_offset+4].x);
   if (stopped && reinterpret_cast<const float*>(data+stopped)[pix]) return;
+  int localSample = s - job.sample_start;
+  int indices = __float_as_int(data[job.camera_offset + 5].w);
+  if (indices) s = int(data[indices + localSample].x);
   unsigned key = sobolKey((unsigned)job.seed, (unsigned)pix);
   float jx, jy;
   bool cyclesBoxMode = job.jitter_offset < 0;
@@ -1145,7 +1148,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     jx = filterAt ? filterLookup(data + filterAt, jitter.x) : cyclesBox(jitter.x);
     jy = filterAt ? filterLookup(data + filterAt, jitter.y) : cyclesBox(jitter.y);
   } else if (job.jitter_offset) {
-    V offset = data[job.jitter_offset + s - job.sample_start];
+    V offset = data[job.jitter_offset + localSample];
     jx = offset.x;
     jy = offset.y;
   } else {

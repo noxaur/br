@@ -121,7 +121,7 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     }
     Ok(index)
 }
-fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
+fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
     // The device light record has no room for these flags yet; refuse rather than ignore them.
     if scene.lights.iter().any(|l| !l.shadow) {
         return Err("lights with noshadow need the CPU renderer".into());
@@ -990,7 +990,11 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
     } else if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
         for s in job.sample_start..job.sample_start + job.spp {
-            let [x, y] = br::pixel_offset(s as u32, guided, scene.pixel_jitter_offset);
+            let sample = indices
+                .get((s - job.sample_start) as usize)
+                .copied()
+                .unwrap_or(s as u32);
+            let [x, y] = br::pixel_offset(sample, guided, scene.pixel_jitter_offset);
             data.push([x, y, 0., 0.]);
         }
     }
@@ -1051,7 +1055,17 @@ fn run() -> Result<()> {
         let grouped_lights = opts.grouped_lights
             && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
             && !scene.lights.iter().any(|l| l.blocker != 0);
-        let mut data = pack(scene, &mut job)?;
+        let mut data = pack(scene, &mut job, &opts.film.adaptive_indices)?;
+        if !opts.film.adaptive_indices.is_empty() {
+            data[job.camera_offset as usize + 5][3] = f32::from_bits(count(data.len())? as u32);
+            data.extend(
+                opts.film
+                    .adaptive_indices
+                    .iter()
+                    .map(|&s| [s as f32, 0., 0., 0.]),
+            );
+            count(data.len())?;
+        }
         if !opts.film.converged.is_empty() {
             data[job.camera_offset as usize + 4][0] = f32::from_bits(count(data.len())? as u32);
             data.extend(

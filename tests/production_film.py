@@ -191,6 +191,27 @@ def check(args, folder):
     for i, (c, _, _) in enumerate(counts):
         assert c == (32 if i % N == N//2 else 16), (i,c)
     assert rmse(render(EDGE, "--adaptive", ".001"), render(EDGE)) < 1e-5
+    # A tiny bright emitter above the camera is only visible after a
+    # diffuse bounce. Equal black batches used to stop nearly every pixel.
+    rare = """camera 0 0 .3 0 0 0 0 1 0 53.13010235
+orthographic 1.4
+mat floor .8 .8 .8
+tri floor -5 -5 0 5 -5 0 5 5 0
+tri floor -5 -5 0 5 5 0 -5 5 0
+mat lamp 0 0 0 emission 4000 4000 4000 nomis
+tri lamp -.01 -.01 .7 .01 .01 .7 .01 -.01 .7
+tri lamp -.01 -.01 .7 -.01 .01 .7 .01 .01 .7
+"""
+    path = folder / "rare.br"
+    path.write_text(rare)
+    def rare_frame(*flags):
+        out = folder / ("rare-" + str(len(flags)) + ".pfm")
+        run([args.exe, *flags, path, out, 16, 16, 4096, 3, args.seed])
+        return read_pfm(out, 16, 16)
+    fixed = rare_frame()
+    adaptive = rare_frame("--adaptive", ".05")
+    assert sum(p[0] for p in fixed) > 0
+    assert max(abs(a-b) for p,q in zip(fixed,adaptive) for a,b in zip(p,q)) < .0001
     # A near occluder must be clipped in every adaptive batch, including
     # batches where the flat pixels have already converged.
     clipped = EDGE + """clip_start .75

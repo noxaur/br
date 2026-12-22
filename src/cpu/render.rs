@@ -4316,6 +4316,12 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                 let mut color = V::ZERO;
                 // Global sample indices of this range; the mean stays over its own spp samples.
                 for si in opts.sample_start..opts.sample_start + opts.spp {
+                    let si = opts
+                        .film
+                        .adaptive_indices
+                        .get((si - opts.sample_start) as usize)
+                        .copied()
+                        .unwrap_or(si);
                     let ray = camera.sample(&st, si, x, y);
                     if ray.direction == V::ZERO {
                         continue;
