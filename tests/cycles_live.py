@@ -397,6 +397,92 @@ def ao_shadow():
     ao_witness(shadow=False)
 
 
+def query_ribbon(visible, field=None):
+    import bpy
+    scene = bpy.context.scene
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 2
+    scene.cycles_curves.shape = "RIBBONS"
+    hair = bpy.data.hair_curves.new("target")
+    hair.add_curves([2])
+    hair.attributes.new("radius", "FLOAT", "POINT")
+    for i, point in enumerate(hair.points):
+        point.position = (0, 4*i-2, -1)
+        point.radius = .25
+    color = hair.attributes.new("coat_color", "FLOAT_COLOR", "CURVE")
+    color.data[0].color = (1, 0, 0, 1)
+    target = bpy.data.objects.new("target", hair)
+    target.visible_raycast = visible
+    scene.collection.objects.link(target)
+    tree, out = graph(target)
+    diffuse = node(tree, "BsdfDiffuse")
+    link(tree, node(tree, "Attribute", _attribute_name="coat_color"), diffuse, "Color", "Color")
+    link(tree, diffuse, out)
+    tree, out = graph(plane(4))
+    ray = node(tree, "Raycast", Length=3.)
+    # Start just below the receiver to isolate target visibility from
+    # the receiver's own zero-distance intersections.
+    origin = node(tree, "VectorMath", _operation="ADD")
+    origin.inputs[1].default_value = (0, 0, -.01)
+    link(tree, node(tree, "NewGeometry"), origin, "Position", 0)
+    link(tree, origin, ray, 0, "Position")
+    link(tree, node(tree, "CombineXYZ", Z=-1.), ray, 0, "Direction")
+    emit = node(tree, "Emission")
+    if field:
+        ray.sample_attribute_items.new("RGBA", "sample")
+        ray.inputs[3].default_value = field
+    link(tree, ray, emit, 5 if field else "Is Hit", "Color")
+    link(tree, emit, out)
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_visible():
+    """The ribbon below the receiver fills four columns."""
+    query_ribbon(True)
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_hidden():
+    """Raycast visibility is independent of the target's camera visibility."""
+    query_ribbon(False)
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_missing():
+    """A missing named field must not read the material's red channel."""
+    query_ribbon(True, "probe")
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_attribute():
+    """A named hit attribute reads the red curve color."""
+    query_ribbon(True, "coat_color")
+
+
+def ao_ceiling(height, samples):
+    import bpy
+    bpy.context.scene.camera.data.type = "ORTHO"
+    bpy.context.scene.camera.data.ortho_scale = 1
+    plane(6, (0, 0, height)).visible_camera = False
+    tree, out = graph(plane(6))
+    ao = node(tree, "AmbientOcclusion", Distance=1., _samples=samples)
+    emit = node(tree, "Emission")
+    link(tree, ao, emit, "AO", "Color")
+    link(tree, emit, out)
+
+
+@case(size=8, samples=1024, abs_tol=.02, rel_tol=.06)
+def ao_single_sample():
+    """One cosine-weighted sample still spans the whole hemisphere."""
+    ao_ceiling(.8, 1)
+
+
+@case(size=8, samples=128, abs_tol=.002, rel_tol=.01)
+def ao_close_blocker():
+    """A separate blocker two micrometers away is not a self hit."""
+    ao_ceiling(.000002, 16)
+
+
 @case(depth=10, samples=2048, abs_tol=.02, rel_tol=.08)
 def nested_absorbing_shells():
     """Glass inside glass, each with Volume Absorption, the outer Transmission Weight linked (#46)."""

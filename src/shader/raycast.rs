@@ -38,10 +38,10 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
         out.extend([
             frame(t.a, f32::from_bits(t.object as u32)),
             frame(
-                t.e1,
+                t.b,
                 f32::from(hidden) + 2. * f32::from(scene.no_shadow[t.material]),
             ),
-            frame(t.e2, attrs.len() as f32),
+            frame(t.c, attrs.len() as f32),
         ]);
         if t.has_radii() {
             // A curve leaf stores endpoints, radii and the two axes in
@@ -138,19 +138,21 @@ pub(super) fn occlusion(
     let mut state = ctx.bary[0].to_bits() ^ ctx.bary[1].to_bits().rotate_left(16);
     state = state.wrapping_mul(1664525).wrapping_add(1013904223);
     let rotation = f64::from(state >> 8) * (std::f64::consts::TAU / 16777216.);
+    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    let jitter = f64::from(state >> 8) / 16777216.;
     let mut visible = 0;
     for i in 0..samples {
-        let r2 = (f64::from(i) + 0.5) / f64::from(samples);
+        let r2 = (f64::from(i) + jitter) / f64::from(samples);
         let (sin, cos) = (rotation + f64::from(i) * 2.399963229728653).sin_cos();
         let d = (a * cos + b * sin) * r2.sqrt() + n * (1. - r2).sqrt();
-        if trace(
+        if cast(
             tree,
             p,
             d,
             radius,
             object,
-            (flags, 0),
-            ctx.query_min.max(1e-5),
+            (flags, 0, ctx.query_min, ctx.source),
+            None,
         )
         .0 == 0.
         {
@@ -225,7 +227,16 @@ pub(super) fn bevel(
             radial,
             probability: prob,
         };
-        sum = sum + cast(tree, origin, -axis, 2. * h, object, (1, 0, 0.), Some(disk));
+        sum = sum
+            + cast(
+                tree,
+                origin,
+                -axis,
+                2. * h,
+                object,
+                (1, 0, 0., None),
+                Some(disk),
+            );
     }
     if sum.dot(sum) <= 1e-20 {
         ctx.normal
@@ -245,7 +256,7 @@ pub(super) fn trace(
     (flags, field): (u8, u8),
     shift: f64,
 ) -> V {
-    cast(tree, o, d, limit, object, (flags, field, shift), None)
+    cast(tree, o, d, limit, object, (flags, field, shift, None), None)
 }
 
 fn cast(
@@ -254,7 +265,7 @@ fn cast(
     d: V,
     mut limit: f64,
     object: i32,
-    (flags, field, shift): (u8, u8, f64),
+    (flags, field, shift, source): (u8, u8, f64, Option<&Triangle>),
     disk: Option<Disk>,
 ) -> V {
     let mut result = if field == 0 && disk.is_none() {
@@ -262,7 +273,7 @@ fn cast(
     } else {
         V::ZERO
     };
-    let min_t = shift.max(if flags & 2 != 0 { 1e-5 } else { 0. });
+    let min_t = shift.max(if flags & 6 == 2 { 1e-5 } else { 0. });
     let xyz = |[x, y, z, _]: Frame| V::from([x, y, z]);
     let mut j = 0;
     while j < tree.len() {
@@ -303,6 +314,15 @@ fn cast(
             continue;
         }
         let (a, b, c) = (xyz(f[0]), xyz(f[1]), xyz(f[2]));
+        // AO rejects its originating primitive, not an interval in
+        // front of it. A separate blocker can be arbitrarily close.
+        if same
+            && source
+                .is_some_and(|tri| [tri.a, tri.b, tri.c].map(|v| xyz(frame(v, 0.))) == [a, b, c])
+        {
+            continue;
+        }
+        let (b, c) = (b - a, c - a);
         let (u, v, t, curve_normal) = if hi[3] == 2. {
             let curve = Triangle {
                 a,
@@ -313,13 +333,24 @@ fn cast(
                 curve_tangents: (f[3][3] > 2.).then(|| Box::new([xyz(f[4]), xyz(f[5])])),
                 ..Default::default()
             };
-            let Some((t, u, v)) = curve.curve_hit(o, d) else {
+            let len = d.length();
+            if len == 0. {
+                continue;
+            }
+            let dir = d * len.recip();
+            let Some((distance, u, v)) = curve.curve_hit(o, dir) else {
                 continue;
             };
+            let t = distance / len;
             if !(t > min_t && t < limit) {
                 continue;
             }
-            (u, 0., t, Some(curve.curve_normal(d, u, v)))
+            let n = if u == 1. && curve.curve_flags & 1 != 0 {
+                (o + d * t - curve.b).unit()
+            } else {
+                curve.curve_normal(dir, u, v)
+            };
+            (u, 0., t, Some(n))
         } else {
             let (p, s) = (d.cross(c), o - a);
             let q = s.cross(b);

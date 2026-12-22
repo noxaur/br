@@ -60,6 +60,17 @@ patch receiver 0 -2 -2 1 2 -2 1 2 2 1 -2 2 1
         center = pixels[16*n+16]
         assert center[:2] == (1,0) and .75 <= center[2] < .78, (name,center)
         assert pixels[0] == (0,0,3)
+    # Parametric distances scale with the input direction. The ribbon
+    # cutoff and the returned normals use physical lengths.
+    fixed = query.replace("p position", "p color 0 0 .75").replace("d color 0 0 -1", "d color 0 0 -2")
+    compare("query-scaled", image("query-scaled", fixed + "object 8\n" + strand),
+            lambda x,y: (1,0,.375), 1e-5)
+    fixed = fixed.replace("r 7 2 0", "r 7 2 2")
+    compare("query-sphere-normal", image("query-sphere-normal", fixed + "object 8\nsphere m 0 0 0 .25"),
+            lambda x,y: (0,0,1), 1e-5)
+    join = fixed.replace("p color 0 0 .75", "p color .125 -.125 1")
+    join += "object 8\nstrand m 8 3 -1 0 0 .25 0 0 0 .25 0 1 0 .25 round"
+    compare("query-join", image("query-join", join), lambda x,y: (.5,-.5,math.sqrt(.5)), 1e-5)
     # Bevel sees a neighboring round primitive on the same object.
     # At two samples the moving target visits exactly the two poses
     # below. Compare against their mean with tolerance for disk sampling.

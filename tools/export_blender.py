@@ -6267,7 +6267,7 @@ def sampled_points(inst, frozen, sample):
     return None
 
 
-def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
+def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_attributes):
     # Blender's modern Curves data is not a Mesh. Cycles reads its control points as Catmull-Rom keys with
     # per-point radii and shades every curve with the first material slot (blender/curves.cpp). Legacy beveled
     # Curve objects still use to_mesh.
@@ -6342,7 +6342,18 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
         if len(points) < 2 or any(a[:3] == b[:3] for a, b in zip(points, points[2:])):
             continue
         channels = []
-        for field in graph.strand_channels:
+        # Named Raycast fields follow material channels, in reverse
+        # order like mesh corner records. Reserve missing fields too.
+        if len(graph.strand_channels) + len(query_attributes) > 8:
+            raise ValueError("Raycast and local attributes exceed eight strand fields")
+        fields = list(graph.strand_channels)
+        for attr_name in reversed(query_attributes):
+            attr = data.attributes.get(attr_name)
+            fields.append(("query", attr_name) if attr and attr.domain in {"POINT", "CURVE"} else None)
+        for field in fields:
+            if field is None:
+                channels.append([(0, 0, 0, 0)] * len(points))
+                continue
             if field == "dimensions":
                 channels.append([(lengths[-1], width, 0, 1) for width in widths])
             elif isinstance(field, tuple):
@@ -6903,8 +6914,12 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "CURVES":
             start = len(tris)
-            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs, sampled_points(inst, frozen, sample))
-            objects = linked_instance(tris, start, assets, mw, motion, objects, link_options(ob, groups, shadows, inst))
+            hair_geometry(inst, dg.scene_eval, mw, mats, tris, images, graphs,
+                          sampled_points(inst, frozen, sample), query_attributes)
+            options = link_options(ob, groups, shadows, inst)
+            if not getattr(ob, "visible_raycast", True):
+                options += " noraycast"
+            objects = linked_instance(tris, start, assets, mw, motion, objects, options)
             continue
         if ob.type in {"GREASEPENCIL", "GPENCIL"}:
             message = "object %s: Grease Pencil skipped, its strokes are not exported" % ob.name
