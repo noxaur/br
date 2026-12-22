@@ -683,10 +683,12 @@ float3 lightPass(constant Job &j,device const float4 *tris,
             float4 entry=data[as_type<int>(data[0].w)+j.ntri+i];
             if(entry.w>0) {
                 if(++crossings+glass>=int(entry.w)) return incoming;
-                tint*=shaderSurface(data+as_type<int>(entry.x),data+as_type<int>(data[4].w),corners,
+                auto surface=shaderSurface(data+as_type<int>(entry.x),data+as_type<int>(data[4].w),corners,
                     as_type<int>(entry.y),uv,o+d*t,
                     shaderContext(tri,corners,as_type<int>(entry.y),uv,d,0,filterPath(path,crossings+glass-1,t,offset || next || world)),
-                    float3(0),0,0,float3(0)).transparent;
+                    float3(0),0,0,float3(0));
+                tint*=surface.transparent;
+                inside=crossBoundary(inside, surface.passBoundary,dot(d,g)<0);
             }
         }
         if(!(max3(tint.x,tint.y,tint.z)>0)) return incoming;
@@ -1659,6 +1661,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     if(lobe.crossing) {
                         float3 gn=hitNormal(tris+4*i,d);
+#if defined(BR_WATER) && defined(BR_MEDIA)
+                        inside=crossBoundary(inside, lobe.passBoundary,dot(d,gn)<0);
+                        nm=inside ? nmAll : nmOut;
+#endif
                         weight*=lobe.base;
                         o=o+d*dist+gn*(dot(gn,d)<0 ? -1e-4f : 1e-4f);
                         lightRay=lightEvent;

@@ -1,6 +1,7 @@
 # Media and light linking
 
 - Use closed, outward-wound boundaries. Test each lens origin for occupancy. A single camera-inside flag fails when a lens straddles glass.
+- An open glass sheet with constant absorption uses `medium ... interior open` and a named `boundary MATERIAL ID` without `closed` or `camera`. Front-face transmission activates absorption until the next hit, even beyond the sheet's bounds. Back-face transmission clears it. A ray escaping directly to the world drops the open medium. Finite volume emission along that ray still sees the absorption. A transparent branch of a mixed glass surface crosses the same boundary. The eight `open-water` cases in `tests/cycles_live.py` check these paths at seed 237. Spatial water, scattering sheets and volume-only sediment remain unsupported.
 - Relative IOR assumes strictly nested constant dielectrics. Intersecting shells need separate evidence.
 - Sparse density indexes X fastest. Missing entries are vacuum. Each source sees the accumulated optical depth in front of it.
 - `radius R` is a disk facing each receiver, Blender's Soft Falloff. `radius R sphere` is a uniformly emitting sphere.

@@ -1039,6 +1039,9 @@ impl World<'_> {
                 let outputs = shader.evaluate(o + d * h.t, ctx, uv.map(|v| v as f32), |m, u, v| {
                     texture::sample_uv(&s.pixels, m, [u.into(), v.into()])
                 });
+                if let Some(&slot) = s.boundaries.get(&tri.material) {
+                    inside = transport::cross(inside, slot, d.dot(tri.geometric(d)) < 0.);
+                }
                 tint = tint * outputs.transparent * attenuation;
             }
             if tint.largest() <= 0. {
@@ -3115,6 +3118,9 @@ impl World<'_> {
                     continue;
                 }
                 if lobe.pass {
+                    if let Some(&slot) = s.boundaries.get(&tri.material) {
+                        state.inside = transport::cross(inside, slot, geometric.dot(d) < 0.);
+                    }
                     let ng = if geometric.dot(d) < 0. {
                         geometric
                     } else {

@@ -365,6 +365,8 @@ pub struct Medium {
     /// Optional `interior`: the medium exists only on path segments inside a glass
     /// boundary whose material has `medium`; its box only bounds where it can be.
     pub interior: bool,
+    /// A sheet has no far face. Cycles drops its volume on world escape.
+    pub open_sheet: bool,
     /// 0 for global, otherwise a one-based bit in the path's active medium set.
     pub boundary: u8,
     pub hidden: u8,
@@ -2115,6 +2117,7 @@ impl Parser {
                 let (scatter, absorb) = (V(x[6], x[7], x[8]), V(x[9], x[10], x[11]));
                 let [g, alpha] = [x[12], x[13]];
                 let interior = f.flag("interior");
+                let open_sheet = interior && f.flag("open");
                 let emission = if f.flag("emission") { f.vec() } else { V::ZERO };
                 if f.bad
                     || (0..3).any(|k| x[k] >= x[k + 3])
@@ -2285,12 +2288,13 @@ impl Parser {
                     0
                 };
                 let mut m = Medium {
+                    open_sheet,
                     hidden,
                     planes,
                     points,
                     cull_point_exits,
                     exit_priority: false,
-                    boundary: u8::from(interior),
+                    boundary: u8::from(interior && !open_sheet),
                     world_to_box,
                     density,
                     min,
@@ -2335,6 +2339,11 @@ impl Parser {
                             s.media.push(m.clone());
                         }
                     }
+                }
+                if open_sheet
+                    && (m.density.is_some() || m.scatter != V::ZERO || m.emission != V::ZERO)
+                {
+                    return Err(error("open glass requires constant absorption"));
                 }
                 s.media.push(m);
             }
@@ -2786,6 +2795,9 @@ impl Scene {
                 .get_mut(s.outside_media + ordinal - 1)
                 .ok_or("invalid medium boundary: missing interior")?;
             let slot = ((index + 1) % MAX_INTERIOR_MEDIA + 1) as u8;
+            if m.open_sheet && (p.closed[index] || camera) {
+                return Err("open glass cannot enclose the camera or use a closed boundary".into());
+            }
             m.boundary = slot;
             s.boundaries.insert(material, slot);
             if p.closed[index] {
@@ -2797,6 +2809,9 @@ impl Scene {
             if camera {
                 s.camera_media |= 1 << (slot - 1);
             }
+        }
+        if s.media.iter().any(|m| m.open_sheet && m.boundary == 0) {
+            return Err("open glass requires a named boundary".into());
         }
         // A nonlinear hit clamp would clip the proposal weight itself.
         // Keep cosine continuation whenever either path limit is active.
@@ -2974,6 +2989,7 @@ mod tests {
                     g: 0.310000002,
                     alpha: 0.610000014,
                     interior: false,
+                    open_sheet: false,
                     boundary: 0,
                     hidden: 0,
                     density: None,

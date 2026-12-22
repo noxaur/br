@@ -237,6 +237,9 @@ impl Medium {
 
     /// Positive-length part of the ray segment inside this medium.
     fn clip_ray(&self, o: V, d: V, t0: f64, t1: f64, kind: u8) -> Option<(f64, f64)> {
+        if self.open_sheet && t1.is_infinite() {
+            return None;
+        }
         if !self.points.is_empty() {
             // A point does not initialize the camera volume stack. After
             // crossing its front, Cycles skips the same primitive until
@@ -442,6 +445,20 @@ pub fn emission_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, ten
 // Both queries use identical boundaries, abscissae and optical depths.
 // In particular j == sigma_t against unit white remains exactly white.
 fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: bool) -> V {
+    // A volume-only emitter can end a finite segment before world escape.
+    // Keep the sheet active up to the last finite source in that integral.
+    let tend =
+        if emitting && tend.is_infinite() && media.iter().any(|m| m.open_sheet && m.active(inside))
+        {
+            media
+                .iter()
+                .filter(|m| m.emission != V::ZERO && m.active(inside))
+                .filter_map(|m| m.clip_ray(o, d, 0., tend, inside.kind))
+                .map(|(_, end)| end)
+                .fold(0., f64::max)
+        } else {
+            tend
+        };
     let (mut t, mut tr, mut sum) = (0., V::splat(1.), V::ZERO);
     loop {
         let mut next = f64::INFINITY;
@@ -650,6 +667,7 @@ mod tests {
             g,
             alpha,
             interior: false,
+            open_sheet: false,
             boundary: 0,
             hidden: 0,
             density: None,

@@ -520,6 +520,82 @@ def glass_noise_generated():
     link(tree, glass, out)
 
 
+def absorbing_sheet(reverse=False, backdrop=True):
+    world(1., 1., 1.)
+    if backdrop:
+        material(plane(12, (0, 0, -1)), "Emission", Color=(1., 1., 1.), Strength=1.)
+    sheet = plane(6, rotation=(math.pi if reverse else 0, 0, 0))
+    tree, out = graph(sheet)
+    absorb = node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.)
+    link(tree, absorb, out, 0, "Volume")
+    glass = node(tree, "BsdfGlass", Color=(1., 1., 1.), Roughness=0., IOR=1.)
+    link(tree, glass, out)
+    return sheet, tree, out, glass
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_mirror():
+    sheet, *_ = absorbing_sheet()
+    sheet.scale.x = -1
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_mixed():
+    _, tree, out, glass = absorbing_sheet()
+    mix = node(tree, "MixShader", Fac=.5)
+    link(tree, glass, mix, 0, 1)
+    link(tree, node(tree, "BsdfTransparent"), mix, 0, 2)
+    link(tree, mix, out)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_volume():
+    import bpy
+    absorbing_sheet(backdrop=False)
+    world(0., 0., 0.)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(0, 0, -2), scale=(6, 6, 1))
+    tree, out = graph(bpy.context.object)
+    link(tree, node(tree, "VolumeCoefficients", Emission_Coefficients=(1., 1., 1.),
+                         Scatter_Coefficients=(0., 0., 0.), Absorption_Coefficients=(0., 0., 0.)), out, 0, "Volume")
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_other_slot():
+    import bpy
+    sheet, *_ = absorbing_sheet()
+    other = plane(2, (12, 0, 0))
+    material(other, "BsdfDiffuse")
+    sheet.select_set(True)
+    bpy.context.view_layer.objects.active = sheet
+    bpy.ops.object.join()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_closed_component():
+    import bpy
+    sheet, *_ = absorbing_sheet()
+    sheet.location.x = 12
+    bpy.ops.mesh.primitive_cube_add(size=4, location=(0, 0, 5))
+    bpy.context.object.data.materials.append(sheet.active_material)
+    sheet.select_set(True)
+    bpy.ops.object.join()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_front():
+    absorbing_sheet()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_back():
+    absorbing_sheet(reverse=True)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_world():
+    absorbing_sheet(backdrop=False)
+
+
 @case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
 def sharp_glass_slab():
     """A sharp glass slab seen across its diagonal, offset from the camera axis (#49)."""
