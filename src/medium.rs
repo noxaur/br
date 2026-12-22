@@ -17,6 +17,7 @@ pub struct Density {
     pub indices: Vec<u32>,
     pub shape: [usize; 3],
     pub shell: Vec<[V; 3]>,
+    pub partitioned: bool,
     pub mean: f64,
 }
 const N: usize = 65;
@@ -51,6 +52,7 @@ impl Density {
             indices: vec![],
             shape: [N; 3],
             shell: vec![],
+            partitioned: false,
         }
     }
     fn at(&self, pos: V, lane: usize) -> V {
@@ -88,6 +90,11 @@ impl Density {
     fn crossing(&self, o: V, d: V, t: f64) -> (f64, bool) {
         let mut next = f64::INFINITY;
         let mut exit = false;
+        // A partition may cause consecutive entries or exits. Track the
+        // last oriented crossing on the incident line, including events
+        // behind a camera inside the boundary.
+        let mut previous = f64::NEG_INFINITY;
+        let mut entered = false;
         for &[v, e, f] in &self.shell {
             let p = d.cross(f);
             let det = e.dot(p);
@@ -102,10 +109,13 @@ impl Density {
                 if hit > t && hit < next {
                     next = hit;
                     exit = det < 0.;
+                } else if self.partitioned && hit <= t && hit > previous {
+                    previous = hit;
+                    entered = det > 0.;
                 }
             }
         }
-        (next, exit)
+        (next, if self.partitioned { entered } else { exit })
     }
 }
 /// Visibility and occupancy are independent. Preserve all 32 glass slots.
@@ -147,10 +157,20 @@ impl Medium {
             value
         }
     }
-    pub fn scattering_at(&self, x: V) -> V {
+    pub fn scattering_at(&self, x: V, direction: V) -> V {
         if let Some(g) = &self.density
             && !g.shell.is_empty()
-            && !g.crossing(self.local(x, 1.), V(1., 0.373, 0.511), 0.).1
+            && !g
+                .crossing(
+                    self.local(x, 1.),
+                    if g.partitioned {
+                        self.local(direction, 0.)
+                    } else {
+                        V(1., 0.373, 0.511)
+                    },
+                    0.,
+                )
+                .1
         {
             return V::ZERO;
         }

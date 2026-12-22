@@ -855,7 +855,12 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                 }
                 if !grid.shell.is_empty() {
                     data[at + 5][2] = bits(count(data.len() - at)?);
-                    data.push([0., 0., 0., -(grid.shell.len() as f32)]);
+                    data.push([
+                        u8::from(grid.partitioned) as f32,
+                        0.,
+                        0.,
+                        -(grid.shell.len() as f32),
+                    ]);
                     data.extend([[0.; 4]; 3]);
                     for &face in &grid.shell {
                         data.extend(face.map(frame));

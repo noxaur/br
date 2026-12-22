@@ -2247,6 +2247,7 @@ impl Parser {
                         shape,
                         mean: sum / size as f64,
                         shell: vec![],
+                        partitioned: false,
                     })
                 } else if f.flag("shell") {
                     let count = f.number();
@@ -2258,6 +2259,7 @@ impl Parser {
                     } else {
                         (min, max)
                     };
+                    let partitioned = f.flag("partitioned");
                     let mut shell = Vec::new();
                     for _ in 0..count as usize {
                         let (v, b, c) = (f.vec(), f.vec(), f.vec());
@@ -2274,6 +2276,7 @@ impl Parser {
                     Some(crate::medium::Density {
                         coefficients: vec![],
                         shell,
+                        partitioned,
                         indices: vec![],
                         values: vec![],
                         shape: [2; 3],

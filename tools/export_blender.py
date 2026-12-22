@@ -8336,14 +8336,38 @@ def medium_hull(triangles, co, mirrored, force_shell=False):
         raise ValueError("expected 4 to 262144 boundary triangles")
     faces = [tuple(t.vertices) for t in triangles]
     edges = Counter((face[i-1], face[i]) for face in faces for i in range(3))
-    if any(n != 1 or edges.get((b, a)) != 1 for (a, b), n in edges.items()):
-        raise ValueError("the mesh is not closed")
+    partitioned = any(n != 1 or edges.get((b, a)) != 1 for (a, b), n in edges.items())
     points = [co[i] for i in {i for t in faces for i in t}]
     lo = [min(p[i] for p in points) for i in range(3)]
     hi = [max(p[i] for p in points) for i in range(3)]
     if any(not -1e15 <= a < b <= 1e15 for a, b in zip(lo, hi)):
         raise ValueError("degenerate volume bounds")
     tolerance = BOX_TOL * max(b - a for a, b in zip(lo, hi))
+    if partitioned:
+        # A welded mirror seam can retain the cap of the source volume.
+        # Require a complete, convex oriented exterior and an internal
+        # sheet whose entire rim is welded to it. Keep the sheet in the
+        # ray sweep, since an exit there changes the volume stack.
+        if len(faces) > 256:
+            raise ValueError("the mesh is not closed")
+        exterior, internal = Counter(), Counter()
+        for face in faces:
+            a, b, c = (co[i] for i in face)
+            normal = (b - a).cross(c - a).normalized()
+            if mirrored:
+                normal.negate()
+            distances = [normal.dot(p - a) for p in points]
+            if min(distances) >= -tolerance:
+                raise ValueError("the mesh is not closed")
+            group = internal if max(distances) > tolerance else exterior
+            group.update((face[i-1], face[i]) for i in range(3))
+        if (not exterior or not internal
+                or any(n != 1 or exterior[b, a] != 1 for (a, b), n in exterior.items())
+                or any(n != 1 or internal[b, a] + exterior[b, a] != 1
+                       for (a, b), n in internal.items())
+                or not any(edge in exterior for edge in internal)):
+            raise ValueError("the mesh is not closed")
+
     def shell():
         # The chord sweep expects consistently outward crossings.
         triangles = [(co[i], co[k], co[j]) if mirrored else (co[i], co[j], co[k]) for i, j, k in faces]
@@ -8352,9 +8376,10 @@ def medium_hull(triangles, co, mirrored, force_shell=False):
         ref = triangles[0][0]
         if math.fsum((a-ref).dot((b-ref).cross(c-ref)) for a, b, c in triangles) <= 0:
             raise ValueError("inward-facing boundary")
-        return lo, hi, " shell %d " % len(faces) + " ".join(f(*p) for t in triangles for p in t)
+        tag = "partitioned " if partitioned else ""
+        return lo, hi, " shell %d " % len(faces) + tag + " ".join(f(*p) for t in triangles for p in t)
 
-    if force_shell or len(faces) > 256:
+    if partitioned or force_shell or len(faces) > 256:
         return shell()
     planes = []
     for face in faces:

@@ -513,7 +513,7 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
             next->pick = pick;
             next->inside = inside;
             next->crossings = crossings;
-            next->weight = exactQuotient(scatteringAt(media + 6 * pick, next->x), tint, transmittance(media, nm, o, d, dist, inside,16), pdf);
+            next->weight = exactQuotient(scatteringAt(media + 6 * pick, next->x,d), tint, transmittance(media, nm, o, d, dist, inside,16), pdf);
           }
         }
       }
@@ -762,7 +762,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
   P3 weight = mk(1, 1, 1), axis = d;
   P3 initialWeight=mk(0,0,0);
   if(sampleCap>0 || indirectCap>0)
-    initialWeight=exactQuotient(scatteringAt(m,x),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
+    initialWeight=exactQuotient(scatteringAt(m,x,d),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
   const V* current = m;
   P3 centered = mk(0, 0, 0);
   float segA = 0, segB = 0, distancePdf = 0;
@@ -815,7 +815,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
         float len = c - a, k = mi[3].w;
         float pa = w / total * (k * len < 1e-6f ? 1 / len : k * expf(-k * (e.t - a)) / -expm1f(-k * len));
         if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,o,d,a,c,-1,e.t).y;
-        local = local + scatteringAt(mi, xb) * (phaseEval(mi,xb, dot(d, wl)) / (e.pdf + pa));
+        local = local + scatteringAt(mi, xb,d) * (phaseEval(mi,xb, dot(d, wl)) / (e.pdf + pa));
       }
       P3 value = hugeTerm(f) ? exactProduct(power, tr, q, mk(1, 1, 1)) : attenuate(f, tr);
       centered = centered + volumeClamp(value * local * transmittance(media, nm, o, d, e.t, initial,kind),throughput,sampleCap);
@@ -907,7 +907,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
                           next.x=p+wi*dist;
                           next.inside=inside;
                           next.crossings=crossings;
-                          next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
+                          next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x,wi),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
                           dir=wi;
                           ++path.depth;
                           ++path.glossy;
@@ -930,7 +930,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     current = media + 6 * next.pick;
   }
   if (sum.x == 0.0f && sum.y == 0.0f && sum.z == 0.0f) return centered;
-  return centered + exactQuotient(scatteringAt(m, o + d * t), sum, transmittance(media, nm, o, d, t, initial,kind), pdf);
+  return centered + exactQuotient(scatteringAt(m, o + d * t,d), sum, transmittance(media, nm, o, d, t, initial,kind), pdf);
 }
 
 static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {

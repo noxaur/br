@@ -660,7 +660,7 @@ float3 lightPass(constant Job &j,device const float4 *tris,
                         next->pick=pick;
                         next->inside=inside;
                         next->crossings=crossings;
-                        next->weight=exactQuotient(scatteringAt(media+6*pick,next->x),tint,transmittance(media,nm,o,d,dist, inside,16),pdf);
+                        next->weight=exactQuotient(scatteringAt(media+6*pick,next->x,d),tint,transmittance(media,nm,o,d,dist, inside,16),pdf);
                     }
                 }
             }
@@ -857,7 +857,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
                 float len=b-a,k=mi[3].w;
                 float pa=w/total*(k*len<1e-6f ? 1/len : k*exp(-k*(e.t-a))/-expm1Small(-k*len));
                 if (fieldProposal(mi)) pa=w/total*fieldDistance(mi,segO,segD,a,b,-1,e.t).y;
-                local+=scatteringAt(mi,at)*(phaseEval(mi,at,dot(d,wl))/(e.pdf+pa));
+                local+=scatteringAt(mi,at,d)*(phaseEval(mi,at,dot(d,wl))/(e.pdf+pa));
             }
             *centered+=volumeClamp(term*local*transmittance(media,nm,segO,segD,e.t,segInside,segKind),throughput,cap);
             continue;
@@ -951,7 +951,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
     float3 weight=1,axis=d;
     float3 initialWeight=0;
     if(sampleCap>0 || indirectCap>0)
-        initialWeight=exactQuotient(scatteringAt(m,x),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
+        initialWeight=exactQuotient(scatteringAt(m,x,d),throughput,transmittance(media,nm,o,d,t,initial,kind),pdf);
     device const float4 *current=m;
     int offset=as_type<int>(media[-1].z);
     bool world=!(int(tris[-1].z)&4) && any(tris[-2].xyz>0);
@@ -1067,7 +1067,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                                     next.x=p+wi*dist;
                                     next.inside=inside;
                                     next.crossings=crossings;
-                                    next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
+                                    next.weight=exactQuotient(scatteringAt(media+6*pick2,next.x,wi),throughput,transmittance(media,count,p,wi,dist,inside,4),pdf2);
                                     dir=wi;
                                     ++path.depth;
                                     ++path.glossy;
@@ -1090,7 +1090,7 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
         current=media+6*next.pick;
     }
     if(all(sum==0)) return centered;
-    return centered+exactQuotient(scatteringAt(m,o+d*t),sum,transmittance(media,nm,o,d,t,initial,kind),pdf);
+    return centered+exactQuotient(scatteringAt(m,o+d*t,d),sum,transmittance(media,nm,o,d,t,initial,kind),pdf);
 }
 
 // Clamp the mean absolute RGB of each throughput-weighted contribution.

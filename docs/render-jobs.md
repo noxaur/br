@@ -226,3 +226,19 @@ an explicit object's inverse transform. A volume sample has no surface
 UV interpolation and returns zero for ordinary UV. Direction-dependent
 Normal and Reflection coordinates and panoramic Window projections other
 than equirectangular remain unsupported in these spatial fields.
+
+## Internal volume boundaries
+
+A medium may use `shell N partitioned` followed by N oriented triangles.
+An entry while inside leaves the medium active. An exit while outside
+leaves it inactive. This matters when a Mirror modifier welds a retained
+cap inside the finished volume. The exporter checks for a closed convex
+exterior and a welded internal rim before emitting this form for a
+nonmanifold mesh of up to 256 triangles. An open box still warns.
+
+For a segment that starts inside the shell, br infers occupancy from the
+previous crossing along that ray. A change of direction inside a divided
+medium can therefore differ from carrying Cycles' volume stack across
+bounces. Ordinary closed shells retain their previous crossing rule.
+Run `python3 tests/medium_fields.py build/br --blender none --seed 646415`
+for opposite-direction extinction and emission probes.

@@ -1275,7 +1275,7 @@ impl World<'_> {
             o,
             d,
             sc.t,
-        ) * m.scattering_at(x);
+        ) * m.scattering_at(x, d);
         let initial = throughput * scattering * sc.pdf.recip();
         // Test the full path weight before the common factors are taken
         // outside the sum. Each sampled connection has its own clamp.
@@ -1656,7 +1656,7 @@ impl World<'_> {
                                         inside,
                                         m,
                                         tint * tr
-                                            * m.scattering_at(o + dir * sc.t)
+                                            * m.scattering_at(o + dir * sc.t, dir)
                                             * sc.pdf.recip(),
                                     ));
                                 }
@@ -1812,7 +1812,7 @@ impl World<'_> {
                                                 * medium::transmittance_active(
                                                     media, ray, p, wi, sc.t,
                                                 )
-                                                * material.scattering_at(point)
+                                                * material.scattering_at(point, wi)
                                                 * sc.pdf.recip(),
                                         ));
                                     }
@@ -1945,7 +1945,7 @@ impl World<'_> {
                         if (a..=b).contains(&t) {
                             let m = &media[i];
                             scattering = scattering
-                                + m.scattering_at(x)
+                                + m.scattering_at(x, d)
                                     * (m.phase_at(x).eval(d.dot(dir)) / (proposal + pdf(t)));
                         }
                     },
