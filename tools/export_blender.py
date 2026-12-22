@@ -1478,17 +1478,22 @@ class ShaderGraph:
                                             for x, o, d in zip(v.co, origin, size)) + (1.,)
                                       for v in source.vertices]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
-                # Blender propagates rest_position through subdivision and
-                # geometry nodes using the same interpolation as other attributes.
                 evaluated = self.render_mesh or ob.data
                 rest = evaluated.attributes.get(_rest_sources.get(ob.original, "rest_position"))
-                if (not source.texco_mesh and ob.original in _rest_sources and rest is not None
-                        and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR"
-                        and len(rest.data) == len(evaluated.vertices)):
+                coords = None
+                if subdivision_position(ob.original) and len(ob.data.vertices) == len(evaluated.vertices):
+                    # ob.data precedes displacement on the temporary render
+                    # mesh and remains available on linked, read-only objects.
+                    coords = (v.co for v in ob.data.vertices)
+                elif (not source.texco_mesh and ob.original in _rest_sources and rest is not None
+                      and rest.domain == "POINT" and rest.data_type == "FLOAT_VECTOR"
+                      and len(rest.data) == len(evaluated.vertices)):
+                    coords = (v.vector for v in rest.data)
+                if coords is not None:
                     origin, size = source.texspace_location, source.texspace_size
                     self.generated = [tuple(.5 + .5 * (x-o)/d if d else .5
-                                            for x, o, d in zip(v.vector, origin, size)) + (1.,)
-                                      for v in rest.data]
+                                            for x, o, d in zip(co, origin, size)) + (1.,)
+                                      for co in coords]
                     return self.emit("attribute", self.attribute_slot(GENERATED_POSITION))
                 if (not source.texco_mesh and ob.original in _rest_sources and rest is None
                         and any(m.type == "NODES" for m in ob.modifiers)):
@@ -4790,6 +4795,21 @@ def displacement_output(mat):
             return socket
 
 
+def subdivision_position(ob):
+    """Pure subdivision evaluates the undeformed surface at the limit positions.
+
+    A generic point attribute can use linear interpolation instead. Preserve
+    the rest attribute if the stack can change the undeformed positions.
+    """
+    if ob.data.shape_keys or ob.data.texco_mesh or ob in _diced or ob in _diced.values():
+        return False
+    own = _field_groups.get(ob)
+    stack = [m for m in ob.modifiers if m.show_render and not (
+        own and m.type == "NODES" and m.node_group and m.node_group.original == own)]
+    return bool(stack) and all(m.type == "SUBSURF" and not getattr(m, "use_adaptive_subdivision", False)
+                               for m in stack)
+
+
 def vertex_field(group, ob, socket):
     new, link = group.nodes.new, group.links.new
     cache = {}
@@ -4800,12 +4820,16 @@ def vertex_field(group, ob, socket):
         source = ob.data
         if source.texco_mesh or ob not in _rest_sources:
             raise ValueError("no propagated rest coordinates")
-        attr = new("GeometryNodeInputNamedAttribute")
-        attr.data_type = "FLOAT_VECTOR"
-        attr.inputs["Name"].default_value = _rest_sources[ob]
+        if subdivision_position(ob):
+            position = new("GeometryNodeInputPosition").outputs[0]
+        else:
+            attr = new("GeometryNodeInputNamedAttribute")
+            attr.data_type = "FLOAT_VECTOR"
+            attr.inputs["Name"].default_value = _rest_sources[ob]
+            position = attr.outputs["Attribute"]
         transform = new("ShaderNodeVectorMath")
         transform.operation = "MULTIPLY_ADD"
-        link(attr.outputs["Attribute"], transform.inputs[0])
+        link(position, transform.inputs[0])
         scale = Vector([.5 / x if x else 0 for x in source.texspace_size])
         transform.inputs[1].default_value = scale
         transform.inputs[2].default_value = Vector((.5,)*3) - source.texspace_location * scale
