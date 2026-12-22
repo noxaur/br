@@ -78,12 +78,21 @@ BR_FN float huTail(float x,float r) {
     float t=1-r>1e-5f ? 1-r : 1e-5f;
     return x*x*x*t/(1-x*(1-t));
 }
+BR_FN BR_VEC huSection(float b,BR_VEC i,float h) {
+    if(b==1 || (i.x==0 && i.z>0)) return BR_VEC{-h,0.f,hairCos(h)};
+    // Subtract acos(-h) from the angle of the scaled view in the XZ plane.
+    BR_VEC v=BR_NORM(BR_VEC{b*i.x,0.f,i.z});
+    float c=hairCos(h);
+    return BR_VEC{v.x*c-v.z*h,0.f,v.x*h+v.z*c};
+}
 BR_FN HairValue huangEval(Hair hair,BR_VEC view,BR_VEC light) {
     BR_VEC i=huLocal(hair,view),o=huLocal(hair,light),weights=hair.weights;
     float a=hair.a,eta=hair.eta;
     float lo=hair.m0<1 ? hairClamp(hair.h-hair.m0) : -1.f;
     float hi=hair.m0<1 ? hairClamp(hair.h+hair.m0) : 1.f;
-    float area=hairCos(i.y)*(hi-lo);
+    // Include the projected radius in the Jacobian, as in cpu/huang.rs.
+    float projected=hair.b==1 ? hairCos(i.y) : sqrt(hair.b*hair.b*i.x*i.x+i.z*i.z);
+    float area=projected*(hi-lo);
     lo=lo<-.999f ? -.999f : lo;
     hi=hi>.999f ? .999f : hi;
     HairValue result={};
@@ -95,7 +104,7 @@ BR_FN HairValue huangEval(Hair hair,BR_VEC view,BR_VEC light) {
     unsigned key=unsigned((hair.h+1)*8388608);
     for(int k=0;k<=intervals;k++) {
         float h=lo+step*k;
-        BR_VEC g={-h,0.f,hairCos(h)},n=BR_NORM(huArc(hair.b,g)),m=huTilt(n,hair.offset);
+        BR_VEC g=huSection(hair.b,i,h),n=BR_NORM(huArc(hair.b,g)),m=huTilt(n,hair.offset);
         float ci=dot(m,i);
         if(ci<=0) continue;
         float w=(k==0 || k==intervals ? 1.f : (k&1) ? 4.f : 2.f)/hairCos(h);
@@ -138,7 +147,7 @@ BR_FN HairSample huangSample(Hair hair,BR_VEC view,float u,float v,float rand3) 
     BR_VEC i=huLocal(hair,view),weights=hair.weights;
     float a=hair.a,eta=hair.eta;
     float h=hair.m0<1 ? hair.h : 2*v-1;
-    BR_VEC g={-h,0.f,hairCos(h)},n=BR_NORM(huArc(hair.b,g)),m=huTilt(n,hair.offset);
+    BR_VEC g=huSection(hair.b,i,h),n=BR_NORM(huArc(hair.b,g)),m=huTilt(n,hair.offset);
     float ci=dot(i,m);
     HairSample result={};
     if(ci<=0) return result;

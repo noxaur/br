@@ -1,6 +1,40 @@
 // Domain directory ends immediately before the 17x17 energy table.
 // Slot zero is the world, then local lamps, then distant lamps.
 BR_SHADER(
+// Same two-proposal estimator as domains::sky_sample. The CDF is
+// immediately before the three environment mapping frames.
+struct SkySample { BR_VEC direction; float weight; };
+BR_FN SkySample sampleSky(BR_FRAME data, BR_VEC n, BR_VEC tangent, float u, float v) {
+    BR_FRAME map=data+BR_BITS(data[4].w)-3;
+    int w=int(map[0].z), h=int(map[1].z);
+    BR_FRAME cells=map-w*h;
+    const float pi=3.14159265359f;
+    BR_VEC d;
+    int i;
+    if (u<.5f) {
+        float x=2.f*u;
+        int left=0,right=w*h;
+        while(left<right) {
+            int mid=left+(right-left)/2;
+            if(cells[mid].x<=x) left=mid+1;
+            else right=mid;
+        }
+        i=left;
+        float prev=i>0 ? cells[i-1].x : 0.f;
+        float angle=2*pi*(.5f-((i%w)+(x-prev)/(cells[i].x-prev))/w);
+        float z=cells[i].z+(cells[i].w-cells[i].z)*v;
+        float r=sqrt(higher(0.f,1-z*z));
+        d=BR_VEC{r*cos(angle),r*sin(angle),z};
+    } else {
+        float angle=2*pi*(2*u-1);
+        d=BR_NORM((tangent*cos(angle)+cross(n,tangent)*sin(angle))*sqrt(v)+n*sqrt(higher(0.f,1-v)));
+        int x=int((.5f-atan2(d.y,d.x)/(2*pi))*w);
+        int y=int((.5f+asin(lower(1.f,higher(-1.f,d.z)))/pi)*h);
+        i=(y>=h ? h-1 : y<0 ? 0 : y)*w+(x>=w || x<0 ? 0 : x);
+    }
+    float pdf=dot(n,d)/pi;
+    return SkySample{d,pdf>0 ? 2*pdf/(pdf+cells[i].y) : 0.f};
+}
 BR_FN int domainCode(BR_FRAME data, int slot) {
     if (!(int(data[5].z)&32768)) return 0;
     return BR_BITS(data[BR_BITS(data[0].w)-290-slot].x);

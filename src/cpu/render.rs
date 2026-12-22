@@ -2675,6 +2675,18 @@ impl World<'_> {
             let holdout = primary && role & 32 != 0;
             if matches!(s.pass, Pass::Depth | Pass::Normal) {
                 let Some(h) = hit else { return V::ZERO };
+                if crossings > s.transparent_roulette.unwrap_or(0) + 1 {
+                    let survival = throughput.map(f64::abs).largest().sqrt().min(1.);
+                    let draw = if s.cycles_box {
+                        st.cycles(si, 16 + 16 * crossings as u32)[0]
+                    } else {
+                        st.light(si, 0x6100_0000 + crossings as u64).0
+                    };
+                    if draw >= survival {
+                        return V::ZERO;
+                    }
+                    throughput = throughput * survival.recip();
+                }
                 let tri = &s.triangles[h.index];
                 let p = o + d * h.t;
                 if let Some(shader) = &s.shaders[tri.material]
@@ -2686,7 +2698,7 @@ impl World<'_> {
                         ..state.path
                     };
                     let pick = if s.cycles_box {
-                        st.cycles(si, 19 + 16 * step as u32)[2]
+                        st.cycles(si, 19 + 16 * crossings as u32)[2]
                     } else {
                         st.light(si, 0x5d00_0000 + step as u64).0
                     };
@@ -2706,17 +2718,29 @@ impl World<'_> {
                     }
                     let threshold = s.pass_alpha_threshold.unwrap_or(0.5);
                     let transparency = data.transparent.dot(V::splat(1. / 3.));
-                    if threshold > 0. && transparency > 1. - f64::from(threshold) {
+                    let alpha = (V::splat(1.) - data.transparent)
+                        .map(|v| v.clamp(0., 1.))
+                        .dot(V::splat(1. / 3.));
+                    if alpha < f64::from(threshold) {
                         if crossings >= max_crossings {
                             return V::ZERO;
                         }
                         // kernel/film/data_passes.h: a surface below the threshold writes nothing, and a
                         // sample passes it only when its closure pick is the transparent one. Otherwise the
                         // path scatters there: no normal, and the first sample's depth stays at it.
-                        if !data
-                            .scattering
-                            .map_or(pick < transparency, |lobe| lobe.pass)
-                        {
+                        // Alpha Threshold uses the absolute transparent weight. The
+                        // subsequent closure draw is relative to all sampling weights.
+                        let probability = if data.data_weight > 0. {
+                            transparency / f64::from(data.data_weight)
+                        } else {
+                            transparency
+                        };
+                        let pass = if data.data_weight > 0. {
+                            pick >= 1. - probability
+                        } else {
+                            data.scattering.map_or(pick < transparency, |lobe| lobe.pass)
+                        };
+                        if !pass {
                             if s.pass == Pass::Depth {
                                 let delta = p - s.eye;
                                 return V::splat(if s.panorama.is_some() {
@@ -2727,6 +2751,7 @@ impl World<'_> {
                             }
                             return V::ZERO;
                         }
+                        throughput = throughput * data.transparent * probability.recip();
                         o = p + d * 1e-7;
                         state.path.transparent += 1;
                         state.passed_distance = prior_distance + h.t;
@@ -4315,7 +4340,15 @@ impl World<'_> {
                 } else {
                     state.scatter(s, true, true);
                 }
-                d = if s.cycles_box && glass_diffuse.is_none() {
+                d = if !s.sky_distribution.is_empty() && glass_diffuse.is_none() && !translucent {
+                    let (wi, ratio) =
+                        domains::sky_sample(s, n, phi, r2, |u, v| hemisphere(n, u * TAU, v));
+                    if ratio <= 0. {
+                        break;
+                    }
+                    throughput = throughput * ratio;
+                    wi
+                } else if s.cycles_box && glass_diffuse.is_none() {
                     let [u, v, _] = st.cycles(si, 19 + 16 * step as u32);
                     crate::cycles_sampling::diffuse(n, u, v)
                 } else {

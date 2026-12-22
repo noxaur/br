@@ -313,6 +313,42 @@ def external_pixels(source, path, channel):
         bpy.data.images.remove(frame)
 
 
+def maketx_environment(image, rgba):
+    """Recover Blender maketx's channel order when ImBuf expanded R to grayscale."""
+    import numpy as np
+    if (image.source != "FILE" or image.packed_file or image.is_dirty
+            or image.file_format != "OPEN_EXR" or not image.filepath.lower().endswith(".tx")
+            or image.colorspace_settings.name != "Linear Rec.709"
+            or not np.array_equal(rgba[:, :, 0], rgba[:, :, 1])
+            or not np.array_equal(rgba[:, :, 0], rgba[:, :, 2])):
+        return rgba
+    import OpenImageIO as oiio
+    source = oiio.ImageInput.open(bpy.path.abspath(image.filepath, library=image.library))
+    if source is None:
+        raise ValueError("cannot read environment tile channels")
+    try:
+        spec = source.spec()
+        if (spec.getattribute("Software") != "Blender maketx v0"
+                or spec.getattribute("blender:SourceColorSpace") != "scene_linear"
+                or tuple(spec.channelnames) != ("R", "channel1", "channel2", "channel3")
+                or (spec.height, spec.width) != rgba.shape[:2]):
+            return rgba
+        pixels = source.read_image(format=oiio.FLOAT)
+        if pixels is None or pixels.shape != rgba.shape:
+            raise ValueError("invalid environment tile channels")
+        # OpenImageIO starts at the top, while the exporter starts at the bottom.
+        pixels = pixels[::-1]
+        return pixels if np.array_equal(pixels[:, :, 0], rgba[:, :, 0]) else rgba
+    finally:
+        source.close()
+
+
+def straight_tiff_tiles(image):
+    return (image.source == "FILE" and image.filepath.lower().endswith(".tx")
+            and image.file_format == "TIFF" and image.is_float and image.alpha_mode == "STRAIGHT"
+            and image.colorspace_settings.name == "sRGB")
+
+
 def image_pixels(image, *, environment=False, channel=None):
     import numpy as np
 
@@ -321,6 +357,8 @@ def image_pixels(image, *, environment=False, channel=None):
         raise ValueError("missing or unreadable image")
     rgba = np.empty((h, w, 4), dtype=np.float32)
     image.pixels.foreach_get(rgba.ravel())
+    if environment:
+        rgba = maketx_environment(image, rgba)
     rgba = texture_limited(image, rgba)
     rgb = np.ascontiguousarray(rgba[:, :, :3])
     # Blender exposes float buffers in scene space, but byte buffers retain
@@ -337,6 +375,17 @@ def image_pixels(image, *, environment=False, channel=None):
         except ImportError:
             if space.name not in ("Linear", "Linear Rec.709"):
                 raise ValueError("unsupported color space " + space.name)
+    if channel == "Color" and straight_tiff_tiles(image) and image.packed_file:
+        # Packed float images go through the linear Blender image loader,
+        # which applies the explicit Straight setting to the ImBuf values.
+        rgb *= rgba[:, :, 3:]
+    elif channel == "Encoded" and straight_tiff_tiles(image):
+        # Undo ImBuf's linear association. Cycles filters external TIFF
+        # tiles with premultiplied sRGB values before decoding the sample.
+        alpha = rgba[:, :, 3:]
+        straight = np.divide(rgb, alpha, out=np.zeros_like(rgb), where=alpha > 0)
+        rgb = np.where(straight <= .0031308, 12.92*straight,
+                       1.055*np.maximum(straight, 0)**(1/2.4)-.055) * alpha
     if channel == "Alpha":
         rgb = np.repeat(rgba[:, :, 3:], 3, axis=2)
         encoding = "linear"
@@ -735,6 +784,36 @@ class ShaderGraph:
                 params = self.principled_hair(node, path)
             except ValueError as reason:
                 raise ValueError("%s (%s): %s" % (node.name, node.model, reason)) from reason
+            if (node.model == "HUANG" and self.curve_keys and
+                    (inputs["Aspect Ratio"].is_linked or inputs["Aspect Ratio"].default_value != 1)):
+                # The ellipse projects to less than the full circular ribbon.
+                # Mix in a transparent closure outside that projection, including on shadow rays.
+                def dot(a, b):
+                    return self.sum_components(self.emit("mul", a, b))
+
+                def square(a):
+                    return self.emit("mul", a, a)
+
+                axis = self.unit_vector(self.emit("attribute", self.strand_slot("axis")))
+
+                def project(v):
+                    return self.unit_vector(self.emit("sub", v, self.emit("mul", axis, dot(v, axis))))
+
+                major = project(self.emit("attribute", self.strand_slot("major")))
+                view = project(self.emit("incoming"))
+                b = self.emit("clamp", params[2], self.constant(.001), self.constant(1000))
+                b = self.emit("min", b, self.emit("div", self.constant(1), b))
+                e2 = self.emit("sub", self.constant(1), square(b))
+                margin = self.emit("sub", square(dot(view, self.emit("normal"))),
+                                   self.emit("mul", e2, square(dot(view, major))))
+                inside = self.emit("ceil", self.emit("max", margin, self.constant(0)))
+                hair = leaf("hair_huang", *params, major)
+                # With no active lobe Cycles skips Huang setup entirely.
+                active = self.sum_components(self.emit("max", params[5], self.constant(0)))
+                enabled = self.emit("ceil", self.emit("min", active, self.constant(1)))
+                inside = self.emit("mix", enabled, self.constant(1), inside)
+                clear = leaf("transparent", self.constant((1, 1, 1)))
+                return Surface(self.emit("closure_mix", inside, clear.id, hair.id), False)
             return leaf("hair_" + node.model.lower(), *params)
         if node.type == "BSDF_TRANSLUCENT":
             return leaf("translucent", read(inputs["Color"]), *normal)
@@ -2449,7 +2528,7 @@ class ShaderGraph:
                 raise ValueError("expected a linear equirectangular map")
             key = ("environment", node.image.original)
             if key not in self.images:
-                lo, scale, pixels = image_pixels(node.image.original, channel="Color")
+                lo, scale, pixels = image_pixels(node.image.original, environment=True, channel="Color")
                 self.images[key] = ("t%d" % len(self.images), pixels, lo, scale)
             name, _, lo, scale = self.images[key]
             vec = node.inputs["Vector"]
@@ -2528,7 +2607,8 @@ class ShaderGraph:
                 return self.emit("x", sample("Alpha"))
             unassociate = (node.outputs["Alpha"].is_linked and image.alpha_mode not in {"NONE", "CHANNEL_PACKED"}
                            and not image.colorspace_settings.is_data)
-            encoded = unassociate and not image.is_float and image.colorspace_settings.name == "sRGB"
+            encoded = (straight_tiff_tiles(image) and not image.packed_file) or (
+                unassociate and not image.is_float and image.colorspace_settings.name == "sRGB")
             color = sample("Encoded" if encoded else "Color")
             if unassociate:
                 alpha = self.emit("x", sample("Alpha"))
@@ -2726,7 +2806,13 @@ class RadianceGraph(ShaderGraph):
             return self.constant((0, 0, 0))
         light = self.ob.data
         if light.type == "AREA":
-            return super().uv(layer)
+            uv = super().uv(layer)
+            # The area record reverses U on reflected transforms to preserve
+            # the emitting side. Cycles UVs still follow the original local X.
+            if self.world.to_3x3().determinant() < 0:
+                u = self.emit("sub", self.constant(1), self.emit("x", uv))
+                return self.emit("combine", u, self.emit("y", uv), self.constant(0))
+            return uv
         try:
             inverse = self.world.to_3x3().inverted()
         except ValueError as error:
@@ -4719,6 +4805,7 @@ def world_rgb(scene, images=None, compile_surface=None):
         return (0.0, 0.0, 0.0)
     if w.use_nodes and w.node_tree:
         output = w.node_tree.get_output_node("CYCLES")
+        background = None
         try:
             if not output or output.mute:
                 raise ValueError("missing active World Output")
@@ -4731,6 +4818,8 @@ def world_rgb(scene, images=None, compile_surface=None):
                 return tuple(map(float, EvaluatedGraph().read(output.inputs["Surface"])))
         except ValueError as error:
             if compile_surface and compile_surface(output):
+                if background and background.type == "TEX_SKY":
+                    warn("Sky Texture uses a tabulated shader lookup instead of a baked environment (%s)" % error)
                 return (1.,) * 3
             warn("unsupported world surface, using world color (%s)" % error)
             return tuple(w.color[:3])
@@ -6627,6 +6716,43 @@ def sampled_points(inst, frozen, sample, motion_keys=None):
     return None
 
 
+def curve_major_axes(data):
+    """Evaluate Blender's Normal field on a copy, preserving tilt and the curve's twist mode.
+    The RNA normals collection can be all zero even for valid evaluated curves."""
+    scene = bpy.data.scenes.new("br curve normals")
+    group = bpy.data.node_groups.new("br curve normals", "GeometryNodeTree")
+    copy = data.copy()
+    obj = bpy.data.objects.new("br curve normals", copy)
+    try:
+        scene.collection.objects.link(obj)
+        for direction in ("INPUT", "OUTPUT"):
+            group.interface.new_socket(name="Geometry", in_out=direction, socket_type="NodeSocketGeometry")
+        src = group.nodes.new("NodeGroupInput")
+        dest = group.nodes.new("NodeGroupOutput")
+        store = group.nodes.new("GeometryNodeStoreNamedAttribute")
+        store.domain = "POINT"
+        store.data_type = "FLOAT_VECTOR"
+        store.inputs["Name"].default_value = "br_normal"
+        normal = group.nodes.new("GeometryNodeInputNormal")
+        group.links.new(src.outputs[0], store.inputs["Geometry"])
+        group.links.new(normal.outputs[0], store.inputs["Value"])
+        group.links.new(store.outputs[0], dest.inputs[0])
+        obj.modifiers.new("normals", "NODES").node_group = group
+        with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            # Cycles reads the stored key normal in object space and projects it off world dPdu.
+            # Octahedral encoding maps a zero Free normal to the centre
+            # of the 16-bit grid, just off the positive Z pole.
+            pole = Vector((1, 1, 65533)).normalized()
+            return [p.vector.copy() if p.vector.length_squared else pole
+                    for p in evaluated.data.attributes["br_normal"].data]
+    finally:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.hair_curves.remove(copy)
+        bpy.data.node_groups.remove(group)
+        bpy.data.scenes.remove(scene)
+
+
 def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_attributes):
     # Blender's modern Curves data is not a Mesh. Cycles reads its control points as Catmull-Rom keys with
     # per-point radii and shades every curve with the first material slot (blender/curves.cpp). Legacy beveled
@@ -6642,6 +6768,7 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_
     name = hair_material(ob, mat, mats, images, graph)
     graphs[name] = graph
     CLAMP_FACTS["surfaces"][name] = "curves on " + ob.name
+    major = curve_major_axes(data) if "major" in graph.strand_channels else None
     radii = data.attributes.get("radius")
     segments = sum(max(c.points_length - 1, 0) for c in data.curves)
     # Preserve small emissive tube meshes and their existing shading normals.
@@ -6726,6 +6853,17 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_
                                      for a, b, t in samples])
             elif field == "intercept":
                 channels.append([(v, v, v, 1) for v in intercepts])
+            elif field == "major":
+                values = []
+                for j, (a, b, t) in enumerate(samples):
+                    n = major[a].lerp(major[b], t)
+                    axis = Vector(channels[graph.strand_channels.index("axis")][j][:3])
+                    if axis.cross(n).length_squared < 1e-12:
+                        # Cycles make_orthonormals for missing or parallel Free normals.
+                        n = Vector((-1, 1, 1) if axis.x == axis.y == axis.z else (1, 1, 1))
+                        n = axis.cross(n.cross(axis)).normalized()
+                    values.append((*n, 1))
+                channels.append(values)
             else:
                 channels.append([(*(mw.to_3x3() @ (Vector(points[min(j+1, len(points)-1)][:3]) -
                                                      Vector(points[max(0, j-1)][:3]))).normalized(), 1)
@@ -8815,17 +8953,12 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
             and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values()))
         glass = (closures == {"closure_glass"} and len(lights) == 1
                  and lights[0].startswith("point ") and "sphere" in lights[0].split())
-        # Fractional coverage at a transparent boundary also affects Z
-        # and Normal, even when the underlying surface is smooth.
-        veil = (not lights and "closure_transparent" in closures and closures <= {
-            "closure_diffuse", "closure_transparent", "closure_mix", "closure_add", "closure_empty"}
-            and all(len(m.split()) == 3 for m in mats.values()))
         # A single distant emitter also has deterministic selection. Keep
         # the path dimensions aligned for refracted rays, including sun shaders.
         distant_glass = (any(kind.startswith("closure_glass") for kind in closures)
                          and sum(line.startswith("sun ") for line in lights) == 1
                          and all(line.startswith(("sun ", "shade sun ")) for line in lights))
-        if emission_only or has_dispersion(tris) or glass or veil or distant_glass or scene.camera.data.type == "CUSTOM":
+        if emission_only or has_dispersion(tris) or glass or distant_glass or scene.camera.data.type == "CUSTOM":
             lines.append("sampler cycles_5_3_box")
     # Match camera coverage of panoramas and finite area emitters. A
     # single area emitter needs no discrete light selection. For other

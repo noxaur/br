@@ -315,7 +315,8 @@ def cycles(scene, args, meta):
         if not scene.render.use_multiview:
             bpy.data.images["Render Result"].save_render(str(exr), scene=scene)
         with OpenEXR.File(str(exr), separate_channels=True) as frame:
-            channels = frame.channels()
+            # Blender 5.3 can write each render pass in a separate EXR part.
+            channels = {name: channel for part in frame.parts for name, channel in part.channels.items()}
 
             for i, output in enumerate(meta["outputs"]):
                 folder = args.out / f"output-{i}" if i else args.out

@@ -1253,13 +1253,21 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
         path.distance=passedDistance+t;
         path.transparent=crossings;
+        if(crossings>data[job.camera_offset+5].x) {
+            float trial, unused, survival=continuation(T);
+            if(cyclesBoxMode) trial=cyclesDraw(sequence,16+16*crossings).x;
+            else sobol2(key, mask, (unsigned)s, 0x61000000u + (unsigned)crossings, trial, unused);
+            if(trial>=survival) break;
+            T=T*(1.f/survival);
+        }
         float pick, unused;
-        sobol2(key, mask, (unsigned)s, 0x5d000000u + (unsigned)crossings, pick, unused);
-        if(cyclesBoxMode) pick=cyclesDraw(sequence,19+16*crossings).z;
-        int action=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
+        if (cyclesBoxMode) pick = cyclesDraw(sequence, 19 + 16 * crossings).z;
+        else sobol2(key, mask, (unsigned)s, 0x5d000000u + (unsigned)crossings, pick, unused);
+        FilmDataHit event=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
                                data[job.camera_offset+4].w,crossings,pick);
-        if(action<0 || (action==2 && filmPass==FILM_NORMAL)) break;
-        if(action==1) {
+        if(event.action<0 || (event.action==2 && filmPass==FILM_NORMAL)) break;
+        if(event.action==1) {
+            T=T*event.weight;
             o=o+d*(t+1e-4f);
             passedDistance=path.distance;
             ++crossings;
@@ -2276,7 +2284,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;
     } else {
       float r = sqrtf(r2), ph = 6.28318530718f * r1;
-      if (cyclesBoxMode && sk>=0) d = cyclesDiffuse(n,cyclesDraw(sequence,19+16*(b+crossings)));
+      if ((worldFlags & 65536) && sk>=0 && !lobe.translucent) {
+        SkySample sky=sampleSky(data,n,tu,r1,r2);
+        if (!(sky.weight>0)) break;
+        d=sky.direction;
+        T=T*sky.weight;
+      } else if (cyclesBoxMode && sk>=0) d = cyclesDiffuse(n,cyclesDraw(sequence,19+16*(b+crossings)));
       else d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
       if ((index || mapped) && dot(ng, d) <= 0) break;
       // Translucent rays are diffuse and transmitted: a world hidden from either is hidden.

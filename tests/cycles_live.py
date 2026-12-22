@@ -629,6 +629,45 @@ def pixel_filter_box_width():
     material(plane(.35, (-.07, .05, 0)), "Emission", Color=(1, .5, .2), Strength=3.)
 
 
+@case(samples=64, abs_tol=.003, rel_tol=.005, records=("world ",))
+def maketx_environment():
+    """Blender maketx stores linear RGBA as R, channel1, channel2 and channel3."""
+    import bpy
+    import numpy as np
+    import OpenImageIO as oiio
+    root = Path(sys.argv[sys.argv.index("--") + 1])
+    path = root / "sky.exr"
+    spec = oiio.ImageSpec(64, 32, 4, oiio.HALF)
+    spec.channelnames = ("R", "channel1", "channel2", "channel3")
+    spec.tile_width = spec.tile_height = 32
+    spec.attribute("Software", "Blender maketx v0")
+    spec.attribute("blender:SourceColorSpace", "scene_linear")
+    pixels = np.empty((32, 64, 4), dtype=np.float32)
+    pixels[:] = (2., .25, .75, 1.)
+    pixels[:, :, 1] += np.arange(32)[:, None] / 32
+    output = oiio.ImageOutput.create(str(path))
+    if not output.open(str(path), spec) or not output.write_image(pixels) or not output.close():
+        raise RuntimeError(output.geterror())
+    path = path.rename(path.with_suffix(".tx"))
+    scene = bpy.context.scene
+    scene.camera.rotation_euler.x = math.pi/2
+    tree = scene.world.node_tree
+    env = tree.nodes.new("ShaderNodeTexEnvironment")
+    env.image = bpy.data.images.load(str(path))
+    env.image.colorspace_settings.name = "Linear Rec.709"
+    tree.links.new(env.outputs["Color"], tree.nodes["Background"].inputs["Color"])
+
+
+@case(samples=64, abs_tol=.003, rel_tol=.005)
+def maketx_environment_graph():
+    """Ray-dependent strength routes the environment through the shader graph."""
+    import bpy
+    maketx_environment()
+    tree = bpy.context.scene.world.node_tree
+    path = tree.nodes.new("ShaderNodeLightPath")
+    tree.links.new(path.outputs["Is Camera Ray"], tree.nodes["Background"].inputs["Strength"])
+
+
 @case(samples=1024, abs_tol=.02, rel_tol=.08)
 def area_spread():
     """scene/light.cpp normalize_spread, kernel/light/area.h: an area light with a 30 degree Spread lights a
@@ -636,6 +675,88 @@ def area_spread():
     world(0, 0, 0)
     material(plane(8), "BsdfDiffuse", Color=(.8, .8, .8))
     lamp("AREA", (0, 0, 1.5), 60., size=.6, spread=math.radians(30))
+
+
+def area_tile(mode):
+    import bpy
+    import numpy as np
+    import OpenImageIO as oiio
+    root = Path(sys.argv[sys.argv.index("--") + 1])
+    path = root / (mode + ".tif")
+    spec = oiio.ImageSpec(64, 64, 4, oiio.FLOAT)
+    spec.tile_width = spec.tile_height = 32
+    pixels = np.empty((64, 64, 4), dtype=np.float32)
+    if mode == "midpoint":
+        pixels[:] = (0., 0., 0., 1.)
+        pixels[:, 32:] = (1., 1., 1., 1.)
+    else:
+        pixels[:] = (1., 0., 0., .25)
+    output = oiio.ImageOutput.create(str(path))
+    if not output.open(str(path), spec) or not output.write_image(pixels) or not output.close():
+        raise RuntimeError(output.geterror())
+    path = path.rename(path.with_suffix(".tx"))
+    light = lamp("AREA", (0, 0, 2), 16., size=2.)
+    light.rotation_euler.x = math.pi
+    light.visible_camera = True
+    light.data.use_nodes = True
+    tree = light.data.node_tree
+    tex = tree.nodes.new("ShaderNodeTexImage")
+    tex.image = bpy.data.images.load(str(path))
+    tex.image.colorspace_settings.name = "sRGB"
+    tex.image.alpha_mode = "STRAIGHT"
+    if mode == "packed":
+        tex.image.pack()
+    vector = tree.nodes.new("ShaderNodeCombineXYZ")
+    vector.inputs[0].default_value = vector.inputs[1].default_value = .5
+    tree.links.new(vector.outputs[0], tex.inputs["Vector"])
+    emission = tree.nodes["Emission"]
+    tree.links.new(tex.outputs["Color"], emission.inputs["Color"])
+    if mode == "alpha":
+        tree.links.new(tex.outputs["Alpha"], emission.inputs["Strength"])
+
+
+@case(samples=256, abs_tol=.008, rel_tol=.025, records=("shade lamp ",))
+def mirrored_area_midpoint():
+    """Filter adjacent black and white TIFF texels in encoded space."""
+    area_tile("midpoint")
+
+
+@case(samples=256, abs_tol=.008, rel_tol=.025, records=("shade lamp ",))
+def mirrored_area_alpha():
+    """Unassociate a linked alpha before converting the filtered sample to linear RGB."""
+    area_tile("alpha")
+
+
+@case(samples=256, abs_tol=.008, rel_tol=.025, records=("shade lamp ",))
+def mirrored_area_packed():
+    """A packed TIFF follows Blender's image-buffer path."""
+    area_tile("packed")
+
+
+def reflected_area(camera):
+    light = lamp("AREA", (0, 0, 1.5), 12., shape="RECTANGLE", size=2., size_y=1.5)
+    light.scale.x = -1
+    light.visible_camera = camera
+    if camera:
+        light.rotation_euler.x = math.pi
+    else:
+        material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    light.data.use_nodes = True
+    tree = light.data.node_tree
+    uv = tree.nodes.new("ShaderNodeTexCoord").outputs["UV"]
+    tree.links.new(uv, tree.nodes["Emission"].inputs["Color"])
+
+
+@case(samples=512, abs_tol=.012, rel_tol=.04, records=("shade lamp ",))
+def mirrored_area_camera():
+    """A reflected rectangular emitter shows the authored UV gradient to the camera."""
+    reflected_area(True)
+
+
+@case(samples=1024, abs_tol=.006, rel_tol=.04, records=("shade lamp ",))
+def mirrored_area_floor():
+    """The same UV gradient lights a diffuse receiver from the opposite side."""
+    reflected_area(False)
 
 
 def ellipse_witness(degrees, mis):

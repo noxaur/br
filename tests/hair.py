@@ -441,6 +441,42 @@ def create(folder, seed):
     scene.cycles_curves.shape = "THICK"
     reference("round", reflection)
 
+    # A white camera background behind unlit hair isolates the projected
+    # ellipse. Rotate the tangent out of the film plane and then vary tilt.
+    scene.cycles_curves.shape = "RIBBONS"
+    scene.cycles.samples = 256
+    sun.hide_render = True
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (1, 1, 1, 1)
+    world.cycles_visibility.glossy = world.cycles_visibility.transmission = False
+    world.cycles_visibility.diffuse = False
+    huang.inputs["Aspect Ratio"].default_value = .35
+    tilt = curves.attributes.new("tilt", "FLOAT", "POINT")
+    bpy.data.objects["curves"].rotation_euler.y = rng.uniform(.35, .55)
+    for i, p in enumerate(curves.points):
+        p.position = ((i%3-1)*.85, (i//3-5.5)*.15, 0)
+        p.radius = .06
+    for name, angle in (("wide", 0.), ("oblique", .75), ("narrow", PI/2)):
+        for t in tilt.data:
+            t.value = angle
+        curves.update_tag()
+        reference("ellipse-" + name, huang)
+    for key in ("R lobe", "TT lobe", "TRT lobe"):
+        huang.inputs[key].default_value = 0
+    reference("ellipse-disabled", huang)
+    huang.inputs["R lobe"].default_value = 1
+    sun.hide_render = False
+    sun.rotation_euler = (0, 0, 0)
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
+    reference("ellipse-highlight", huang)
+    sun.hide_render = True
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (1, 1, 1, 1)
+    normal_mode = curves.attributes.new("normal_mode", "INT8", "CURVE")
+    for entry in normal_mode.data:
+        entry.value = 2  # Free
+    curves.attributes.new("custom_normal", "FLOAT_VECTOR", "POINT")
+    curves.update_tag()
+    reference("ellipse-free", huang)
+
 
 def live(args, folder, render):
     from portal_mirror import export
@@ -478,6 +514,29 @@ def live(args, folder, render):
                 return sum(p[0] - image[0][0] for p in image)
             assert abs(flux(pixels)/flux(ref) - 1) < .005, (flux(pixels), flux(ref))
         assert rmse <= .006 + .015*rms, (name, rmse, rms)
+
+
+    coverage = []
+    for label in ("wide", "oblique", "narrow", "disabled", "highlight", "free"):
+        scene = folder / ("ellipse-" + label + ".br")
+        code, log, warnings = export(args.blender, exporter, scene.with_suffix(".blend"), scene)
+        scene.with_suffix(".log").write_text(log)
+        if code or warnings:
+            raise AssertionError(warnings or log[-1200:])
+        ref = json.loads(scene.with_suffix(".json").read_text())
+        pixels = render.file(scene, N, N, 256, 9, args.seed)
+        def opacity(image):
+            return sum(1 - p[0] for p in image)/len(image)
+        got, expected = opacity(pixels), opacity(ref)
+        error = math.sqrt(sum((p[0]-q[0])**2 for p, q in zip(pixels, ref))/len(ref))
+        print(f"Huang {label} coverage {got:.5f} Cycles {expected:.5f} RMSE {error:.5f}")
+        if label == "highlight":
+            assert 1-expected > .0001 and abs(got-expected) < .08*(1-expected), (label, got, expected)
+            continue
+        assert abs(got-expected) < .01 and error < .045, (label, got, expected, error)
+        coverage.append(expected)
+    assert abs(coverage[3]-coverage[0]) < .01, coverage
+    assert coverage[0] > coverage[1] + .05 and coverage[1] > coverage[2] + .1 and coverage[2] > .1, coverage
 
 
 def main():

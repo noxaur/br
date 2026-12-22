@@ -5,7 +5,6 @@
 - Run the OpenTUI terminal smoke suite on CUDA and Metal workers with the matching GPU renderer and Python pyte installed.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Match Cycles mip filtering for projected image textures on finite area emitters.
 - Resolve the 32 spp failure of the 5° disk in `ellipse_light_spread` (RMSE 0.09432 against 0.06492 with MIS on and off). See [paired controls](docs/light-pairs.md).
 
 ## Corpus
@@ -34,8 +33,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Media and geometry
 
 - Resolve the CUDA `sequence1.br` timeout in `tests/medium_fields.py --seed 7519` on the RTX 5060 at 16 × 16, 256 spp, depth 4, without raising the 120-second limit.
-- Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
-- Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
 
 ## Workers
 
