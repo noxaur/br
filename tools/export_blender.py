@@ -4469,6 +4469,7 @@ def world_rgb(scene, images=None, compile_surface=None):
         return (0.0, 0.0, 0.0)
     if w.use_nodes and w.node_tree:
         output = w.node_tree.get_output_node("CYCLES")
+        background = None
         try:
             if not output or output.mute:
                 raise ValueError("missing active World Output")
@@ -4481,6 +4482,8 @@ def world_rgb(scene, images=None, compile_surface=None):
                 return tuple(map(float, EvaluatedGraph().read(output.inputs["Surface"])))
         except ValueError as error:
             if compile_surface and compile_surface(output):
+                if background and background.type == "TEX_SKY":
+                    warn("Sky Texture uses a tabulated shader lookup instead of a baked environment (%s)" % error)
                 return (1.,) * 3
             warn("unsupported world surface, using world color (%s)" % error)
             return tuple(w.color[:3])
