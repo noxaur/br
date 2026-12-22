@@ -172,9 +172,10 @@ def main():
         except Exception:
             root = Path(os.environ.get("ARTIFACTS") or "build/blackbox-failures")
             root.mkdir(parents=True, exist_ok=True)
-            dest = tempfile.mkdtemp(prefix=f"render-jobs-{args.seed}-", dir=root)
+            from saved_artifacts import failure_dir
+            dest = failure_dir(root, f"render-jobs-{args.seed}-")
             shutil.copytree(tmp, dest, dirs_exist_ok=True)
-            print("Replay", shlex.join([sys.executable, *sys.argv, "--seed", str(args.seed)]), "saved", dest)
+            print("Replay", shlex.join([sys.executable, *sys.argv]), "saved", dest)
             raise
 
 

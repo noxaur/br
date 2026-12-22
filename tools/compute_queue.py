@@ -3,13 +3,13 @@ import fcntl
 import os
 from contextlib import contextmanager
 from pathlib import Path
-import secrets
 import signal
 import subprocess
 import sys
 import time
 import threading
 
+from . import hrid
 from .contention import contention
 
 def directory():
@@ -53,11 +53,11 @@ def queue_command(args):
     root = directory()
     with locked(root):
         if not args:
-            print("ID          RESOURCE  CLASS        STATE")
+            print("ID                RESOURCE  CLASS        STATE")
         for path in jobs(root):
             _, key, resource, kind, state = fields(path)
             if not args:
-                print(f"{key}  {resource:<8}  {kind:<11}  {state}")
+                print(f"{key:<16}  {resource:<8}  {kind:<11}  {state}")
             elif key == args[1]:
                 path.with_suffix(".cancel").touch()
                 return
@@ -79,10 +79,12 @@ def admitted(resource, interactive, *, notices=True):
         raise ValueError(resource)
     root = directory()
     kind = "interactive" if interactive else "benchmark"
-    key = secrets.token_hex(5)
     with locked(root):
         # Python 3.9 on macOS has process-relative monotonic clocks.
-        position = 1 + max((int(fields(p)[0]) for p in jobs(root)), default=0)
+        active = [fields(p) for p in jobs(root)]
+        position = 1 + max((int(row[0]) for row in active), default=0)
+        used = {row[1] for row in active}
+        key = next(name for name in hrid.candidates() if name not in used)
         path = root / f"{position:020}.{key}.{resource}.{kind}.waiting.job"
         ticket = path.open("x")
         fcntl.flock(ticket, fcntl.LOCK_EX)
@@ -118,8 +120,9 @@ def admitted(resource, interactive, *, notices=True):
             time.sleep(0.5 if ready else 0.05)
         yield ticket, cancel
     finally:
-        ticket.close()
-        with locked(root):
+        # Keep the ticket locked until its name is gone. Otherwise another
+        # submitter can reap it and reuse both its position and its ID.
+        with ticket, locked(root):
             path.unlink(missing_ok=True)
             cancel.unlink(missing_ok=True)
 

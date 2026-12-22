@@ -42,6 +42,8 @@ import time
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import hrid  # noqa: E402
 PY = sys.executable
 MAKE = ["make", "-s", "--no-print-directory"]
 
@@ -491,7 +493,7 @@ def run(check, env, *, log_dir=None, verbose=False, admitted=None):
     if log_dir is None and not ok:
         logs = ROOT / "build/check-logs"
         logs.mkdir(parents=True, exist_ok=True)
-        log_dir = Path(tempfile.mkdtemp(prefix="run-", dir=logs))
+        log_dir = hrid.directory(logs)
     if log_dir is not None:
         log = log_dir / (check.name + ".log")
         log.write_text(f"$ {command}\n{out}")
@@ -609,7 +611,7 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
     if len(problems) > 3 and not verbose:
         logs = ROOT / "build/check-logs"
         logs.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", dir=logs, suffix=".log", delete=False) as stream:
+        with hrid.log_file(logs, "checks-") as stream:
             stream.write("\n".join(problems))
         say(f"FAIL {len(problems)} checks, showing 3. All failures: {stream.name}")
         problems = problems[:3]

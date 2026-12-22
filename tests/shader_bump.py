@@ -277,7 +277,8 @@ def main():
                 live(args, folder, render)
         except Exception as error:
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            dst = tempfile.mkdtemp(prefix=f"shader-bump-{args.seed}-", dir=args.artifacts)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(args.artifacts, f"shader-bump-{args.seed}-")
             replay = shlex.join([sys.executable, *sys.argv])
             (folder / "replay.txt").write_text(f"{replay}\n{error}\n")
             shutil.copytree(folder, dst, dirs_exist_ok=True)

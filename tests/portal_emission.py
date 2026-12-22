@@ -241,7 +241,8 @@ def main():
             if blender != "none":
                 live(render, blender, args, g, tmp)
         except (AssertionError, RuntimeError, subprocess.TimeoutExpired) as error:
-            dst = args.artifacts / "portal-emission" / str(args.seed)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(args.artifacts / "portal-emission", f"{args.seed}-")
             replay = shlex.join(["python3", "tests/portal_emission.py", args.renderer, "--seed", str(args.seed),
                                  "--blender", blender, "--exporter", args.exporter])
             (tmp / "replay.txt").write_text(f"{replay}\n{error}\n")

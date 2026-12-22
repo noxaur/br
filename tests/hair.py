@@ -498,7 +498,8 @@ def main():
                 live(args, folder, render)
         except Exception as error:
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            dst = tempfile.mkdtemp(prefix=f"hair-{args.seed}-", dir=args.artifacts)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(args.artifacts, f"hair-{args.seed}-")
             replay = shlex.join([sys.executable, __file__, args.exe, "--seed", str(args.seed),
                                  "--cases", str(args.cases), "--blender", args.blender])
             (folder / "replay.txt").write_text(f"{replay}\n{error}\n")

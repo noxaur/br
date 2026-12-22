@@ -28,7 +28,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SHIPPED = ["br", "tools/__init__.py", "tools/compute_queue.py", "tools/contention.py",
+SHIPPED = ["br", "tools/__init__.py", "tools/compute_queue.py", "tools/contention.py", "tools/hrid.py",
            "tools/dispatch.py", "tools/job_cache.py", "tools/job_fingerprint.py",
            "tools/job_reverse.py", "tools/job_transport.py", "tools/job_worker.py",
            "tools/split_render.py", "tools/workers.py", "tools/preview.py"]

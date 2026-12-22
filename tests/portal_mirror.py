@@ -232,8 +232,8 @@ def discriminates(camera, case, right, wrong, emitters, label):
 def save(artifacts, name, scene, note):
     if not artifacts:
         return ""
-    path = Path(artifacts) / "portal-mirror" / name
-    path.mkdir(parents=True, exist_ok=True)
+    from saved_artifacts import failure_dir
+    path = failure_dir(Path(artifacts) / "portal-mirror", name + "-")
     (path / "scene.br").write_text(scene)
     (path / "replay.txt").write_text(note + "\n")
     return f" (scene saved to {path / 'scene.br'})"

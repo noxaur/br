@@ -692,12 +692,16 @@ def check_matrix(w):
         # As under br test: cuda is on the farm, cpu and metal are built here. Workers export, render the
         # reference and cuda, metal renders here from what they return, and cpu is a second, local batch.
         # Both batches number their scenes from 0000.
-        run = repo / "build/test-runs/run-one"
+        run = repo / "build/test-runs/run-quiet-falcon"
         run.mkdir(parents=True)
         (run / "summary.json").write_text("the run's summary")
         out = w.matrix(*ids, code=1, BR_TEST_BACKENDS="cpu,cuda,metal", BR_TEST_LOCAL_BACKENDS="cpu,metal",
                        BR_TEST_REMOTE_BACKENDS="cuda", BR_TEST_REPORT_DIR=str(run))
         assert f"Scene dashboard: {run / 'index.html'}" in out and f"Scene report: {run / 'report.json'}" in out
+        batches = [Path(line) for line in (run / "batches.log").read_text().splitlines()
+                   if line.startswith(str(runs / "run-"))]
+        assert len(batches) >= 2 and len(set(batches)) == len(batches), batches
+        assert all("quiet-falcon" in path.name for path in batches), batches
         report = json.loads((run / "report.json").read_text())
         got = rows(report)
         assert len(got) == len(report["results"]) == report["planned"] == 3 * len(ids)

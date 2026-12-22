@@ -248,7 +248,8 @@ def ddmin(runner, data, expect_reject, failed):
 def save(args, record, logs):
     args.artifacts.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{record['family']}-{record['name']}-{record['seed']}-{record['index']}")
-    out = Path(tempfile.mkdtemp(prefix=slug + "-", dir=args.artifacts))
+    from saved_artifacts import failure_dir
+    out = failure_dir(args.artifacts, slug + "-")
     record["commands"] = {}
     for stage, log in logs.items():
         (out / stage).mkdir()

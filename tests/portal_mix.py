@@ -281,7 +281,8 @@ def main():
                     if blender != "none":
                         live(render, blender, args.exporter, g, points, seed, tmp)
                 except (AssertionError, RuntimeError) as error:
-                    dst = args.artifacts / "portal-mix" / f"{seed}-{depth}"
+                    from saved_artifacts import failure_dir
+                    dst = failure_dir(args.artifacts / "portal-mix", f"{seed}-{depth}-")
                     (tmp / "input.br").write_text(scene(g))
                     replay = f"python3 tests/portal_mix.py {args.renderer} --seed {args.seed} --blender {args.blender}"
                     (tmp / "replay.txt").write_text(f"{replay}\n{error}\n")

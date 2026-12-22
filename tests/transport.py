@@ -8,7 +8,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CAM = "camera 0 0 6 0 0 0 0 1 0 .01\n"
@@ -371,7 +370,8 @@ def main():
                 live(render.root, args, render)
         except Exception:
             args.artifacts.mkdir(exist_ok=True, parents=True)
-            folder = Path(tempfile.mkdtemp(prefix=f"transport-{args.seed}-", dir=args.artifacts))
+            from saved_artifacts import failure_dir
+            folder = failure_dir(args.artifacts, f"transport-{args.seed}-")
             shutil.copytree(render.root, folder, dirs_exist_ok=True)
             replay = shlex.join([sys.executable, __file__, args.exe, "--seed", str(args.seed), "--blender", args.blender])
             (folder / "replay.txt").write_text(replay + "\n")

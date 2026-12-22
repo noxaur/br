@@ -405,7 +405,8 @@ def main():
             check(args, Path(tmp))
         except Exception:
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            out = tempfile.mkdtemp(prefix=f"shader-groups-{SEED}-", dir=args.artifacts)
+            from saved_artifacts import failure_dir
+            out = failure_dir(args.artifacts, f"shader-groups-{SEED}-")
             shutil.copytree(tmp, out, dirs_exist_ok=True)
             print(f"artifacts {out}\nreplay {shlex.join([sys.executable, *sys.argv])}", file=sys.stderr)
             raise

@@ -53,9 +53,9 @@ writes travels back.
 Every job extracts `git archive SHA` into a fresh private scratch directory, so uncommitted edits
 in this checkout can neither leak into a job nor be touched by one. tools/job_worker.py runs as
 `python3 tools/job_worker.py probe` or `python3 tools/job_worker.py run BACKEND TIMEOUT [ARGS...]`.
-Every job ships the controller's WORKER_FILES: the worker, tools/compute_queue.py and
-tools/contention.py it needs, and tools/job_cache.py and tools/job_fingerprint.py for its private
-executable cache. tools/corpus_host.py travels too when this checkout has it. A probe has no commit and runs them from an empty scratch root. A run always
+Every job ships the controller's WORKER_FILES. These include the worker, its queue dependencies
+(tools/compute_queue.py, tools/contention.py and tools/hrid.py) and the private executable cache
+(tools/job_cache.py and tools/job_fingerprint.py). tools/corpus_host.py travels too when this checkout has it. A probe has no commit and runs them from an empty scratch root. A run always
 uses them, never the commit's own copies, so render, --check and --fixture jobs work the same on
 commits whose worker predates a fixture name, the cache or the worker itself (for example the Metal
 revision 00fbeda). They go to a separate private directory next to the commit, never over its files,
@@ -93,7 +93,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "tools/job_worker.py"
-WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py", "tools/job_cache.py",
+WORKER_FILES = (WORKER, "tools/compute_queue.py", "tools/contention.py", "tools/hrid.py", "tools/job_cache.py",
                 "tools/job_fingerprint.py")
 # Shipped when this checkout has it: host facts for probes and the corpus job's rules. Only a corpus job needs it.
 OPTIONAL_WORKER_FILES = ("tools/corpus_host.py",)

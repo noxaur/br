@@ -486,7 +486,8 @@ def main():
             if blender != "none":
                 live(render, blender, args, g, tmp)
         except (AssertionError, RuntimeError, subprocess.TimeoutExpired) as error:
-            dst = args.artifacts / "emitter-geometry" / str(args.seed)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(args.artifacts / "emitter-geometry", f"{args.seed}-")
             replay = shlex.join(["python3", "tests/emitter_geometry.py", args.renderer, "--seed", str(args.seed),
                                  "--blender", blender, "--exporter", args.exporter])
             (tmp / "replay.txt").write_text(f"{replay}\n{error}\n")

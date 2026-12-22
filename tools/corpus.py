@@ -27,10 +27,10 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 import check
+import hrid
 import corpus_host as host
 from corpus_catalog import CatalogError, catalog, families, fetch, verified_dependency
 from corpus_images import compare, publish
@@ -612,7 +612,9 @@ def main():
     if runs.resolve() != runs:
         parser.error("unsafe run directory")
     runs.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
+    batch = os.environ.get("BR_TEST_BATCH", "")
+    prefix = f"run-batch{batch}-" if batch.isdecimal() else "run-"
+    folder = hrid.directory(runs, prefix)
     print(folder, flush=True)
     report = dict(schema=1, planned=len(ids)*len(backends), results=[], settings=vars(args),
                   source_sha256={str(p.relative_to(ROOT)): digest(p) for p in

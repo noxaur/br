@@ -13,7 +13,7 @@ probe prints one JSON object: the backends this machine runs, waiting plus runni
 queue slot, and current load as fractions of capacity, for example
   {"backends": ["cpu", "cuda"], "queue": {"cpu": 0, "gpu": 1}, "load": {"cpu": 0.12, "gpu": 0.0}}
 A machine without make or cargo reports no backends and says what is missing in "missing".
-It needs only tools/job_worker.py, tools/compute_queue.py and tools/contention.py.
+It needs only tools/job_worker.py, tools/compute_queue.py, tools/hrid.py and tools/contention.py.
 
 run builds the backend in the checkout that contains this file (the exact commit the transport
 prepared) and renders through the shared compute queue. With no render arguments after TIMEOUT it

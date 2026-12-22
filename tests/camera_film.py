@@ -303,7 +303,8 @@ def main():
             check(args, Path(tmp))
         except Exception:
             Path(args.artifacts).mkdir(parents=True, exist_ok=True)
-            dst = tempfile.mkdtemp(prefix=f"camera-film-{args.seed}-", dir=args.artifacts)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(args.artifacts, f"camera-film-{args.seed}-")
             shutil.copytree(tmp, dst, dirs_exist_ok=True)
             print("Replay", shlex.join([sys.executable, *sys.argv, "--seed", str(args.seed)]), "saved", dst)
             raise
