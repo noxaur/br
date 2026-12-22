@@ -31,6 +31,7 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 ## Media and geometry
 
+- Resolve the RTX 5060 CUDA timeout for `volume/implicit_volume` with both open boundaries active at 64 × 64, 32 spp, depth 9 and seed 237 within the existing 90-second corpus limit.
 - Resolve the CUDA `sequence1.br` timeout in `tests/medium_fields.py --seed 7519` on the RTX 5060 at 16 × 16, 256 spp, depth 4, without raising the 120-second limit.
 
 ## Workers

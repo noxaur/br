@@ -12,7 +12,7 @@
   | 32 | 0.04836 | 0.05196 | 0.04684 |
   | 256 | 0.03100 | 0.02768 | 0.04612 |
 
-  The 256-sample CUDA diagnostic was stopped after 12 minutes without an image.
+  On an RTX 5060 the 32-sample CUDA replay timed out after 90 seconds (exit 124). The 256-sample CUDA diagnostic was stopped after 12 minutes without an image.
 
 - Relative IOR assumes strictly nested constant dielectrics. Intersecting shells need separate evidence.
 - Sparse density indexes X fastest. Missing entries are vacuum. Each source sees the accumulated optical depth in front of it.
