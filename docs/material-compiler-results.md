@@ -126,9 +126,9 @@ scan passed the Metal replay.
   A diagnostic render isolated bright differences around spot lighting
   after glossy bounces. The scored run retains the original lights and
   Filter Glossy setting.
-- Implicit Volume exceeds the limit and remains an omission. The sediment
-  plane has degenerate volume bounds and the water has an open boundary.
-  The exporter retains surface shading and reports both limitations.
+- Implicit Volume originally omitted the sediment plane and open water.
+  The [boundary replay](medium-fields.md) now exports both without warnings.
+  The CPU image still exceeds the limit at 32 samples.
 - Raycast Visibility meets its RGB limit and still reports skipped Eevee
   light probes. The warning remains part of the score.
 

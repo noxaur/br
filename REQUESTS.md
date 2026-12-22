@@ -19,7 +19,7 @@
 - Implement wavelength-dependent transmission and verify the Principled dispersion spectrum against Cycles.
 - Match Cycles bump differentials for glass and displaced tangent-space normal maps.
 - Match the bright paths from `Ray Depth Spot light` with Filter Glossy 1 in `light_path_ray_depth`. The isolated lamp fails at seeds 237 and 1237. See [paired controls](docs/light-pairs.md).
-- Support volume boundaries on open water surfaces and degenerate volume-only sediment geometry where Cycles defines them.
+- Resolve the 32 spp image error in `volume/implicit_volume` with both sediment and water active (CPU RMSE 0.04836 against 0.04684 at 64 × 64, depth 9, seed 237).
 
 ## Cycles correctness
 
