@@ -2798,7 +2798,10 @@ impl Scene {
                 s.camera_media |= 1 << (slot - 1);
             }
         }
+        // A nonlinear hit clamp would clip the proposal weight itself.
+        // Keep cosine continuation whenever either path limit is active.
         if s.environment_poles
+            && s.hit_clamp.is_none_or(|limits| limits == [0., 0.])
             && s.environment_mapping.is_none()
             && !s.world_no_diffuse
             && let Some(im) = s.environment

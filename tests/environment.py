@@ -162,6 +162,14 @@ def sky_patch(renderer, root):
     close("diffuse sky patch", means(pixels), (expected,)*3, .08)
     assert min(pixels) > 0, "bright sky patch missed by an entire pixel"
 
+    # An unclipped unit contribution must stay at one under a unit clamp.
+    # Applying the clamp to proposal weights darkens this constant sky.
+    scene = root / "sky-clamp.br"
+    scene.write_text("camera 0 0 1 0 0 0 0 1 0 30\ntex sky 1 1 linear\nrow " +
+                     "3f800000"*3 + "\nworld 1 1 1 environment sky poles\nhit_clamp 1 0\n" +
+                     FLOOR.replace(".5 .75 1", "1 1 1"))
+    close("clamped sky", means(render(renderer, scene, 4, 256)), (1,)*3, 1e-5)
+
 
 def properties(renderer, root):
     sky_patch(renderer, root)
