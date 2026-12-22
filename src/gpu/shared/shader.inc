@@ -267,6 +267,7 @@ struct ShaderSurface {
     bool translucent, toon, glossyToon, ggxRefraction;
     float size, refraction;
     BR_VEC averageNormal;
+    float dataWeight;
     int hairKind;
     BR_VEC hairParams, hairMajor;
     float hairIor, hairOffset;
@@ -725,6 +726,8 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         BR_VEC white = {1,1,1};
         weights[count - 1] = white;
         BR_VEC avgN = {};
+        float dataWeight = 0;
+        bool diffuseOnly = true;
         BR_VEC diffuse = {}, tint = {}, le = {}, holdout = {};
         float total = 0;
         for (int i = count - 1; i >= 0; --i) {
@@ -796,7 +799,13 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17 || kind==18)
                     nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 BR_VEC n=shaderNormal(arg.w,r);
-                avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
+                float normalWeight=nw.x+nw.y+nw.z;
+                bool diffuseLeaf=kind==1 || kind==17;
+                diffuseOnly=diffuseOnly && (diffuseLeaf || kind==2);
+                if(!diffuseLeaf || normalWeight/3>=1e-5f) {
+                    avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*normalWeight;
+                    dataWeight+=normalWeight/3;
+                }
             }
         }
         result = ShaderSurface{};
@@ -804,6 +813,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
                            lower(higher(le.z,-1e12f),1e12f)};
         result.transparent = tint;
+        result.dataWeight=diffuseOnly ? dataWeight : 0;
         result.holdout = holdout;
         result.metallic = -1;
         result.attenuation = white;

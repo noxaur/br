@@ -38,22 +38,27 @@ BR_FN int emitterGroup(BR_FRAME data,int i) {
 // -1: full holdout, 0: keep this surface, 1: continue through it, 2: the sample scatters at a
 // surface below the Alpha Threshold (kernel/film/data_passes.h): its first-sample depth stays
 // there and it writes no normal. u picks the transparent closure with its weight.
-BR_FN int filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv,
+struct FilmDataHit { int action; BR_VEC weight; };
+BR_FN FilmDataHit filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 uv,
                       BR_VEC p, BR_VEC d, float dp, ShaderPath path, float threshold, int crossings, float u) {
-    if(!(int(data[5].z)&1024)) return 0;
+    if(!(int(data[5].z)&1024)) return FilmDataHit{0,{}};
     auto entry=data[BR_BITS(data[0].w)+ntri+h];
     int code=BR_BITS(entry.x);
-    if(!code) return 0;
+    if(!code) return FilmDataHit{0,{}};
     BR_VEC zero={};
     ShaderSurface lobe=shaderSurface(data+code,data+BR_BITS(data[4].w),corners,BR_BITS(entry.y),
         uv,p,shaderContext(data+6+4*h,corners,BR_BITS(entry.y),uv,d,dp,path),zero,-1,0,zero);
-    if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return -1;
+    if(lobe.holdout.x==1 && lobe.holdout.y==1 && lobe.holdout.z==1) return FilmDataHit{-1,{}};
     float transparency=filmMeanRGB(lobe.transparent);
-    if(threshold>0 && transparency>1-threshold) {
-        if(crossings+1>=int(fabs(entry.w))) return -1;
-        return u<transparency ? 1 : 2;
+    BR_VEC t=lobe.transparent;
+    float alpha=filmMeanRGB(BR_VEC{lower(higher(1-t.x,0),1),lower(higher(1-t.y,0),1),lower(higher(1-t.z,0),1)});
+    if(alpha<threshold) {
+        if(crossings+1>=int(fabs(entry.w))) return FilmDataHit{-1,{}};
+        float probability=lobe.dataWeight>0 ? transparency/lobe.dataWeight : transparency;
+        if(u<1-probability) return FilmDataHit{2,{}};
+        return FilmDataHit{1,lobe.transparent*(1.f/probability)};
     }
-    return 0;
+    return FilmDataHit{0,{}};
 }
 BR_FN int filmRole(BR_FRAME data,int i) {
     return i>=0 && (int(data[5].z)&4096) ? int(data[BR_BITS(data[3].w)-1-i].w)&48 : 0;
