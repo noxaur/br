@@ -421,8 +421,7 @@ int sampleEmitter(device const float4 *em,float u,float v,thread float2 &lb,thre
     float c0=lo ? em[lo].x : 0.f, span=em[1+lo].x-c0;
     u=span>0 ? min((u-c0)/span,0.99999994f) : 0.f;
     int li=as_type<int>(em[1+lo].y);
-    float su=sqrt(u);
-    lb=float2(su*(1-v),su*v);
+    lb=float2(u,v);
     density=em[1+lo].z;
     return li;
 }
@@ -887,14 +886,15 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         strata(key,mask,uint(s),0x28000000u+uint(bounce)+shift,u,v);
         int li=sampleEmitter(data+table,u,v,lb,density);
         device const float4 *lt=tris+4*li;
-        float3 l=lt[0].xyz+(lt[1].xyz-lt[0].xyz)*lb.x+(lt[2].xyz-lt[0].xyz)*lb.y-x;
+        EmitterPoint ep=emitterPoint(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,x,lb.x,lb.y,density);
+        lb=float2(ep.u,ep.v);
+        float3 l=ep.offset;
         float r2=dot(l,l);
         if(r2>0) {
             float r=sqrt(r2),limit=r*1.001f;
             l/=r;
-            float facing=abs(dot(triNormal(lt),l));
             int k=LIGHT_HIT(x,l,limit);
-            if(facing>0 && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k<0 || k==li || limit>=r)) {
+            if(ep.pdf>0 && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k<0 || k==li || limit>=r)) {
                 device const float4 *maps=lights+5*j.nlight;
                 int special=as_type<int>(lt[3].w);
                 float3 e;
@@ -913,7 +913,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
 #endif
                               corners,media,nmAll,nmOut,crossings,x,l,r,inside,0,nullptr,li,false,path,emitterGroup(data,li));
 #endif
-                sum+=volumeClamp(attenuate(e,tr)*((receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))*facing/(density*r2)),pathWeight,cap);
+                sum+=volumeClamp(attenuate(e,tr)*((receiver>=0 ? max(0.f,dot(d,l))*.31830988618f : phaseEval(m,x,dot(d,l)))/ep.pdf),pathWeight,cap);
             }
         }
     }
@@ -1555,7 +1555,8 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 p.distance=pathDistance-dist+t;
                 float3 le=emittedAt(data,corners,j.ntri,lamp,bary,d,p,rayDP+t*rayDD);
                 if(em && !noMis) {
-                    float pdf=emitterDensity(em,lamp)*p.distance*p.distance/abs(dot(hitNormal(tris+4*lamp,d),d));
+                    device const float4 *lt=tris+4*lamp;
+                    float pdf=emitterPdf(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,o-d*(pathDistance-dist),d,p.distance,emitterDensity(em,lamp));
                     le*=misPower(bsdfPdf,pdf);
                 }
                 sum+=capHit(weight*le,cap);
@@ -1571,8 +1572,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     // Triangles missing from the table (zero probability) keep full weight.
                     float density=emitterDensity(em,i);
                     if(density>0) {
-                        float facing=abs(dot(hitNormal(tris+4*i,d),d));
-                        le*=misPower(bsdfPdf,density*pathDistance*pathDistance/facing);
+                        device const float4 *lt=tris+4*i;
+                        float pdf=emitterPdf(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,o-d*(pathDistance-dist),d,pathDistance,density);
+                        le*=misPower(bsdfPdf,pdf);
                     }
                 }
                 sum+=capHit(weight*le,cap);
@@ -2448,12 +2450,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 int li=sampleEmitter(em,u,v,lb,density);
                 // A Map Range emitter is evaluated where it is sampled; a dark point needs no shadow ray.
                 device const float4 *lt=tris+4*li;
-                float3 l=lt[0].xyz+(lt[1].xyz-lt[0].xyz)*lb.x+(lt[2].xyz-lt[0].xyz)*lb.y-o;
+                EmitterPoint ep=emitterPoint(lt[0].xyz,lt[1].xyz,lt[2].xyz,lt[1].w,o,lb.x,lb.y,density);
+                lb=float2(ep.u,ep.v);
+                float3 l=ep.offset;
                 float r2=dot(l,l),r=sqrt(r2);
-                l/=r;
-                float3 e=li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
+                if(r>0) l/=r;
+                float3 e=ep.pdf>0 && li!=exitIndex ? emittedAt(data,corners,j.ntri,li,lb,l,lightPath(path,path.transparent,r,false)) : float3(0);
                 if(max3(e.x,e.y,e.z)>0) {
-                    float facing=abs(dot(triNormal(lt),l)),cosine=ms.hair.kind ? 1.f : dot(n,l);
+                    float cosine=ms.hair.kind ? 1.f : dot(n,l);
                     float shadow=mapped && cosine>0 ? (glossyOnly ? bumpHemisphere(ns,n,l) : bumpShadowing(ns,n,l)) : 1.f;
                     // Visible when the closest hit up to just past the sample is the sampled triangle itself,
                     // or lies at or beyond the sample (the sample missed by rounding at an edge). A blocker any
@@ -2462,9 +2466,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     float limit=r*1.001f;
                     float2 uv;
                     int k=-1;
-                    if(r2>0 && facing>0 && cosine>0 && shadow>0 && (!(index || mapped) || dot(ng,l)>0) &&
+                    if(r2>0 && cosine>0 && shadow>0 && (!(index || mapped) || dot(ng,l)>0) &&
                        (emitterGroup(data,li) || (k=LIGHT_HIT(o,l,limit))<0 || k==li || limit>=r)) {
-                        float lp=density*r2/facing;
+                        float lp=ep.pdf;
                         float3 f;
                         float bp;
                         if(principled) {

@@ -1074,7 +1074,7 @@ impl World<'_> {
             e.color * map.eval(blue)
         })
     }
-    /// A point on a two-sided mesh emitter, its area density and emitted radiance.
+    /// Emitter position, solid-angle density and radiance. A missed span returns black.
     fn emitter_point(
         &self,
         table: &Emitters,
@@ -1086,9 +1086,19 @@ impl World<'_> {
         let (k, u) = table.pick(u);
         let index = table.triangles[k];
         let tri = &self.scene.triangles[index];
-        let (u, v) = emitters::barycentrics(u, v);
+        let (p, u, v) = if tri.curve_flags >= 2 {
+            let (axis, width) = emitters::cone(tri, origin);
+            let d = direction_about(axis, 1. - width * u, v);
+            let Some((r, u, v)) = tri.curve_hit(origin, d).filter(|h| h.0 > 0.) else {
+                return (index, origin, 0., V::ZERO);
+            };
+            (origin + d * r, u, v)
+        } else {
+            let (u, v) = emitters::barycentrics(u, v);
+            (tri.a + tri.e1 * u + tri.e2 * v, u, v)
+        };
         let h = Hit { index, t: 0., u, v };
-        let direction = tri.a + tri.e1 * u + tri.e2 * v - origin;
+        let direction = p - origin;
         let path = PathState {
             depth: path.depth + 1,
             length: direction.length(),
@@ -1121,7 +1131,18 @@ impl World<'_> {
                     self.emitted(e, tri, h, direction.unit(), 0., path)
                 })
         };
-        (index, tri.a + tri.e1 * u + tri.e2 * v, table.density[k], e)
+        (
+            index,
+            p,
+            emitters::solid_angle_pdf(
+                tri,
+                table.density[k],
+                origin,
+                direction.unit(),
+                direction.length(),
+            ),
+            e,
+        )
     }
     /// One light sample of the emissive triangles, without the path
     /// throughput, weighted by the power heuristic against BSDF sampling.
@@ -1150,11 +1171,13 @@ impl World<'_> {
             return V::ZERO;
         }
         let dir = w * r.recip();
-        // Two-sided emitter: either face counts.
-        let facing = t.normal.dot(dir).abs();
         let spherical = bsdf.is_some_and(|b| b.hair.is_some());
         let cosine = if spherical { 1. } else { at.n.dot(dir) };
-        if facing <= 0. || cosine <= 0. || at.smooth && at.ng.dot(dir) <= 0. {
+        if !density.is_finite()
+            || density <= 0.
+            || cosine <= 0.
+            || at.smooth && at.ng.dot(dir) <= 0.
+        {
             return V::ZERO;
         }
         let Some(pass) = self.shadow(
@@ -1201,7 +1224,7 @@ impl World<'_> {
         } else {
             f
         };
-        let light_pdf = density * r2 / facing;
+        let light_pdf = density;
         let mut le = e * f * (cosine * shadow * mis(light_pdf, bsdf_pdf) / light_pdf);
         if self.shadow_glass || MEDIA && at.inside != 0 {
             le = le * pass;
@@ -1445,8 +1468,8 @@ impl World<'_> {
                 if hidden & kind == 0 && r2 > 0. && r2.is_finite() && e != V::ZERO {
                     let r = r2.sqrt();
                     let dir = w * r.recip();
-                    let facing = s.triangles[i].normal.dot(dir).abs();
-                    if facing > 0.
+                    if density > 0.
+                        && density.is_finite()
                         && let Some(pass) = self.shadow(
                             ShadowRay {
                                 path,
@@ -1461,10 +1484,7 @@ impl World<'_> {
                         )
                     {
                         let tr = medium::transmittance(self.media(0), x, dir, r) * pass;
-                        sum = sum
-                            + contribution(
-                                e * tr * (angular(d.dot(dir)) * facing / (density * r2)),
-                            );
+                        sum = sum + contribution(e * tr * (angular(d.dot(dir)) / density));
                     }
                 }
             }
@@ -2776,8 +2796,13 @@ impl World<'_> {
                             ..state.path
                         };
                         let le = self.emitted(e, tri, h, d, dp + h.t * spread, path);
-                        let pdf = self.emitters.density_of(h.index) * path.length.powi(2)
-                            / tri.geometric(d).dot(d).abs();
+                        let pdf = emitters::solid_angle_pdf(
+                            tri,
+                            self.emitters.density_of(h.index),
+                            o - d * prior_distance,
+                            d,
+                            path.length,
+                        );
                         let w = state.mesh_pdf.map_or(1., |p| mis(p, pdf));
                         light = light + cap_hit(throughput * le * w, limit);
                     }
@@ -2950,8 +2975,14 @@ impl World<'_> {
                 if let Some(pdf) = state.mesh_pdf
                     && density > 0.
                 {
-                    let facing = geometric.dot(d).abs();
-                    le = le * mis(pdf, density * (prior_distance + h.t).powi(2) / facing);
+                    let light_pdf = emitters::solid_angle_pdf(
+                        tri,
+                        density,
+                        o - d * prior_distance,
+                        d,
+                        prior_distance + h.t,
+                    );
+                    le = le * mis(pdf, light_pdf);
                 }
                 light = light + cap_hit(throughput * le, limit);
             }

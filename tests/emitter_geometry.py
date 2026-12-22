@@ -9,7 +9,7 @@ Position, Radius and Random, point attributes, and Generated coordinates, which 
 
 A second scene hides an emitter and a black slab from the camera above a diffuse floor. The emitter's shadow
 linking collection excludes the slab, so the floor under it stays lit. Without the link it is black.
-Without Blender only the hand-written shadow linking scene runs.
+Without Blender the CLI shadow-linking and analytic light sampling scenes run.
 """
 import argparse
 import json
@@ -210,6 +210,49 @@ def frozen_scene(g, state):
     text += "tri lamp -.3 -.3 0 .3 -.3 0 0 -.1 0 n 0 0 1 0 0 1 0 0 1\nendasset\n"
     text += f"object 1{emitter} nocamera\ninstance emitter 1 0 0 0 0 1 0 0 0 0 1 {fmt(link['height'])}\nobject -1\n"
     return text
+
+
+def analytic_lights(render, seed, tmp):
+    # Tiny sources illuminate a white floor viewed from below the lights.
+    # A sphere on axis integrates to L * (radius / distance)^2. The short
+    # strand projects to a trapezoid of area length * (r0 + r1), up to a
+    # small perspective correction at these distances.
+    base = """camera 0 0 1 0 0 0 0 1 0 .01
+world 0 0 0
+mat floor 1 1 1
+tri floor -4 -4 0 4 -4 0 4 4 0
+tri floor -4 -4 0 4 4 0 -4 4 0
+mat light 0 0 0 emission 10000 5000 2500
+"""
+    def check(name, shape, expected, samples, tolerance):
+        path = tmp / f"{name}.br"
+        path.write_text(base+shape+"\n")
+        pixels = render.file(path, 8, 8, samples, 2, seed)
+        for channel in range(3):
+            got = sum(p[channel] for p in pixels)/len(pixels)
+            if not math.isclose(got, expected/(2**channel), abs_tol=tolerance/(2**channel)):
+                raise AssertionError(f"{name} channel {channel}: got {got}, expected {expected/(2**channel)}")
+        if expected and any(p[0] <= 0 for p in pixels):
+            raise AssertionError(f"{name}: missed emitter for an entire pixel")
+    sphere = "sphere light 0 0 2 .02"
+    check("small-sphere", sphere, 1, 64, .006)
+    check("round", "strand light 8 2 0 -.04 2 .02 0 .04 2 .02 round", 8/math.pi, 512, .075)
+    check("taper", "strand light 8 2 0 -.04 2 .01 0 .04 2 .03 round", 8/math.pi, 512, .09)
+    # Large enough that a BSDF can find it often. This checks both MIS weights.
+    check("large-sphere", "sphere light 0 0 2 1", 2500, 1024, 12)
+    # Red sphere plus a green triangle of area .002, centered near x=.5.
+    # The latter projects with two cosine factors, one on each surface.
+    mixed = tmp / "mixed.br"
+    mixed.write_text(base.replace("10000 5000 2500", "10000 0 0")+sphere+"\n"
+                     "mat green 0 0 0 emission 0 10000 0\n"
+                     "tri green .45 -.013333 2 .55 -.013333 2 .5 .026667 2\n")
+    pixels = render.file(mixed, 8, 8, 512, 2, seed)
+    for c, target in enumerate((1, 80/(math.pi*4.25**2), 0)):
+        got = sum(p[c] for p in pixels)/len(pixels)
+        if not math.isclose(got, target, abs_tol=.012):
+            raise AssertionError(f"mixed emitter channel {c}: {got} vs {target}")
+    blocker = "mat dark 0 0 0\ntri dark -1 -1 1.5 1 -1 1.5 0 1 1.5"
+    check("blocked", sphere+"\n"+blocker, 0, 64, 1e-6)
 
 
 def frozen(render, g, seed, tmp):
@@ -482,6 +525,7 @@ def main():
     with Render(args.renderer) as render, tempfile.TemporaryDirectory(prefix="br-emitter-geometry-") as work:
         tmp = Path(work)
         try:
+            analytic_lights(render, args.seed, tmp)
             frozen(render, g, args.seed, tmp)
             if blender != "none":
                 live(render, blender, args, g, tmp)

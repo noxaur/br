@@ -6315,8 +6315,8 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
     CLAMP_FACTS["surfaces"][name] = "curves on " + ob.name
     radii = data.attributes.get("radius")
     segments = sum(max(c.points_length - 1, 0) for c in data.curves)
-    # Keep sampled mesh lights for small emissive tubes. Analytic round
-    # segments have no triangle area for the mesh light distribution.
+    # Preserve small emissive tube meshes and their existing shading normals.
+    # Large round segments participate in direct lighting analytically.
     native = not ribbon and (" emission " not in mats[name] or segments * 16 > MODERN_TRIANGLES)
     if native:
         sides, divisions = 8, 8

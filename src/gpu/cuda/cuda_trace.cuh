@@ -272,8 +272,7 @@ __device__ __forceinline__ int sampleEmitter(const V* em, float u, float v, floa
   float c0 = lo ? em[lo].x : 0.0f, span = em[1 + lo].x - c0;
   u = span > 0.0f ? fminf((u - c0) / span, 0.99999994f) : 0.0f;
   int li = __float_as_int(em[1 + lo].y);
-  float su = sqrtf(u);
-  lb = make_float2(su * (1 - v), su * v);
+  lb = make_float2(u,v);
   density = em[1 + lo].z;
   return li;
 }
@@ -703,15 +702,16 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     sobol2(key, mask, (unsigned)s, 0x28000000u + (unsigned)b + shift, u, v);
     int li = sampleEmitter(data + table, u, v, lb, density);
     const V* lt = data + 6 + 4 * li;
-    P3 l = mk(lt[0]) + (mk(lt[1])-mk(lt[0])) * lb.x + (mk(lt[2])-mk(lt[0])) * lb.y - x;
+    EmitterPoint sample=emitterPoint(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,x,lb.x,lb.y,density);
+    lb=make_float2(sample.u,sample.v);
+    P3 l=sample.offset;
     float r2 = dot(l, l);
     if (r2 > 0.0f) {
       float r = sqrtf(r2), t;
       l = l * (1.0f / r);
-      float facing = fabsf(dot(triNormal(lt), l));
       float2 uv;
       int k = trace(scene, x, l, r * 1.001f, false, t, uv, true);
-      if (facing > 0.0f && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k < 0 || k == li || t >= r)) {
+      if (sample.pdf>0 && !rayHidden(data,li,receiver>=0 ? 2 : 64) && (emitterGroup(data,li) || k < 0 || k == li || t >= r)) {
         int special = __float_as_int(lt[3].w);
         P3 e;
         if (special < 0 && corners[3*(-special-1)].w == 2) {
@@ -724,7 +724,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
         P3 tr = transmittance(media, nmOut, x, l, r);
         if (passOn)
           tr = tr * lightPass(scene, job.ntri, crossings, data + 6, corners, media, nmAll, nmOut, x, l, r, inside, 0, nullptr, li,false,path,emitterGroup(data,li));
-        sum = sum + volumeClamp(attenuate(e, tr) * (angular(dot(d, l)) * facing / (density * r2)),pathWeight,cap);
+        sum = sum + volumeClamp(attenuate(e, tr) * (angular(dot(d, l)) / sample.pdf),pathWeight,cap);
       }
     }
   }
@@ -1383,7 +1383,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       q.distance=pathDistance-t+distance;
       P3 le=emittedAt(data,corners,job.ntri,lamp,bary,d,q,rayDP+distance*rayDD);
       if (em && !noMis) {
-        float pdf=emitterDensity(em,lamp)*q.distance*q.distance/fabsf(dot(hitNormal(tri+4*lamp,d),d));
+        const V* lt=tri+4*lamp;
+        float pdf=emitterPdf(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,o-d*(pathDistance-t),d,q.distance,emitterDensity(em,lamp));
         le=le*misPower(bsdfPdf,pdf);
       }
       L=L+capHit(T*le,cap);
@@ -1399,8 +1400,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // Triangles missing from the table (zero probability) keep full weight.
         float density = emitterDensity(em, h);
         if (density > 0.0f) {
-          float facing = fabsf(dot(hitNormal(tri + 4 * h, d), d));
-          le = le * misPower(bsdfPdf, density * pathDistance * pathDistance / facing);
+          const V* lt=tri+4*h;
+          float pdf=emitterPdf(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,o-d*(pathDistance-t),d,pathDistance,density);
+          le = le * misPower(bsdfPdf,pdf);
         }
       }
       L = L + capHit(T * le, cap);
@@ -2022,7 +2024,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         P3 tl = target.w;
         float ratio = target.ratio;
         float d2 = dot(tl, tl), dist = sqrtf(d2);
-        P3 wl = tl * (1.0f / dist);
+        P3 wl = tl * (dist>0 ? 1.0f / dist : 0.f);
         float c = (ms.hair.kind ? 1.0f : dot(n, wl)) * target.projection, ts;
         if (pair) c /= l ? pmf1 : pmf0;
         if (ratio > 0.0f) {
@@ -2169,13 +2171,15 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       float density;
       int li = sampleEmitter(em, u, v, lb, density);
       // A Map Range emitter is evaluated where it is sampled; a dark point needs no shadow ray.
-      P3 le1 = mk(tri[4 * li + 1]) - mk(tri[4 * li]), le2 = mk(tri[4 * li + 2]) - mk(tri[4 * li]);
-      P3 tl = mk(tri[4 * li]) + le1 * lb.x + le2 * lb.y - p;
+      const V* lt=tri+4*li;
+      EmitterPoint sample=emitterPoint(mk(lt[0]),mk(lt[1]),mk(lt[2]),lt[1].w,p,lb.x,lb.y,density);
+      lb=make_float2(sample.u,sample.v);
+      P3 tl=sample.offset;
       float d2 = dot(tl, tl), dist = sqrtf(d2);
-      P3 wl = tl * (1.0f / dist);
-      P3 e = li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
+      P3 wl = tl * (dist>0 ? 1.0f / dist : 0.f);
+      P3 e = sample.pdf>0 && li != exitIndex ? emittedAt(data, corners, job.ntri, li, lb, wl, lightPath(path,crossings,dist,false)) : mk(0, 0, 0);
       if (fmaxf(e.x, fmaxf(e.y, e.z)) > 0.0f) {
-        float facing = fabsf(dot(norm(cross(le1, le2)), wl)), c = ms.hair.kind ? 1.0f : dot(n, wl);
+        float c = ms.hair.kind ? 1.0f : dot(n, wl);
         float shadow = mapped && c > 0.0f ? (glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) : 1.0f, ts;
         float2 suv;
         // Visible when the closest hit up to just past the sample is the sampled triangle itself, or
@@ -2183,9 +2187,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         // distance in front of the emitter is the closest hit, so it shadows without a margin.
         // A closest shadow query: noshadow triangles are passed through.
         int k;
-        if (d2 > 0.0f && facing > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
+        if (d2 > 0.0f && c > 0.0f && shadow > 0.0f && !((index || mapped) && dot(ng, wl) <= 0) &&
             (emitterGroup(data,li) || (k = trace(scene, p, wl, dist * 1.001f, false, ts, suv, true)) < 0 || k == li || ts >= dist)) {
-          float lp = density * d2 / facing;
+          float lp = sample.pdf;
           P3 f;
           float bp;
           if (principled) {
