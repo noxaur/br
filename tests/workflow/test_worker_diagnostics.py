@@ -51,7 +51,7 @@ class WorkerBuildDiagnostics(unittest.TestCase):
         self.tmp = Path(folder.name)
         self.root = self.tmp / "checkout"
         (self.root / "tools").mkdir(parents=True)
-        for name in ("job_worker.py", "compute_queue.py", "contention.py"):
+        for name in ("job_worker.py", "compute_queue.py", "contention.py", "hrid.py"):
             shutil.copy(ROOT / "tools" / name, self.root / "tools" / name)
         queue = self.tmp / "queue"
         queue.mkdir(mode=0o700)

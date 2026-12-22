@@ -424,7 +424,8 @@ def main():
             except (AssertionError, OSError, subprocess.TimeoutExpired) as failure:
                 failures = Path(os.environ.get("ARTIFACTS") or REPO / "build/blackbox-failures")
                 failures.mkdir(parents=True, exist_ok=True)
-                destination = Path(tempfile.mkdtemp(prefix=f"rectangle-{args.seed}-{index}-", dir=failures))
+                from saved_artifacts import failure_dir
+                destination = failure_dir(failures, f"rectangle-{args.seed}-{index}-")
                 shutil.copytree(directory, destination, dirs_exist_ok=True)
                 replay = shlex.join([sys.executable, str(SCRIPT), str(args.renderer), "--blender", args.blender,
                                      "--seed", str(args.seed), "--case-index", str(index)] + (["--smooth"] if args.smooth else []))

@@ -19,9 +19,9 @@ import shlex
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 import check
+import hrid
 import corpus_catalog as catalog
 import corpus_images
 
@@ -75,7 +75,7 @@ def index(key):
         return dict(error=str(exc))
 
 
-def batch(out, keys, devices, flags, ingest, log, verbose, report):
+def batch(out, number, keys, devices, flags, ingest, log, verbose, report):
     """Run one batch of scenes through tools/corpus.py and file its scenes under the matrix folder out."""
     cmd = [sys.executable, "tools/corpus.py", "run", *keys, "--compact", "--timeout", "900", *flags]
     if ingest:
@@ -88,7 +88,10 @@ def batch(out, keys, devices, flags, ingest, log, verbose, report):
     offset = log.tell()
     first = ""
     try:
-        with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=None if verbose else log,
+        # Adoption removes the directory. Never reuse a path that a live
+        # status reader may still be following from an earlier report.
+        env = dict(os.environ, BR_TEST_BATCH=str(number))
+        with subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=None if verbose else log,
                               text=True, errors="replace") as proc:
             first = proc.stdout.readline().strip()
             print(first, file=log, flush=True)
@@ -246,7 +249,7 @@ def run(args):
             raise ValueError(f"{out} and {RUNS} are on different filesystems")
     else:
         RUNS.mkdir(parents=True, exist_ok=True)
-        out = Path(tempfile.mkdtemp(prefix="matrix-", dir=RUNS))
+        out = hrid.directory(RUNS, "matrix-")
     try:
         with (out / "report.json").open("x"):  # one scene report per folder, and never another's
             pass
@@ -254,7 +257,8 @@ def run(args):
         raise ValueError(f"{out} already has a scene report") from None
     if args.verbose:
         print("Scene dashboard:", out / "index.html", flush=True)
-    report = dict(schema=1, planned=len(ids)*len(backends), results=[], sources={},
+    os.environ["BR_TEST_RUN"] = "run-" + out.name.split("-", 1)[-1]
+    report = dict(schema=1, run=out.name, planned=len(ids)*len(backends), results=[], sources={},
                   reference="fresh Cycles / linear RGB", criterion="RMSE <= 0.02 + 0.20 * reference RMS",
                   settings=dict(spp=32, seed=237, depth=9, size=64, reference_spp=32, reference_seed=237,
                                 backend=backends), problems=[])
@@ -306,13 +310,15 @@ def matrix(args, ids, groups, core, out, report, blends, log):
         corpus_images.publish(out, report)
         summarize(out, report, args.verbose)
         return int(strict or bool(problems))
+    number = 0
     for ingest in (False, True):
         selection = [key for key in ids if (key not in core) == ingest]
         for offset in range(0, len(selection), BATCH):
             keys = selection[offset:offset+BATCH]
             for devices, flags in groups:
                 try:
-                    rows, kept = batch(out, keys, devices, flags, ingest, log, args.verbose, report)
+                    number += 1
+                    rows, kept = batch(out, number, keys, devices, flags, ingest, log, args.verbose, report)
                 except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
                     problems.append(f"{keys[0]} batch on {devices}: {exc}")
                     print("FAIL", problems[-1], file=log, flush=True)

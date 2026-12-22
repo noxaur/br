@@ -18,6 +18,7 @@ from corpus_images import read as read_image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from tools import hrid
 from tools.compute_queue import admitted
 
 PHASES = ("collections", "objects", "lights", "nodes", "links", "sampling", "images",
@@ -452,7 +453,7 @@ def main():
         out.mkdir(parents=True, exist_ok=args.resume)
     else:
         (ROOT / "build").mkdir(exist_ok=True)
-        out = Path(tempfile.mkdtemp(prefix="diagnose-", dir=ROOT / "build"))
+        out = hrid.directory(ROOT / "build", "diagnose-")
     print(out / "report.json", flush=True)
     if (out / ".lock").is_symlink():
         p.error("invalid output lock")

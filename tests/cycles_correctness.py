@@ -381,10 +381,10 @@ def main():
         keep = args.save
         if bad and not keep:
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            keep = Path(tempfile.mkdtemp(prefix="cycles-correctness-%d-" % args.seed, dir=args.artifacts))
-            keep.rmdir()
+            from saved_artifacts import failure_dir
+            keep = failure_dir(args.artifacts, "cycles-correctness-%d-" % args.seed)
         if keep:
-            shutil.copytree(tmp, keep)
+            shutil.copytree(tmp, keep, dirs_exist_ok=args.save is None)
             replay = shlex.join(["python3", "tests/cycles_correctness.py", str(args.exe), "--seed", str(args.seed)]
                                 + (["--strict"] if args.strict else []) + (["--only", args.only] if args.only else []))
             (keep / "failure.json").write_text(json.dumps(dict(record, replay=replay), indent=1, allow_nan=False) + "\n")

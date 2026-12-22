@@ -125,7 +125,7 @@ class Transport(unittest.TestCase):
         (repo / "tools").mkdir(parents=True)
         (repo / "scenes").mkdir()
         git(repo, "init", "-q")
-        for name in ("compute_queue.py", "contention.py"):
+        for name in ("compute_queue.py", "contention.py", "hrid.py"):
             shutil.copy(ROOT / "tools" / name, repo / "tools" / name)
         (repo / "scenes" / "a.br").write_text("one")
         (repo / "tests").mkdir()
@@ -357,7 +357,7 @@ class Transport(unittest.TestCase):
     def test_worker_ships_the_cache_modules(self):
         jt.local_probe(20)
         jt.run(None, self.sha, "cpu", [], 30)
-        expected = ["compute_queue.py", "contention.py", "job_cache.py", "job_fingerprint.py", "job_worker.py"]
+        expected = ["compute_queue.py", "contention.py", "hrid.py", "job_cache.py", "job_fingerprint.py", "job_worker.py"]
         for worker in self.workers():
             self.assertEqual([n for n in worker["shipped"] if n.endswith(".py")], expected)
 

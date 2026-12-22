@@ -14,7 +14,11 @@ For a failure, start with the printed diagnostic and replay command. The test re
 
 Each reachable worker gets initial work on every eligible backend while fixtures last. Workers share the remaining queue. The local host runs its own checks, including [ingestion](ingestion.md) and live Cycles comparisons. Omarchy only dispatches. The [scene matrix](corpus.md) follows even if a fixture failed.
 
-Each run writes one new folder under `build/test-runs/`. A cold run can require several hours. Missing Blender skips local live checks. Use `--strict` to require prerequisites and all scene passes.
+Each run writes one new folder under `build/test-runs/`. For example, if `./br test start` prints `run-quiet-falcon`, use `./br test watch run-quiet-falcon` or `./br test failures run-quiet-falcon`. The summary, worker report and scene report share that ID. Saved local failures keep their seed and add the same word pair, with a numeric suffix for repeated failures. Older run IDs still work.
+
+Queue IDs identify individual jobs. Use the ID from `./br queue`, for example `./br queue cancel brisk-otter`.
+
+A cold run can require several hours. Missing Blender skips local live checks. Use `--strict` to require prerequisites and all scene passes.
 
 | In the run folder | Contents |
 | --- | --- |

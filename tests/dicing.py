@@ -357,7 +357,8 @@ def main():
 
 def save(args, folder, replay, failure):
     args.artifacts.mkdir(parents=True, exist_ok=True)
-    dst = tempfile.mkdtemp(prefix=f"dicing-{args.seed}-", dir=args.artifacts)
+    from saved_artifacts import failure_dir
+    dst = failure_dir(args.artifacts, f"dicing-{args.seed}-")
     replay = shlex.join(map(str, replay))
     if folder.is_dir():
         (folder / "replay.txt").write_text(f"{replay}\n{failure}\n")

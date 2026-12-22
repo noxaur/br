@@ -296,7 +296,8 @@ def main():
             check(args, Path(tmp))
         except Exception as exc:
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            dest = tempfile.mkdtemp(prefix=f"cycles-sampling-{args.seed}-", dir=args.artifacts)
+            from saved_artifacts import failure_dir
+            dest = failure_dir(args.artifacts, f"cycles-sampling-{args.seed}-")
             shutil.copytree(tmp, dest, dirs_exist_ok=True)
             replay = shlex.join([sys.executable, *sys.argv])
             (Path(dest) / "replay.txt").write_text(f"{replay}\n{exc}\n")

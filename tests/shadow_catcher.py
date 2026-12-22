@@ -9,7 +9,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 N = 24
@@ -371,7 +370,8 @@ if __name__ == "__main__":
         parser.add_argument("--blender", default=os.environ.get("BLENDER", "blender"))
         args = parser.parse_args()
         Path("build").mkdir(exist_ok=True)
-        folder = Path(tempfile.mkdtemp(dir="build", prefix=f"catcher-{args.seed}-")).resolve()
+        from saved_artifacts import failure_dir
+        folder = failure_dir("build", f"catcher-{args.seed}-").resolve()
         try:
             check(args, folder)
         except Exception:

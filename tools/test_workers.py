@@ -64,7 +64,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import dispatch  # noqa: E402
+from tools import dispatch, hrid  # noqa: E402
 
 BACKENDS = ("cpu", "cuda", "metal")
 MAX_FILE = 4 << 20
@@ -79,6 +79,7 @@ SNAPSHOT_TRACKED = ("src/*", "tests/*", "tools/*", "scenes/*.br", "Cargo.toml", 
                     "corpus/sources.json", "corpus/pilot.txt", "corpus/expanded.txt", "corpus/broad.txt")
 # Untracked paths workers may receive. Nothing else untracked ever leaves this machine.
 SNAPSHOT_UNTRACKED = (
+    "tools/hrid.py", "tests/saved_artifacts.py",
     "src/film/film_bridge.py", "tests/mixed_parity.py", "tests/mixed_parity/*.br", "tests/mixed_parity/*.json",
     "tests/medium_fields.py", "tests/surface_optics.py", "tests/shutter.py", "tests/production_film.py",
     "tests/camera_film.py", "tests/geometry_assets.py", "tests/ribbons.py", "tests/transport.py", "tests/shader_layers.py",
@@ -158,7 +159,7 @@ WEIGHT = {"blackbox": 6, "camera_shift": 5, "properties": 4, "dense": 4, "split_
           "cuda_fp64": 3, "glass_parity": 3, "scene_parity": 3, "sky_parity": 3}
 # Paths that change how every job is built or run.
 INFRA = ("tools/job_worker.py", "tools/job_transport.py", "tools/job_reverse.py", "tools/job_cache.py",
-         "tools/job_fingerprint.py", "tools/compute_queue.py", "tools/contention.py",
+         "tools/job_fingerprint.py", "tools/compute_queue.py", "tools/contention.py", "tools/hrid.py",
          "tools/cuda_preflight.py", "Makefile", "Cargo.toml", "Cargo.lock", "build.rs",
          "rust-toolchain.toml")
 CONTROLLER_FIX = ("Omarchy is the controller: make test builds and tests nothing here and needs a worker. "
@@ -633,6 +634,9 @@ def main(argv=None):
     controller = dispatch.is_omarchy()
     evidence = dict(schema=1, snapshot=None, live_requested=False, results=[])
 
+    if os.environ.get("BR_TEST_RUN"):
+        evidence["run"] = os.environ["BR_TEST_RUN"]
+
     def setup_error(message, status=2):
         say(message, sys.stderr)
         if opt.report and not opt.plan:
@@ -814,7 +818,7 @@ def main(argv=None):
     if board.failed or board.lost:
         logs = opt.report.parent if opt.report else ROOT / "build/test-runs"
         logs.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", dir=logs, prefix="workers-", suffix=".log", delete=False) as log:
+        with hrid.log_file(logs, "workers-") as log:
             for i, (backend, name, device, error) in enumerate(board.failed):
                 replay = shlex.join(["./br", "run", "--device", device, "--backend", backend,
                                      "--commit", sha, "--fixture", name])
