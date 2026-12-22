@@ -4,7 +4,7 @@ python3 tests/portal_emission.py RENDERER [--seed N] [--blender none] [--artifac
 
 Three strips sample the two texels and their midpoint. Every ray in each strip sees
 the same RGB, so Cycles, the hand-written scene and the exported scene must each
-match the analytic result. A separate diffuse bounce exercises the strength floor.
+match the analytic result. A diffuse bounce exercises the strength floor on both sides of each portal gate.
 """
 import argparse
 import json
@@ -50,6 +50,8 @@ def scene(g, depth, bounce=False):
         # A very large panel just above the camera covers virtually the whole
         # hemisphere seen by the diffuse receiver (miss probability < 1e-6).
         text += "mat wall .8 .6 .4\n" + plane("wall", 0)
+        for i in range(depth):
+            text += f"mat p{i} 1 1 1 portal 0 0 .05\n" + plane(f"p{i}", 4.1 + i*.15, -10000, 10000, h=10000)
         return text + plane("lamp", 5, -10000, 10000, .5, 10000)
     for i in range(depth):
         text += f"mat p{i} 1 1 1 portal 0 0 -.05\n" + plane(f"p{i}", 3 - i*.5)
@@ -97,13 +99,14 @@ cam.data.angle = math.radians(40)
 sc.collection.objects.link(cam)
 sc.camera = cam
 
-def surface(name, z, strips):
+bounce = g.get("bounce", False)
+def surface(name, z, strips, h=2):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     mat.node_tree.nodes.clear()
     for a, b, u in strips:
         mesh = bpy.data.meshes.new(name)
-        mesh.from_pydata([(a,-2,z),(b,-2,z),(b,2,z),(a,2,z)], [], [(0,1,2,3)])
+        mesh.from_pydata([(a,-h,z),(b,-h,z),(b,h,z),(a,h,z)], [], [(0,1,2,3)])
         obj = bpy.data.objects.new(name, mesh)
         sc.collection.objects.link(obj)
         obj.data.materials.append(mat)
@@ -112,7 +115,18 @@ def surface(name, z, strips):
     new = mat.node_tree.nodes.new
     return new, mat.node_tree.links.new, new("ShaderNodeOutputMaterial").inputs[0]
 
-new, link, out = surface("lamp", 0, g["strips"])
+if bounce:
+    sc.cycles.min_light_bounces = 8
+    sc.cycles.min_transparent_bounces = 8
+    sc.cycles.sample_clamp_indirect = 0
+    new, link, out = surface("wall", 0, [(-2,2,0)])
+    wall = new("ShaderNodeBsdfDiffuse")
+    wall.inputs["Color"].default_value = (.8,.6,.4,1)
+    link(wall.outputs[0], out)
+    new, link, out = surface("lamp", 5, [(-10000,10000,.5)], 10000)
+    bpy.data.materials["lamp"].cycles.emission_sampling = "NONE"
+else:
+    new, link, out = surface("lamp", 0, g["strips"])
 def op(mode, a, b):
     n = new("ShaderNodeMath")
     n.operation = mode
@@ -158,12 +172,14 @@ link(mix.outputs[0], out)
 
 for depth in range(max(g["depths"]) + 1):
     if depth:
-        new, link, out = surface("gate%d" % depth, 3.5 - depth*.5, [(-2,2,0)])
+        h = 10000 if bounce else 2
+        z = 4.1 + (depth-1)*.15 if bounce else 3.5 - depth*.5
+        new, link, out = surface("gate%d" % depth, z, [(-h,h,0)], h)
         gate = new("ShaderNodeBsdfRayPortal")
         add = new("ShaderNodeVectorMath")
         add.operation = "ADD"
         link(new("ShaderNodeNewGeometry").outputs["Position"], add.inputs[0])
-        add.inputs[1].default_value = (0,0,-.05)
+        add.inputs[1].default_value = (0,0,.05 if bounce else -.05)
         link(add.outputs["Vector"], gate.inputs["Position"])
         link(gate.outputs[0], out)
     if depth in g["depths"]:
@@ -173,29 +189,33 @@ for depth in range(max(g["depths"]) + 1):
         image = bpy.data.images.load(sc.render.filepath, check_existing=False)
         px = list(image.pixels)
         (tmp / f"{depth}.json").write_text(json.dumps([px[i:i+3] for i in range(0,len(px),image.channels)]))
-value.outputs[0].default_value = .5
-bpy.ops.wm.save_as_mainfile(filepath=str(tmp / "fractional.blend"))
-# Keep a genuinely unsupported branch to check the warning and atomic fallback.
-tree = decoy.id_data
-bad = tree.nodes.new("ShaderNodeMath")
-bad.operation = "SINH"
-tree.links.new(path.outputs["Transmission Depth"], bad.inputs[0])
-tree.links.new(bad.outputs[0], decoy.inputs["Color"])
-bpy.ops.wm.save_as_mainfile(filepath=str(tmp / "unsupported.blend"))
+if not bounce:
+    value.outputs[0].default_value = .5
+    bpy.ops.wm.save_as_mainfile(filepath=str(tmp / "fractional.blend"))
+    # Keep a genuinely unsupported branch to check the warning and atomic fallback.
+    tree = decoy.id_data
+    bad = tree.nodes.new("ShaderNodeMath")
+    bad.operation = "SINH"
+    tree.links.new(path.outputs["Transmission Depth"], bad.inputs[0])
+    tree.links.new(bad.outputs[0], decoy.inputs["Color"])
+    bpy.ops.wm.save_as_mainfile(filepath=str(tmp / "unsupported.blend"))
 '''
 
 
-def live(render, blender, args, g, tmp):
+def live(render, blender, args, g, tmp, bounce=False):
+    tmp.mkdir(exist_ok=True)
     script = tmp / "scene.py"
     script.write_text(BLENDER)
-    blender_run(blender, script, dict(g, tmp=str(tmp)), tmp, "spec")
+    blender_run(blender, script, dict(g, tmp=str(tmp), bounce=bounce), tmp, "spec")
     for depth in DEPTHS:
-        check(g, depth, json.loads((tmp / f"{depth}.json").read_text()), "Cycles")
+        check(g, depth, json.loads((tmp / f"{depth}.json").read_text()), "Cycles", bounce)
         path = tmp / f"{depth}.br"
         code, log, warnings = export(blender, args.exporter, tmp / f"{depth}.blend", path)
         if code or not path.is_file() or warnings:
             raise AssertionError(f"export failed or warned: {warnings or log[-800:]}")
-        check(g, depth, render.file(path, SIZE, SIZE, 4, 8, args.seed), "export")
+        check(g, depth, render.file(path, g["size"], g["size"], 4, 8, args.seed), "export", bounce)
+    if bounce:
+        return
     path = tmp / "fractional.br"
     code, log, warnings = export(blender, args.exporter, tmp / "fractional.blend", path)
     if code or not path.is_file() or warnings:
@@ -231,6 +251,10 @@ def main():
                 path = tmp / f"input-{depth}.br"
                 path.write_text(scene(g, depth))
                 check(g, depth, render.file(path, SIZE, SIZE, 4, 8, args.seed), "renderer")
+                if depth:
+                    bounced = tmp / f"bounce-{depth}.br"
+                    bounced.write_text(scene(g, depth, True))
+                    check(g, depth, render.file(bounced, 4, 4, 8, 8, args.seed), "diffuse bounce", True)
             bounce = tmp / "bounce.br"
             bounce.write_text(scene(g, 0, True))
             check(g, 0, render.file(bounce, 4, 4, 8, 8, args.seed), "diffuse bounce", True)
@@ -240,6 +264,7 @@ def main():
                 render.reject(invalid, 1, 1, 1, 1, args.seed)
             if blender != "none":
                 live(render, blender, args, g, tmp)
+                live(render, blender, args, dict(g, size=4), tmp / "bounced", True)
         except (AssertionError, RuntimeError, subprocess.TimeoutExpired) as error:
             dst = args.artifacts / "portal-emission" / str(args.seed)
             replay = shlex.join(["python3", "tests/portal_emission.py", args.renderer, "--seed", str(args.seed),

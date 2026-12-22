@@ -41,7 +41,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 ## Glass and portals
 
 - Extend portal masks beyond binary radial depth mixes.
-- Check bounced squared emission across portal thresholds.
 
 ## Media and geometry
 
