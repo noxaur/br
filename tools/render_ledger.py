@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Join public scene reports to the 595e210 baseline and the two #64 ledgers.
 
-Supply each matrix report once. Replays are separate evidence and never
-replace the original result in the sweep. Use --partial while collecting.
+Supply each matrix report once. Use --fragments to resume interrupted
+shards with their disjoint run reports and complete the full matrix. Replays
+are separate evidence and never replace the original result in the sweep.
+Use --partial while collecting.
 """
 import argparse
 from collections import Counter
@@ -105,7 +107,10 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("ledger", type=Path)
     parser.add_argument("--revision", required=True)
-    parser.add_argument("--partial", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--partial", action="store_true")
+    mode.add_argument("--fragments", action="store_true",
+                      help="allow interrupted original reports, still require all 3376 unique results")
     for flag in ("linux", "mac", "linux-replay", "mac-replay"):
         parser.add_argument("--" + flag, nargs="+", type=Path, default=[])
     args = parser.parse_args()
@@ -115,7 +120,8 @@ def main():
     keys = {(s, h, b) for s in ids for h, b in PAIRS}
     before = baseline(args.baseline, keys)
     hashes, binaries = {}, {}
-    current = reports([("Linux", args.linux), ("Mac", args.mac)], keys, before, hashes, binaries, args.partial)
+    current = reports([("Linux", args.linux), ("Mac", args.mac)], keys, before, hashes, binaries,
+                      args.partial or args.fragments)
     replay = reports([("Linux", args.linux_replay), ("Mac", args.mac_replay)], keys, before, hashes, binaries)
     require(args.partial or current.keys() == keys, f"missing {len(keys-current.keys())} rows")
     require(replay.keys() <= current.keys(), "replay without an original")
