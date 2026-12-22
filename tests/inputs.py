@@ -115,9 +115,9 @@ def check_normal_maps(exe, root, command, tri):
     obj = lambda strengths=' 1 1 1', columns=identity, bases=up, filter='linear': (
         ' object_normal m ' + filter + uv[9:] + strengths + bases + columns)
 
-    def shade(suffix, side=1):
+    def shade(suffix, side=1, texture=tex):
         camera = f'camera 0 0 {side} 0 0 0 0 1 0 0.01\n'
-        scene.write_text(camera + tex + tri + suffix + f'\npoint 0 1 {side} 8.8857659 0 0\n')
+        scene.write_text(camera + texture + tri + suffix + f'\npoint 0 1 {side} 8.8857659 0 0\n')
         subprocess.run([exe, scene, frame, '33', '33', '8', '1', '9'], check=True, capture_output=True)
         return read(frame, 33, 33)[544*3]
 
@@ -155,6 +155,14 @@ def check_normal_maps(exe, root, command, tri):
     for suffix, side, want in cases:
         got = shade(suffix, side)
         assert abs(got - want) < .002, (exe, suffix, side, got, want)
+    # Cycles svm_node_normal_map interpolates the frame before normalizing.
+    # At the center the opposed X components cancel, leaving .6 Z.
+    # With tangent Y and texel (.8,.5,1), the result is (.6 Y + .6 Z).
+    tilted = tex.replace("3f0000003f4ccccd", "3f4ccccd3f000000")
+    frame_map = normal(bases=" .8 0 .6 .8 0 .6 -.8 0 .6").replace(" 1 0 0 1" * 3, " 0 1 0 1" * 3)
+    got = shade(frame_map, texture=tilted)
+    expected = 2**.5 * shadowing((0, .6, .6))
+    assert abs(got-expected) < .002, (exe, got, expected)
     # The draft tangent contract is unchanged when combined with a base color map.
     base = ' uv' + uv
     assert abs(shade(base + normal()) - m*1.6*.5*g) < .002

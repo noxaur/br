@@ -174,7 +174,7 @@ __device__ __forceinline__ P3 cameraNorm(P3 a) {
 #include "camera.inc"
 #undef BR_NORM
 #define BR_NORM norm
-__device__ __forceinline__ bool clipMedium(const V*,P3,P3,float,float&,float&);
+__device__ __forceinline__ bool clipMedium(const V*,P3,P3,float,float&,float&, int kind);
 __device__ __forceinline__ float emissionLength(float,float);
 #define BR_EXP expf
 #define BR_LOG logf
@@ -316,8 +316,13 @@ __device__ __forceinline__ bool clipAxis(float o, float d, float lo, float hi, f
   return true;
 }
 // The part [t0, t1] of [0, tend] where o + t d lies in the closed box m, if it has positive length.
-__device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, float& t0, float& t1) {
+__device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, float& t0, float& t1, int kind) {
   t0 = 0.0f; t1 = tend;
+  if (m[4].w < 0 && m[4].y < 0) {
+    P3 interval = pointInterval(m, o, d, tend, kind);
+    t0 = interval.x; t1 = interval.y;
+    return t0 < t1;
+  }
   if (m[4].w != 0) {
     if (m[4].w < 0 && m[4].y > 0) {
       P3 interval = hullInterval(m, o, d, tend);
@@ -398,7 +403,7 @@ __device__ __forceinline__ P3 exactQuotient(P3 a, P3 b, P3 d, float pdf) {
 // Selection weight W_i of medium m on [0, tend] (medium.rs sample) and its clipped interval.
 __device__ __forceinline__ float scatterWeight(const V* m, P3 o, P3 d, float tend, float& a, float& b, unsigned inside, int kind) {
   float s = m[2].w;
-  if (!(s > 0.0f) || !mediumActive(m, inside,kind) || !clipMedium(m, o, d, tend, a, b)) return 0.0f;
+  if (!(s > 0.0f) || !mediumActive(m, inside,kind) || !clipMedium(m, o, d, tend, a, b,kind)) return 0.0f;
   float l = b - a, k = m[3].w;
   return k * l < 1e-6f ? s * l : s / k * -expm1f(-k * l);
 }
@@ -933,7 +938,7 @@ static __device__ __forceinline__ P3 capHit(P3 rgb, float cap) {
   // clamp active and keeps the channel sum and its reciprocal in range.
   if (fmaxf(fabsf(rgb.x), fmaxf(fabsf(rgb.y), fabsf(rgb.z))) > 1e35f) rgb = rgb * 0x1p-64f;
   float mean = (fabsf(rgb.x) + fabsf(rgb.y) + fabsf(rgb.z)) / 3.f;
-  return mean > cap ? rgb * (cap / mean) : rgb;
+  return mean > cap ? (rgb * (1.f / mean)) * cap : rgb;
 }
 
 // Lights hit directly by the segment o + t d, t in (0, tend), that follows a glass event (shade).
@@ -1128,6 +1133,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
   int pix = y * job.width + x;
   int stopped = __float_as_int(data[job.camera_offset+4].x);
   if (stopped && reinterpret_cast<const float*>(data+stopped)[pix]) return;
+  int localSample = s - job.sample_start;
+  int indices = __float_as_int(data[job.camera_offset + 5].w);
+  if (indices) s = int(data[indices + localSample].x);
   unsigned key = sobolKey((unsigned)job.seed, (unsigned)pix);
   float jx, jy;
   bool cyclesBoxMode = job.jitter_offset < 0;
@@ -1140,7 +1148,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     jx = filterAt ? filterLookup(data + filterAt, jitter.x) : cyclesBox(jitter.x);
     jy = filterAt ? filterLookup(data + filterAt, jitter.y) : cyclesBox(jitter.y);
   } else if (job.jitter_offset) {
-    V offset = data[job.jitter_offset + s - job.sample_start];
+    V offset = data[job.jitter_offset + localSample];
     jx = offset.x;
     jy = offset.y;
   } else {
@@ -1227,6 +1235,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if(!cameraPath && (camera.w==1 || (!catcherHit && (filmPass==FILM_REFERENCE || filmPass==FILM_BACKGROUND)))) break;
     int visibilityKind=rayKind | ((catcherHit && filmPass==FILM_REFERENCE) ? 16 : 0);
     if (rayHidden(data,h,visibilityKind)) h=linkedHit(scene,data,job.ntri,o,d,reach,-visibilityKind,t,uv);
+    for(int k=0;b==0 && h>=0 && k<nm && boxExit(media,nm,tri+4*h,o+d*t,d);++k) {
+        float start=t+1e-5f;
+        h=linkedHit(scene,data,job.ntri,o+d*start,d,reach-start,-visibilityKind,t,uv);
+        if(h>=0) t+=start;
+    }
     int role=filmRole(data,h);
     bool holdout=cameraPath && (role&32);
     if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
@@ -1264,7 +1277,8 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         P3 le = cameraLampPower(lamp,distance)*lampFactor(data,lamp,k,o,d,distance,path);
         if (lamp[0].w == 3.0f) le = le * spotAt(lamp, o, d * -1.0f);
         if (nm) le = attenuate(le, transmittance(media, nm, o, d, distance, inside,rayKind));
-        L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap) : T * le);
+        float area = cameraLampArea(lamp);
+        L = L + (ClampHits && cap > 0.f ? capHit(T * le, cap * area) : T * le) * (1.f / area);
       }
     }
     int lightEvent = lightRay;

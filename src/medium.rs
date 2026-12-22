@@ -230,9 +230,56 @@ impl Medium {
     fn field_proposal(&self) -> bool {
         self.density.is_some()
     }
-    /// The part of [t0, t1] where o + t d lies in the closed box, if it has positive length.
-    /// t1 may be infinite; d need not be normalised.
+    #[cfg(test)]
     pub fn clip(&self, o: V, d: V, t0: f64, t1: f64) -> Option<(f64, f64)> {
+        self.clip_ray(o, d, t0, t1, 1)
+    }
+
+    /// Positive-length part of the ray segment inside this medium.
+    fn clip_ray(&self, o: V, d: V, t0: f64, t1: f64, kind: u8) -> Option<(f64, f64)> {
+        if !self.points.is_empty() {
+            // A point does not initialize the camera volume stack. After
+            // crossing its front, Cycles skips the same primitive until
+            // another front is crossed. Then its back can pop the cloud.
+            let inv = d.dot(d).recip();
+            let (mut first, mut second, mut back) = (t1, t1, t1);
+            let mut inside = 0_f64;
+            for &[x, y, z, r] in &self.points {
+                let delta = V(x, y, z) - o;
+                let center = delta.dot(d) * inv;
+                let perp = delta - d * center;
+                let chord = r * r - perp.dot(perp);
+                if chord >= 0. {
+                    let half = (chord * inv).sqrt();
+                    let front = center - half;
+                    if front < 0. {
+                        inside = inside.max(center + half);
+                    } else if front < first {
+                        second = first;
+                        first = front;
+                        back = center + half;
+                    } else {
+                        second = second.min(front);
+                    }
+                }
+            }
+            let mut end = t1;
+            if inside > 0. && kind != 1 {
+                first = 0.;
+                if !self.cull_point_exits {
+                    end = end.min(inside);
+                }
+            } else if !self.cull_point_exits {
+                if second < back {
+                    end = end.min(back);
+                }
+                if inside > first {
+                    end = end.min(inside);
+                }
+            }
+            let start = first.max(t0);
+            return (end.is_finite() && start < end).then_some((start, end));
+        }
         // Do not normalize d here. The slab parameters remain world distances.
         let (o, d) = (self.local(o, 1.), self.local(d, 0.));
         let (mut lo, mut hi) = (t0, t1);
@@ -400,7 +447,7 @@ fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: boo
         let mut next = f64::INFINITY;
         let mut active = Vec::new();
         for m in media.iter().filter(|m| m.active(inside)) {
-            if let Some((a, b)) = m.clip(o, d, t, tend) {
+            if let Some((a, b)) = m.clip_ray(o, d, t, tend, inside.kind) {
                 if a > t {
                     next = next.min(a);
                 } else {
@@ -460,7 +507,7 @@ fn selection(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, tend: f64) ->
         if s <= 0. {
             continue;
         }
-        let Some((a, b)) = m.clip(o, d, 0., tend) else {
+        let Some((a, b)) = m.clip_ray(o, d, 0., tend, inside.kind) else {
             continue;
         };
         let (l, k) = (b - a, mean(m.extinction()));
@@ -592,6 +639,9 @@ mod tests {
         Medium {
             world_to_box: None,
             planes: Vec::new(),
+            points: Vec::new(),
+            cull_point_exits: false,
+            exit_priority: false,
             min: V(min[0], min[1], min[2]),
             max: V(max[0], max[1], max[2]),
             scatter: V(s[0], s[1], s[2]),

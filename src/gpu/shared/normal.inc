@@ -16,8 +16,7 @@ BR_FN BR_VEC tangentNormal(BR_FRAME t, BR_VEC rgb, float u, float v, BR_VEC n, B
     float w = 1-u-v, strength = f[0].w;
     BR_VEC base = BR_GET(f[0])*w + BR_GET(f[1])*u + BR_GET(f[2])*v;
     if (strength == 0 || !(dot(base,base) > 1e-20f)) return n;
-    // Interpolate the tangent and sign unnormalized but normalize the base normal.
-    base = BR_NORM(base);
+    // Preserve the relative lengths of both interpolated axes until reconstruction.
     BR_VEC tangent = BR_GET(t[0])*w + BR_GET(t[1])*u + BR_GET(t[2])*v;
     float sign = t[0].w*w + t[1].w*u + t[2].w*v;
     float s = strength < 0 ? 0.f : strength < 1 ? strength : 1.f;

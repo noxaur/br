@@ -350,6 +350,10 @@ pub struct Medium {
     pub world_to_box: Option<[[f64; 4]; 3]>,
     /// Intersect the extent with these half-spaces, n . position <= offset.
     pub planes: Vec<[f64; 4]>,
+    /// Front faces of a volume-only point cloud, in world space.
+    pub points: Vec<[f64; 4]>,
+    pub cull_point_exits: bool,
+    pub exit_priority: bool,
     pub min: V,
     pub max: V,
     pub scatter: V,
@@ -2246,6 +2250,29 @@ impl Parser {
                         planes.push([a / len, b / len, c / len, h / len]);
                     }
                 }
+                let mut points = Vec::new();
+                if f.flag("points") {
+                    let count = f.number();
+                    if interior
+                        || density.is_some()
+                        || world_to_box.is_some()
+                        || !planes.is_empty()
+                        || !integer(count, 1., 1_048_576.)
+                    {
+                        return Err(error("invalid medium points"));
+                    }
+                    for _ in 0..count as usize {
+                        let [x, y, z, radius] = f.numbers();
+                        if f.bad
+                            || !(0. < radius && radius <= 1e9)
+                            || [x, y, z].iter().any(|c| !c.is_finite() || c.abs() > 1e15)
+                        {
+                            return Err(error("invalid medium point"));
+                        }
+                        points.push([x, y, z, radius]);
+                    }
+                }
+                let cull_point_exits = !points.is_empty() && f.flag("cull_exits");
                 let hidden = if f.flag("hidden") {
                     let mask = f.number();
                     if !integer(mask, 0., 63.) || interior {
@@ -2258,6 +2285,9 @@ impl Parser {
                 let mut m = Medium {
                     hidden,
                     planes,
+                    points,
+                    cull_point_exits,
+                    exit_priority: false,
                     boundary: u8::from(interior),
                     world_to_box,
                     density,
@@ -2271,6 +2301,9 @@ impl Parser {
                     interior,
                 };
                 if f.flag("field") {
+                    if !m.points.is_empty() {
+                        return Err(error("field on medium points"));
+                    }
                     let graph = self
                         .field
                         .take()
@@ -2302,6 +2335,21 @@ impl Parser {
                     }
                 }
                 s.media.push(m);
+            }
+            "volume_exit_priority" => {
+                let Some(m) = s.media.last_mut() else {
+                    return Err(error("missing volume box"));
+                };
+                if m.exit_priority
+                    || m.interior
+                    || m.world_to_box.is_some()
+                    || m.density.is_some()
+                    || !m.points.is_empty()
+                    || !m.planes.is_empty()
+                {
+                    return Err(error("expected a homogeneous volume box"));
+                }
+                m.exit_priority = true;
             }
             "spot" => {
                 let position = f.vec();
@@ -2903,6 +2951,9 @@ mod tests {
                 Medium {
                     world_to_box: None,
                     planes: Vec::new(),
+                    points: Vec::new(),
+                    cull_point_exits: false,
+                    exit_priority: false,
                     min: V(-13., 0.489999771, -6.27999973),
                     max: V(13., 15.29, 22.7200012),
                     scatter: V(0.00470399992, 0.008172, 0.01056),

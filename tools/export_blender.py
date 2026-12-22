@@ -4227,11 +4227,19 @@ def ies_texture(text):
     if h[0] != 0 or h[-1] != 360 or np.any(np.diff(v) <= 0) or np.any(np.diff(h) <= 0):
         raise ValueError("unsupported IES angular range")
 
-    def cubic(angles, values, query, wrap):
+    def cubic(angles, values, query, horizontal):
+        # Match kernel/util/ies.h in float32. Subtracting 1e-7 from
+        # 2*pi rounds back to 2*pi, so an exact 360 endpoint does
+        # not pass the strict wrap test. Its last tangent uses b.
+        limit = np.float32(math.tau if horizontal else math.pi)
+        high = np.float32(angles[-1]) * (np.float32(math.pi) / np.float32(180))
+        wrap = high > limit - np.float32(1e-7)
         i = np.searchsorted(angles, query).clip(1, len(angles)-1) - 1
         t = ((query - angles[i]) / (angles[i+1] - angles[i]))[:, None]
-        left = len(angles)-2 if wrap else int(angles[0] == 0)
-        right = 1 if wrap else len(angles)-1-int(angles[-1] == 180)
+        if horizontal:
+            left, right = (len(angles)-2, 1) if wrap else (0, len(angles)-2)
+        else:
+            left, right = int(angles[0] == 0), len(angles)-1-int(wrap)
         a, b = values[np.where(i == 0, left, i-1)], values[i]
         c, d = values[i+1], values[np.where(i+2 == len(angles), right, i+2)]
         return b + .5*t*((c-a) + t*((2*a-5*b+4*c-d) + t*(d+3*(b-c)-a)))
@@ -6413,7 +6421,32 @@ def unit_sphere(level, cache={}):
     return cache[level]
 
 
-def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions):
+def cull_point_exits():
+    # Cycles' native intersector culls sphere back faces. CPU Embree
+    # builds choose this at compile time, even for the same Blender hash.
+    import ctypes
+    import _cycles
+    if bpy.context.scene.cycles.device != "CPU" or not _cycles.with_embree:
+        return True
+    try:
+        lib = ctypes.CDLL(None)
+        create, prop, release = lib.rtcNewDevice, lib.rtcGetDeviceProperty, lib.rtcReleaseDevice
+    except (AttributeError, OSError):
+        return True
+    create.restype = ctypes.c_void_p
+    prop.restype = ctypes.c_ssize_t
+    release.restype = None
+    device = ctypes.c_void_p(create(b"threads=1"))
+    if not device:
+        return True
+    try:
+        # RTC_DEVICE_PROPERTY_BACKFACE_CULLING_SPHERES_ENABLED in Embree 4.
+        return prop(device, 0) < 40000 or bool(prop(device, 62))
+    finally:
+        release(device)
+
+
+def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions, lights):
     # Cycles renders each point of a point cloud as a sphere shaded by the first material slot.
     ob = inst.object
     cloud = ob.data
@@ -6430,6 +6463,31 @@ def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects
     level = next((n for n in (3, 2, 1) if len(spheres) * 20 * 4**n <= MODERN_TRIANGLES), 0)
     native = len(spheres) * 20 > MODERN_TRIANGLES
     mat = ob.material_slots[0].material if ob.material_slots else None
+    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
+    if volume_only(mat):
+        # A cloud enters the stack as one object. Back faces are culled,
+        # so a closed icosphere would introduce a spurious exit.
+        try:
+            if motion or len(spheres) > 1048576 or not 0 < scale:
+                raise ValueError("invalid scale, moving or oversized point volume")
+            params = medium_params(mat)
+            if params[-1]:
+                raise ValueError("spatial point volume")
+            hidden = hidden_rays(ob)
+            points = [(mw @ center, radius * scale) for _, center, radius in spheres]
+            lo = [min(p[k]-r for p, r in points) for k in range(3)]
+            hi = [max(p[k]+r for p, r in points) for k in range(3)]
+            start = len(lights)
+            append_medium(lights, lo, hi, params, False)
+            if len(lights) > start:
+                lights[-1] += " points %d " % len(points) + " ".join(f(*p, r) for p, r in points)
+                if cull_point_exits():
+                    lights[-1] += " cull_exits"
+                if hidden:
+                    lights[-1] += " hidden %d" % hidden
+        except ValueError as reason:
+            warn("point cloud %s: volume is not exported (%s)" % (ob.name, reason))
+        return objects
     graph = ShaderGraph(images, ob, mw, mat)
     graph.random = object_random(inst)
     name = hair_material(ob, mat, mats, images, graph, "points")
@@ -6437,7 +6495,6 @@ def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects
     CLAMP_FACTS["surfaces"][name] = "point cloud " + ob.name
     if not native:
         faces, grow = unit_sphere(level)
-    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
     # Keep animated points in object space: interpolating their world-space
     # endpoints would change the trajectory when the cloud rotates.
     start = len(tris)
@@ -6887,7 +6944,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
-                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample))
+                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample), lights)
             continue
         if ob.type == "LIGHT_PROBE":
             message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name
@@ -7775,6 +7832,8 @@ def medium_records(ob, me, mw, names, co, records, images, random, boundaries, p
             append_medium(records, lo, hi, params, False)
             if len(records) != start:
                 records[-1] += geometry + (" hidden %d" % hidden if hidden else "")
+                if not geometry and not params[-1] and volume_only(mat):
+                    records.append("volume_exit_priority")
         except ValueError as e:
             reasons[mat.name] = str(e)
             if not volume_only(mat):

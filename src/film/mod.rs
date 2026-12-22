@@ -33,6 +33,8 @@ pub struct Film {
     pub agx: bool,
     pub oidn: bool,
     pub adaptive: Option<f32>,
+    /// Absolute sample indices of a Cycles adaptive half-buffer.
+    pub adaptive_indices: std::sync::Arc<[u32]>,
     pub converged: std::sync::Arc<[bool]>,
     pub exposure: f32,
     pub multilayer: bool,
@@ -219,15 +221,35 @@ impl Options {
         };
         // Each adaptive batch visits every shutter interval. Stopping early must
         // never truncate the shutter to the beginning of a moving exposure.
-        let mut integrate = |pass, batch: Option<(u32, u32, &[bool])>| -> Result<Image> {
+        // Cycles sample/pattern.h sample_is_class_A. Keep the global
+        // index for every dimension, including shutter and pixel jitter.
+        let class_a = |s: u32| (s & 0xaaaa_aaaa).count_ones() & 1 != 0;
+        // Keep intermediate checkpoints aligned to complete four-sample
+        // groups when possible. The last batch includes the exact remainder.
+        let interval = |start: u32, end: u32, i: u32, batches: u32| {
+            let size = end - start;
+            let offset = |n: u32| {
+                let k = (u64::from(size) * u64::from(n) / u64::from(batches)) as u32;
+                start
+                    + if n < batches && size >= 4 * batches {
+                        k & !3
+                    } else {
+                        k
+                    }
+            };
+            offset(i)..offset(i + 1)
+        };
+        let mut integrate = |pass,
+                             batch: Option<(u32, u32, &[bool], Option<bool>)>|
+         -> Result<Image> {
             let mut samples = 0;
             let mut sum = Vec::<[f64; 3]>::new();
             for k in 0..count {
                 let start = k * total / count;
                 let end = (k + 1) * total / count;
-                let (lo, hi) = if let Some((i, batches, _)) = batch {
-                    let offset = |n: u32| ((end - start) as u64 * n as u64 / batches as u64) as u32;
-                    (start + offset(i), start + offset(i + 1))
+                let (lo, hi) = if let Some((i, batches, _, _)) = batch {
+                    let range = interval(start, end, i, batches);
+                    (range.start, range.end)
                 } else {
                     (
                         start.max(self.sample_start),
@@ -240,12 +262,20 @@ impl Options {
                 let mut opts = self.clone();
                 opts.sample_start = lo;
                 opts.spp = hi - lo;
+                if let Some((_, _, _, Some(class))) = batch {
+                    opts.film.adaptive_indices =
+                        (lo..hi).filter(|&s| class_a(s) == class).collect();
+                    opts.spp = opts.film.adaptive_indices.len() as u32;
+                    if opts.spp == 0 {
+                        continue;
+                    }
+                }
                 // Depth is a single camera sample, even for moving shutters.
                 if pass == Pass::Depth {
                     opts.spp = 1;
                 }
                 samples += opts.spp;
-                if let Some((_, _, mask)) = batch {
+                if let Some((_, _, mask, _)) = batch {
                     opts.film.converged = mask.into();
                 }
                 // Global shutters need just one snapshot per sample bin. A
@@ -324,6 +354,9 @@ impl Options {
                     break;
                 }
             }
+            if samples == 0 {
+                return Ok(Vec::new());
+            }
             Ok(sum
                 .into_iter()
                 .map(|p| p.map(|c| (c / samples as f64) as f32))
@@ -340,44 +373,107 @@ impl Options {
         let mut stops = Vec::new();
         let mut rgb = if let Some(error) = self.film.adaptive {
             let batches = (total / count).clamp(1, 64);
-            // Use equal-sized batches where possible. The final partial batch
-            // participates with its actual sample count.
-            let mut mean = vec![[0f64; 3]; counts.len()];
-            let mut m2 = mean.clone();
+            let mut sum = vec![[0f64; 3]; counts.len()];
+            let mut aux = sum.clone();
+            let mut m2 = sum.clone();
+            let mut draws = 0u32;
             let mut done = vec![false; counts.len()];
             let mut samples = 0;
+            // Equal black halves give no information about an indirect
+            // emitter which a path has yet to find.
+            let indirect = scene.shaders.iter().any(Option::is_some)
+                || !scene.media.is_empty()
+                || ((scene.materials.iter().any(|&m| m != Vec3::ZERO)
+                    || scene.special.iter().any(Option::is_some))
+                    && (scene.emission.iter().any(Option::is_some)
+                        || scene.special.iter().flatten().any(|m| {
+                            matches!(m.kind, crate::scene::Special::ImageEmission { .. })
+                        })
+                        || !scene.suns.is_empty()
+                        || !scene.lights.is_empty()));
             for i in 0..batches {
-                let frame = integrate(Pass::Combined, Some((i, batches, &done)))?;
-                let cumulative = (0..count)
-                    .map(|k| {
-                        let size = (k + 1) * total / count - k * total / count;
-                        (size as u64 * (i + 1) as u64 / batches as u64) as u32
-                    })
-                    .sum::<u32>();
-                let weight = f64::from(cumulative - samples);
-                samples = cumulative;
-                stops.push(cumulative);
-                for (j, p) in frame.iter().enumerate() {
+                let mut weight = [0u32; 2];
+                for k in 0..count {
+                    for s in interval(k * total / count, (k + 1) * total / count, i, batches) {
+                        weight[usize::from(class_a(s))] += 1;
+                    }
+                }
+                for (class, n) in weight.into_iter().enumerate() {
+                    if n == 0 {
+                        continue;
+                    }
+                    let frame =
+                        integrate(Pass::Combined, Some((i, batches, &done, Some(class == 1))))?;
+                    samples += n;
+                    draws += 1;
+                    for (j, p) in frame.iter().enumerate() {
+                        if done[j] {
+                            continue;
+                        }
+                        for c in 0..3 {
+                            let value = f64::from(p[c]) * f64::from(n);
+                            // Keep the variance guard. A partly covered
+                            // pixel can match both halves by chance.
+                            if samples > n {
+                                let delta = f64::from(p[c]) - sum[j][c] / f64::from(samples - n);
+                                m2[j][c] += delta * delta * f64::from(n) * f64::from(samples - n)
+                                    / f64::from(samples);
+                            }
+                            sum[j][c] += value;
+                            if class == 1 {
+                                aux[j][c] += 2. * value;
+                            }
+                        }
+                    }
+                }
+                stops.push(samples);
+                for j in 0..done.len() {
                     if done[j] {
                         continue;
                     }
                     counts[j] = [samples as f32; 3];
-                    let mut converged = i >= 3 && samples >= 16;
-                    for c in 0..3 {
-                        let delta = f64::from(p[c]) - mean[j][c];
-                        mean[j][c] += delta * weight / f64::from(samples);
-                        m2[j][c] += weight * delta * (f64::from(p[c]) - mean[j][c]);
-                        let tolerance = f64::from(error) * mean[j][c].abs().max(0.01);
-                        converged &=
-                            m2[j][c] <= tolerance * tolerance * f64::from(samples) * f64::from(i);
+                    if samples < 16 || samples % 4 != 0 {
+                        continue;
                     }
-                    done[j] = converged;
+                    let scale = f64::from(film_gain) / f64::from(samples);
+                    let intensity = sum[j].iter().sum::<f64>() * scale;
+                    if indirect && intensity == 0. {
+                        continue;
+                    }
+                    let difference =
+                        (0..3).map(|c| (sum[j][c] - aux[j][c]).abs()).sum::<f64>() * scale;
+                    let norm = if intensity < 1. {
+                        intensity.sqrt()
+                    } else {
+                        intensity
+                    };
+                    done[j] = difference < f64::from(error) * (0.0001 + norm)
+                        && (0..3).all(|c| {
+                            let mean = sum[j][c] / f64::from(samples);
+                            let tolerance = f64::from(error) * mean.abs().max(0.01);
+                            m2[j][c]
+                                <= tolerance * tolerance * f64::from(samples) * f64::from(draws - 1)
+                        });
                 }
                 if done.iter().all(|&v| v) {
                     break;
                 }
             }
-            mean.into_iter().map(|p| p.map(|x| x as f32)).collect()
+            // A batch mean can exceed f32 even if the full mean fits.
+            // Such pixels never converge. Recover them with fixed sampling
+            // so the backend divides by the full count before conversion.
+            if sum.iter().flatten().any(|x| !x.is_finite()) {
+                let fixed = integrate(Pass::Combined, None)?;
+                for (p, full) in sum.iter_mut().zip(fixed) {
+                    if p.iter().any(|v| !v.is_finite()) {
+                        *p = full.map(|x| f64::from(x) * f64::from(samples));
+                    }
+                }
+            }
+            sum.into_iter()
+                .zip(&counts)
+                .map(|(p, n)| p.map(|x| (x / f64::from(n[0])) as f32))
+                .collect()
         } else if self.film.pass == Pass::Samples {
             Vec::new()
         } else {
@@ -401,7 +497,7 @@ impl Options {
             let mut start = 0;
             for (i, &end) in stops.iter().enumerate() {
                 let done: Vec<_> = counts.iter().map(|p| p[0] <= start as f32).collect();
-                let frame = integrate(pass, Some((i as u32, batches, &done)))?;
+                let frame = integrate(pass, Some((i as u32, batches, &done, None)))?;
                 for (j, px) in result.iter_mut().enumerate() {
                     if !done[j] {
                         for c in 0..3 {

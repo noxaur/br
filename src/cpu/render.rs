@@ -16,6 +16,33 @@ use br::{
 use rayon::prelude::*;
 use std::f64::consts::{FRAC_1_PI, PI, TAU};
 
+// A volume-only exit consumes a coplanar surface hit in Cycles. Require
+// all three vertices on the exit plane, not just a near intersection.
+fn box_exit(m: &Medium, face: &Triangle, o: V, d: V) -> bool {
+    if !m.exit_priority || m.hidden & 1 != 0 || face.radii[0] != 0. {
+        return false;
+    }
+    let (lo, hi) = (m.min.array(), m.max.array());
+    for k in 0..3 {
+        let rate = d.array()[k];
+        if rate == 0. {
+            continue;
+        }
+        let plane = if rate > 0. { hi[k] } else { lo[k] };
+        if [face.a, face.b, face.c]
+            .iter()
+            .any(|v| v.array()[k] != plane)
+        {
+            continue;
+        }
+        let pos = (o + d * ((plane - o.array()[k]) / rate)).array();
+        if (0..3).all(|i| i == k || (lo[i] <= pos[i] && pos[i] <= hi[i])) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shadow rays cross at most this many `shadow` glass faces, as Cycles' Transparent Max Bounces
 /// 12; one more blocks the light.
 const TRANSPARENT_MAX: usize = 12;
@@ -2559,6 +2586,7 @@ impl World<'_> {
             let hit = if bounce == 0 {
                 self.bvh.trace(&s.triangles, o, d, reach, false, |j| {
                     !(split && s.reference_hidden(s.triangles[j].object))
+                        && !(MEDIA && s.media.iter().any(|m| box_exit(m, &s.triangles[j], o, d)))
                         && s.visibility
                             .get(&s.triangles[j].object)
                             .is_none_or(|v| v[2] & 1 == 0)
@@ -4316,6 +4344,12 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                 let mut color = V::ZERO;
                 // Global sample indices of this range; the mean stays over its own spp samples.
                 for si in opts.sample_start..opts.sample_start + opts.spp {
+                    let si = opts
+                        .film
+                        .adaptive_indices
+                        .get((si - opts.sample_start) as usize)
+                        .copied()
+                        .unwrap_or(si);
                     let ray = camera.sample(&st, si, x, y);
                     if ray.direction == V::ZERO {
                         continue;
