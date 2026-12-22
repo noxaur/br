@@ -34,7 +34,7 @@ pub(super) enum Closure {
     // parameters and optional tangent. Legacy: offset, roughness U, roughness V.
     // Chiang: roughness, radial roughness, coat, IOR, offset.
     // Huang (3): roughness, aspect, unused, IOR, offset and R/TT/TRT weights.
-    Hair(u8, [u8; 3], [u8; 5], Normal),
+    Hair(u8, [u8; 3], [u8; 5], Normal, Normal),
     Add(u8, u8),
     Mix(u8, u8, u8),
 }
@@ -185,7 +185,7 @@ impl Closure {
                 extra[0] = ior.unwrap_or_default().into();
                 (if ior.is_some() { 8 } else { 9 }, c, a, r, w)
             }
-            Hair(kind, c, p, tangent) => {
+            Hair(kind, c, p, tangent, major) => {
                 extra = [
                     p[3].into(),
                     p[4].into(),
@@ -195,7 +195,12 @@ impl Closure {
                 if kind == 3 {
                     return [
                         [15, c[0], c[1], c[2]].map(f32::from),
-                        [p[0].into(), p[1].into(), glass_offset, 0.],
+                        [
+                            p[0].into(),
+                            p[1].into(),
+                            glass_offset,
+                            super::pack_normal(major),
+                        ],
                         extra,
                     ];
                 }
@@ -281,6 +286,7 @@ pub struct Scattering {
 /// roughness, coat, IOR, offset). `tangent` is zero without a Tangent link.
 #[derive(Clone, Copy)]
 pub struct HairLobe {
+    pub major: Vec3,
     pub kind: u8,
     pub params: [f32; 5],
     pub tangent: Vec3,
@@ -564,7 +570,7 @@ pub(super) fn interpret(
                         selected.color = c.map(unit).into();
                     }
                 }
-                Hair(kind, c, p, tangent) => {
+                Hair(kind, c, p, tangent, major) => {
                     // The absorption coefficient is unbounded, unlike a color.
                     selected.color = if kind >= 2 {
                         c.map(|id| read(id).max(0.)).into()
@@ -574,6 +580,7 @@ pub(super) fn interpret(
                     selected.metallic = Some(0.);
                     selected.roughness = 1.;
                     selected.hair = Some(HairLobe {
+                        major: Vec3::from(major.unwrap_or_default().map(read)),
                         kind,
                         params: p.map(read),
                         tangent: Vec3::from(tangent.unwrap_or_default().map(read)),

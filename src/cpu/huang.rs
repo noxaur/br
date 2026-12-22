@@ -53,6 +53,13 @@ impl Draw {
     }
 }
 impl Hair {
+    fn section(self, i: V, h: f64) -> V {
+        if self.b == 1. {
+            return V(-h, 0., cos_from_sin(h));
+        }
+        let gamma = i.2.atan2(-self.b * i.0) - (-h).acos();
+        V(gamma.sin(), 0., gamma.cos())
+    }
     fn local(self, w: V) -> V {
         V(
             w.dot(self.normal),
@@ -99,7 +106,7 @@ impl Hair {
             longitudinal(i.1, cos_from_sin(i.1), o.1, cos_from_sin(o.1), 4. * a) / (PI * PI);
         for k in 0..=intervals {
             let h = lo + step * k as f64;
-            let g = V(-h, 0., cos_from_sin(h));
+            let g = self.section(i, h);
             let n = self.arc(g).unit();
             let m = tilt(n, self.offset);
             let ci = m.dot(i);
@@ -204,7 +211,7 @@ impl Hair {
         let table = br::GlassEnergy::new(a.sqrt() as f32, eta as f32);
         let scale = |c: f64, enter: bool| table.compensate(V::splat(1.), c, enter, true).0;
         let h = if self.m0 < 1. { self.h } else { 2. * u[1] - 1. };
-        let g = V(-h, 0., cos_from_sin(h));
+        let g = self.section(i, h);
         let n = self.arc(g).unit();
         let m = tilt(n, self.offset);
         let ci = i.dot(m);
