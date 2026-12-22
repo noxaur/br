@@ -356,20 +356,131 @@ def mapped_sky_mixed():
     link(t, mix, out)
 
 
-@case(samples=1024, abs_tol=.02, rel_tol=.08, open="#27")
-def ao_coarse_mesh():
-    """Per-hit Ambient Occlusion on a coarse low-poly mesh, not a vertex bake (#27)."""
+def ao_witness(local=False, inside=False, shadow=True):
     import bpy
     world(1, 1, 1)
     bpy.ops.mesh.primitive_cube_add(size=1.6, location=(0, 0, .8))
+    bpy.context.object.visible_shadow = shadow
     material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
     ob = plane(6, (0, 0, .001))
     ob.data.materials.clear()
     tree, out = graph(ob)
     ao = node(tree, "AmbientOcclusion", Distance=1.5, _samples=16)
+    ao.only_local = local
+    ao.inside = inside
     emit = node(tree, "Emission", Strength=1.)
     link(tree, ao, emit, "AO", "Color")
     link(tree, emit, out)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_coarse_mesh():
+    """Per-hit Ambient Occlusion on a coarse low-poly mesh (#27)."""
+    ao_witness()
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_local():
+    """Local occlusion ignores a neighboring object."""
+    ao_witness(local=True)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_inside():
+    """Inside occlusion sees the floor immediately below the shading point."""
+    ao_witness(inside=True)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_shadow():
+    """A shadow-invisible cube cannot darken its surroundings."""
+    ao_witness(shadow=False)
+
+
+def query_ribbon(visible, field=None):
+    import bpy
+    scene = bpy.context.scene
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 2
+    scene.cycles_curves.shape = "RIBBONS"
+    hair = bpy.data.hair_curves.new("target")
+    hair.add_curves([2])
+    hair.attributes.new("radius", "FLOAT", "POINT")
+    for i, point in enumerate(hair.points):
+        point.position = (0, 4*i-2, -1)
+        point.radius = .25
+    color = hair.attributes.new("coat_color", "FLOAT_COLOR", "CURVE")
+    color.data[0].color = (1, 0, 0, 1)
+    target = bpy.data.objects.new("target", hair)
+    target.visible_raycast = visible
+    scene.collection.objects.link(target)
+    tree, out = graph(target)
+    diffuse = node(tree, "BsdfDiffuse")
+    link(tree, node(tree, "Attribute", _attribute_name="coat_color"), diffuse, "Color", "Color")
+    link(tree, diffuse, out)
+    tree, out = graph(plane(4))
+    ray = node(tree, "Raycast", Length=3.)
+    # Start just below the receiver to isolate target visibility from
+    # the receiver's own zero-distance intersections.
+    origin = node(tree, "VectorMath", _operation="ADD")
+    origin.inputs[1].default_value = (0, 0, -.01)
+    link(tree, node(tree, "NewGeometry"), origin, "Position", 0)
+    link(tree, origin, ray, 0, "Position")
+    link(tree, node(tree, "CombineXYZ", Z=-1.), ray, 0, "Direction")
+    emit = node(tree, "Emission")
+    if field:
+        ray.sample_attribute_items.new("RGBA", "sample")
+        ray.inputs[3].default_value = field
+    link(tree, ray, emit, 5 if field else "Is Hit", "Color")
+    link(tree, emit, out)
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_visible():
+    """The ribbon below the receiver fills four columns."""
+    query_ribbon(True)
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_hidden():
+    """Raycast visibility is independent of the target's camera visibility."""
+    query_ribbon(False)
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_missing():
+    """A missing named field must not read the material's red channel."""
+    query_ribbon(True, "probe")
+
+
+@case(size=16, samples=64, abs_tol=.002, rel_tol=.01, records=("strand ",))
+def query_ribbon_attribute():
+    """A named hit attribute reads the red curve color."""
+    query_ribbon(True, "coat_color")
+
+
+def ao_ceiling(height, samples):
+    import bpy
+    bpy.context.scene.camera.data.type = "ORTHO"
+    bpy.context.scene.camera.data.ortho_scale = 1
+    plane(6, (0, 0, height)).visible_camera = False
+    tree, out = graph(plane(6))
+    ao = node(tree, "AmbientOcclusion", Distance=1., _samples=samples)
+    emit = node(tree, "Emission")
+    link(tree, ao, emit, "AO", "Color")
+    link(tree, emit, out)
+
+
+@case(size=8, samples=1024, abs_tol=.02, rel_tol=.06)
+def ao_single_sample():
+    """One cosine-weighted sample still spans the whole hemisphere."""
+    ao_ceiling(.8, 1)
+
+
+@case(size=8, samples=128, abs_tol=.002, rel_tol=.01)
+def ao_close_blocker():
+    """A separate blocker two micrometers away is not a self hit."""
+    ao_ceiling(.000002, 16)
 
 
 @case(depth=10, samples=2048, abs_tol=.02, rel_tol=.08)
@@ -607,6 +718,54 @@ def mirrored_area_camera():
 def mirrored_area_floor():
     """The same UV gradient lights a diffuse receiver from the opposite side."""
     reflected_area(False)
+
+
+def ellipse_witness(degrees, mis):
+    import bpy
+    camera = bpy.context.scene.camera.data
+    camera.type = "ORTHO"
+    camera.ortho_scale = 2
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    light = lamp("AREA", (0, 0, 1.5), 6., shape="ELLIPSE", size=1.5, size_y=.75,
+                 spread=math.radians(degrees))
+    light.visible_camera = False
+    light.data.cycles.use_multiple_importance_sampling = mis
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_wide_mis():
+    """Unequal ellipse axes, 180 degree spread, MIS enabled."""
+    ellipse_witness(180, True)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_wide_no_mis():
+    """Unequal ellipse axes, 180 degree spread, MIS disabled."""
+    ellipse_witness(180, False)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_narrow_mis():
+    """Unequal ellipse axes, 10 degree spread, MIS enabled."""
+    ellipse_witness(10, True)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_narrow_no_mis():
+    """Unequal ellipse axes, 10 degree spread, MIS disabled."""
+    ellipse_witness(10, False)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_collimated_mis():
+    """Unequal ellipse axes, 0 degree spread, MIS enabled."""
+    ellipse_witness(0, True)
+
+
+@case(size=16, samples=2048, depth=3, records=("ellipse ",))
+def ellipse_collimated_no_mis():
+    """Unequal ellipse axes, 0 degree spread, MIS disabled."""
+    ellipse_witness(0, False)
 
 
 @case(samples=512, abs_tol=.01, rel_tol=.05, open="B14")
@@ -1273,6 +1432,10 @@ def main():
             for prefix in spec["records"]:
                 if not any(r.startswith(prefix) for r in records):
                     raise AssertionError("no %r record exported" % prefix)
+            if name.startswith("ellipse-"):
+                lights = [r.split() for r in records if r.startswith("ellipse ")]
+                if len(lights) != 1 or ("nomis" in lights[0]) != name.endswith("-no-mis"):
+                    raise AssertionError(f"wrong ellipse MIS setting for {name}: {lights}")
             for prefix in spec["absent"]:
                 if any(r.startswith(prefix) for r in records):
                     raise AssertionError("unexpected %r record exported" % prefix)

@@ -21,6 +21,7 @@ struct ShaderPath {
 struct ShaderContext {
     BR_VEC normal, geometric, incoming, tangent, bitangent, dpdx, dpdy;
     float2 duvdx, duvdy, bary, dbdx, dbdy;
+    BR_VEC sourceA, sourceB, sourceC;
     float queryMin;
     bool backfacing, background;
     ShaderPath path;
@@ -30,6 +31,7 @@ BR_FN ShaderContext shaderContext(BR_FRAME tri, BR_FRAME corners, int index, flo
     ShaderContext ctx = {};
     ctx.path = path;
     ctx.bary = hit;
+    ctx.sourceA=BR_GET(tri[0]); ctx.sourceB=BR_GET(tri[1]); ctx.sourceC=BR_GET(tri[2]);
     ctx.incoming = d * -1.f;
     BR_VEC g = hitNormal(tri,d);
     ctx.backfacing = dot(g,d) > 0;

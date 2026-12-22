@@ -1,4 +1,4 @@
-//! Scene-wide triangle queries for shader programs. CPU and device readers use
+//! Scene-wide geometry queries for shader programs. CPU and device readers use
 //! the same preorder layout. Each node stores the distance to its next sibling.
 use crate::{Frame, Result, Scene, Triangle, Vec3 as V};
 use std::sync::Arc;
@@ -12,10 +12,11 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for tri in faces.iter() {
+        let radius = tri.radii[0].max(tri.radii[1]);
         for p in [tri.a, tri.b, tri.c] {
             for (i, x) in p.array().into_iter().enumerate() {
-                lo[i] = lo[i].min(x as f32);
-                hi[i] = hi[i].max(x as f32);
+                lo[i] = lo[i].min(x as f32 - radius);
+                hi[i] = hi[i].max(x as f32 + radius);
             }
         }
     }
@@ -36,11 +37,27 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
         let attrs = t.graph_attrs.iter().rev().take(slots);
         out.extend([
             frame(t.a, f32::from_bits(t.object as u32)),
-            frame(t.e1, f32::from(hidden)),
-            frame(t.e2, attrs.len() as f32),
+            frame(
+                t.b,
+                f32::from(hidden) + 2. * f32::from(scene.no_shadow[t.material]),
+            ),
+            frame(t.c, attrs.len() as f32),
         ]);
-        let ns = t.smooth.map_or([t.normal; 3], |i| scene.normals[i]);
-        out.extend(ns.map(|v| frame(v, 0.)));
+        if t.has_radii() {
+            // A curve leaf stores endpoints, radii and the two axes in
+            // the same six frames as a triangle and its corner normals.
+            out[start + 1][3] = 2.;
+            let (tag, [r0, r1, code]) = t.curve_record();
+            let axes = t.curve_tangents.as_deref().copied().unwrap_or([V::ZERO; 2]);
+            out.extend([
+                [r0, r1, code, tag],
+                frame(axes[0], f32::from(t.curve_flags)),
+                frame(axes[1], 0.),
+            ]);
+        } else {
+            let ns = t.smooth.map_or([t.normal; 3], |i| scene.normals[i]);
+            out.extend(ns.map(|v| frame(v, 0.)));
+        }
         for attr in attrs {
             out.extend(*attr);
         }
@@ -76,9 +93,6 @@ pub(crate) fn attach(scene: &mut Scene) -> Result<()> {
         return Ok(());
     };
     let mut faces: Vec<_> = scene.triangles.iter().collect();
-    if faces.iter().any(|t| t.has_radii()) {
-        return Err("shader raycast requires triangle geometry".into());
-    }
     let mut data = Vec::new();
     build(
         &mut data,
@@ -97,6 +111,55 @@ pub(crate) fn attach(scene: &mut Scene) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Cosine-weighted directions at the actual shading point. Rotate the
+// disk sequence per hit to avoid locking the pattern to a coarse face.
+pub(super) fn occlusion(
+    tree: &[Frame],
+    ctx: super::Context<'_>,
+    p: V,
+    n: V,
+    radius: f64,
+    object: i32,
+    (flags, samples): (u8, u8),
+) -> V {
+    if radius <= 0. || n.dot(n) <= 1e-20 {
+        return V::splat(1.);
+    }
+    let n = if flags & 2 != 0 { -n.unit() } else { n.unit() };
+    let a = if n.0 != n.1 || n.0 != n.2 {
+        V(n.2 - n.1, n.0 - n.2, n.1 - n.0)
+    } else {
+        V(n.2 - n.1, n.0 + n.2, -n.1 - n.0)
+    }
+    .unit();
+    let b = n.cross(a);
+    let mut state = ctx.bary[0].to_bits() ^ ctx.bary[1].to_bits().rotate_left(16);
+    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    let rotation = f64::from(state >> 8) * (std::f64::consts::TAU / 16777216.);
+    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    let jitter = f64::from(state >> 8) / 16777216.;
+    let mut visible = 0;
+    for i in 0..samples {
+        let r2 = (f64::from(i) + jitter) / f64::from(samples);
+        let (sin, cos) = (rotation + f64::from(i) * 2.399963229728653).sin_cos();
+        let d = (a * cos + b * sin) * r2.sqrt() + n * (1. - r2).sqrt();
+        if cast(
+            tree,
+            p,
+            d,
+            radius,
+            object,
+            (flags, 0, ctx.query_min, ctx.source),
+            None,
+        )
+        .0 == 0.
+        {
+            visible += 1;
+        }
+    }
+    V::splat(f64::from(visible) / f64::from(samples))
 }
 
 // Cycles bevel.h uses a planar cubic density and power weighting between
@@ -164,7 +227,16 @@ pub(super) fn bevel(
             radial,
             probability: prob,
         };
-        sum = sum + cast(tree, origin, -axis, 2. * h, object, (1, 0, 0.), Some(disk));
+        sum = sum
+            + cast(
+                tree,
+                origin,
+                -axis,
+                2. * h,
+                object,
+                (1, 0, 0., None),
+                Some(disk),
+            );
     }
     if sum.dot(sum) <= 1e-20 {
         ctx.normal
@@ -184,7 +256,7 @@ pub(super) fn trace(
     (flags, field): (u8, u8),
     shift: f64,
 ) -> V {
-    cast(tree, o, d, limit, object, (flags, field, shift), None)
+    cast(tree, o, d, limit, object, (flags, field, shift, None), None)
 }
 
 fn cast(
@@ -193,7 +265,7 @@ fn cast(
     d: V,
     mut limit: f64,
     object: i32,
-    (flags, field, shift): (u8, u8, f64),
+    (flags, field, shift, source): (u8, u8, f64, Option<&Triangle>),
     disk: Option<Disk>,
 ) -> V {
     let mut result = if field == 0 && disk.is_none() {
@@ -201,7 +273,7 @@ fn cast(
     } else {
         V::ZERO
     };
-    let min_t = shift.max(if flags & 2 != 0 { 1e-5 } else { 0. });
+    let min_t = shift.max(if flags & 6 == 2 { 1e-5 } else { 0. });
     let xyz = |[x, y, z, _]: Frame| V::from([x, y, z]);
     let mut j = 0;
     while j < tree.len() {
@@ -233,22 +305,70 @@ fn cast(
         let f = &tree[j + 2..next];
         j = next;
         let same = f[0][3].to_bits() as i32 == object;
-        if if flags & 1 != 0 { !same } else { f[1][3] != 0. } {
+        let hidden = f[1][3] as u8;
+        if if flags & 1 != 0 {
+            !same
+        } else {
+            hidden & (if flags & 4 != 0 { 2 } else { 1 }) != 0
+        } {
             continue;
         }
         let (a, b, c) = (xyz(f[0]), xyz(f[1]), xyz(f[2]));
-        let (p, s) = (d.cross(c), o - a);
-        let q = s.cross(b);
-        let det = b.dot(p);
-        let (u, v, t) = (s.dot(p) / det, d.dot(q) / det, c.dot(q) / det);
-        if !(u >= 0. && v >= 0. && u + v <= 1. && t > min_t && t < limit) {
+        // AO rejects its originating primitive, not an interval in
+        // front of it. A separate blocker can be arbitrarily close.
+        if same
+            && source
+                .is_some_and(|tri| [tri.a, tri.b, tri.c].map(|v| xyz(frame(v, 0.))) == [a, b, c])
+        {
             continue;
+        }
+        let (b, c) = (b - a, c - a);
+        let (u, v, t, curve_normal) = if hi[3] == 2. {
+            let curve = Triangle {
+                a,
+                b: a + b,
+                e1: b,
+                radii: [f[3][0], f[3][1]],
+                curve_flags: f[4][3] as u8,
+                curve_tangents: (f[3][3] > 2.).then(|| Box::new([xyz(f[4]), xyz(f[5])])),
+                ..Default::default()
+            };
+            let len = d.length();
+            if len == 0. {
+                continue;
+            }
+            let dir = d * len.recip();
+            let Some((distance, u, v)) = curve.curve_hit(o, dir) else {
+                continue;
+            };
+            let t = distance / len;
+            if !(t > min_t && t < limit) {
+                continue;
+            }
+            let n = if u == 1. && curve.curve_flags & 1 != 0 {
+                (o + d * t - curve.b).unit()
+            } else {
+                curve.curve_normal(dir, u, v)
+            };
+            (u, 0., t, Some(n))
+        } else {
+            let (p, s) = (d.cross(c), o - a);
+            let q = s.cross(b);
+            let det = b.dot(p);
+            let (u, v, t) = (s.dot(p) / det, d.dot(q) / det, c.dot(q) / det);
+            if !(u >= 0. && v >= 0. && u + v <= 1. && t > min_t && t < limit) {
+                continue;
+            }
+            (u, v, t, None)
+        };
+        if flags & 4 != 0 {
+            return V::splat(1.);
         }
         let interpolate =
             |i: usize| xyz(f[i]) * (1. - u - v) + xyz(f[i + 1]) * u + xyz(f[i + 2]) * v;
         if let Some(ref disk) = disk {
-            let g = b.cross(c).unit();
-            let mut normal = interpolate(3);
+            let g = curve_normal.unwrap_or_else(|| b.cross(c).unit());
+            let mut normal = curve_normal.unwrap_or_else(|| interpolate(3));
             if normal.dot(normal) < 1e-20 {
                 normal = g;
             }
@@ -265,6 +385,7 @@ fn cast(
         result = match field {
             0 => V(1., f64::from(same), t),
             1 => o + d * t,
+            2 if curve_normal.is_some() => curve_normal.unwrap(),
             2 => {
                 let g = b.cross(c);
                 let mut n = interpolate(3);

@@ -133,6 +133,32 @@ def public(render, folder, seed):
                geometry=PLANE+edge, cam=cam, lights="")
     if not (band[0] > .7 and band[2] < .02):
         raise AssertionError(f"missing spectral separation {band}")
+    # Principled transmission samples a continuous spectrum. Integrate the
+    # CIE 1931 observer times D65 and (1 - Principled Fresnel) at 0.05 nm
+    # spacing for wavelengths whose tan(refracted angle) exceeds each edge.
+    # In linear Rec.709, some channel responses are negative.
+    for offset, expected in ((.485, (.898, 1.032, .100)), (.53, (1.303, .521, -.089)),
+                             (.57, (.610, -.041, -.007))):
+        lamp = "mat light 0 0 0 emission 1 1 1\n"+"\n".join(plane("light", -1, offset, 4))+"\n"
+        got = run(f"spectrum-{offset}", "transmission white eta zero optics zero eta r zero zero x",
+                  geometry=PLANE+lamp, cam=cam, lights="", samples=2048)
+        compare(f"D65 edge {offset}", got, expected, .018)
+    # An index-matched pane in front of the dispersive one cannot select a band.
+    pane = (BASE.replace(" m ", " pane ") + "node pane root closure_glass white one zero optics zero eta r zero zero x\n"
+            + "bind pane surface root\n" + "\n".join(plane("pane", .5)) + "\n")
+    through = run("index-matched", "transmission white eta zero optics zero eta r zero zero x",
+                  geometry=pane+PLANE+lamp, cam=cam, lights="", samples=2048)
+    compare("index-matched dispersion", through, expected, .018)
+    # Daylight has signed Rec.709 components. Roulette must retain negative blue.
+    blue = "transmission blue eta zero optics zero eta r zero zero x"
+    for roulette in ("", "roulette 0\n"):
+        got = run("blue-"+str(bool(roulette)), blue, nodes="node m blue color 0 0 1\n",
+                  lights="world 1 1 1 noglossy\n"+roulette, samples=4096)
+        compare("signed spectral roulette", got, (0, 0, 1-(.45/2.45)**2), .012)
+    reflected = run("spectral-f0", "transmission white index zero optics zero eta inv zero zero x",
+                    nodes="node m index value 1.5\nnode m inv value .125\n",
+                    lights="world 1 1 1 notransmission\n", samples=8192)
+    compare("Principled F0", reflected, (.04,)*3, .003)
     neutral = run("neutral", "glass white eta zero optics zero eta zero zero zero x",
                   geometry=PLANE+edge, cam=cam, lights="")
     compare("dispersion disabled", neutral, [neutral[0]]*3, .0001)
