@@ -248,6 +248,56 @@ def bump_metal_glass_mix():
     link(tree, mix, out)
 
 
+@case(samples=128, abs_tol=.008, rel_tol=.015)
+def subdivision_generated():
+    """The limit positions of a subdivided quad differ from a linear corner field."""
+    import bpy
+    ob = plane(4)
+    mod = ob.modifiers.new("Round corners", "SUBSURF")
+    mod.levels = mod.render_levels = 4
+    tree, out = graph(ob)
+    coord = node(tree, "TexCoord")
+    emit = node(tree, "Emission", Strength=1.)
+    link(tree, coord, emit, "Generated", "Color")
+    link(tree, emit, out)
+
+
+@case(samples=128, abs_tol=.008, rel_tol=.015)
+def subdivision_generated_linked():
+    """The same quad in a read-only library cannot acquire a rest attribute."""
+    import bpy
+    subdivision_generated()
+    ob = bpy.context.object
+    name = ob.name
+    root = Path(sys.argv[sys.argv.index("--") + 1]).resolve()
+    path = str(root / "subdivision-generated-library.blend")
+    bpy.data.libraries.write(path, {ob})
+    bpy.data.objects.remove(ob, do_unlink=True)
+    with bpy.data.libraries.load(path, link=True) as (_, library):
+        library.objects = [name]
+    bpy.context.scene.collection.objects.link(library.objects[0])
+
+
+@case(samples=128, abs_tol=.008, rel_tol=.015)
+def subdivision_generated_height():
+    """Read back the actual displacement from the geometry position."""
+    ob = plane(4)
+    mod = ob.modifiers.new("Round corners", "SUBSURF")
+    mod.levels = mod.render_levels = 4
+    tree, out = graph(ob)
+    ob.active_material.displacement_method = "DISPLACEMENT"
+    height = node(tree, "SeparateXYZ")
+    link(tree, node(tree, "TexCoord"), height, "Generated", 0)
+    move = node(tree, "Displacement", Scale=1., Midlevel=0.)
+    link(tree, height, move, "X", "Height")
+    link(tree, move, out, 0, "Displacement")
+    xyz = node(tree, "SeparateXYZ")
+    link(tree, node(tree, "NewGeometry"), xyz, "Position", 0)
+    emit = node(tree, "Emission", Color=(1., 1., 1.))
+    link(tree, xyz, emit, "Z", "Strength")
+    link(tree, emit, out)
+
+
 @case(samples=512, abs_tol=.02, rel_tol=.06)
 def wireframe_grazing():
     """svm/wireframe.h: a pixel-size Wireframe on a plane seen at a grazing angle (#18)."""
