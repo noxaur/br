@@ -36,7 +36,10 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
         let attrs = t.graph_attrs.iter().rev().take(slots);
         out.extend([
             frame(t.a, f32::from_bits(t.object as u32)),
-            frame(t.e1, f32::from(hidden)),
+            frame(
+                t.e1,
+                f32::from(hidden) + 2. * f32::from(scene.no_shadow[t.material]),
+            ),
             frame(t.e2, attrs.len() as f32),
         ]);
         let ns = t.smooth.map_or([t.normal; 3], |i| scene.normals[i]);
@@ -97,6 +100,53 @@ pub(crate) fn attach(scene: &mut Scene) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Cosine-weighted directions at the actual shading point. Rotate the
+// disk sequence per hit to avoid locking the pattern to a coarse face.
+pub(super) fn occlusion(
+    tree: &[Frame],
+    ctx: super::Context<'_>,
+    p: V,
+    n: V,
+    radius: f64,
+    object: i32,
+    (flags, samples): (u8, u8),
+) -> V {
+    if radius <= 0. || n.dot(n) <= 1e-20 {
+        return V::splat(1.);
+    }
+    let n = if flags & 2 != 0 { -n.unit() } else { n.unit() };
+    let a = if n.0 != n.1 || n.0 != n.2 {
+        V(n.2 - n.1, n.0 - n.2, n.1 - n.0)
+    } else {
+        V(n.2 - n.1, n.0 + n.2, -n.1 - n.0)
+    }
+    .unit();
+    let b = n.cross(a);
+    let mut state = ctx.bary[0].to_bits() ^ ctx.bary[1].to_bits().rotate_left(16);
+    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+    let rotation = f64::from(state >> 8) * (std::f64::consts::TAU / 16777216.);
+    let mut visible = 0;
+    for i in 0..samples {
+        let r2 = (f64::from(i) + 0.5) / f64::from(samples);
+        let (sin, cos) = (rotation + f64::from(i) * 2.399963229728653).sin_cos();
+        let d = (a * cos + b * sin) * r2.sqrt() + n * (1. - r2).sqrt();
+        if trace(
+            tree,
+            p,
+            d,
+            radius,
+            object,
+            (flags, 0),
+            ctx.query_min.max(1e-5),
+        )
+        .0 == 0.
+        {
+            visible += 1;
+        }
+    }
+    V::splat(f64::from(visible) / f64::from(samples))
 }
 
 // Cycles bevel.h uses a planar cubic density and power weighting between
@@ -233,7 +283,12 @@ fn cast(
         let f = &tree[j + 2..next];
         j = next;
         let same = f[0][3].to_bits() as i32 == object;
-        if if flags & 1 != 0 { !same } else { f[1][3] != 0. } {
+        let hidden = f[1][3] as u8;
+        if if flags & 1 != 0 {
+            !same
+        } else {
+            hidden & (if flags & 4 != 0 { 2 } else { 1 }) != 0
+        } {
             continue;
         }
         let (a, b, c) = (xyz(f[0]), xyz(f[1]), xyz(f[2]));
@@ -243,6 +298,9 @@ fn cast(
         let (u, v, t) = (s.dot(p) / det, d.dot(q) / det, c.dot(q) / det);
         if !(u >= 0. && v >= 0. && u + v <= 1. && t > min_t && t < limit) {
             continue;
+        }
+        if flags & 4 != 0 {
+            return V::splat(1.);
         }
         let interpolate =
             |i: usize| xyz(f[i]) * (1. - u - v) + xyz(f[i + 1]) * u + xyz(f[i + 2]) * v;

@@ -381,13 +381,14 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         auto face=tree+j+2;
         j=next;
         bool same=BR_BITS(face[0].w)==object;
-        if (localOnly ? !same : face[1].w!=0) continue;
+        if (localOnly ? !same : (int(face[1].w) & (field==20 ? 2 : 1))!=0) continue;
         BR_VEC a=BR_GET(face[0]), b=BR_GET(face[1]), c=BR_GET(face[2]);
         BR_VEC p=cross(d,c), s=o-a, q=cross(s,b);
         float det=dot(b,p);
         if (det==0) continue;
         float u=dot(s,p)/det, v=dot(d,q)/det, t=dot(c,q)/det;
         if (!(u>=0 && v>=0 && u+v<=1 && t>minT && t<limit)) continue;
+        if (field==20) return BR_VEC{1,1,1};
         if (field==19) {
             BR_VEC g=BR_NORM(cross(b,c)), delta=o+d*t-center;
             BR_VEC n=BR_GET(face[3])*(1-u-v)+BR_GET(face[4])*u+BR_GET(face[5])*v;
@@ -416,6 +417,27 @@ BR_NOINLINE BR_VEC shaderRaycast(BR_FRAME tree, BR_VEC o, BR_VEC d, float limit,
         }
     }
     return result;
+}
+// Cosine-weighted hemisphere at the shading point. Field 20 stops at
+// the first shadow-visible blocker within the requested distance.
+BR_NOINLINE BR_VEC shaderOcclusion(BR_FRAME tree, ShaderContext ctx, BR_VEC p, BR_VEC n,
+                                    float radius, int object, int flags, int samples) {
+    if (radius<=0 || dot(n,n)<=1e-20f) return BR_VEC{1,1,1};
+    n=BR_NORM(n)*((flags&2) ? -1.f : 1.f);
+    BR_VEC a=bumpAxis(n), b=cross(n,a);
+    unsigned y=unsigned(BR_BITS(ctx.bary.y));
+    unsigned state=unsigned(BR_BITS(ctx.bary.x)) ^ ((y<<16)|(y>>16));
+    state=1664525u*state+1013904223u;
+    float rotation=(state>>8)*(6.28318530718f/16777216.f);
+    float visible=0;
+    for(int i=0;i<samples;++i) {
+        float r2=(i+.5f)/samples, angle=rotation+i*2.39996323f;
+        BR_VEC d=(a*cos(angle)+b*sin(angle))*sqrt(r2)+n*sqrt(1.f-r2);
+        BR_VEC hit=shaderRaycast(tree,p,d,radius,object,(flags&1)!=0,20,
+                                higher(ctx.queryMin,1e-5f),BR_VEC{},BR_VEC{},0,0,0);
+        if (hit.x==0) visible+=1.f;
+    }
+    return BR_VEC{1,1,1}*(visible/samples);
 }
 // Cubic disk samples with the three projection axes of Cycles bevel.h.
 BR_NOINLINE BR_VEC shaderBevel(BR_FRAME tree, ShaderContext ctx, BR_VEC p, float radius,
@@ -469,7 +491,9 @@ BR_NOINLINE int shaderValues(BR_FRAME program, BR_FRAME pixels, BR_FRAME corners
             BR_VEC o=shaderTriple(inst.y,r), d=shaderTriple(inst.z,r);
             float minT = higher(ctx.queryMin, args.z>=2 ? 1e-5f : 0.f);
             auto tree=program-BR_BITS(args.x);
-            BR_VEC result=args.w>18 ? shaderBevel(tree,ctx,o,r[int(inst.w)],BR_BITS(args.y),int(args.w)-18)
+            BR_VEC result=args.z>=4 ? shaderOcclusion(tree,ctx,o,d,r[int(inst.w)],BR_BITS(args.y),
+                                                      int(args.z),int(args.w)-18)
+                : args.w>18 ? shaderBevel(tree,ctx,o,r[int(inst.w)],BR_BITS(args.y),int(args.w)-18)
                 : shaderRaycast(tree,o,d,r[int(inst.w)],BR_BITS(args.y),int(args.z)%2!=0,int(args.w),
                                 minT,BR_VEC{},BR_VEC{},0,0,0);
             r[first+i]=shaderFinite(result.x);

@@ -356,20 +356,45 @@ def mapped_sky_mixed():
     link(t, mix, out)
 
 
-@case(samples=1024, abs_tol=.02, rel_tol=.08, open="#27")
-def ao_coarse_mesh():
-    """Per-hit Ambient Occlusion on a coarse low-poly mesh, not a vertex bake (#27)."""
+def ao_witness(local=False, inside=False, shadow=True):
     import bpy
     world(1, 1, 1)
     bpy.ops.mesh.primitive_cube_add(size=1.6, location=(0, 0, .8))
+    bpy.context.object.visible_shadow = shadow
     material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
     ob = plane(6, (0, 0, .001))
     ob.data.materials.clear()
     tree, out = graph(ob)
     ao = node(tree, "AmbientOcclusion", Distance=1.5, _samples=16)
+    ao.only_local = local
+    ao.inside = inside
     emit = node(tree, "Emission", Strength=1.)
     link(tree, ao, emit, "AO", "Color")
     link(tree, emit, out)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_coarse_mesh():
+    """Per-hit Ambient Occlusion on a coarse low-poly mesh (#27)."""
+    ao_witness()
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_local():
+    """Local occlusion ignores a neighboring object."""
+    ao_witness(local=True)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_inside():
+    """Inside occlusion sees the floor immediately below the shading point."""
+    ao_witness(inside=True)
+
+
+@case(samples=1024, abs_tol=.02, rel_tol=.08)
+def ao_shadow():
+    """A shadow-invisible cube cannot darken its surroundings."""
+    ao_witness(shadow=False)
 
 
 @case(depth=10, samples=2048, abs_tol=.02, rel_tol=.08)

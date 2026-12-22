@@ -299,6 +299,9 @@ impl Scene {
         for instance in self.geometry.instances.iter().filter(|i| i.close.is_some()) {
             instance.apply(&mut self.triangles, &mut self.normals, time)?;
         }
+        if self.geometry_motion() {
+            crate::shader::raycast::attach(self)?;
+        }
         Ok(())
     }
 }

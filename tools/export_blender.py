@@ -431,7 +431,7 @@ class ShaderGraph:
     def check_capacity(self):
         # Match Builder's byte addresses before committing an export. Texture
         # instructions store three components even for a scalar result.
-        triples = {"bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
+        triples = {"occlusion", "bevel", "raycast", "color", "normal", "geometric", "incoming", "tangent", "bitangent", "reflection",
                    "window", "attribute", "image", "tangent_normal", "bump", "uv", "position", "combine",
                    "fractal_color", "fractal4_color", "gabor", "voronoi_color", "voronoi_position",
                    "voronoi1_color", "voronoi1_w", "voronoi4_color", "voronoi4_position",
@@ -1731,39 +1731,6 @@ class ShaderGraph:
             return self.emit("div", self.sum_components(value), self.constant(3))
         return value
 
-    def bake_occlusion(self, node):
-        # A static vertex field, cosine weighted around the evaluated normal.
-        from mathutils.bvhtree import BVHTree
-        mesh, world = self.render_mesh, self.world
-        points = [world @ v.co for v in mesh.vertices]
-        faces = [tuple(t.vertices) for t in mesh.loop_triangles]
-        if not node.only_local:
-            for inst in self.depsgraph.object_instances:
-                other = inst.object
-                if (not inst.show_self or other.type != "MESH" or not other.visible_shadow or
-                        (other.original == self.ob.original and inst.matrix_world == world)):
-                    continue
-                base = len(points)
-                points.extend(inst.matrix_world @ v.co for v in other.data.vertices)
-                faces.extend(tuple(base+i for i in t.vertices) for t in other.data.loop_triangles)
-        tree = BVHTree.FromPolygons(points, faces, all_triangles=True)
-        distance = node.inputs["Distance"].default_value or getattr(getattr(self.depsgraph.scene_eval.world, "light_settings", None), "distance", 0.0)
-        count = max(32, node.samples)
-        directions = []
-        for i in range(count):
-            a, r = i*2.399963229728653, math.sqrt((i+.5)/count)
-            directions.append(Vector((r*math.cos(a), r*math.sin(a), math.sqrt(1-r*r))))
-        nm = world.to_3x3().inverted().transposed()
-        values = []
-        for v, p in zip(mesh.vertices, points):
-            n = (nm @ v.normal).normalized()
-            if node.inside:
-                n.negate()
-            rot = n.to_track_quat("Z", "Y")
-            origin = p + n * 1e-5
-            values.append(sum(tree.ray_cast(origin, rot @ d, distance)[0] is None for d in directions)/count)
-        return values
-
     def strand_slot(self, key):
         if key not in self.strand_channels:
             if len(self.strand_channels) >= 8:
@@ -1784,9 +1751,6 @@ class ShaderGraph:
 
     def attribute_records(self, mesh, triangle, frames, corners, normal_matrix):
         for name in self.attributes:
-            if isinstance(name, bpy.types.ShaderNodeAmbientOcclusion):
-                yield " graph_attr " + f(*(x for i in triangle.vertices for x in ((self.occlusion[name][i],)*3 + (1,))))
-                continue
             if name is OBJECT_NORMAL:
                 normals = [(corners[i].vector if corners else mesh.loops[i].normal)
                            if triangle.use_smooth else triangle.normal for i in triangle.loops]
@@ -1940,14 +1904,19 @@ class ShaderGraph:
             return self.constant(frame if socket.identifier == "Frame" else
                                  frame * scene.render.fps_base / scene.render.fps)
         if kind == "AMBIENT_OCCLUSION":
-            if self.render_mesh is None or node.inputs["Normal"].is_linked or node.inputs["Distance"].is_linked:
-                raise ValueError("ambient occlusion requires mesh normals and constant distance")
+            if self.render_mesh is None or not hasattr(self, "query_object"):
+                raise ValueError("ambient occlusion requires a mesh surface")
             self.per_instance = True
-            if not hasattr(self, "occlusion"):
-                self.occlusion = {}
-            if node not in self.occlusion:
-                self.occlusion[node] = self.bake_occlusion(node)
-            value = self.emit("attribute", self.attribute_slot(node))
+            flags = int(node.only_local) | (int(node.inside) << 1)
+            distance = node.inputs["Distance"]
+            if not distance.is_linked and distance.default_value == 0:
+                settings = getattr(self.depsgraph.scene_eval.world, "light_settings", None)
+                radius = self.constant(getattr(settings, "distance", 0.))
+            else:
+                radius = read(distance)
+            normal = node.inputs["Normal"]
+            axis = read(normal) if normal.is_linked else self.emit("normal")
+            value = self.emit("occlusion", radius, axis, str(self.query_object), str(flags), str(node.samples))
             if socket.identifier == "AO":
                 return self.emit("x", value)
             return self.emit("mul", value, read(node.inputs["Color"]))
@@ -7142,7 +7111,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if not getattr(ob, "visible_raycast", True):
             options += " noraycast"
         tagged = tagged or bool(options) or any(
-            op in {"raycast", "bevel"} for n in names if n in graphs for op, *_ in graphs[n].nodes)
+            op in {"raycast", "bevel", "occlusion"} for n in names if n in graphs for op, *_ in graphs[n].nodes)
         if tagged:
             tris.append("object %d" % objects + options)
             objects += 1
