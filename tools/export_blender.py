@@ -4227,11 +4227,19 @@ def ies_texture(text):
     if h[0] != 0 or h[-1] != 360 or np.any(np.diff(v) <= 0) or np.any(np.diff(h) <= 0):
         raise ValueError("unsupported IES angular range")
 
-    def cubic(angles, values, query, wrap):
+    def cubic(angles, values, query, horizontal):
+        # Match kernel/util/ies.h in float32. Subtracting 1e-7 from
+        # 2*pi rounds back to 2*pi, so an exact 360 endpoint does
+        # not pass the strict wrap test. Its last tangent uses b.
+        limit = np.float32(math.tau if horizontal else math.pi)
+        high = np.float32(angles[-1]) * (np.float32(math.pi) / np.float32(180))
+        wrap = high > limit - np.float32(1e-7)
         i = np.searchsorted(angles, query).clip(1, len(angles)-1) - 1
         t = ((query - angles[i]) / (angles[i+1] - angles[i]))[:, None]
-        left = len(angles)-2 if wrap else int(angles[0] == 0)
-        right = 1 if wrap else len(angles)-1-int(angles[-1] == 180)
+        if horizontal:
+            left, right = (len(angles)-2, 1) if wrap else (0, len(angles)-2)
+        else:
+            left, right = int(angles[0] == 0), len(angles)-1-int(wrap)
         a, b = values[np.where(i == 0, left, i-1)], values[i]
         c, d = values[i+1], values[np.where(i+2 == len(angles), right, i+2)]
         return b + .5*t*((c-a) + t*((2*a-5*b+4*c-d) + t*(d+3*(b-c)-a)))

@@ -538,6 +538,72 @@ def conductor_fresnel():
     bsdf.inputs["Extinction"].default_value = (3.0, 3.0, 3.0)
 
 
+@case(size=24, samples=2048, abs_tol=.008, rel_tol=.04)
+def sheen_grazing_tint():
+    """Grazing microfiber sheen, isolated and layered over a dark Principled base."""
+    import bpy
+    sc = bpy.context.scene
+    sc.camera.location = (0, -5, 1)
+    sc.camera.rotation_euler = (math.atan(5), 0, 0)
+    sc.camera.data.type = "ORTHO"
+    sc.camera.data.ortho_scale = 2
+    world(.9, .9, .9)
+    for x, roughness, tint in ((-.5, .32, (.1, .6, .95)), (.5, .72, (.9, .28, .1))):
+        for y in (-3., 3.):
+            ob = plane(1, (x, y, 0))
+            ob.scale.y = 6
+            if y < 0:
+                bsdf = material(ob, "BsdfSheen", Color=tint, Roughness=roughness)
+                bsdf.distribution = "MICROFIBER"
+            else:
+                material(ob, Base_Color=(.06, .04, .08), Specular_IOR_Level=0.,
+                         Sheen_Weight=.9, Sheen_Roughness=roughness, Sheen_Tint=tint)
+
+
+@case(size=24, samples=2048, abs_tol=.008, rel_tol=.04)
+def sheen_grazing_lamp():
+    """A finite lamp probes the angular response of grazing microfiber and Principled sheen."""
+    sheen_grazing_tint()
+    world(0., 0., 0.)
+    lamp("AREA", (0., 4., 2.), 140., size=2.)
+
+
+def photometric_lamp(directional):
+    import bpy
+    world(0., 0., 0.)
+    material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    light = lamp("POINT", (.2, -.1, 1.5), 1., shadow_soft_size=0.)
+    light.data.use_nodes = True
+    tree = light.data.node_tree
+    ies = tree.nodes.new("ShaderNodeTexIES")
+    ies.mode = "INTERNAL"
+    ies.ies = bpy.data.texts.new("calibration.ies")
+    # Type C. The isotropic 177.83 cd reference corresponds to 1 W/sr
+    # at Cycles' D65 luminous efficacy. The second profile has distinct
+    # vertical and horizontal lobes and non-unit calibration factors.
+    if directional:
+        light.rotation_euler = (0., 0., .37)
+        angles = "0 30 60 90 180\n0 90 180 270 360\n"
+        rows = "200 180 130 50 0\n200 350 210 80 0\n200 140 90 40 0\n200 75 50 20 0\n200 180 130 50 0\n"
+        body = "1 2000 1.5 5 5 1 1 0 0 0\n.8 .9 10\n" + angles + rows
+    else:
+        body = "1 2235 1 3 1 1 1 0 0 0\n1 1 10\n0 90 180\n0\n177.83 177.83 177.83\n"
+    ies.ies.write("IESNA:LM-63-1995\nTILT=NONE\n" + body)
+    tree.links.new(ies.outputs["Fac"], tree.nodes.get("Emission").inputs["Strength"])
+
+
+@case(size=24, samples=128, abs_tol=.0003, rel_tol=.01)
+def ies_calibrated():
+    """An isotropic candela reference lights a diffuse receiver."""
+    photometric_lamp(False)
+
+
+@case(size=24, samples=128, abs_tol=.0003, rel_tol=.01)
+def ies_rotated():
+    """Non-axisymmetric Type C photometry follows the point light's local axes."""
+    photometric_lamp(True)
+
+
 @case(samples=512, abs_tol=.01, rel_tol=.05)
 def specular_tint_grazing():
     """kernel/svm/closure.h Principled: Specular Tint scales F0 only, f90 stays white, so a black tint still
