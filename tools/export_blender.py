@@ -2263,7 +2263,7 @@ class ShaderGraph:
                 raise ValueError("expected a linear equirectangular map")
             key = ("environment", node.image.original)
             if key not in self.images:
-                lo, scale, pixels = image_pixels(node.image.original, channel="Color")
+                lo, scale, pixels = image_pixels(node.image.original, environment=True, channel="Color")
                 self.images[key] = ("t%d" % len(self.images), pixels, lo, scale)
             name, _, lo, scale = self.images[key]
             vec = node.inputs["Vector"]

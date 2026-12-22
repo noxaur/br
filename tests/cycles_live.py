@@ -658,6 +658,16 @@ def maketx_environment():
     tree.links.new(env.outputs["Color"], tree.nodes["Background"].inputs["Color"])
 
 
+@case(samples=64, abs_tol=.003, rel_tol=.005)
+def maketx_environment_graph():
+    """Ray-dependent strength routes the environment through the shader graph."""
+    import bpy
+    maketx_environment()
+    tree = bpy.context.scene.world.node_tree
+    path = tree.nodes.new("ShaderNodeLightPath")
+    tree.links.new(path.outputs["Is Camera Ray"], tree.nodes["Background"].inputs["Strength"])
+
+
 @case(samples=1024, abs_tol=.02, rel_tol=.08)
 def area_spread():
     """scene/light.cpp normalize_spread, kernel/light/area.h: an area light with a 30 degree Spread lights a
