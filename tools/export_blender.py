@@ -336,6 +336,17 @@ def image_pixels(image, *, environment=False, channel=None):
         except ImportError:
             if space.name not in ("Linear", "Linear Rec.709"):
                 raise ValueError("unsupported color space " + space.name)
+    if (channel == "Color" and image.is_float and image.alpha_mode == "STRAIGHT"
+            and space.name == "sRGB" and image.file_format == "TIFF"
+            and image.filepath.lower().endswith(".tx")):
+        # Blender exposes linear premultiplied pixels. Cycles associates
+        # straight TIFF tiles in encoded space before sRGB conversion.
+        alpha = rgba[:, :, 3:]
+        straight = np.divide(rgb, alpha, out=np.zeros_like(rgb), where=alpha > 0)
+        encoded = np.where(straight <= .0031308, 12.92*straight,
+                           1.055*np.maximum(straight, 0)**(1/2.4)-.055) * alpha
+        rgb = np.where(encoded <= .04045, encoded/12.92,
+                       np.maximum((encoded+.055)/1.055, 0)**2.4)
     if channel == "Alpha":
         rgb = np.repeat(rgba[:, :, 3:], 3, axis=2)
         encoding = "linear"
@@ -2539,7 +2550,13 @@ class RadianceGraph(ShaderGraph):
             return self.constant((0, 0, 0))
         light = self.ob.data
         if light.type == "AREA":
-            return super().uv(layer)
+            uv = super().uv(layer)
+            # The area record reverses U on reflected transforms to preserve
+            # the emitting side. Cycles UVs still follow the original local X.
+            if self.world.to_3x3().determinant() < 0:
+                u = self.emit("sub", self.constant(1), self.emit("x", uv))
+                return self.emit("combine", u, self.emit("y", uv), self.constant(0))
+            return uv
         try:
             inverse = self.world.to_3x3().inverted()
         except ValueError as error:

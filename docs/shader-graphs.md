@@ -157,6 +157,36 @@ accumulates all intersections and skips diffuse and shadow paths. Cycles uses
 path random numbers, a bounded hit reservoir and a minimum PDF test. A linked
 normal receives the difference between the rounded and initial shading normals.
 
+## Finite area light textures
+
+A reflected transform reverses the exported U axis to keep the emitting side
+correct. The light shader reverses U again for the texture lookup so the
+gradient still follows the original local X axis. For straight-alpha sRGB
+TIFF tiles in a `.tx` file, Cycles associates alpha before decoding sRGB.
+Blender exposes the image buffer already decoded and premultiplied.
+
+The pinned `image_mipmap_area_light` failure came from both effects. Cycles
+5.3.0 (`02f0899d78e3`) sets the UV differentials to zero for sampled lamps
+in `kernel/geom/shader_data.h` (`shader_setup_from_sample`). Its texture
+lookup therefore uses the base level. The [area replay](../tests/area_texture.py)
+checks the original scene and sidecar hashes, renders the authored cache
+setting at three resolutions and repeats the 64-pixel render with the cache
+off. This result applies to finite lights. World and surface lookups
+have different ray footprints.
+
+```sh
+python3 tests/area_texture.py build/br \
+  build/corpus/cache/blender/image_mipmap/image_mipmap_area_light.blend \
+  build/area-replay --seed 237
+```
+
+At 32 spp and 64 × 64, the previous CPU replay measured 1.39065 RMSE. Mac CPU now measures 0.03717
+with the cache off. The cache-on result was 0.03717 at the same size,
+0.06002 at 32 × 32 and 0.02748 at 128 × 128. At 256 spp, Linux and Mac
+CPU both measured 0.01109 at 64 × 64. The two `mirrored-area` cases in
+[cycles_live](../tests/cycles_live.py) isolate UV orientation on camera
+and diffuse paths without the external fixture.
+
 ## Tabulated inputs
 
 Packed Type C IES with TILT=NONE uses cubic interpolation of the angular

@@ -527,6 +527,32 @@ def area_spread():
     lamp("AREA", (0, 0, 1.5), 60., size=.6, spread=math.radians(30))
 
 
+def reflected_area(camera):
+    light = lamp("AREA", (0, 0, 1.5), 12., shape="RECTANGLE", size=2., size_y=1.5)
+    light.scale.x = -1
+    light.visible_camera = camera
+    if camera:
+        light.rotation_euler.x = math.pi
+    else:
+        material(plane(6), "BsdfDiffuse", Color=(.8, .8, .8))
+    light.data.use_nodes = True
+    tree = light.data.node_tree
+    uv = tree.nodes.new("ShaderNodeTexCoord").outputs["UV"]
+    tree.links.new(uv, tree.nodes["Emission"].inputs["Color"])
+
+
+@case(samples=512, abs_tol=.012, rel_tol=.04, records=("shade lamp ",))
+def mirrored_area_camera():
+    """A reflected rectangular emitter shows the authored UV gradient to the camera."""
+    reflected_area(True)
+
+
+@case(samples=1024, abs_tol=.006, rel_tol=.04, records=("shade lamp ",))
+def mirrored_area_floor():
+    """The same UV gradient lights a diffuse receiver from the opposite side."""
+    reflected_area(False)
+
+
 @case(samples=512, abs_tol=.01, rel_tol=.05, open="B14")
 def conductor_fresnel():
     """kernel/svm/closure.h:564: the Metallic BSDF Physical Conductor uses the complex Fresnel of n and k. br
