@@ -1272,7 +1272,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
         float worldMask=worldVisibility(worldFlags,2);
         float minPdf=3.4e38f;
         float bsdfPdf=0;  // solid-angle pdf of the BSDF sample that produced d (bounce > 0)
-        int spectralChannel=-1;
+        float wavelength=0;
         bool noMis=false;  // no mesh light sample matches this direction
         ShaderPath path={};
         if(primary.dd<0) continue;
@@ -1488,14 +1488,14 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float3 tr=transmittance(media,nm,o,d,tend, inside,rayKind);
                 if(!untouched(tr)) {
                     weight*=tr;
-                    if(!(max3(weight.x,weight.y,weight.z)>0)) break;  // opaque: nothing further can add light
+                    if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;  // opaque: nothing further can add light
                 }
             }
 #endif
             // Integrate the last uncompensated transparent roulette trial.
             float matteProbability=1;
             if(filmPass==FILM_MATTE_ALPHA && crossings>data[j.camera_offset+5].x && survival>0) {
-                matteProbability=min(1.f,sqrt(max3(weight.x,weight.y,weight.z)/survival));
+                matteProbability=min(1.f,sqrt(max3(abs(weight.x),abs(weight.y),abs(weight.z))/survival));
                 survival*=matteProbability;
                 if(i>=0 && as_type<int>(data[1].w)) {
                     auto emission=data[as_type<int>(data[1].w)+i];
@@ -1593,6 +1593,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 weight/=probability;
             }
             if(filmPass==FILM_DIRECT && bounce>0 && !hasTint) break;
+            float baseIor=0;
             ShaderSurface lobe={};
             bool composed=false;
             if(worldFlags&1024) {
@@ -1622,16 +1623,16 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(dot(lobe.holdout,float3(1))==3) { sum=beforeEmission; break; }
                     }
                     if(lobe.weight==0) break;
-                    if(lobe.invAbbe>0) {
-                        if(spectralChannel<0) {
+                    if(lobe.invAbbe>0 && lobe.ior!=1) {
+                        if(lobe.glassFlags&4) baseIor=lobe.ior;
+                        if(wavelength==0) {
                             float band,unusedBand;
-                            strata(key,mask,uint(s),0x5a000000u,band,unusedBand);
-                            spectralChannel=min(int(3*band),2);
-                            float3 maskRGB=0;
-                            maskRGB[spectralChannel]=3;
-                            weight*=maskRGB;
+                            if(cyclesBoxMode) band=cyclesDraw(sequence,28).x; else strata(key,mask,uint(s),0x5a000000u,band,unusedBand);
+                            SpectralDraw draw=spectralDraw(data,j.ntri,band,(lobe.glassFlags&4)!=0);
+                            wavelength=draw.wave;
+                            weight*=draw.rgb;
                         }
-                        lobe.ior=dispersedIndex(lobe.ior,lobe.invAbbe,spectralChannel);
+                        lobe.ior=dispersedIndex(lobe.ior,lobe.invAbbe,wavelength);
                     }
                     weight*=lobe.weight*lobe.attenuation;
                     if(lobe.portal && !lobe.crossing) {
@@ -1735,7 +1736,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                                 // Exact unpolarized Fresnel: mean of squared s and p amplitudes.
                                 ct=sqrt(1-st2);
                                 float rs=(eta*ci-ct)/(eta*ci+ct), rp=(ci-eta*ct)/(ci+eta*ct);
-                                fr=.5f*(rs*rs+rp*rp);
+                                fr=dispersiveFresnel(.5f*(rs*rs+rp*rp),eta,baseIor);
                             }
                             if(film.x>0) fr=filmMean(filmFresnel(ci,film));
                             mirror=st2>=1 || az<fr;  // total internal reflection takes no random decision
@@ -1751,7 +1752,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     gf={n,-d,composed ? lobe.base : tri[3].xyz,ior==1 ? 0.f : max(alpha,alphaFloor),ior,enter ? ior : 1/ior,
                         sp.y<0 ? 1.f : sp.y,sp.y>=0,
                         !path.fromDiffuse || !(worldFlags&256),!path.fromDiffuse || !(worldFlags&512),
-                        lobe.tangent,film,lobe.aspect,lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),sheet ? (mirror ? 1 : -1) : 0};
+                        lobe.tangent,film,lobe.aspect,lobe.refraction>0, (lobe.glassFlags&16)!=0 || (lobe.refraction>0 && !lobe.ggxRefraction),baseIor,sheet ? (mirror ? 1 : -1) : 0};
                     if(sheet) { gf.tint=tint; gf.alpha=max(alpha,alphaFloor); }
                     if(!composed) gf.tint=glassCompensate(gf,corners+3*(-special-1),enter);
                     if(gf.alpha>0) {
@@ -1800,7 +1801,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         Principled e=glassSampleEval(gf,gs);
                         if(!(e.pdf>0)) break;
                         weight*=e.f/e.pdf;
-                        if(!(max3(weight.x,weight.y,weight.z)>0)) break;
+                        if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;
                         minPdf=min(minPdf,e.pdf);
 #ifdef BR_WATER
                         if(sp.z!=0 && !gs.reflect) {
@@ -1840,7 +1841,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                         if(film.x>0) weight*=filmWeight(-dot(n,d),film,mirror);
                         d=w;
                         weight*=gf.principled ? tint : gf.tint;
-                        if(!(max3(weight.x,weight.y,weight.z)>0)) break;
+                        if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;
                         noMis=true;
                         worldMask=worldVisibility(worldFlags,mirror ? 64 : 128);
                         if(cameraPath && !mirror && alpha<=glassLimit) ++glassDepth;
@@ -1886,7 +1887,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     o=x*mirror+offset;
                     d*=mirror;
                     weight*=tint;
-                    if(!(max3(weight.x,weight.y,weight.z)>0)) break;
+                    if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;
                     noMis=true;
                     path.portals=++portals;
                     ++crossings;
@@ -2506,7 +2507,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if(!(hs.pdf>0)) break;
                 d=hs.wo;
                 weight*=hs.weight;
-                if(!(max(weight.x,max(weight.y,weight.z))>0)) break;
+                if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;
                 if(dot(ng,d)<0) o=o-ng*2e-4f;
                 hairReflect=hs.reflected;
                 diffuseLobe=false;
@@ -2520,7 +2521,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 d=normalize(n*(2*co)-wo);
                 if((index || mapped) && dot(ng,d)<=0) break;
                 weight*=principledDelta(albedo,metallic,co,ms,pick);
-                if(!(max(weight.x,max(weight.y,weight.z))>0)) break;
+                if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;
                 worldMask=worldVisibility(worldFlags,64);
                 previousExcluded=excluded;
                 lightRay=1;
@@ -2532,7 +2533,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 if((index || mapped) && dot(ng,d)<=0) break;
                 worldMask=principledWorldVisibility(worldFlags,albedo,metallic,a2,n,wo,d,ms);
                 weight*=e.f*(dot(n,d)/e.pdf);
-                if(!(max(weight.x,max(weight.y,weight.z))>0)) break;
+                if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;
                 bsdfPdf=e.pdf;
             } else {
                 float a=2*M_PI_F*az;

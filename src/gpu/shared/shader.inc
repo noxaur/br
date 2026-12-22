@@ -876,7 +876,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                         result.film=BR_VEC{r[int(extra.z)],r[int(extra.w)],result.ior};
                     } else if(extra.z!=0) {
                         result.film=shaderTriple(extra.z,r);
-                        result.invAbbe=shaderUnit(result.film.z);
+                        result.invAbbe=(result.glassFlags&4) ? higher(0.f,result.film.z) : shaderUnit(result.film.z);
                         result.film.z=0;
                     }
                     if (result.glassFlags&2) result.boundary = extra.y;
