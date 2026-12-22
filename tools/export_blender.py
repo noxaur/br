@@ -6959,6 +6959,54 @@ def pencil_geometry(ob, mw, scene, mats, tris):
     def paint(material, vertex):
         return tuple(a + (b-a)*vertex[3] for a, b in zip(material[:3], vertex[:3]))
 
+    def gradient(style, stroke, samples, drawing, index, opacity, lit):
+        from mathutils.geometry import normal
+        from mathutils import Matrix
+        def field(key, default):
+            attr = drawing.attributes.get(key)
+            if not attr:
+                return default
+            value = attr.data[index]
+            return value.value if key == "uv_rotation" else value.vector
+
+        # Blender stores each fill's transform relative to the first edge
+        # and the plane normal, independently of the object's world matrix.
+        controls = [p.position for p in stroke.points]
+        origin = controls[0]
+        x = (controls[1] - origin).normalized()
+        y = normal(controls).cross(x).normalized()
+        scale = field("uv_scale", (1., 1.))
+        offset = Vector(field("uv_translation", (0., 0.)))
+        rotation = Matrix.Rotation(field("uv_rotation", 0.), 2)
+        material_rotation = Matrix.Rotation(-style.texture_angle, 2)
+        if not all(scale) or not all(style.texture_scale) or not x.length or not y.length:
+            raise ValueError("degenerate Grease Pencil gradient frame")
+        coords = []
+        for sample in samples:
+            d = sample.position - origin
+            local = Vector((d.dot(x) / scale[0], d.dot(y) / scale[1]))
+            uv = material_rotation @ (rotation @ local + offset + style.texture_offset)
+            coords.append((.5 + uv.x / style.texture_scale.x, .5 + uv.y / style.texture_scale.y, 0., 1.))
+
+        ramp = style.gradient
+        if (ramp.color_mode != "RGB" or ramp.interpolation not in {"LINEAR", "EASE", "CONSTANT"}
+                or any(stop.color[3] != 1 for stop in ramp.elements) or opacity != 1 or stroke.fill_color[3]):
+            raise ValueError("unsupported Grease Pencil gradient stops or opacity")
+        graph = ShaderGraph({}, ob, mw)
+        uv = graph.emit("attribute", "0")
+        if style.gradient_type == "RADIAL":
+            delta = graph.emit("sub", graph.emit("mul", uv, graph.constant(2)), graph.constant((1, 1, 0)))
+            t = graph.emit("sqrt", graph.sum_components(graph.emit("mul", delta, delta)))
+        else:
+            t = graph.emit("x", uv)
+        node = SimpleNamespace(color_ramp=ramp, inputs={"Fac": None})
+        color = graph.color_ramp(node, SimpleNamespace(identifier="Color"), lambda _: t)
+        graph.bindings["base_color" if lit else "emission_color"] = color
+        name = "ink%d" % len(mats)
+        base = "1 1 1" if lit else "0 0 0 emission 1 1 1 nomis novolume"
+        mats[name] = base + " noshadow\n" + "\n".join(graph.records(name))
+        return name, coords
+
     def vertices(stroke, resolution):
         controls = list(stroke.points)
         if stroke.curve_type == 1 or len(controls) < 2:
@@ -7005,9 +7053,9 @@ def pencil_geometry(ob, mw, scene, mats, tris):
             slot = ob.material_slots[stroke.material_index] if stroke.material_index < len(ob.material_slots) else None
             style = slot.material.grease_pencil if slot and slot.material else None
             if not style:
-                # Geometry Nodes may emit curves without a material slot.
+                # Blender material_default_gpencil_init adds .6 to the black ink default.
                 style = SimpleNamespace(hide=False, is_fill_visible=False, is_stroke_visible=True, stroke_style="SOLID",
-                                        mode="LINE", color=(0., 0., 0., 1.))
+                                        mode="LINE", color=(.6, .6, .6, 1.))
             if style.hide:
                 continue
             if getattr(style, "use_stroke_holdout", False) or getattr(style, "use_fill_holdout", False):
@@ -7028,14 +7076,26 @@ def pencil_geometry(ob, mw, scene, mats, tris):
                 if stroke.fill_id in fills:
                     raise ValueError("multi-contour Grease Pencil fill")
                 fills.add(stroke.fill_id)
-                if style.fill_style != "SOLID":
-                    raise ValueError("textured or gradient Grease Pencil fill")
-                rgba = style.fill_color
-                alpha = rgba[3] * layer.opacity * stroke.fill_opacity
+                alpha = layer.opacity * stroke.fill_opacity
+                coords = None
+                if style.fill_style == "GRADIENT":
+                    mat, coords = gradient(style, stroke, samples, frame.drawing, index, alpha, layer.use_lights)
+                elif style.fill_style == "SOLID":
+                    rgba = style.fill_color
+                    alpha *= rgba[3]
+                    if alpha > 0:
+                        mat = surface(paint(rgba, stroke.fill_color), alpha, layer.use_lights)
+                else:
+                    raise ValueError("textured Grease Pencil fill")
                 if alpha > 0:
-                    mat = surface(paint(rgba, stroke.fill_color), alpha, layer.use_lights)
-                    for a,b,c in tessellate_polygon([points]):
+                    for a, b, c in tessellate_polygon([points]):
+                        before = len(tris)
                         triangle(mat, points[a], points[b], points[c])
+                        if coords and len(tris) > before:
+                            tris[-1] += " graph_attr " + f(*coords[a], *coords[b], *coords[c])
+            hidden = frame.drawing.attributes.get("hide_stroke")
+            if hidden and hidden.data[index].value:
+                continue
             if style.is_stroke_visible:
                 if style.stroke_style != "SOLID" or style.mode not in {"LINE", "DOTS", "BOX"}:
                     raise ValueError("unsupported Grease Pencil stroke style")

@@ -91,6 +91,14 @@ def create(folder, seed):
     save("outline")
     stroke.fill_id = 1
     save("drawing")
+    style.fill_style = "GRADIENT"
+    stops = style.gradient.elements
+    stops[0].color = (.08, .25, .88, 1)
+    stops[-1].color = (.95, .18, .04, 1)
+    style.texture_offset = (-.5, -.5)
+    style.texture_scale = (1.2, 1.2)
+    style.texture_angle = random.Random(seed ^ 0x4751).uniform(-.12, .12)
+    save("gradient")
     bpy.data.objects.remove(ink, do_unlink=True)
     cube.hide_render = False
     scene.camera = None
@@ -126,7 +134,7 @@ def check(folder, args):
     cmd = [args.blender, "-b", "--factory-startup", "-Y", "--offline-mode", "-t", "2",
            "--python-exit-code", "1", "-P"]
     run(*cmd, __file__, "--", folder, str(args.seed))
-    for name in ("refused", "layers", "bake", "pinhole", "outline", "drawing"):
+    for name in ("refused", "layers", "bake", "pinhole", "outline", "drawing", "gradient"):
         dest = folder / name
         run(*cmd, ROOT / "tools/blender/corpus.py", "--", folder / (name + ".blend"), dest,
             "--root", folder, "--size", "32", "--spp", "32", "--depth", "9", "--seed", str(args.seed),
