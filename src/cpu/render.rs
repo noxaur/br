@@ -4290,7 +4290,15 @@ impl World<'_> {
                 } else {
                     state.scatter(s, true, true);
                 }
-                d = if s.cycles_box && glass_diffuse.is_none() {
+                d = if !s.sky_distribution.is_empty() && glass_diffuse.is_none() && !translucent {
+                    let (wi, ratio) =
+                        domains::sky_sample(s, n, phi, r2, |u, v| hemisphere(n, u * TAU, v));
+                    if ratio <= 0. {
+                        break;
+                    }
+                    throughput = throughput * ratio;
+                    wi
+                } else if s.cycles_box && glass_diffuse.is_none() {
                     let [u, v, _] = st.cycles(si, 19 + 16 * step as u32);
                     crate::cycles_sampling::diffuse(n, u, v)
                 } else {
