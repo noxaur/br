@@ -2262,7 +2262,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;
     } else {
       float r = sqrtf(r2), ph = 6.28318530718f * r1;
-      if (cyclesBoxMode && sk>=0) d = cyclesDiffuse(n,cyclesDraw(sequence,19+16*(b+crossings)));
+      if ((worldFlags & 65536) && sk>=0 && !lobe.translucent) {
+        SkySample sky=sampleSky(data,n,tu,r1,r2);
+        if (!(sky.weight>0)) break;
+        d=sky.direction;
+        T=T*sky.weight;
+      } else if (cyclesBoxMode && sk>=0) d = cyclesDiffuse(n,cyclesDraw(sequence,19+16*(b+crossings)));
       else d = norm(tu * (r * __cosf(ph)) + tv * (r * __sinf(ph)) + n * sqrtf(fmaxf(0.0f, 1.0f - r2)));
       if ((index || mapped) && dot(ng, d) <= 0) break;
       // Translucent rays are diffuse and transmitted: a world hidden from either is hidden.

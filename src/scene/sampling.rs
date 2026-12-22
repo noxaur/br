@@ -92,3 +92,50 @@ pub fn sample_uv(pixels: &[[f32; 3]], m: &Mapping, uv: [f64; 2]) -> V {
     let (x, y) = (coord(0, im.width), coord(1, im.height));
     filtered(pixels, im, x, y, m.closest)
 }
+
+/// A lat-long texel subtends d(longitude) * d(sin(latitude)). Include
+/// adjacent texels because linear interpolation spreads a bright texel
+/// beyond the center cell. The cosine proposal covers any missing mass.
+pub(super) fn sky_distribution(pixels: &[[f32; 3]], im: Image, world: V) -> Vec<super::Frame> {
+    use std::f64::consts::{PI, TAU};
+    let (w, h) = (im.width, im.height);
+    let luminance = |i: usize, j: usize| {
+        let rgb = decode(pixels[im.offset + j * w + i].into(), im) * world;
+        rgb.dot(V(0.2126, 0.7152, 0.0722)).max(0.)
+    };
+    let mut cells = Vec::with_capacity(w * h);
+    let mut sum = 0.;
+    let edge = |j: usize| -(PI * j as f64 / h as f64).cos() as f32;
+    for j in 0..h {
+        let (lo, hi) = (edge(j), edge(j + 1));
+        let area = TAU * f64::from(hi - lo) / w as f64;
+        for i in 0..w {
+            let mut value = 0.;
+            for (y, weight) in [(j.saturating_sub(1), 1.), (j, 6.), ((j + 1).min(h - 1), 1.)] {
+                value += weight
+                    * (luminance((i + w - 1) % w, y)
+                        + 6. * luminance(i, y)
+                        + luminance((i + 1) % w, y));
+            }
+            sum += value * area;
+            cells.push((sum, lo, hi));
+        }
+    }
+    if !sum.is_finite() || sum <= 0. {
+        return Vec::new();
+    }
+    let mut prev = 0.;
+    cells
+        .into_iter()
+        .map(|(total, lo, hi)| {
+            let cdf = (total / sum) as f32;
+            let pdf = if hi > lo {
+                (cdf - prev) * w as f32 / (TAU as f32 * (hi - lo))
+            } else {
+                0.
+            };
+            prev = cdf;
+            [cdf, pdf, lo, hi]
+        })
+        .collect()
+}
