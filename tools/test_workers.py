@@ -631,12 +631,22 @@ def inventory(devices):
 def main(argv=None):
     opt = parse(sys.argv[1:] if argv is None else argv)
     controller = dispatch.is_omarchy()
+    evidence = dict(schema=1, snapshot=None, live_requested=False, results=[])
+
+    def setup_error(message, status=2):
+        say(message, sys.stderr)
+        if opt.report and not opt.plan:
+            opt.report.parent.mkdir(parents=True, exist_ok=True)
+            evidence["diagnostic"] = message
+            write_json(opt.report, evidence)
+        return status
+
     try:
         sha, kept, touched = snapshot()
         base = base_commit(opt.base)
     except (Usage, dispatch.DispatchError) as exc:
-        say("test_workers: %s" % exc, sys.stderr)
-        return 2
+        return setup_error(f"test_workers: {exc}")
+    evidence["snapshot"] = sha
     head = git("rev-parse", "HEAD").decode().strip()
     # What the base and HEAD differ by, plus the uncommitted changes that ship; never the files left out.
     changed = sorted(set(split0(git("diff", "--name-only", "--no-renames", "-z", base, head, "--"))) | set(touched))
@@ -655,12 +665,12 @@ def main(argv=None):
                     if not opt.backend or opt.backend == b}
         missing = set(opt.fixture).difference(*selected.values())
         if missing:
-            say("unknown worker fixture for selected backend(s): " + ", ".join(sorted(missing)), sys.stderr)
-            return 2
+            return setup_error("unknown worker fixture for selected backend(s): " + ", ".join(sorted(missing)))
     selected = {b: n for b, n in selected.items() if n}
 
-    evidence = {"schema": 1, "snapshot": sha, "live_requested": False, "results": [
-        {"backend": b, "fixture": n, "status": "not run"} for b, names in selected.items() for n in names]}
+    evidence["results"] = [dict(backend=b, fixture=n, status="not run")
+                           for b, names in selected.items() for n in names]
+
     def report():
         if opt.report and not opt.plan:
             opt.report.parent.mkdir(parents=True, exist_ok=True)
@@ -707,8 +717,7 @@ def main(argv=None):
     try:
         fleet, targets = inventory(opt.device)
     except dispatch.DispatchError as exc:
-        say("test_workers: %s" % exc, sys.stderr)
-        return exc.status
+        return setup_error(f"test_workers: {exc}", exc.status)
     if not targets:
         evidence["workers"] = {backend: [] for backend in selected}
         evidence["diagnostic"] = "no remote worker is configured"
@@ -773,7 +782,8 @@ def main(argv=None):
     if opt.fixture:
         unserved = set(opt.fixture) - {n for b in selected if b not in skipped for n in selected[b]}
         if unserved:
-            say("FAIL no worker for: " + ", ".join(sorted(unserved)), sys.stderr)
+            evidence["diagnostic"] = "no worker for: " + ", ".join(sorted(unserved))
+            say("FAIL " + evidence["diagnostic"], sys.stderr)
             status = 1
     for backend in skipped:
         names = selected.pop(backend)

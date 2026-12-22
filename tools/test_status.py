@@ -13,7 +13,6 @@ from tools import dispatch, test_workers
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "build/test-runs"
-BATCHES = ROOT / "build/corpus/runs"
 BAD = {"interrupted", "error", "timeout", "fail", "omission", "unsupported"}
 
 
@@ -21,6 +20,16 @@ class Names(argparse.Action):
     """Collect repeated options and space- or comma-separated names in order."""
 
     def __call__(self, parser, namespace, values, option_string=None):
+        # A positional run after a selector used to end that selector. With
+        # nargs="+", preserve that boundary even when more flags follow.
+        if hasattr(namespace, "run") and len(values) > 1:
+            tail = Path(values[-1])
+            if ((self.dest != "device" and tail.name.startswith("run-")) or (tail / "summary.json").is_file()
+                    or (tail / "report.json").is_file()):
+                if getattr(namespace, "trailing_run", None):
+                    raise argparse.ArgumentError(self, "specify only one run")
+                namespace.trailing_run = values[-1]
+                values = values[:-1]
         names = [name.strip() for value in values for name in value.split(",")]
         if not all(names):
             raise argparse.ArgumentError(self, "expected a nonempty name between commas")
@@ -98,11 +107,12 @@ def workers(args):
     fleet, targets = test_workers.inventory(args.device)
     probes = dispatch.probe_all(targets, time.monotonic() + dispatch.PROBE_TIMEOUT, lambda _: None, fleet)
     rows = []
-    for (device, _), info in probes.items():
+    for (device, host), info in probes.items():
         if isinstance(info, Exception):
             rows.append(dict(device=device, error=test_workers.failure_reason(info)))
         else:
-            rows.append(dict(device=device, backends=info["backends"], queue=info["queue"],
+            eligible = dispatch.device_backends(device, host, info["backends"])
+            rows.append(dict(device=device, backends=eligible, queue=info["queue"],
                              waiting=info.get("waiting", {"cpu": 0, "gpu": 0}), missing=info.get("missing")))
     if args.json:
         print(json.dumps(rows))
@@ -140,8 +150,9 @@ def snapshot(folder, args):
     active = report.get("active", {}) if status == "running" else {}
     scenes = list(report.get("results", []))
     if active:
-        batch = BATCHES / active["batch"]
-        if batch.parent != BATCHES or batch.resolve() != batch or not batch.name.startswith("run-"):
+        batches = folder.parent.parent / "corpus/runs"
+        batch = batches / active["batch"]
+        if batch.parent != batches or batch.resolve() != batch or not batch.name.startswith("run-"):
             raise ValueError("invalid batch directory")
         path = batch / "report.json"
         files.append(path)
@@ -161,7 +172,7 @@ def snapshot(folder, args):
     for r in scenes:
         row = dict(kind="scene", name=r["id"], backend=r["backend"], status=r["status"],
                    device=r.get("provenance", {}).get("device"), required=r["id"] in report.get("required", []))
-        for key in ("detail", "replay", "omissions", "provisional", "metrics", "folder"):
+        for key in ("detail", "replay", "farm_replay", "omissions", "provisional", "metrics", "folder"):
             if key in r:
                 row[key] = r[key]
         rows.append(row)
@@ -200,6 +211,7 @@ def snapshot(folder, args):
                 requested=summary.get("requested"), snapshot=worker.get("snapshot"),
                 failures=summary.get("failures", []), unreachable=worker.get("unreachable", []),
                 diagnostic=worker.get("diagnostic"),
+                runner_log=str(folder / "runner.log") if (folder / "runner.log").is_file() else None,
                 problems=report.get("problems", []), skipped=report.get("skipped"),
                 planned=report.get("planned"), completed=len(report.get("results", [])),
                 counts=counts, results=rows)
@@ -232,13 +244,16 @@ def show(data, args):
         print(" ".join(filter(None, labels)))
         if r.get("log"):
             print("  log", r["log"])
-        if r.get("replay"):
-            print("  replay", r["replay"])
+        replay = r.get("farm_replay") or r.get("replay")
+        if replay:
+            print("  replay", replay)
     if data["problems"]:
         print(len(data["problems"]), "blocking scene problems")
         if args.command == "failures":
             for problem in data["problems"]:
                 print(" ", problem)
+    if data["runner_log"] and data["state"] in ("fail", "interrupted"):
+        print("log", data["runner_log"])
     print(data["folder"], flush=True)
 
 
@@ -266,14 +281,11 @@ def main(argv):
         sub.add_argument("--required", action="store_true", help="required scene rows only")
         if name == "watch":
             sub.add_argument("--interval", type=float, default=5, help="seconds between checks")
-    # Before selectors took lists, callers could also put RUN last. Keep
-    # that spelling so a greedy list never redirects a query to a newer run.
-    if argv[0] in ("status", "watch", "failures") and len(argv) >= 4 and argv[1].startswith("-"):
-        tail = Path(argv[-1])
-        if not argv[-2].startswith("-") and (tail.name.startswith("run-") or
-                                             (tail / "summary.json").is_file() or (tail / "report.json").is_file()):
-            argv = [argv[0], argv[-1], *argv[1:-1]]
     args = parser.parse_args(argv)
+    if getattr(args, "trailing_run", None):
+        if args.run:
+            parser.error("specify only one run")
+        args.run = args.trailing_run
     try:
         if args.command == "workers":
             return workers(args)

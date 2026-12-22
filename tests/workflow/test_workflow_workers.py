@@ -705,12 +705,28 @@ while not gate.exists() and time.monotonic() < deadline:
         self.assertEqual(code, 0, out)
         view = json.loads(out)
         self.assertEqual(view["counts"], {"worker cuda": {"pass": 2}})
-        code, out = self.fleet_cli("status", "--fixture", "dense", "run-missing")
-        self.assertEqual(code, 2, out)
-        self.assertIn("run-missing", out)
+        for suffix in ([], ["-j"], ["-b", "cuda", "-j"]):
+            code, out = self.fleet_cli("status", "--fixture", "dense", "run-missing", *suffix)
+            self.assertEqual(code, 2, out)
+            self.assertIn("run-missing", out)
         code, out = self.fleet_cli("watch", view["run"], "-f", "dense", "unknown", "-j")
         self.assertEqual(code, 0, out)
         self.assertEqual([r["name"] for r in json.loads(out)["results"]], ["dense"])
+
+    def test_agent_detached_setup_diagnostic_and_eligible_workers(self):
+        self.host("custom-mac", platform="darwin")
+        code, out = self.fleet_cli("workers", "-d", "custom-mac", "-j")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(json.loads(out)[0]["backends"], [])
+        code, run = self.fleet_cli("start", "-b", "cuda", "-f", "unknown")
+        self.assertEqual(code, 0, run)
+        code, out = self.fleet_cli("watch", run.strip(), "--interval", ".05")
+        self.assertEqual(code, 1, out)
+        code, out = self.fleet_cli("failures", run.strip(), "-j")
+        self.assertEqual(code, 0, out)
+        report = json.loads(out)
+        self.assertIn("unknown worker fixture", report["diagnostic"])
+        self.assertTrue(Path(report["runner_log"]).is_file())
 
     def test_agent_workers_and_selection(self):
         self.host("lab")
@@ -727,6 +743,9 @@ while not gate.exists() and time.monotonic() < deadline:
         code, out = self.fleet_cli("--fixture", "dense", "--backend", "cuda", "--device", "lab")
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.runs()), 1)
+        code, out = self.fleet_cli("status", "-j", "-d", "lab", "run-lab")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["results"][0]["device"], "lab")
         code, out = self.fleet_cli("watch", "--backend", "metal", "--json")
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out)["results"], [])
@@ -737,7 +756,9 @@ while not gate.exists() and time.monotonic() < deadline:
     def test_agent_scene_subset_and_report_queries(self):
         self.host("lab")
         ids = self.scene_corpus()
-        self.edit("tools/corpus.py", RUNNER.replace("print(folder)", "print(folder, flush=True)") + """
+        runner = RUNNER.replace("print(folder)", "print(folder, flush=True)").replace(
+            'row = dict(id=key,', 'row = dict(id=key, farm_replay="python3 tools/corpus.py run " + key + " --farm --device lab",')
+        self.edit("tools/corpus.py", runner + """
 import time
 gate = Path(os.environ["FAKE_HOSTS"]) / "release"
 deadline = time.monotonic() + 30
@@ -754,6 +775,11 @@ while not gate.exists() and time.monotonic() < deadline:
                 view = json.loads(out)
                 if view["results"] and view["results"][0].get("provisional"):
                     self.assertEqual(view["completed"], 0)
+                    # Query the live run from a different checkout.
+                    other = subprocess.run([PY, str(ROOT / "br"), "test", "status", view["folder"],
+                                            "-s", "diffuse", "-j"], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(other.returncode, 0, other.stderr)
+                    self.assertTrue(json.loads(other.stdout)["results"][0]["provisional"])
                     break
                 self.assertEqual(view["state"], "running", out)
                 self.assertLess(time.monotonic(), deadline, out)
@@ -770,7 +796,11 @@ while not gate.exists() and time.monotonic() < deadline:
         scene, = view["results"]
         self.assertEqual(scene["name"], ids[0])
         self.assertIn(ids[0], scene["replay"])
+        self.assertIn("--farm --device lab", scene["farm_replay"])
         self.assertEqual(view["counts"], {"scene cuda": {"pass": 1}})
+        code, out = self.fleet_cli("status", "-s", "diffuse", scenes=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("--farm --device lab", out)
 
     def test_fleet_default_includes_clean_checkout_and_each_worker(self):
         self.host("east")

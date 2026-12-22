@@ -396,7 +396,7 @@ def summarize(out, report, verbose):
     examples = max(groups.values(), key=len)
     problem = examples[0]
     row = rows.get(problem.partition(":")[0], {})
-    replay = row.get("replay")
+    replay = row.get("farm_replay") or row.get("replay")
     if "offline cache miss:" in problem:
         problem = "offline cache miss"
         if row:
