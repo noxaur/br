@@ -12,6 +12,11 @@ Fine detail can alias. A uniform Mix Shader factor weights the coefficients of c
 
 ## Emission programs
 
+A vector linked to an Emission node's Color socket uses `bind NAME emission_vector ID`.
+Its negative components survive multiplication by nonnegative strength.
+The ordinary `emission_color` binding still clips negative components to zero.
+The transform, procedural and pattern charts render both forms.
+
 ```text
 world 1 1 1
 mat sky 0 0 0

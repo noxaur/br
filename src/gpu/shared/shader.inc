@@ -921,14 +921,15 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
     if (program[1].y != 0) roughness = shaderUnit(r[int(program[1].y)]);
     auto outRGB = program[2];
     if (outRGB.x != 0) {
-        emission.x = r[int(outRGB.x)];
+        emission.x = r[int(outRGB.x<0 ? -1-outRGB.x : outRGB.x)];
         emission.y = r[int(outRGB.y)];
         emission.z = r[int(outRGB.z)];
     }
     float strength = outRGB.w != 0 ? higher(r[int(outRGB.w)], 0) : 1;
-    emission.x = lower(higher(emission.x, 0) * strength, 1e12f);
-    emission.y = lower(higher(emission.y, 0) * strength, 1e12f);
-    emission.z = lower(higher(emission.z, 0) * strength, 1e12f);
+    float minimum = outRGB.x<0 ? -1e12f : 0.f;
+    emission.x = lower(higher(emission.x * strength, minimum), 1e12f);
+    emission.y = lower(higher(emission.y * strength, minimum), 1e12f);
+    emission.z = lower(higher(emission.z * strength, minimum), 1e12f);
     auto pass = program[3];
     BR_VEC tint = {higher(r[int(pass.x)], 0), higher(r[int(pass.y)], 0), higher(r[int(pass.z)], 0)};
     result = ShaderSurface{base, metallic, roughness, emission, tint, {}, 0, 0, 1, false, shaderNormal(program[1].w,r)};

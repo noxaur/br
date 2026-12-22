@@ -344,6 +344,7 @@ pub struct Program {
     metallic: Option<u8>,
     roughness: Option<u8>,
     emission_color: Option<[u8; 3]>,
+    signed_emission: bool,
     emission_strength: Option<u8>,
 }
 
@@ -949,7 +950,8 @@ impl Builder {
             "transparent_weight" if !principled && p.transparent.is_none() => {
                 p.transparent = Some(value.triple()?)
             }
-            "emission_color" if p.emission_color.is_none() => {
+            "emission_color" | "emission_vector" if p.emission_color.is_none() => {
+                p.signed_emission = slot == "emission_vector";
                 p.emission_color = Some(value.triple()?)
             }
             "emission_strength" if p.emission_strength.is_none() => {
@@ -1158,7 +1160,14 @@ impl Program {
             pack_normal(self.normal),
         ]);
         let [x, y, z] = self.emission_color.unwrap_or_default().map(f32::from);
-        data.push([x, y, z, self.emission_strength.unwrap_or_default() as f32]);
+        // Negative first index marks signed vectors, including register zero.
+        let first = if self.signed_emission { -1. - x } else { x };
+        data.push([
+            first,
+            y,
+            z,
+            self.emission_strength.unwrap_or_default() as f32,
+        ]);
         let [x, y, z] = self.transparent.unwrap_or_default().map(f32::from);
         data.push([x, y, z, self.surface.len() as f32]);
         for instruction in &self.code {
@@ -1304,9 +1313,12 @@ impl Program {
             }),
             metallic: self.metallic.map(read),
             roughness: self.roughness.map(read),
-            emission_color: self
-                .emission_color
-                .map(|ids| ids.map(|id| r[id as usize].max(0.))),
+            emission_color: self.emission_color.map(|ids| {
+                ids.map(|id| {
+                    let v = r[id as usize];
+                    if self.signed_emission { v } else { v.max(0.) }
+                })
+            }),
             emission_strength: self
                 .emission_strength
                 .map_or(1., |id| r[id as usize].max(0.)),

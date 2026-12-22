@@ -51,7 +51,7 @@ Format (whitespace separated, one record per line, '#' comments):
       novolume disables emission into volume scattering. Use noshadow on a
       NAME_noshadow copy for objects with Ray Visibility > Shadow off, which then cast no shadows)
   node name id operation [arguments...]  (see docs/shader-graphs.md)
-  bind name surface|normal|base_color|transparent_weight|diffuse_weight|principled_weight|metallic|roughness|emission_color|emission_strength id
+  bind name surface|normal|base_color|transparent_weight|diffuse_weight|principled_weight|metallic|roughness|emission_color|emission_vector|emission_strength id
   mat name 0 0 0 image_emission scale bias floor [portal_gain threshold low high]... [noshadow]
       Squared filtered linear RGB times max(floor, bias + scale * Diffuse Depth), then times up to two gains.
       Each gain is high when Portal Depth > threshold and low otherwise. Requires uv. Hit only, no light sampling.
@@ -3478,7 +3478,10 @@ def emission_params(shader, surface, mr, graph=None):
         if not principled and graph.ob and graph.ob.type == "POINTCLOUD":
             graph.bind(surface, "surface")
         else:
-            graph.bind_all(((color, "emission_color"), (strength, "emission_strength")))
+            source = graph.source(color)
+            signed = not principled and source and source.type == "VECTOR"
+            graph.bind_all(((color, "emission_vector" if signed else "emission_color"),
+                            (strength, "emission_strength")))
     except ValueError as reason:
         return "", ["%s (%s)" % (notes[0], reason)]
     # The suffix also marks emitting materials for object visibility and volume export.

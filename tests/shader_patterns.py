@@ -235,7 +235,13 @@ def check(args, folder):
     run("render", args.exe, scene, frame, "8", "8", "4", "1", str(args.seed))
     got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
     target = struct.unpack("<192f", (folder / "cycles.rgb").read_bytes())
-    # br clips negative emission after graph evaluation.
+    # Row 6 feeds transformed vectors. Keep the original clipped-color
+    # comparison as a second CLI render using the same graph.
+    assert max(abs(got[i]-target[i]) for i in range(6*24, 7*24)) < .00025
+    clipped = folder / "clipped.br"
+    clipped.write_text(scene.read_text().replace(" emission_vector ", " emission_color "))
+    run("clipped", args.exe, clipped, frame, "8", "8", "4", "1", str(args.seed))
+    got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
     errors = [abs(a-max(0, b)) for a, b in zip(got, target, strict=True)]
     for row in range(SIZE):
         i = max(range(row*24, row*24+24), key=errors.__getitem__)

@@ -6,7 +6,6 @@
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
 - Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Match Cycles mip filtering for projected image textures on finite area emitters.
-- Resolve signed vector emission through property bindings against Cycles and existing clipped emission controls.
 - Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
 
 ## Corpus

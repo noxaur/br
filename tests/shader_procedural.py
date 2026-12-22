@@ -279,8 +279,17 @@ tri m -4 -4 0 4 -4 0 0 4 0
         run(chart+"-render", args.exe, scene, frame, "8", "8", "4", "1", str(args.seed))
         got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
         target = struct.unpack("<192f", (out / "cycles.rgb").read_bytes())
-        # Explicit emission clamps negative colors. A numeric surface preserves sign.
+        # Voronoi Position is signed. Also replay the same chart with
+        # clipped color bindings to preserve the original controls.
         if chart != "integer":
+            positions = (49, 53, 57, 61) if chart == "original" else (56, 57, 58, 61, 62, 63)
+            for pixel in positions:
+                for i in range(3*pixel, 3*pixel+3):
+                    assert abs(got[i]-target[i]) < .00025, (chart, i, got[i], target[i])
+            clipped = out / "clipped.br"
+            clipped.write_text(scene.read_text().replace(" emission_vector ", " emission_color "))
+            run(chart+"-clipped", args.exe, clipped, frame, "8", "8", "4", "1", str(args.seed))
+            got = [v for p in read_pfm(frame, SIZE, SIZE) for v in p]
             target = [max(0, v) for v in target]
         errors = [abs(a-b) for a, b in zip(got, target, strict=True)]
         for row in range(SIZE):

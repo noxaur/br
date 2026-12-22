@@ -297,6 +297,12 @@ def check(args, folder):
         else:
             assert max(target) - min(target) > .75
         if stem == "tiles":
+            # Compare the untouched export against the signed Cycles image.
+            assert max(abs(a-b) for a, b in zip(got, target, strict=True)) < .005
+            clipped = folder / "clipped.br"
+            clipped.write_text(scene.read_text().replace(" emission_vector ", " emission_color "))
+            run("clipped", [args.exe, clipped, frame, "8", "8", samples, "1", str(SEED)])
+            got = [v for p in read_pfm(frame, 8, 8) for v in p]
             analytic = [v for row in range(8) for x in VALUES for v in expected(row, x)]
             for i, (v, want) in enumerate(zip(got, analytic, strict=True)):
                 assert abs(v - want) < 2e-5, (i // 24, i // 3 % 8, i % 3, v, want)
