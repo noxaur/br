@@ -1,4 +1,4 @@
-//! Next-event estimation of emissive triangles, shared by the CPU renderer
+//! Next-event estimation of emissive surfaces, shared by the CPU renderer
 //! and the device packer.
 //!
 //! A triangle is sampled when its material emits, it has positive area and
@@ -29,7 +29,8 @@ pub struct Emitters {
     /// multiples of 2^-bits; the last is 1.
     pub cdf: Vec<f64>,
     /// Area density of a point on each slot's triangle: its selection
-    /// probability over its area.
+    /// probability over its area. Analytic emitters store selection probability
+    /// instead, since their cone density depends on the shading point.
     pub density: Vec<f64>,
 }
 
@@ -243,6 +244,48 @@ fn steps(m: &Mapping) -> u32 {
     (4. * longest).ceil().clamp(STEPS.0 as f64, STEPS.1 as f64) as u32
 }
 
+/// Area steers selection only. The cap at a round join may overlap the next span.
+fn emitter_area(t: &Triangle) -> f64 {
+    use std::f64::consts::PI;
+    let [a, b] = t.radii.map(f64::from);
+    match t.curve_flags {
+        4 => 4. * PI * a * a,
+        2 | 3 => {
+            PI * (a + b) * t.e1.length().hypot(b - a)
+                + if t.curve_flags == 3 {
+                    4. * PI * b * b
+                } else {
+                    0.
+                }
+        }
+        _ => 0.5 * t.e1.cross(t.e2).length(),
+    }
+}
+
+/// Uniform solid angle over a bounding sphere. Use the whole sphere of
+/// directions inside it. A miss on the actual tapered span contributes zero.
+pub fn cone(t: &Triangle, origin: V) -> (V, f64) {
+    let center = t.a + t.e1 * 0.5 - origin;
+    let radius = 0.5 * t.e1.length() + f64::from(t.radii[0].max(t.radii[1]));
+    let d2 = center.dot(center);
+    if d2 <= radius * radius {
+        return (V(0., 0., 1.), 2.);
+    }
+    let s2 = radius * radius / d2;
+    (center.unit(), s2 / (1. + (1. - s2).sqrt()))
+}
+
+pub fn solid_angle_pdf(t: &Triangle, density: f64, origin: V, dir: V, distance: f64) -> f64 {
+    if density == 0. {
+        return 0.;
+    }
+    if t.curve_flags >= 2 {
+        density / (std::f64::consts::TAU * cone(t, origin).1)
+    } else {
+        density * distance * distance / t.normal.dot(dir).abs()
+    }
+}
+
 impl Emitters {
     /// Table for uniforms u = m / 2^bits, m integer: 53 for the CPU sampler
     /// and 24 for the device samplers. bits is at most 53.
@@ -273,7 +316,10 @@ impl Emitters {
         let mut bounds = Bounds::new(scan);
         let (mut constant, mut bounded) = (0., 0.);
         for (i, t) in scene.triangles.iter().enumerate() {
-            if scene.reference_hidden(t.object)
+            // Stochastic splats have no spherical emitting surface.
+            // Their emission is evaluated on accepted path hits.
+            if t.gaussian.is_some()
+                || scene.reference_hidden(t.object)
                 || scene.unsampled_emission.contains(&t.material)
                 || volume && scene.no_volume[t.material]
             {
@@ -283,7 +329,7 @@ impl Emitters {
                 && scene.special[t.material]
                     .is_some_and(|s| matches!(s.kind, crate::Special::ImageEmission { .. }))
             {
-                let area = 0.5 * t.e1.cross(t.e2).length();
+                let area = emitter_area(t);
                 if area > 0. && area.is_finite() {
                     constant += area;
                     candidates.push((i, area, area));
@@ -293,7 +339,7 @@ impl Emitters {
             let Some(Emission { color, blue }) = &scene.emission[t.material] else {
                 continue;
             };
-            let area = 0.5 * t.e1.cross(t.e2).length();
+            let area = emitter_area(t);
             // A graph can emit anywhere, including away from its vertices and
             // centroid. Keep every such triangle eligible with unit-white weight.
             let graph = scene
@@ -373,7 +419,12 @@ impl Emitters {
             if k > prev {
                 triangles.push(i);
                 cdf.push(k / scale);
-                density.push((k - prev) / scale / area);
+                let probability = (k - prev) / scale;
+                density.push(if scene.triangles[i].curve_flags >= 2 {
+                    probability
+                } else {
+                    probability / area
+                });
                 prev = k;
             }
         }
@@ -397,7 +448,7 @@ impl Emitters {
         let r = (u - lo) / (self.cdf[k] - lo);
         (k, r.clamp(0., 1. - f64::EPSILON / 2.))
     }
-    /// Area density of light-sampling a point on scene triangle `i`; zero
+    /// Stored density or selection probability of scene primitive `i`; zero
     /// when it is never light sampled.
     pub fn density_of(&self, i: usize) -> f64 {
         self.triangles

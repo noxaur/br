@@ -1,6 +1,7 @@
 //! Scene interchange and file I/O shared by the CPU and device launchers.
 pub mod emitters;
 mod film;
+pub mod spectrum;
 pub mod tabulated;
 pub use film::{Film, Pass};
 mod materials;

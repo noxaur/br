@@ -747,6 +747,26 @@ impl Builder {
                 });
                 Triple([first, first + 1, first + 2])
             }
+            ("occlusion", [radius, normal, object, flags, count]) if !self.volume => {
+                let samples = count
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| (1..=128).contains(v))
+                    .ok_or("invalid occlusion samples")?;
+                let first = self.emit(Instruction::Raycast {
+                    origin: [1, 2, 3],
+                    direction: self.get(normal)?.triple()?,
+                    distance: self.get(radius)?.scalar()?,
+                    object: object.parse().map_err(|_| "invalid occlusion object")?,
+                    flags: 4 | flags
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&v| v < 4)
+                        .ok_or("invalid occlusion flags")?,
+                    field: 18 + samples,
+                });
+                Triple([first, first + 1, first + 2])
+            }
             ("bevel", [radius, object, count]) if !self.volume => {
                 let samples = count
                     .parse::<u8>()
@@ -1349,7 +1369,17 @@ impl Program {
                     flags,
                     field,
                 } => {
-                    let value = if field > 18 {
+                    let value = if flags & 4 != 0 {
+                        raycast::occlusion(
+                            &self.queries,
+                            ctx,
+                            origin.map(load).into(),
+                            direction.map(load).into(),
+                            load(distance) as f64,
+                            object,
+                            (flags, field - 18),
+                        )
+                    } else if field > 18 {
                         raycast::bevel(
                             &self.queries,
                             ctx,

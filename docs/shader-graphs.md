@@ -104,6 +104,13 @@ and image-emission records remain valid CLI inputs. Constant smooth Principled b
 use the compact glass instruction to keep the opaque and refracting fractions in one
 Fresnel and Filter Glossy decision. Linked and layered transmission uses surface closures.
 
+A Mix Shader can choose between two Ray Portal closures with a varying
+fractional factor. The exporter compiles the factor as a graph. The
+[portal test](../tests/portal_mix.py) uses the sign of world X to select
+25% or 75% of a mirrored exit. With seed 33001 it checks both halves of
+the exported image and the Cycles reference against the weighted sums
+of the two tinted emitters. The legacy radial mask is checked separately.
+
 For an Automatic Box camera, a signed radiance program with only emission,
 empty or Lambertian surroundings and no analytic lights can use the Cycles 5.3
 raster sampler. This matters for unbounded arithmetic such as division near
@@ -116,11 +123,11 @@ its defining scope. A direct runtime path, occlusion or geometry iteration count
 Blender's constant-count diagnostic and forwards the initial values. Eevee-only outputs
 are disconnected in Cycles and the exporter reports the affected socket.
 
-## Mesh queries
+## Geometry queries
 
-A surface program may use triangle queries from a normal chain, an emission
-branch or another value expression. The two records below cast a ray from
-the shading point and compute a beveled normal for object 7.
+A surface program may use geometry queries from a normal chain, an emission
+branch or another value expression. The example casts a ray, computes a
+beveled normal and measures ambient occlusion on object 7.
 
 ```text
 node paint p position
@@ -129,6 +136,8 @@ node paint reach value 2
 node paint result raycast p dir reach 7 2 0
 node paint radius value 0.05
 node paint rounded bevel radius 7 8
+node paint axis normal
+node paint ao occlusion reach axis 7 0 16
 ```
 
 `raycast` takes a position, direction, maximum ray parameter, source object
@@ -147,8 +156,16 @@ An object with a trailing `noraycast` is invisible to global queries.
 
 Missing hit data reads as zero. The exporter reserves space for named hit
 attributes together with local attributes within the eight corner slots.
-Queries currently require triangle geometry. They use the exported position
-sample and do not interpolate the hierarchy between shutter samples.
+The hierarchy includes triangles, ribbons, round segments and spheres.
+Each shutter interval uses the evaluated instance poses for that interval.
+Curve hits use the ray parameter even for non-unit directions.
+
+`occlusion` takes a distance, normal, object number, flags and 1–128 samples.
+Bit 0 restricts the query to the same object and bit 1 reverses the normal.
+Global occlusion uses shadow visibility. The returned triple contains the
+fraction of unblocked cosine-weighted rays in each component. The sampler
+uses hit barycentrics to vary the azimuth and elevation at each shading point.
+The originating face is excluded by matching its object and corner positions.
 
 `bevel` takes a scalar radius, object number and 1–128 samples. The interpreter
 projects cubic disk samples along three axes and weights the local intersections
@@ -186,4 +203,5 @@ differ from direct evaluation.
 - Physical Metallic BSDF graphs carry `conductor DISTRIBUTION ETA K` before any film suffix. ETA and K are RGB nodes. F82 uses `f82 DISTRIBUTION EDGE_TINT` with an RGB tint. Glossy uses `glossy DISTRIBUTION` for constant reflectance. Beckmann and Ashikhmin-Shirley evaluate their own responses with a GGX sampling proposal.
 - Sheen uses the Cycles LTC tables. The directional albedo determines how much light reaches the layers below.
 - Subsurface graphs use `walk`, `legacy` or `skin` before anisotropy, IOR and roughness. Burley omits the walk parameters. The exporter scales Burley and Legacy radii by 0.25/π. Skin computes its radius per channel at the entry point.
-- RGB dispersion and dielectric thin film remain approximations. Metallic films integrate three Airy orders against the Cycles color matching functions. See the [stacked and conductor controls](../tests/surface_optics.py).
+- Principled transmission samples a wavelength from 380 to 780 nm at the first dispersive interface. The path reuses it for subsequent interfaces, including the back of a slab. The refractive index follows the Cauchy formula with the Fraunhofer d, F and C lines. The CIE 1931 observer and D65 illuminant give a signed linear Rec.709 weight. Standalone `closure_glass` with the legacy `optics` suffix still starts a path with a three-band sample. The [optics test](../tests/surface_optics.py) checks the distinct responses of both closures at an oblique edge.
+- Dielectric thin film remains an RGB approximation. Metallic films integrate three Airy orders against the Cycles color matching functions. See the [stacked and conductor controls](../tests/surface_optics.py).

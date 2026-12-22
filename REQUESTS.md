@@ -5,9 +5,8 @@
 - Run the OpenTUI terminal smoke suite on CUDA and Metal workers with the matching GPU renderer and Python pyte installed.
 - Add a public end-to-end wake check using an idle, authorized worker with a confirmed sleep state and a private relay.
 - Provide an opt-in way to retrieve complete remote fixture logs after reviewing them for private worker paths and credentials.
-- Isolate the persistent orthographic image residual at 256 spp after Generated coordinates are restored.
 - Match Cycles mip filtering for projected image textures on finite area emitters.
-- Isolate residuals on narrow and collimated ellipse lights with paired spread and MIS controls.
+- Resolve the 32 spp failure of the 5° disk in `ellipse_light_spread` (RMSE 0.09432 against 0.06492 with MIS on and off). See [paired controls](docs/light-pairs.md).
 
 ## Corpus
 
@@ -23,27 +22,20 @@
 
 - Implement wavelength-dependent transmission and verify the Principled dispersion spectrum against Cycles.
 - Match Cycles bump differentials for glass and displaced tangent-space normal maps.
-- Isolate the spot-light contributions after glossy bounces in the Light Path Ray Depth scene with paired Filter Glossy controls.
+- Match the bright paths from `Ray Depth Spot light` with Filter Glossy 1 in `light_path_ray_depth`. The isolated lamp fails at seeds 237 and 1237. See [paired controls](docs/light-pairs.md).
 - Support volume boundaries on open water surfaces and degenerate volume-only sediment geometry where Cycles defines them.
-- Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
-- Evaluate Ambient Occlusion per hit instead of the vertex bake: `tests/cycles_live.py --only ao-coarse-mesh` gives br 0.915 against Cycles 0.848 on a coarse cube (#27).
 
 ## Cycles correctness
 
 Measured cases and sources are in [the reference](docs/cycles-correctness.md). Move a case from `OPEN` to `CONTROLS` in `tests/cycles_correctness.py` with each fix.
 
-- Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
-
-## Glass and portals
-
-- Extend portal masks beyond binary radial depth mixes.
 
 ## Media and geometry
 
+- Resolve the CUDA `sequence1.br` timeout in `tests/medium_fields.py --seed 7519` on the RTX 5060 at 16 × 16, 256 spp, depth 4, without raising the 120-second limit.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
 - Align noncircular Huang cross sections with the authored curve normal and test projected silhouettes at oblique angles.
-- Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
 
 ## Workers
 
