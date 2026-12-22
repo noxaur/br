@@ -754,6 +754,71 @@ def thin_lens_nested_glass():
     scene.frame_set(1)
 
 
+def cloud_witness(volume):
+    import bpy
+    scene = bpy.context.scene
+    scene.camera.location = (0, 0, 3)
+    scene.camera.data.type = "ORTHO"
+    scene.camera.data.ortho_scale = 1
+    world(.05, .05, .05)
+    lamp("POINT", (0, 0, 2), 48., shadow_soft_size=0.)
+    cloud = bpy.data.pointclouds.new("one")
+    points = [((0, 0, 0), .8)]
+    if volume == "pair":
+        points = [((-.25, 0, .4), .22), ((.25, 0, -.2), .18)]
+    cloud.resize(len(points))
+    radii = cloud.attributes.new("radius", "FLOAT", "POINT")
+    for i, (position, radius) in enumerate(points):
+        cloud.points[i].co = position
+        radii.data[i].value = radius
+    ob = bpy.data.objects.new("one", cloud)
+    scene.collection.objects.link(ob)
+    tree, out = graph(ob)
+    if volume:
+        if volume in ("absorb", "pair"):
+            medium = node(tree, "VolumeAbsorption", Color=(0., 0., 0.), Density=1.)
+            material(plane(4, (0, 0, -2)), "Emission", Color=(1., 1., 1.))
+        else:
+            medium = node(tree, "VolumePrincipled")
+        if volume == "dense":
+            medium.inputs["Density"].default_value = 8.
+            medium.inputs["Emission Strength"].default_value = 2.
+            material(plane(4, (0, 0, -1)), "Emission", Color=(.15, .4, .7))
+        link(tree, medium, out, 0, "Volume")
+    else:
+        link(tree, node(tree, "BsdfDiffuse"), out)
+
+
+@case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume():
+    """A volume-only point seen against a dim world."""
+    cloud_witness(True)
+
+
+@case(size=16, samples=256, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_dense():
+    """A dense emitting point in front of a colored panel."""
+    cloud_witness("dense")
+
+
+@case(size=16, samples=64, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_absorption():
+    """The far panel measures the length of a point volume along each camera ray."""
+    cloud_witness("absorb")
+
+
+@case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)
+def point_volume_pair():
+    """Two different front depths and a vacuum gap in the same point cloud."""
+    cloud_witness("pair")
+
+
+@case(size=16, samples=2048, depth=9, abs_tol=.002, rel_tol=.01)
+def point_diffuse():
+    """The same point with a visible diffuse surface."""
+    cloud_witness(False)
+
+
 @case(depth=6, samples=1024, abs_tol=.02, rel_tol=.08, open="fog-on-floor")
 def fog_on_floor():
     """A scattering box whose bottom face lies in the lit floor. Cycles renders the floor 0.56 on average and

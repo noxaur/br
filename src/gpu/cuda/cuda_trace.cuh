@@ -318,6 +318,11 @@ __device__ __forceinline__ bool clipAxis(float o, float d, float lo, float hi, f
 // The part [t0, t1] of [0, tend] where o + t d lies in the closed box m, if it has positive length.
 __device__ __forceinline__ bool clipMedium(const V* m, P3 o, P3 d, float tend, float& t0, float& t1) {
   t0 = 0.0f; t1 = tend;
+  if (m[4].w < 0 && m[4].y < 0) {
+    P3 interval = pointInterval(m, o, d, tend);
+    t0 = interval.x; t1 = interval.y;
+    return t0 < t1;
+  }
   if (m[4].w != 0) {
     if (m[4].w < 0 && m[4].y > 0) {
       P3 interval = hullInterval(m, o, d, tend);

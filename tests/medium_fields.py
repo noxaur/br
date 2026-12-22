@@ -31,6 +31,10 @@ def checks(args, folder, render):
         path.write_text(text)
         return render.file(path, 4, 4, spp, depth, args.seed)
 
+    cloud = "medium -2 -2 -1 2 2 1 0 0 0 1 0 0 0 0 points "
+    for bad in ("0", "1 0 0 0 0", "1 0 0 0 -1", "2 0 0 0 1", "1 nan 0 0 1"):
+        render.reject(CAM + cloud + bad + "\n", 1, 1, 1, 1, args.seed)
+
     def shell(lo, hi):
         return " ".join(line.split(" ", 2)[2] for line in box("fog", lo, hi))
 

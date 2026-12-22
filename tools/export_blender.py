@@ -6413,7 +6413,32 @@ def unit_sphere(level, cache={}):
     return cache[level]
 
 
-def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions):
+def cull_point_exits():
+    # Cycles' native intersector culls sphere back faces. CPU Embree
+    # builds choose this at compile time, even for the same Blender hash.
+    import ctypes
+    import _cycles
+    if bpy.context.scene.cycles.device != "CPU" or not _cycles.with_embree:
+        return True
+    try:
+        lib = ctypes.CDLL(None)
+        create, prop, release = lib.rtcNewDevice, lib.rtcGetDeviceProperty, lib.rtcReleaseDevice
+    except (AttributeError, OSError):
+        return True
+    create.restype = ctypes.c_void_p
+    prop.restype = ctypes.c_ssize_t
+    release.restype = None
+    device = ctypes.c_void_p(create(b"threads=1"))
+    if not device:
+        return True
+    try:
+        # RTC_DEVICE_PROPERTY_BACKFACE_CULLING_SPHERES_ENABLED in Embree 4.
+        return prop(device, 0) < 40000 or bool(prop(device, 62))
+    finally:
+        release(device)
+
+
+def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects, options, positions, lights):
     # Cycles renders each point of a point cloud as a sphere shaded by the first material slot.
     ob = inst.object
     cloud = ob.data
@@ -6430,6 +6455,31 @@ def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects
     level = next((n for n in (3, 2, 1) if len(spheres) * 20 * 4**n <= MODERN_TRIANGLES), 0)
     native = len(spheres) * 20 > MODERN_TRIANGLES
     mat = ob.material_slots[0].material if ob.material_slots else None
+    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
+    if volume_only(mat):
+        # A cloud enters the stack as one object. Back faces are culled,
+        # so a closed icosphere would introduce a spurious exit.
+        try:
+            if motion or len(spheres) > 1048576 or not 0 < scale:
+                raise ValueError("invalid scale, moving or oversized point volume")
+            params = medium_params(mat)
+            if params[-1]:
+                raise ValueError("spatial point volume")
+            hidden = hidden_rays(ob)
+            points = [(mw @ center, radius * scale) for _, center, radius in spheres]
+            lo = [min(p[k]-r for p, r in points) for k in range(3)]
+            hi = [max(p[k]+r for p, r in points) for k in range(3)]
+            start = len(lights)
+            append_medium(lights, lo, hi, params, False)
+            if len(lights) > start:
+                lights[-1] += " points %d " % len(points) + " ".join(f(*p, r) for p, r in points)
+                if cull_point_exits():
+                    lights[-1] += " cull_exits"
+                if hidden:
+                    lights[-1] += " hidden %d" % hidden
+        except ValueError as reason:
+            warn("point cloud %s: volume is not exported (%s)" % (ob.name, reason))
+        return objects
     graph = ShaderGraph(images, ob, mw, mat)
     graph.random = object_random(inst)
     name = hair_material(ob, mat, mats, images, graph, "points")
@@ -6437,7 +6487,6 @@ def point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects
     CLAMP_FACTS["surfaces"][name] = "point cloud " + ob.name
     if not native:
         faces, grow = unit_sphere(level)
-    scale = (mw.to_3x3() @ Vector((1., 1., 1.))).length / math.sqrt(3)
     # Keep animated points in object space: interpolating their world-space
     # endpoints would change the trajectory when the cloud rotates.
     start = len(tris)
@@ -6887,7 +6936,7 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
             continue
         if ob.type == "POINTCLOUD":
             objects = point_geometry(inst, mw, mats, tris, images, graphs, assets, motion, objects,
-                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample))
+                                     link_options(ob, groups, shadows, inst), sampled_points(inst, frozen, sample), lights)
             continue
         if ob.type == "LIGHT_PROBE":
             message = "object %s: light probe skipped (EEVEE data that Cycles does not render)" % ob.name

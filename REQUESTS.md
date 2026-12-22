@@ -35,7 +35,6 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 
 - Render lights with Cast Shadow off or a light Max Bounces on CUDA and Metal. Both GPU renderers refuse them today and name the CPU renderer.
 - Match unnormalized legacy tangent frames (B20). Map Range with equal From values, the 256-entry Constant Ramp table and the Bump strength clamp now match live Cycles.
-- Match Cycles for a volume-only point cloud. The one-point `point-volume` and `point-diffuse` controls in tests/corpus_witnesses.py render identically in br.
 - Match the Texture Coordinate to Surface conversion on the cube in `camera_equirectangular`. Hiding the cube reduces the brightness difference to 0.003% (docs/corpus-screen.md).
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
 - Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.

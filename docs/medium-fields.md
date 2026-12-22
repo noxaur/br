@@ -13,6 +13,12 @@
 
 See the [medium checks](../tests/medium_fields.py) and [open cases](../REQUESTS.md).
 
+## Volume-only point clouds
+
+For a static homogeneous cloud, append `points N` and N world-space `x y z radius` groups to the medium before any `hidden` mask. A primary ray enters at the closest front crossing. Cycles clears the object volume on a world miss. A new ray starting inside a point sees its exit unless `cull_exits` follows the points. The exporter reads Embree's sphere back-face setting for CPU renders when available and otherwise uses the native Cycles culling rule. The choice travels with the scene across devices.
+
+The seeded `point-volume-dense` test distinguishes these modes with a finite panel and a point lamp. At Blender revision 02f0899, the Linux reference with two-sided spheres averages 0.3889 and the Mac reference with culled exits averages 0.2959. Motion and spatial coefficients for volume-only clouds remain unsupported.
+
 ## Participating media
 
 Blender resolves the frame of an OpenVDB sequence before export. The exporter reads active voxels and tiles in the shader’s grid order and retains a one-voxel zero border. It accepts affine transforms with zero-background float or float-vector grids. The live exporter clips inactive values and resamples independently transformed channels onto the last referenced grid with trilinear filtering. Resampling is bounded to 4,194,304 candidate sites. Object-space coefficients use the Cycles object scale. World-space coefficients are per world unit. The ray direction keeps its length when transformed into index space so the integration variable stays in world units.

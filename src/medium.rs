@@ -233,6 +233,41 @@ impl Medium {
     /// The part of [t0, t1] where o + t d lies in the closed box, if it has positive length.
     /// t1 may be infinite; d need not be normalised.
     pub fn clip(&self, o: V, d: V, t0: f64, t1: f64) -> Option<(f64, f64)> {
+        // The original ray sees the front crossing only. A fresh ray
+        // from a scatter inside the point sees the exit. On a miss
+        // Cycles clears the object volume stack before shading.
+        if !self.points.is_empty() {
+            let mut exit = 0_f64;
+            let inv = d.dot(d).recip();
+            let mut enter = t1;
+            for &[x, y, z, r] in &self.points {
+                let delta = V(x, y, z) - o;
+                let center = delta.dot(d) * inv;
+                let perp = delta - d * center;
+                let chord = r * r - perp.dot(perp);
+                if chord >= 0. {
+                    let half = (chord * inv).sqrt();
+                    let front = center - half;
+                    if front < 0. {
+                        exit = exit.max(center + half);
+                    }
+                    if front >= 0. {
+                        enter = enter.min(front);
+                    }
+                }
+            }
+            if exit > 0. && self.cull_point_exits {
+                return (t1.is_finite() && t0 < t1).then_some((t0, t1));
+            }
+            if exit > 0. {
+                return (t0 < exit.min(t1)).then_some((t0, exit.min(t1)));
+            }
+            if !t1.is_finite() {
+                return None;
+            }
+            let start = enter.max(t0);
+            return (start < t1).then_some((start, t1));
+        }
         // Do not normalize d here. The slab parameters remain world distances.
         let (o, d) = (self.local(o, 1.), self.local(d, 0.));
         let (mut lo, mut hi) = (t0, t1);
@@ -592,6 +627,8 @@ mod tests {
         Medium {
             world_to_box: None,
             planes: Vec::new(),
+            points: Vec::new(),
+            cull_point_exits: false,
             min: V(min[0], min[1], min[2]),
             max: V(max[0], max[1], max[2]),
             scatter: V(s[0], s[1], s[2]),

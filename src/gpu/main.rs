@@ -781,6 +781,12 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
                 let at = start + 6 * i;
                 data[at + 4][3] = -((data.len() - at) as f32);
                 data.extend(rows.map(|row| row.map(|x| x as f32)));
+            } else if !m.points.is_empty() {
+                let at = start + 6 * i;
+                data[at + 4][3] = if m.cull_point_exits { -2. } else { -1. };
+                data[at + 4][1] = -(m.points.len() as f32);
+                data[at + 5][3] = bits(count(data.len() - at)?);
+                data.extend(m.points.iter().map(|row| row.map(|x| x as f32)));
             } else if !m.planes.is_empty() {
                 let at = start + 6 * i;
                 data[at + 4][3] = -((data.len() - at) as f32);

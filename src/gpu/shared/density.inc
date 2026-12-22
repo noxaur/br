@@ -6,6 +6,27 @@ BR_FN BR_VEC boxLocal(BR_FRAME m, BR_VEC v, float w) {
                   dot(BR_GET(rows[1]),v)+w*rows[1].w,
                   dot(BR_GET(rows[2]),v)+w*rows[2].w};
 }
+// As in Medium::clip, a fresh ray inside a point can see its exit.
+// A ray entering from outside continues to its next finite surface.
+BR_FN BR_VEC pointInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
+    BR_FRAME points=m+BR_BITS(m[5].w);
+    float inv=1.f/dot(d,d), enter=end, leave=0.f;
+    for(int i=0;i<-int(m[4].y);++i) {
+        BR_VEC delta=BR_GET(points[i])-o;
+        float center=dot(delta,d)*inv;
+        BR_VEC perp=delta-d*center;
+        float chord=points[i].w*points[i].w-dot(perp,perp);
+        if(chord>=0.f) {
+            float halfChord=sqrt(chord*inv);
+            float front=center-halfChord;
+            if(front<0.f) leave=fmaxf(leave,center+halfChord);
+            else enter=fminf(enter,front);
+        }
+    }
+    if(leave>0.f && m[4].w==-2.f) return BR_VEC{end>=3.e38f ? end : 0.f,end,0.f};
+    if(leave>0.f) return BR_VEC{0.f,fminf(leave,end),0.f};
+    return BR_VEC{end>=3.e38f ? end : enter,end,0.f};
+}
 BR_FN BR_VEC hullInterval(BR_FRAME m, BR_VEC o, BR_VEC d, float end) {
     BR_FRAME planes=m-int(m[4].w);
     float start=0;

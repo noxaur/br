@@ -506,6 +506,11 @@ bool clipAxis(float o,float d,float lo,float hi,thread float &t0,thread float &t
 // The part [t0,t1] of [0,tend] where o+t*d lies in the closed box m, if it has positive length.
 bool clipMedium(device const float4 *m,float3 o,float3 d,float tend,thread float &t0,thread float &t1) {
     t0=0; t1=tend;
+    if (m[4].w < 0 && m[4].y < 0) {
+        float3 interval = pointInterval(m, o, d, tend);
+        t0 = interval.x; t1 = interval.y;
+        return t0 < t1;
+    }
     if(m[4].w!=0) {
         if(m[4].w<0 && m[4].y>0) {
             float3 interval=hullInterval(m,o,d,tend);
