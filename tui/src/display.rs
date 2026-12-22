@@ -120,9 +120,13 @@ impl Component for Dashboard {
         let footer = h - b.top - 1;
         let field = |p: &mut Painter, y: i32, key: &str, value: &str, left: Color, right: Color| {
             let x = b.side - b.pad - p.text_width(value) as i32;
-            p.clip(b.pad, y, (x - b.pad - 1).max(0) as u32, 1, |p| {
-                text(p, b.pad, y, key, left)
-            });
+            let room = (x - b.pad - 1).max(0) as u32;
+            if p.text_width(key) <= room {
+                text(p, b.pad, y, key, left);
+            } else if room > 0 {
+                p.clip(b.pad, y, room - 1, 1, |p| text(p, b.pad, y, key, left));
+                text(p, x - 2, y, "…", left);
+            }
             text(p, x, y, value, right);
         };
         let metric =
