@@ -70,8 +70,16 @@ Found and fixed by live Cycles cases in the same pass, on CPU, CUDA and Metal so
 | Simplify's texture limit box-downscales stored bytes | `scene/image_cache.cpp` | Full-resolution 8-bit texture | Matches per block |
 | A custom Pixel Jitter replaces the sequence | `blender/sync.cpp` `override_pixel_jitter_sample` | Warned and ignored | Matches per pixel |
 
-Still open from live cases: Ambient Occlusion is a vertex bake (#27), integers lose precision beyond 2^24 (#15), and a
-volume box sharing a face with a lit floor renders the floor 0.91 against Cycles 0.56.
+The live suite also enforces exact integer chains beyond 2^24, coincident volume exits
+on a lit floor (0.562 against Cycles 0.563), and Ambient Occlusion at the shading
+point (0.845 against Cycles 0.848 on the coarse mesh). Local, inside and shadow
+visibility controls exercise the same occlusion query. Run these with
+`python3 tests/cycles_live.py build/br --only ao- --only exact-integers --only fog-on-floor --strict`.
+
+The shader query hierarchy uses each shutter pose and includes ribbons, round
+strands and spheres. The geometry suite checks moving hit distances, object-local
+and hidden targets, and a moving bevel against two static poses. Run
+`python3 tests/geometry_assets.py build/br --seed 8261 --blender none`.
 
 ### Where each difference lives
 
