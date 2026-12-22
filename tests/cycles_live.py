@@ -1239,6 +1239,10 @@ def main():
             for prefix in spec["records"]:
                 if not any(r.startswith(prefix) for r in records):
                     raise AssertionError("no %r record exported" % prefix)
+            if name.startswith("ellipse-"):
+                lights = [r.split() for r in records if r.startswith("ellipse ")]
+                if len(lights) != 1 or ("nomis" in lights[0]) != name.endswith("-no-mis"):
+                    raise AssertionError(f"wrong ellipse MIS setting for {name}: {lights}")
             for prefix in spec["absent"]:
                 if any(r.startswith(prefix) for r in records):
                     raise AssertionError("unexpected %r record exported" % prefix)
