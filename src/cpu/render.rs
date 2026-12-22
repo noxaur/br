@@ -2677,7 +2677,14 @@ impl World<'_> {
                         // kernel/film/data_passes.h: a surface below the threshold writes nothing, and a
                         // sample passes it only when its closure pick is the transparent one. Otherwise the
                         // path scatters there: no normal, and the first sample's depth stays at it.
-                        if st.light(si, 0x5d00_0000 + step as u64).0 >= transparency {
+                        // Alpha Threshold uses the absolute transparent weight. The
+                        // subsequent closure draw is relative to all sampling weights.
+                        let probability = if data.data_weight > 0. {
+                            transparency / f64::from(data.data_weight)
+                        } else {
+                            transparency
+                        };
+                        if st.light(si, 0x5d00_0000 + step as u64).0 >= probability {
                             if s.pass == Pass::Depth {
                                 let delta = p - s.eye;
                                 return V::splat(if s.panorama.is_some() {

@@ -313,6 +313,8 @@ pub(super) fn interpret(
     weights[nodes.len() - 1] = [1.; 3];
     let mut diffuse = [0.; 3];
     let mut average_normal = Vec3::ZERO;
+    let mut data_weight = 0.;
+    let mut diffuse_only = true;
     let mut holdout = [0.; 3];
     let mut transparent = [0.; 3];
     let mut emission = [0.; 3];
@@ -463,7 +465,10 @@ pub(super) fn interpret(
                 }
             }
             let n = super::read_normal(node.normal(), registers).unwrap_or(ctx.normal);
-            average_normal = average_normal + n * f64::from(weight.iter().sum::<f32>());
+            let sum = weight.iter().sum::<f32>();
+            average_normal = average_normal + n * f64::from(sum);
+            diffuse_only &= matches!(node, Diffuse(..) | Transparent(..));
+            data_weight += sum / 3.;
         }
     }
     // Integrate emission and straight-through shadows exactly. Sample one
@@ -663,6 +668,7 @@ pub(super) fn interpret(
         },
         holdout: holdout.into(),
         transparent: transparent.into(),
+        data_weight: if diffuse_only { data_weight } else { 0. },
         emission_color: Some(emission),
         emission_strength: 1.,
         scattering: Some(selected),

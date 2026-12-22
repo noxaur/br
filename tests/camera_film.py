@@ -153,6 +153,27 @@ def check(args, folder):
                       + ortho + "\n")
     trans = render("", "--pass", "alpha", scene=tinted)
     assert max(abs(x-y*.5) for x,y in zip(trans[::3], mask)) < 1e-5
+    # Alpha Threshold sees .7 transparency, but the closure draw competes
+    # with .3 times the diffuse albedo. The normal behind the veil is +Z.
+    veil = folder / "veil.br"
+    veil.write_text(SCENE + ortho + """
+mat veil 0 0 0
+node veil gray color .5 .5 .5
+node veil white color 1 1 1
+node veil diffuse closure_diffuse gray
+node veil clear closure_transparent white
+node veil f value .7
+node veil mixed closure_mix f diffuse clear
+bind veil surface mixed
+tri veil -3 -3 1 3 -3 1 3 3 1
+tri veil -3 -3 1 3 3 1 -3 3 1
+""")
+    z = render("", "--pass", "normal", scene=veil, spp=128)[2::3]
+    mean = sum(z) / sum(mask)
+    assert abs(mean - .7 / (.7 + .3 * .5)) < .015, mean
+    # The veil has alpha .3, so at .25 it writes its own normal everywhere.
+    veil.write_text(veil.read_text() + "pass_alpha_threshold .25\n")
+    assert min(render("", "--pass", "normal", scene=veil)[2::3]) > .999
     # A faint, noisy silhouette should smooth, while flat areas stay fixed.
     noisy = folder / "noisy.br"
     noisy.write_text(SCENE.replace("1 .5 .25", ".15 .25 .35"))

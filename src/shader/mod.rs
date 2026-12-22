@@ -1009,6 +1009,7 @@ pub struct Outputs {
     pub transparent: Vec3,
     pub holdout: Vec3,
     pub average_normal: Vec3,
+    pub data_weight: f32,
     pub base: Option<Vec3>,
     pub metallic: Option<f32>,
     pub roughness: Option<f32>,
@@ -1318,6 +1319,7 @@ impl Program {
         let read = |id: u8| r[id as usize].clamp(0., 1.);
         Outputs {
             average_normal: ctx.normal,
+            data_weight: 0.,
             holdout: Vec3::ZERO,
             scattering: None,
             normal: read_normal(self.normal, r),

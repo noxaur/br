@@ -51,7 +51,8 @@ BR_FN int filmDataHit(BR_FRAME data, BR_FRAME corners, int ntri, int h, float2 u
     float transparency=filmMeanRGB(lobe.transparent);
     if(threshold>0 && transparency>1-threshold) {
         if(crossings+1>=int(fabs(entry.w))) return -1;
-        return u<transparency ? 1 : 2;
+        float probability=lobe.dataWeight>0 ? transparency/lobe.dataWeight : transparency;
+        return u<probability ? 1 : 2;
     }
     return 0;
 }
