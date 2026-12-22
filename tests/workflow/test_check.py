@@ -34,12 +34,38 @@ def execute(mode, runner, needs=PRESENT, env=None, **kw):
 
 
 class CheckOutput(unittest.TestCase):
+    def test_shader_failure_without_artifact_flag_prints_replay_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, TMPDIR=tmp, BR_TEST_RUN="run-quiet-falcon")
+            env.pop("ARTIFACTS", None)
+            cmd = [sys.executable, str(ROOT / "tests/shader_domains.py"), "/bin/false",
+                   "--blender", "/bin/false", "--seed", "42"]
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0)
+            replay = Path(tmp) / "domains-42-quiet-falcon"
+            self.assertIn(str(replay), result.stdout + result.stderr)
+            self.assertTrue(replay.is_dir())
+
+    def test_repeated_failure_keeps_both_seeded_replays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, BR_TEST_RUN="run-quiet-falcon")
+            cmd = [sys.executable, str(ROOT / "tests/blackbox.py"), "/bin/false",
+                   "--only", "bevel", "--seed", "42", "--artifacts", tmp]
+            for suffix in ("quiet-falcon", "quiet-falcon-2"):
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                replay = Path(tmp) / ("property-bevel-42-0-" + suffix) / "failure.json"
+                self.assertIn(str(replay), result.stdout + result.stderr)
+                self.assertTrue(replay.is_file())
+            self.assertEqual(len(list(Path(tmp).glob("*/failure.json"))), 2)
+
     def test_cli_summarizes_noisy_failure_and_retains_full_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
             (root / "tests").mkdir()
             shutil.copy(ROOT / "tools/check.py", root / "tools")
+            shutil.copy(ROOT / "tools/hrid.py", root / "tools")
             make = root / "make"
             make.write_text("#!/bin/sh\nexit 0\n")
             make.chmod(0o755)

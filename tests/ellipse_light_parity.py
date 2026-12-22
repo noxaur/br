@@ -246,7 +246,8 @@ def main():
                                      "--seed", str(seed), "--cases", "1"])
                 failures = Path(os.environ.get("ARTIFACTS") or REPO / "build/blackbox-failures")
                 failures.mkdir(parents=True, exist_ok=True)
-                destination = Path(tempfile.mkdtemp(prefix=f"ellipse-{seed}-", dir=failures))
+                from saved_artifacts import failure_dir
+                destination = failure_dir(failures, f"ellipse-{seed}-")
                 shutil.copytree(tmp, destination, dirs_exist_ok=True)
                 (destination / "failure.txt").write_text(f"{failure}\n{replay}\n")
                 print(f"FAIL seed {seed}: {failure}\nArtifacts: {destination}\nReplay: {replay}", file=sys.stderr)

@@ -655,7 +655,7 @@ while not gate.exists() and time.monotonic() < deadline:
         code, run = self.fleet_cli("start", "--fixture", "dense", "--backend", "cuda")
         self.assertEqual(code, 0, run)
         run = run.strip()
-        self.assertRegex(run, r"^run-[\w-]+$")
+        self.assertRegex(run, r"^run-[a-z]+-[a-z]+(?:-[0-9]+)?$")
         try:
             deadline = time.monotonic() + 20
             while True:
@@ -727,6 +727,14 @@ while not gate.exists() and time.monotonic() < deadline:
         report = json.loads(out)
         self.assertIn("unknown worker fixture", report["diagnostic"])
         self.assertTrue(Path(report["runner_log"]).is_file())
+
+    def test_legacy_run_selector(self):
+        old = self.repo / "build/test-runs/run-q83p_zh1"
+        old.mkdir(parents=True)
+        (old / "summary.json").write_text(json.dumps({"state": "pass", "requested": "cpu"}))
+        code, out = self.fleet_cli("status", "-s", "diffuse", old.name, "-j")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["run"], old.name)
 
     def test_agent_workers_and_selection(self):
         self.host("lab")
@@ -874,6 +882,8 @@ while not gate.exists() and time.monotonic() < deadline:
         names = [key.replace("/", "+") + ".cuda" for key in ids]
         self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(
             ["summary.json", "workers.json", "workers.log", "report.json", "index.html", "batches.log", *names]), out)
+        for filename in ("summary.json", "workers.json", "report.json"):
+            self.assertEqual(json.loads((folder / filename).read_text())["run"], folder.name)
         self.assertEqual(json.loads((folder / "summary.json").read_text())["scenes"], "pass")
         self.assertEqual(json.loads((folder / "workers.json").read_text())["counts"]["cuda"], {"pass": len(CUDA)})
         report = json.loads((folder / "report.json").read_text())

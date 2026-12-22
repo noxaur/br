@@ -1040,7 +1040,8 @@ def main():
                         + [x for n in failed for x in ("--only", n)])
     if failed and not args.keep:
         args.artifacts.mkdir(parents=True, exist_ok=True)
-        keep = Path(tempfile.mkdtemp(prefix="cycles-live-%d-" % args.seed, dir=args.artifacts))
+        from saved_artifacts import failure_dir
+        keep = failure_dir(args.artifacts, "cycles-live-%d-" % args.seed)
         shutil.copytree(root, keep, dirs_exist_ok=True)
         (keep / "failure.json").write_text(json.dumps(dict(failed=failed, replay=replay), indent=1) + "\n")
         print("saved %s, replay: %s" % (keep, replay), file=sys.stderr)

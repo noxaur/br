@@ -645,7 +645,8 @@ def main():
                     public_smoke(args, folder, render)
         except Exception as error:
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            dst = tempfile.mkdtemp(prefix=f"medium-fields-{args.seed}-", dir=args.artifacts)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(args.artifacts, f"medium-fields-{args.seed}-")
             replay = shlex.join([sys.executable, __file__, args.exe, "--seed", str(args.seed),
                                  "--blender", args.blender] + (["--smoke", str(args.smoke)] if args.smoke else []))
             (folder / "replay.txt").write_text(f"{replay}\n{error}\n")

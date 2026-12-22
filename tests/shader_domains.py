@@ -6,7 +6,6 @@ import random
 import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 WIDTH, HEIGHT = 40, 12
@@ -336,7 +335,8 @@ def main():
     if args.artifacts:
         args.artifacts.mkdir(parents=True, exist_ok=True)
     for seed in args.seed or SEEDS:
-        folder = Path(tempfile.mkdtemp(prefix=f"domains-{seed}-", dir=args.artifacts)).resolve()
+        from saved_artifacts import failure_dir
+        folder = failure_dir(args.artifacts, f"domains-{seed}-").resolve()
         try:
             verify(args.exe.resolve(), args.blender, folder, seed)
         except Exception:

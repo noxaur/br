@@ -200,7 +200,8 @@ if __name__ == "__main__":
         except Failure as error:
             root = Path("build/blackbox-failures")
             root.mkdir(parents=True, exist_ok=True)
-            saved = Path(tempfile.mkdtemp(prefix=f"coat-{args.seed}-", dir=root))
+            from saved_artifacts import failure_dir
+            saved = failure_dir(root, f"coat-{args.seed}-")
             for scene in Path(tmp).glob("*.br"):
                 shutil.copyfile(scene, saved / scene.name)
             replay = f"python3 tests/coat.py {shlex.quote(args.exe)} --seed {args.seed}"

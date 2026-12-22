@@ -37,7 +37,7 @@ design, never from the implementation.
   fuzz        seeded corruption of a package: verify and export both reject with exit 3 or 4 and leave
               nothing behind
 
-Failures land in --artifacts/NAME/failure.json with the seed, the mutation, the commands and their output,
+Failures land in --artifacts/NAME-seedN-WORD-PAIR/failure.json with the seed, the mutation, the commands and their output,
 plus the damaged package for fuzz cases. --replay failure.json reruns that package through verify and export.
 """
 import argparse
@@ -246,10 +246,9 @@ class Suite:
             print(f"ingestion: {name}: FAIL\n  " + detail.replace("\n", "\n  ")[:4000], flush=True)
 
     def save_failure(self, name, record, package=None):
-        folder = Path(self.args.artifacts) / f"{name}-seed{self.args.seed}"
-        if folder.exists():
-            shutil.rmtree(folder)
-        folder.mkdir(parents=True)
+        from saved_artifacts import failure_dir
+        Path(self.args.artifacts).mkdir(parents=True, exist_ok=True)
+        folder = failure_dir(self.args.artifacts, f"{name}-seed{self.args.seed}-")
         rerun = ["python3", "tests/ingestion.py", "--seed", str(self.args.seed), "--only", name.split("-")[0]]
         if INGEST != DEFAULT_INGEST:
             rerun += ["--ingest", str(INGEST)]

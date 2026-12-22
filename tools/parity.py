@@ -13,9 +13,9 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
-import tempfile
 
 import check
+import hrid
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/parity-v1.json"
@@ -36,7 +36,7 @@ def main():
         raise SystemExit("Omarchy is controller only. Run python3 tools/test_workers.py --all --report FILE")
     os.chdir(ROOT)
     args.output.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="run-", dir=args.output)).resolve()
+    folder = hrid.directory(args.output, "run-").resolve()
     report = dict(schema=1, matrix_sha256=hashlib.sha256(MATRIX.read_bytes()).hexdigest(),
                   blender=None, renderers={}, results=[])
     if not args.offline:

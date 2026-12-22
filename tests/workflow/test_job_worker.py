@@ -94,7 +94,7 @@ class Checkout(unittest.TestCase):
         self.root = self.tmp / "checkout"
         (self.root / "tools").mkdir(parents=True)
         # The transport overlays only these three files onto older commits.
-        for name in ("job_worker.py", "compute_queue.py", "contention.py"):
+        for name in ("job_worker.py", "compute_queue.py", "contention.py", "hrid.py"):
             shutil.copy(ROOT / "tools" / name, self.root / "tools" / name)
         (self.root / "tools/job_fingerprint.py").write_text(FINGERPRINT)
         (self.root / "tools/job_cache.py").write_text(CACHE)

@@ -15,7 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools import check, test_status, test_workers  # noqa: E402
+from tools import check, hrid, test_status, test_workers  # noqa: E402
 
 
 def say(line):
@@ -117,7 +117,7 @@ def run(args, folder):
     def save(scene_status, state="running"):
         if args.plan:
             return
-        summary = dict(schema=1, state=state, started=started, updated=time.time(),
+        summary = dict(schema=1, run=folder.name, state=state, started=started, updated=time.time(),
                        fixtures=args.fixture, scene_ids=args.scene, devices=args.device,
                        requested=args.backend or "all", snapshot=evidence.get("snapshot"),
                        local=local_results, local_counts={b: dict(Counter(rows.values())) for b, rows in local_results.items()},
@@ -253,7 +253,8 @@ def main():
         if runs.resolve() != runs:
             raise ValueError("unsafe test report directory")
         runs.mkdir(parents=True, exist_ok=True)
-        folder = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
+        folder = hrid.directory(runs, independent=True)
+        os.environ["BR_TEST_RUN"] = folder.name
         # A kernel lock distinguishes an abandoned run even after SIGKILL
         # or PID reuse. Children never inherit it across exec.
         fd = os.open(folder, os.O_RDONLY)

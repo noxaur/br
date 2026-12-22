@@ -579,8 +579,8 @@ def last(text):
 
 def save(artifacts, record):
     artifacts.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix=f"cli-args-{record['family']}-{record['seed']}-{record['index']}-",
-                                dir=artifacts))
+    from saved_artifacts import failure_dir
+    out = failure_dir(artifacts, f"cli-args-{record['family']}-{record['seed']}-{record['index']}-")
     path = out / "failure.json"
     path.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     return path

@@ -224,7 +224,8 @@ def main():
         try:
             check(render, args, Path(temp))
         except Exception:
-            dst = Path(os.getenv("ARTIFACTS") or "build/blackbox-failures") / "point-instances" / str(args.seed)
+            from saved_artifacts import failure_dir
+            dst = failure_dir(Path(os.getenv("ARTIFACTS") or "build/blackbox-failures") / "point-instances", f"{args.seed}-")
             shutil.copytree(temp, dst, dirs_exist_ok=True)
             replay = shlex.join(["python3", "tests/point_instances.py", args.renderer, "--seed", str(args.seed),
                                  "--blender", args.blender, "--exporter", str(args.exporter)] + (["--dense"] if args.dense else []))

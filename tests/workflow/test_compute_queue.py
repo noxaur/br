@@ -128,6 +128,10 @@ class QueueTests(unittest.TestCase):
         self.until((self.root / 'active').exists)
         queued = self.launch('queued')
         self.until(lambda: len(self.queue()) == 2)
+        ids = [line.split()[0] for line in self.queue()]
+        self.assertEqual(len(set(ids)), 2)
+        for key in ids:
+            self.assertRegex(key, r"^[a-z]+-[a-z]+(?:-[0-9]+)?$")
         for child in (queued, active):
             self.queue('cancel', self.queue()[-1].split()[0])
             self.assertEqual(child.wait(timeout=5), 130)

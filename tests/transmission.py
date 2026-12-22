@@ -31,7 +31,8 @@ def main(check, description, live=False):
             if not args.keep:
                 failures = Path("build/blackbox-failures")
                 failures.mkdir(parents=True, exist_ok=True)
-                saved = Path(tempfile.mkdtemp(prefix=f"transmission-{args.seed}-", dir=failures))
+                from saved_artifacts import failure_dir
+                saved = failure_dir(failures, f"transmission-{args.seed}-")
                 shutil.copytree(root, saved, dirs_exist_ok=True)
             replay = shlex.join([sys.executable, *sys.argv, "--keep", str(saved / "replay")])
             (saved / "failure.txt").write_text(f"{error}\n{replay}\n")
