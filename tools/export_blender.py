@@ -4483,6 +4483,22 @@ def world_rgb(scene, images=None, compile_surface=None):
             if s < 0:
                 raise ValueError("negative world strength")
         except ValueError as error:
+            if (compile_surface and color.is_linked and color.links[0].from_node.type == "TEX_SKY"
+                    and images is not None):
+                # Bake the direction-dependent sky at unit strength. Keep
+                # Light Path inputs live on both the sky and its solar disc.
+                baked = []
+                try:
+                    rgb = sky_world(scene, active_link(color).from_node, 1., baked)
+                except ValueError as reason:
+                    warn("Sky Texture: %s" % reason)
+                else:
+                    if compile_surface(output, strength):
+                        images.extend(baked)
+                        if WORLD_SUNS:
+                            WORLD_SUNS.append("shade sun world_program")
+                        return rgb
+                    WORLD_SUNS.clear()
             if compile_surface and compile_surface(output):
                 return (1.,) * 3
             warn("world strength is linked, using default value (%s)" % error)
@@ -7936,14 +7952,22 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
         mats, tris, lights, images = evaluate_render(scene, lambda dg: collect(dg, frozen=frozen, motion_keys=motion_keys))
     environment = []
     WORLD_SUNS.clear()
-    def compile_world(output):
+    def compile_world(output, sky_strength=None):
         if not output or output.mute:
             return False
         # Existing texture names are reserved across the material and world passes.
         textures = dict(enumerate(images))
         graph = RadianceGraph(textures)
         try:
-            graph.bind(output.inputs["Surface"], "surface")
+            if sky_strength is None:
+                graph.bind(output.inputs["Surface"], "surface")
+            else:
+                graph.remaining = 4096
+                graph.whole_program = True
+                factor = graph.input(sky_strength, ())
+                rgb = graph.emit("combine", factor, factor, factor)
+                graph.bindings["surface"] = graph.emit("closure_radiance", rgb)
+                graph.check_capacity()
         except ValueError as error:
             warn("world program: %s" % error)
             return False

@@ -189,3 +189,17 @@ still showed drift. The ledger uses a separate exact replay with
 `blender -t 1 --debug-depsgraph-no-threads "$@"`. Both backends passed.
 The wrapper applied only to ingestion. The exporter, reference renderer,
 input digest check and exact replay requirement stayed unchanged.
+
+### CUDA proposal validation
+
+On the RTX 5060 the CUDA build from `a855abf` (identical renderer and
+build sources to `870cab0`) passed both generated cases in each family
+below. These cover a sphere light from inside and outside, object ray
+visibility, and a single-scatter image compared with quadrature including
+the 32-sample noise bound.
+
+```sh
+for family in sphere-light ray-visibility medium-light-noise; do
+    python3 tests/blackbox.py build/br-cuda --only "$family" --seed 361 -v
+done
+```

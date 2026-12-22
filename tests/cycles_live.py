@@ -864,6 +864,34 @@ def sky_mapped_hosek_texture():
 
 
 
+@case(depth=4, samples=1024, abs_tol=.02, rel_tol=.08, records=("shade world ",))
+def sky_ray_strength():
+    """A mapped sky is dark on camera rays but still lights the diffuse ground and sphere."""
+    import bpy
+    mapped_sky("PREETHAM", "VECTOR")
+    tree = bpy.context.scene.world.node_tree
+    path = tree.nodes.new("ShaderNodeLightPath")
+    background = next(n for n in tree.nodes if n.type == "BACKGROUND")
+    tree.links.new(path.outputs["Is Diffuse Ray"], background.inputs["Strength"])
+
+
+@case(depth=4, samples=1024, abs_tol=.02, rel_tol=.08, records=("shade world ", "shade sun "))
+def sky_ray_disc():
+    """A scattering sky and its separate disc light the ground only on diffuse paths."""
+    import bpy
+    scene = bpy.context.scene
+    tree = scene.world.node_tree
+    background = tree.nodes["Background"]
+    sky = tree.nodes.new("ShaderNodeTexSky")
+    sky.sky_type = "SINGLE_SCATTERING"
+    sky.sun_disc = True
+    sky.sun_size, sky.sun_elevation = .15, 1.
+    tree.links.new(sky.outputs["Color"], background.inputs["Color"])
+    path = tree.nodes.new("ShaderNodeLightPath")
+    tree.links.new(path.outputs["Is Diffuse Ray"], background.inputs["Strength"])
+    material(plane(2.5), "BsdfDiffuse", Color=(.8, .5, .3))
+
+
 @case(samples=16, abs_tol=.002, rel_tol=.002)
 def exact_integers():
     """Integer nodes keep 32-bit values beyond float32's 2^24: 16777217 - 16777216 is 1 and 16777219 mod 4 is
