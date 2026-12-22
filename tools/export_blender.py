@@ -2250,6 +2250,20 @@ class ShaderGraph:
             if node.direction_type == "RADIAL":
                 return self.radial_tangent(node.axis)
             if node.direction_type == "UV_MAP":
+                if self.ob and self.ob.type == "MESH":
+                    self.per_instance = True
+                    layers = self.ob.data.uv_layers
+                    if node.uv_map and not layers.get(node.uv_map):
+                        # svm_node_tangent returns a zero vector for an absent named frame.
+                        return self.constant((0, 0, 0))
+                    if not layers:
+                        # With no active map Cycles derives a Mikk frame from
+                        # spherical vertex coordinates, then projects it at the hit.
+                        slot = self.attribute_slot((None, 0))
+                        t = self.emit("attribute", slot)
+                        n = self.emit("normal")
+                        along = self.sum_components(self.emit("mul", t, n))
+                        return self.unit_vector(self.emit("sub", t, self.emit("mul", n, along)))
                 self.uv(node.uv_map)
                 return self.emit("tangent")
         if kind == "NEW_GEOMETRY":
@@ -3380,7 +3394,14 @@ def triangle_tangents(me, basis, corners):
     co = [0.0] * (3 * len(me.vertices))
     me.vertices.foreach_get("co", co)
     uv = [0.0] * (2 * len(me.loops))
-    me.uv_layers[basis].data.foreach_get("uv", uv)
+    if basis is None:
+        for i, loop in enumerate(me.loops):
+            p = me.vertices[loop.vertex_index].co
+            if p.length:
+                uv[2*i] = .5 - math.atan2(p.x, p.y) / math.tau if p.x or p.y else 0.
+                uv[2*i+1] = 1 - math.acos(max(-1., min(1., p.z / p.length))) / math.pi
+    else:
+        me.uv_layers[basis].data.foreach_get("uv", uv)
     if corners is not None:
         normals = [0.0] * (3 * len(me.loops))
         corners.foreach_get("vector", normals)
@@ -3411,6 +3432,8 @@ def triangle_tangents(me, basis, corners):
 
 def mesh_tangents(me, basis, corners):
     """Return (per_loop, frames): MikkTSpace frames indexed by loop or by loop triangle corner."""
+    if basis is None:
+        return False, triangle_tangents(me, basis, corners)
     try:
         me.calc_tangents(uvmap=basis)
         return True, [(loop.tangent.copy(), loop.bitangent_sign) for loop in me.loops]
