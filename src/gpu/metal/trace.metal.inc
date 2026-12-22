@@ -1652,8 +1652,10 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     }
                     if(lobe.crossing) {
                         float3 gn=hitNormal(tris+4*i,d);
+#if defined(BR_WATER) && defined(BR_MEDIA)
                         inside=crossBoundary(inside, lobe.passBoundary,dot(d,gn)<0);
                         nm=inside ? nmAll : nmOut;
+#endif
                         weight*=lobe.base;
                         o=o+d*dist+gn*(dot(gn,d)<0 ? -1e-4f : 1e-4f);
                         lightRay=lightEvent;
