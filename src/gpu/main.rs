@@ -751,7 +751,13 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
                     0.,
                     0.,
                 ],
-                [m.hidden as f32, 0., 0., 0.],
+                // Low six bits are visibility. Bit six marks open sheets.
+                [
+                    f32::from(m.hidden | (u8::from(m.open_sheet) << 6)),
+                    0.,
+                    0.,
+                    0.,
+                ],
             ]);
         }
         if volume_emission {

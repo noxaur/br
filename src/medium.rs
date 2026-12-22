@@ -237,6 +237,9 @@ impl Medium {
 
     /// Positive-length part of the ray segment inside this medium.
     fn clip_ray(&self, o: V, d: V, t0: f64, t1: f64, kind: u8) -> Option<(f64, f64)> {
+        if self.open_sheet && t1.is_infinite() {
+            return None;
+        }
         if !self.points.is_empty() {
             // A point does not initialize the camera volume stack. After
             // crossing its front, Cycles skips the same primitive until
@@ -650,6 +653,7 @@ mod tests {
             g,
             alpha,
             interior: false,
+            open_sheet: false,
             boundary: 0,
             hidden: 0,
             density: None,

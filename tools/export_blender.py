@@ -143,7 +143,7 @@ material has a Volume: when the object holds only that closed glass and the Volu
 exports as "medium ... interior [emission Er Eg Eb]" over the object's world bounds. Only path segments
 inside its named boundary see that volume. The optional camera flag initializes a submerged camera.
 Unsupported volumes warn and are dropped.
-An interior medium requires a closed, consistently wound mesh. Open boundaries retain their surface shading.
+Open, consistently wound glass sheets support uniform absorption after a front-face crossing.
 """
 import math
 import io
@@ -7136,8 +7136,10 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         volume_start = len(lights)
         reasons = medium_records(ob, me, mw, names, co, lights, images, object_random(inst), glass,
                                  placements if inst.is_instance else None)
-        if boundaries and glass_mesh(ob, me, mw, names, boundaries):
-            alias = interior_medium(ob, me, mw, names, lights, boundaries, mats, tris, images, object_random(inst))
+        boundary_kind = boundaries and glass_mesh(ob, me, mw, names, boundaries)
+        if boundary_kind:
+            alias = interior_medium(ob, me, mw, names, lights, boundaries, mats, tris, images,
+                                    object_random(inst), opened=boundary_kind == "open")
             if alias:
                 src, dst = alias
                 for table in (graphs, graph_layers, mappings, layers, bumps, normal_layers, mr_layers, coat_layers):
@@ -7504,15 +7506,14 @@ def visibility_record(n, mats, per_name, flag):
 
 
 def glass_mesh(ob, me, mw, names, special_layers):
-    """Check the glass faces of this object instance and return True when they can export as glass.
+    """Return closed or open for oriented glass, or None for invalid boundaries.
 
-    Faces of all glass slots together must form a closed mesh in which every edge (vertices welded by exact
-    position) is shared by exactly one oppositely wound face, so each face's winding tells inside from outside.
-    A closed mesh wound inward is exported as authored with a warning. Otherwise the glass slots of this
-    instance retain surface shading without an interior medium."""
+    Weld by exact position. Each directed edge may occur once. A missing
+    opposite edge is a rim, while a repeated direction is ambiguous.
+    """
     glass = {n for n in names if special_layers.get(n) == "glass"}
     if not glass:
-        return True
+        return "closed"
     key = [tuple(v.co) for v in me.vertices]
     edges, volume, count = Counter(), 0.0, 0
     for t in me.loop_triangles:
@@ -7529,18 +7530,22 @@ def glass_mesh(ob, me, mw, names, special_layers):
     reason = None
     if not count:
         reason = "no faces"
-    elif any(k != 1 or edges.get((b, a)) != 1 for (a, b), k in edges.items()):
+    elif any(k != 1 for k in edges.values()):
         reason = "the glass faces are not a closed, consistently wound mesh"
-    elif not math.isfinite(volume) or volume == 0 or not math.isfinite(mw.determinant()) or not mw.determinant():
+    elif not math.isfinite(volume) or not math.isfinite(mw.determinant()) or not mw.determinant():
+        reason = "the glass mesh or its transform is degenerate"
+    elif any((b, a) not in edges for a, b in edges):
+        return "open"
+    elif volume == 0:
         reason = "the glass mesh or its transform is degenerate"
     if reason:
         warn("object %s: %s, retaining surface shading without an interior medium" % (ob.name, reason))
         for n in glass:
             special_layers[n] = None
-        return False
+        return None
     if volume < 0:
         warn("object %s: glass faces are wound inward, so rays entering it are treated as exiting" % ob.name)
-    return True
+    return "closed"
 
 
 def append_medium(records, lo, hi, params, interior):
@@ -7572,12 +7577,12 @@ def encloses_camera(points, triangles, origin):
     return abs(math.fsum(angle(t) for t in triangles)) > 2 * math.pi
 
 
-def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, images, random):
-    """Append an interior medium record for the Volume of this object's supported closed glass, or warn why not.
+def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, images, random, opened=False):
+    """Append an interior medium record for the Volume of this object's supported glass, or warn why not.
 
     The glass faces bound the medium exactly: br applies an interior medium only on path segments that entered
     a `medium` glass boundary, so its box is just the object's world bounds and the surface may be any closed
-    mesh (a wavy water top included). The object must hold that one glass material only."""
+    mesh. Open sheets have no enclosing box and start outside. Only the glass crossing activates absorption."""
     slots = {min(t.material_index, len(names) - 1) for t in me.loop_triangles}
     glass = {ob.material_slots[i].material for i in slots
              if names[i] is not None and special_layers.get(names[i]) == "glass"}
@@ -7595,6 +7600,10 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             points = [mw @ v.co for v in me.vertices]
             lo = [min(p[k] for p in points) for k in range(3)]
             hi = [max(p[k] for p in points) for k in range(3)]
+            if opened:
+                # A transmitted ray stays in the medium until it exits or
+                # reaches its next hit, even beyond the sheet's own bounds.
+                lo, hi = [-COORD_MAX]*3, [COORD_MAX]*3
             if not all(math.isfinite(a) and math.isfinite(b) and a < b for a, b in zip(lo, hi)) or \
                     max(map(abs, lo + hi)) > COORD_MAX:
                 raise ValueError("bounds are degenerate")
@@ -7602,15 +7611,21 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             try:
                 params = medium_params(mt)
             except ValueError:
+                if opened:
+                    raise ValueError("open glass with a spatial volume")
                 field_records(ob, mw, mt, images, random, records, (lo, hi, ""), interior=True)
             else:
+                if opened and (any(params[0]) or any(params[4]) or params[5]):
+                    raise ValueError("open glass requires constant absorption")
                 append_medium(records, lo, hi, params, interior=True)
+                if opened and len(records) > before:
+                    records[-1] += " open"
             if len(records) == before:
                 continue
         except ValueError as e:
             warn("object %s: material %s: its Volume is not exported (%s)" % (ob.name, mt.name, e))
             continue
-        # Each closed instance needs an independent boundary, even when several
+        # Each glass instance needs an independent boundary, even when several
         # instances share one Blender material or their world bounds overlap.
         ordinal = sum(r.startswith("medium ") and "interior" in r.split() for r in records)
         name = names[min(slots)]
@@ -7625,9 +7640,9 @@ def interior_medium(ob, me, mw, names, records, special_layers, mats, tris, imag
             for i in slots:
                 names[i] = name
         camera = bpy.context.scene.camera
-        inside = (camera and all(lo[k] <= camera.matrix_world.translation[k] <= hi[k] for k in range(3))
+        inside = (not opened and camera and all(lo[k] <= camera.matrix_world.translation[k] <= hi[k] for k in range(3))
                   and encloses_camera(points, me.loop_triangles, camera.matrix_world.translation))
-        tris.append("boundary %s %d closed%s" % (name, ordinal, " camera" if inside else ""))
+        tris.append("boundary %s %d%s%s" % (name, ordinal, "" if opened else " closed", " camera" if inside else ""))
         return (original, name) if name != original else None
 
 

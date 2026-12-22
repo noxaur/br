@@ -127,7 +127,7 @@ BR_FN unsigned crossBoundary(unsigned mask, float slot, bool enter) {
     return enter ? mask|bit : mask&~bit;
 }
 BR_FN bool mediumActive(BR_FRAME m, unsigned mask, int kind) {
-    int hidden=int(m[5].x);
+    int hidden=int(m[5].x)&63;
     if ((hidden&kind&~8) && (!(kind&8) || (hidden&8))) return false;
     if(m[4].x==0) return true;
     return (mask & (1u<<(int(m[4].x)-1)))!=0;

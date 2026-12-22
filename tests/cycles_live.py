@@ -520,6 +520,31 @@ def glass_noise_generated():
     link(tree, glass, out)
 
 
+def absorbing_sheet(reverse=False, backdrop=True):
+    world(1., 1., 1.)
+    if backdrop:
+        material(plane(12, (0, 0, -1)), "Emission", Color=(1., 1., 1.), Strength=1.)
+    tree, out = graph(plane(6, rotation=(math.pi if reverse else 0, 0, 0)))
+    absorb = node(tree, "VolumeAbsorption", Color=(0., .5, 1.), Density=1.)
+    link(tree, absorb, out, 0, "Volume")
+    link(tree, node(tree, "BsdfGlass", Color=(1., 1., 1.), Roughness=0., IOR=1.), out)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_front():
+    absorbing_sheet()
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_back():
+    absorbing_sheet(reverse=True)
+
+
+@case(samples=128, abs_tol=.015, rel_tol=.03)
+def open_water_world():
+    absorbing_sheet(backdrop=False)
+
+
 @case(depth=8, samples=1024, abs_tol=.02, rel_tol=.08)
 def sharp_glass_slab():
     """A sharp glass slab seen across its diagonal, offset from the camera axis (#49)."""

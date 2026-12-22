@@ -284,6 +284,14 @@ BR_FN BR_VEC beer(BR_VEC tau) {
 // every other domain on the same subinterval, before advancing throughput.
 BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
     BR_VEC sum={0.f,0.f,0.f}, tr={1.f,1.f,1.f};
+    // Cycles drops unbounded object volumes when the ray escapes.
+    // Clear only open slots, before subdividing at other media's endpoints.
+    if(mask && end>=3.e38f) {
+        for(int i=0;i<nm;++i) {
+            BR_FRAME m=media+6*i;
+            if(int(m[5].x)&64) mask=crossBoundary(mask,m[4].x,false);
+        }
+    }
     float t=0;
     while(t<end) {
         unsigned shells=0;
