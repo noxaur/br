@@ -3,7 +3,7 @@
 The [interrupted comparison](../results/quality/render-jobs-7b938bb-interrupted.csv)
 records all 2,780 completed originals and 25 replays from the first attempt
 at `7b938bb04a17215ff07d4a04e0ec161ae52f5813`. The procedure follows
-[the interim run](render-job-results.md), including the CUDA build with
+[the interim run](render-job-interim.md), including the CUDA build with
 `NVCCFLAGS='-arch=sm_120 -Ofc=max'`. For the partial ledger, pass the
 four CUDA matrix reports and the three disjoint in-progress batch reports
 to `tools/render_ledger.py --partial` alongside the complete CPU and Metal
