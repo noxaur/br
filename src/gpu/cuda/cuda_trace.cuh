@@ -1149,7 +1149,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     jx = filterAt ? filterLookup(data + filterAt, jitter.x) : cyclesBox(jitter.x);
     jy = filterAt ? filterLookup(data + filterAt, jitter.y) : cyclesBox(jitter.y);
   } else if(job.jitter_offset < -1) {
-      unsigned at=filmIndex(x,y,job.seed,job.sample_total,s);
+      unsigned at=tabulatedIndex(x,y,job.seed,job.sample_total,s,0);
       V pairXY=data[-job.jitter_offset+int(at>>1)];
       float u=s==0 ? .5f : ((at&1u) ? pairXY.z : pairXY.x);
       float v=s==0 ? .5f : ((at&1u) ? pairXY.w : pairXY.y);
@@ -2029,7 +2029,12 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         float u = 0, v = 0;
         if (cyclesBoxMode) { u=lightDraw.x; v=lightDraw.y; }
         else if (finiteLight(light)) {
-          sobol2(key, mask, s, dim, u, v);
+          if(job.jitter_offset < -1 && job.nlight==1 && area) {
+              unsigned at=tabulatedIndex(x,y,job.seed,job.sample_total,s,17+16*(b+crossings));
+              V xy=data[-job.jitter_offset+int(at>>1)];
+              u=(at&1u) ? xy.z : xy.x;
+              v=(at&1u) ? xy.w : xy.y;
+          } else sobol2(key, mask, s, dim, u, v);
           dim += 128u;
         }
         LampTarget target = lampTarget(light, p, u, v, !principled, cyclesBoxMode);

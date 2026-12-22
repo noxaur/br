@@ -123,11 +123,14 @@ pub fn visible(n: V, view: V, anisotropic_axis: Option<V>, u: f64, v: f64) -> V 
     h - n * h.dot(n).min(0.)
 }
 
-// Film dimension zero. The 256-pattern shuffle has no rejection branch.
-pub fn tabulated(table: &[[f32; 2]], x: u32, y: u32, seed: u32, sample: u32) -> [f64; 2] {
+pub fn pixel_seed(x: u32, y: u32, seed: u32) -> u32 {
     let mul = |k: u32| k.wrapping_mul(1103515245);
-    let seed = seed ^ mul(mul((x >> 1) ^ y) ^ (mul((y >> 1) ^ x) >> 3));
-    let mut p = seed.wrapping_mul(0xe170893d) ^ (seed >> 16);
+    seed ^ mul(mul((x >> 1) ^ y) ^ (mul((y >> 1) ^ x) >> 3))
+}
+
+// Film and light dimensions. The 256-pattern shuffle has no rejection branch.
+pub fn tabulated(table: &[[f32; 2]], seed: u32, sample: u32, dimension: u32) -> [f64; 2] {
+    let mut p = (seed ^ (dimension & 255)).wrapping_mul(0xe170893d) ^ (seed >> 16);
     p ^= ((p & 255) >> 4) ^ (seed >> 8);
     p = p.wrapping_mul(0x0929eb3f) ^ (seed >> 23);
     p ^= (p & 255) >> 1;
@@ -138,7 +141,7 @@ pub fn tabulated(table: &[[f32; 2]], x: u32, y: u32, seed: u32, sample: u32) -> 
     p = (p ^ ((p & 255) >> 2)).wrapping_mul(0x9e501cc3);
     p = (p ^ ((p & 255) >> 2)).wrapping_mul(0xc860a3df) & 255;
     p ^= p >> 5;
-    let salt = (seed ^ 61).wrapping_mul(9);
+    let salt = (dimension ^ seed ^ 61).wrapping_mul(9);
     let salt = (salt ^ (salt >> 4)).wrapping_mul(0x27d4eb2d);
     let index = permute(sample.reverse_bits(), salt, false).reverse_bits();
     let n = table.len() as u32 / 256;

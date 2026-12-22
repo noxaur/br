@@ -1237,7 +1237,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
             jx=filterAt ? filterLookup(data+filterAt,jitter.x) : cyclesBox(jitter.x);
             jy=filterAt ? filterLookup(data+filterAt,jitter.y) : cyclesBox(jitter.y);
         } else if(j.jitter_offset < -1) {
-            unsigned at=filmIndex(id%j.width,id/j.width,j.seed,j.sample_total,s);
+            unsigned at=tabulatedIndex(id%j.width,id/j.width,j.seed,j.sample_total,s,0);
             float4 pairXY=data[-j.jitter_offset+int(at>>1)];
             float u=s==0 ? .5f : ((at&1u) ? pairXY.z : pairXY.x);
             float v=s==0 ? .5f : ((at&1u) ? pairXY.w : pairXY.y);
@@ -2356,7 +2356,12 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 float u=0,v=0;
                 if(cyclesBoxMode) { u=lightDraw.x; v=lightDraw.y; }
                 else if(finiteLight(light)) {
-                    strata(key,mask,uint(s),dim,u,v);
+                    if(j.jitter_offset < -1 && j.nlight==1 && area) {
+                        unsigned at=tabulatedIndex(id%j.width,id/j.width,j.seed,j.sample_total,s,17+16*(bounce+crossings));
+                        float4 xy=data[-j.jitter_offset+int(at>>1)];
+                        u=(at&1u) ? xy.z : xy.x;
+                        v=(at&1u) ? xy.w : xy.y;
+                    } else strata(key,mask,uint(s),dim,u,v);
                     dim+=128u;
                 }
                 LampTarget target=lampTarget(light,o,u,v,!principled,cyclesBoxMode);

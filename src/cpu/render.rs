@@ -4024,7 +4024,17 @@ impl World<'_> {
                 let (u, v) = if let Some([u, v, _]) = light_draw {
                     (u, v)
                 } else if finite_light(l) {
-                    let pair = st.light(si, dim);
+                    // A single area light has deterministic selection. Use
+                    // PRNG_LIGHT.xy while keeping other path dimensions stable.
+                    let pair = if s.tabulated_film
+                        && s.lights.len() == 1
+                        && matches!(l.shape, Shape::Rectangle | Shape::Ellipse)
+                    {
+                        let [u, v] = st.tabulated(si, 17 + 16 * step as u32);
+                        (u, v)
+                    } else {
+                        st.light(si, dim)
+                    };
                     dim += 128;
                     pair
                 } else {
@@ -4384,6 +4394,11 @@ pub fn valid_specular_normal(ng: V, i: V, n: V) -> V {
     x * (1. - nz2).max(0.).sqrt() + ng * nz2.max(0.).sqrt()
 }
 pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
+    let table = if s.tabulated_film {
+        br::tabulated::film_table(opts.sample_total)
+    } else {
+        Vec::new()
+    };
     let world = World {
         scene: s,
         bvh,
@@ -4439,7 +4454,8 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                     y,
                     opts.sample_total,
                     opts.depth,
-                    s.cycles_box.then_some(opts.height - 1 - y),
+                    opts.height - 1 - y,
+                    &table,
                 );
                 let mut color = V::ZERO;
                 // Global sample indices of this range; the mean stays over its own spp samples.

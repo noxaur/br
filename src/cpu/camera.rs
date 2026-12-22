@@ -17,8 +17,6 @@ pub struct PrimaryRay {
 }
 
 pub struct Camera<'a> {
-    tabulated: Vec<[f32; 2]>,
-    seed: u32,
     s: &'a Scene,
     fw: V,
     right: V,
@@ -65,12 +63,6 @@ impl<'a> Camera<'a> {
             });
 
         Ok(Self {
-            tabulated: if s.tabulated_film {
-                br::tabulated::film_table(opts.sample_total)
-            } else {
-                Vec::new()
-            },
-            seed: opts.seed as u32,
             s,
             fw,
             right,
@@ -87,8 +79,6 @@ impl<'a> Camera<'a> {
 
     pub fn sample(&self, st: &Sampler, si: u32, x: usize, y: usize) -> PrimaryRay {
         let Self {
-            ref tabulated,
-            seed,
             s,
             fw,
             right,
@@ -107,13 +97,7 @@ impl<'a> Camera<'a> {
             let [u, v] = if si == 0 {
                 [0.5; 2]
             } else if s.tabulated_film {
-                crate::cycles_sampling::tabulated(
-                    tabulated,
-                    x as u32,
-                    h as u32 - 1 - y as u32,
-                    seed,
-                    si,
-                )
+                st.tabulated(si, 0)
             } else {
                 let [u, v, _] = st.cycles(si, 0);
                 [u, v]

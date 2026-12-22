@@ -166,13 +166,13 @@ triangulated mesh and projects them onto the shading plane at each hit.
 The `sampler tabulated_film` record selects the first two dimensions of
 Blender 5.3's tabulated Sobol sequence. The exporter uses it for static
 panoramic cameras and scenes with no light records or a single area
-emitter, with ordinary
-scrambling distance and no explicit jitter. This
-changes film coordinates only. The light and scattering draws still use
-br's path sampler. A range uses the full sample count to define the table
+emitter, with ordinary scrambling distance and no explicit jitter.
+For a single area emitter, surface lighting also draws the two coordinates
+of the Cycles light sample at dimension 17 plus 16 per path step.
+Other light selections and scattering draws use br's path sampler. A range uses the full sample count to define the table
 and each sample's absolute index, including on GPU. Run
 `python3 tests/cycles_sampling.py build/br --seed 646415` to compare a
-position-emitting plane with Cycles at full and partial sample ranges.
+position-emitting plane and an off-axis rectangular light with Cycles at full and partial sample ranges.
 
 ## Gaussian point clouds
 

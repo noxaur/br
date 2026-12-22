@@ -25,27 +25,30 @@ fn sobol(mut i: u32) -> u32 {
     }
     r
 }
-pub struct Sampler {
+pub struct Sampler<'a> {
+    table: &'a [[f32; 2]],
+    pixel_seed: u32,
     key: u64,
     cycles_base: u32,
     mask: u32,
     hashes: [[u64; 4]; 129],
 }
-impl Sampler {
+impl<'a> Sampler<'a> {
     pub fn new(
         seed: u64,
         x: usize,
         y: usize,
         spp: u32,
         depth: usize,
-        cycles_y: Option<usize>,
+        cycles_y: usize,
+        table: &'a [[f32; 2]],
     ) -> Self {
         let key = mix(seed ^ mix((y as u64) << 32 | x as u64));
         let mut s = Self {
+            table,
+            pixel_seed: crate::cycles_sampling::pixel_seed(x as u32, cycles_y as u32, seed as u32),
             key,
-            cycles_base: cycles_y.map_or(0, |row| {
-                crate::cycles_sampling::pixel_base(x, row, seed as u32, spp)
-            }),
+            cycles_base: crate::cycles_sampling::pixel_base(x, cycles_y, seed as u32, spp),
             mask: spp.max(2).next_power_of_two() - 1,
             hashes: [[0; 4]; 129],
         };
@@ -53,6 +56,9 @@ impl Sampler {
             s.hashes[d] = s.hash(d as u64);
         }
         s
+    }
+    pub fn tabulated(&self, sample: u32, dimension: u32) -> [f64; 2] {
+        crate::cycles_sampling::tabulated(self.table, self.pixel_seed, sample, dimension)
     }
     pub fn cycles(&self, sample: u32, set: u32) -> [f64; 3] {
         crate::cycles_sampling::draw(self.cycles_base.wrapping_add(sample), set)
