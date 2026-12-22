@@ -137,8 +137,8 @@ lattice shape, three output IDs, attribute count, active count and sorted X-fast
 A hidden mask selects camera, diffuse, glossy, transmission, phase and shadow visibility. See docs/medium-fields.md.
 Glass, including Beckmann, and shadow-ray mixes compile to surface closures. Ray Portal
 takes color, position and direction expressions. Linked Principled transmission uses the same closure program.
-A constant smooth Principled boundary uses the joint glass instruction. Thin film, dispersion and anisotropic glass use RGB optical
-approximations. The medium suffix marks glass whose
+A constant smooth Principled boundary uses the joint glass instruction. Principled dispersion samples one wavelength per path.
+Thin film and anisotropic glass use RGB optical approximations. The medium suffix marks glass whose
 material has a Volume: when the object holds only that closed glass and the Volume is supported, its Volume
 exports as "medium ... interior [emission Er Eg Eb]" over the object's world bounds. Only path segments
 inside its named boundary see that volume. The optional camera flag initializes a submerged camera.
@@ -739,8 +739,8 @@ class ShaderGraph:
             dispersive = active("Transmission Dispersion Scale")
             if not (dispersive or active("Thin Film Thickness") or active(amount)):
                 return ()
-            inv_abbe = (self.emit("div", read(inputs["Transmission Dispersion Scale"]),
-                                  read(inputs["Transmission Dispersion Abbe Number"])) if dispersive else self.constant(0))
+            inv_abbe = (self.emit("div", self.saturate(read(inputs["Transmission Dispersion Scale"])),
+                                  self.emit("max", read(inputs["Transmission Dispersion Abbe Number"]), self.constant(0))) if dispersive else self.constant(0))
             direction = tangent_axis() if active(amount) else self.constant((0, 0, 0))
             return ("optics", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), inv_abbe,
                     read(inputs[amount]), read(inputs[rotation]), direction)
@@ -6352,8 +6352,8 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions, query_
     major = curve_major_axes(data) if "major" in graph.strand_channels else None
     radii = data.attributes.get("radius")
     segments = sum(max(c.points_length - 1, 0) for c in data.curves)
-    # Keep sampled mesh lights for small emissive tubes. Analytic round
-    # segments have no triangle area for the mesh light distribution.
+    # Preserve small emissive tube meshes and their existing shading normals.
+    # Large round segments participate in direct lighting analytically.
     native = not ribbon and (" emission " not in mats[name] or segments * 16 > MODERN_TRIANGLES)
     if native:
         sides, divisions = 8, 8
@@ -8038,6 +8038,21 @@ def _evaluate_render(scene, extract):
     return _CollectEngine.result
 
 
+def has_dispersion(tris):
+    """The optics tuple stores inverse Abbe after film thickness and index."""
+    zeros = set()
+    for line in tris:
+        if not line.startswith("node "):
+            continue
+        tokens = line.split()
+        if tokens[3] == "value" and float(tokens[4]) == 0:
+            zeros.add((tokens[1], tokens[2]))
+        if tokens[3] in {"closure_transmission", "closure_transmission_medium"} and "optics" in tokens[4:]:
+            if (tokens[1], tokens[tokens.index("optics", 4) + 3]) not in zeros:
+                return True
+    return False
+
+
 def has_glass(mats, tris):
     # Unsupported open meshes can leave unused glass materials. Check the actual faces.
     glass = {n for n, record in mats.items() if " glass " in record}
@@ -8117,13 +8132,15 @@ def write_scene(fh, scene, sample_clamp, frozen=None, motion_keys=None):
     # A camera sample can land arbitrarily close to a pole of a signed
     # radiance expression. Use the Cycles raster draws for emission programs
     # with only Lambertian surroundings, where the sampler covers every BSDF.
-    # General scattering, light trees and explicit jitter have their own draws.
+    # Dispersive highlights also need aligned camera, wavelength and glass draws.
     if (cy.pixel_filter_type == "BOX" and cy.sampling_pattern == "AUTOMATIC"
-            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur
-            and not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())):
-        closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
-        if "closure_radiance" in closures and closures <= {
-                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}:
+            and not getattr(cy, "use_pixel_jitter", False) and not scene.render.use_motion_blur):
+        emission_only = not lights and all(len(m.split()) == 3 or m.startswith("0 0 0 emission ") for m in mats.values())
+        if emission_only:
+            closures = {line.split()[3] for line in tris if line.startswith("node ") and " closure_" in line}
+            emission_only = "closure_radiance" in closures and closures <= {
+                "closure_radiance", "closure_emission", "closure_empty", "closure_mix", "closure_add"}
+        if emission_only or has_dispersion(tris):
             lines.append("sampler cycles_5_3_box")
     lines.append("transparent_bounces %d" % cy.transparent_max_bounces)
     if cy.min_transparent_bounces:
@@ -8432,7 +8449,6 @@ def compatibility_report(path, scene_path):
                     tokens = line.split()
                     start = tokens.index("optics", 4) + 1
                     for feature, idx, detail in (("thin_film", 0, "RGB interference model"),
-                                                 ("dispersion", 2, "RGB wavelength sampling"),
                                                  ("anisotropy", 3, "Anisotropic GGX approximation")):
                         if (tokens[1], tokens[start+idx]) not in zero_nodes:
                             issue(feature, "approximated", detail)

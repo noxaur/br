@@ -607,6 +607,8 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
             let start = data.len();
             data.resize(start + shader_materials.len(), [0.; 4]);
             let mut offsets = vec![0; scene.materials.len()];
+            // Both GPU traces read the observer table just past the two per-hit arrays.
+            data.extend(br::spectrum::CIE_D65);
             let query_table = data.len();
             if let Some(tree) = scene
                 .shaders

@@ -30,15 +30,10 @@ Measured cases and sources are in [the reference](docs/cycles-correctness.md). M
 - Correct the persistent +7.95% brightness error in `image_mipmap_world_sun` across eight 2048 spp pairs (docs/corpus-screen.md).
 - Check the volume-only omission in `attribute_volume_element_mesh` at `12a7353` against the latest volume exporter and restore its nonblack Combined image if still missing.
 
-## Glass and portals
-
-- Extend portal masks beyond binary radial depth mixes.
-
 ## Media and geometry
 
 - Resolve the CUDA `sequence1.br` timeout in `tests/medium_fields.py --seed 7519` on the RTX 5060 at 16 × 16, 256 spp, depth 4, without raising the 120-second limit.
 - Sample the baked Sky Texture environment by importance. Diffuse surfaces now reach it by BSDF sampling only.
-- Include analytic spheres and round strands in direct emitter sampling alongside emissive triangles.
 
 ## Workers
 

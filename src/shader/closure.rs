@@ -626,7 +626,11 @@ pub(super) fn interpret(
                     if let Some(o) = flags.optics {
                         let [thickness, index, inv_abbe] = o.film_dispersion.map(read);
                         selected.film = [thickness, index, 0.].into();
-                        selected.inv_abbe = inv_abbe.clamp(0., 1.) as f64;
+                        selected.inv_abbe = (if flags.principled {
+                            inv_abbe.max(0.)
+                        } else {
+                            inv_abbe.clamp(0., 1.)
+                        }) as f64;
                         (selected.tangent, selected.aspect) =
                             axis(n, o.tangent, o.amount, o.rotation);
                         if !flags.principled && selected.aspect > 0. {

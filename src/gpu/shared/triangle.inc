@@ -60,7 +60,8 @@ BR_FN BR_VEC ribbonHit(BR_VEC a, BR_VEC b, BR_VEC radii, BR_VEC o, BR_VEC d, flo
         BR_VEC q=ao+d*t, x=sphereAxis(d);
         float h=r*r-dot(q,q);
         if(h<0) return miss;
-        BR_VEC hit={dot(q,x)/r,dot(q,cross(d,x))/r,t-sqrt(h/dd)};
+        float dt=sqrt(h/dd);
+        BR_VEC hit={dot(q,x)/r,dot(q,cross(d,x))/r,t<dt ? t+dt : t-dt};
         return hit;
     }
     float den=dot(side,side);
@@ -93,6 +94,41 @@ BR_FN BR_VEC ribbonHit(BR_VEC a, BR_VEC b, BR_VEC radii, BR_VEC o, BR_VEC d, flo
     if(u<0 || u>1 || r<=0 || t<=2*r || fabs(across)>r) return miss;
     BR_VEC hit = {u,across/r,t};
     return hit;
+}
+// Triangles store probability per area. Spheres and round strands store
+// selection probability and sample a cone around their enclosing sphere.
+BR_FN float emitterWidth(BR_VEC axis, BR_VEC radii, BR_VEC center) {
+    float radius=.5f*sqrt(dot(axis,axis))+(radii.x>radii.y ? radii.x : radii.y);
+    float r2=radius*radius, d2=dot(center,center);
+    if(d2<=r2) return 2.f;
+    float s2=r2/d2;
+    return s2/(1.f+sqrt(1.f-s2));
+}
+BR_FN float emitterPdf(BR_VEC a,BR_VEC b,BR_VEC c,float tag,BR_VEC origin,BR_VEC d,float r,float density) {
+    if(tag>=2) {
+        float width=emitterWidth(b-a,c,a-origin+(b-a)*.5f);
+        return density/(6.28318530718f*width);
+    }
+    BR_VEC n=cross(b-a,c-a);
+    return density*r*r/fabs(dot(n*(1.f/sqrt(dot(n,n))),d));
+}
+struct EmitterPoint { BR_VEC offset; float u,v,pdf; };
+BR_FN EmitterPoint emitterPoint(BR_VEC a,BR_VEC b,BR_VEC c,float tag,BR_VEC origin,float u,float v,float density) {
+    if(tag>=2) {
+        BR_VEC center=a-origin+(b-a)*.5f;
+        float width=emitterWidth(b-a,c,center);
+        BR_VEC axis=width==2 ? BR_VEC{0,0,1} : center*(1.f/sqrt(dot(center,center)));
+        BR_VEC x=sphereAxis(axis);
+        float z=width*u, phi=6.28318530718f*v;
+        BR_VEC d=axis*(1.f-z)+(x*cos(phi)+cross(axis,x)*sin(phi))*sqrt(z*(2.f-z));
+        BR_VEC hit=ribbonHit(a,b,c,origin,d,tag);
+        if(!(hit.z>0)) return EmitterPoint{BR_VEC{0,0,0},0,0,0};
+        return EmitterPoint{d*hit.z,hit.x,hit.y,density/(6.28318530718f*width)};
+    }
+    float x=sqrt(u)*(1.f-v), y=sqrt(u)*v;
+    BR_VEC delta=a+(b-a)*x+(c-a)*y-origin;
+    float r=sqrt(dot(delta,delta));
+    return EmitterPoint{delta,x,y,emitterPdf(a,b,c,tag,origin,delta*(1.f/r),r,density)};
 }
 BR_FN BR_VEC ribbonSide(BR_VEC axis, BR_VEC d) {
     BR_VEC side=cross(d,axis);
