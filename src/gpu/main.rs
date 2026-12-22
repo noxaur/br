@@ -207,7 +207,8 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
     let mut shells: [Vec<Frame>; 32] = std::array::from_fn(|_| Vec::new());
     for t in &scene.triangles {
         let role = scene.visibility.get(&t.object).map_or(0, |v| v[2]);
-        let hidden_reference = scene.pass == br::Pass::Reference && role & 48 != 16;
+        let hidden_reference = scene.shadow_hidden.contains(&t.object)
+            || (scene.pass == br::Pass::Reference && role & 48 != 16);
         if let Some(&slot) = scene.boundaries.get(&t.material)
             && scene.closed_media & (1 << (slot - 1)) != 0
         {
@@ -1044,7 +1045,9 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         job.jitter_offset = -count(data.len())?;
         let film = br::tabulated::film_table(job.sample_total as u32);
         data.extend(
-            film.chunks_exact(2)
+            film.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| [p[0][0], p[0][1], p[1][0], p[1][1]]),
         );
     } else if let Some(guided) = scene.pixel_jitter {

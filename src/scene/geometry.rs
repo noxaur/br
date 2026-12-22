@@ -111,7 +111,7 @@ struct Instance {
 fn position(p: V, gpu: bool) -> V {
     if gpu { p.map(|x| x as f32 as f64) } else { p }
 }
-fn vertices(t: &mut Triangle, [a, b, c]: [V; 3], gpu: bool) -> Result<()> {
+pub(super) fn vertices(t: &mut Triangle, [a, b, c]: [V; 3], gpu: bool) -> Result<()> {
     if [a, b, c].iter().any(|v| v.map(f64::abs).largest() > 1e15) {
         return Err("geometry coordinates out of range".into());
     }

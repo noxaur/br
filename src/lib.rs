@@ -3,7 +3,7 @@ pub mod emitters;
 mod film;
 pub mod spectrum;
 pub mod tabulated;
-pub use film::{Film, Pass};
+pub use film::{Film, FogGlow, Pass};
 mod materials;
 pub use materials::{GlassEnergy, coat, ggx_energy, pack_glass_table, sheen_ltc};
 mod math;
@@ -83,6 +83,10 @@ pub const FP64_ACCUM: &str = "--fp64-accum";
 impl Options {
     pub fn parse(cpu: bool) -> Result<Self> {
         let mut args: Vec<_> = env::args_os().collect();
+        if args.len() == 3 && args[1] == "--blend-info" {
+            println!("{}", scene::blend_info(std::path::Path::new(&args[2]))?);
+            process::exit(0);
+        }
         let grouped_lights = args.get(1).is_some_and(|a| a == GROUPED_LIGHTS);
         if grouped_lights {
             args.remove(1);

@@ -4548,10 +4548,17 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                 )
             }),
         // Any `noshadow` material record, ordinary or special (scene.rs no_shadow).
-        no_shadow: if s.pass == br::Pass::Reference || s.no_shadow.contains(&true) {
+        no_shadow: if s.pass == br::Pass::Reference
+            || !s.shadow_hidden.is_empty()
+            || s.no_shadow.contains(&true)
+        {
             s.triangles
                 .iter()
-                .map(|t| s.no_shadow[t.material] || s.reference_hidden(t.object))
+                .map(|t| {
+                    s.no_shadow[t.material]
+                        || s.shadow_hidden.contains(&t.object)
+                        || s.reference_hidden(t.object)
+                })
                 .collect()
         } else {
             Vec::new()

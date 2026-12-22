@@ -5190,6 +5190,9 @@ def vertex_field(group, ob, socket):
             raise ValueError("muted field")
         if node.type == "TEX_COORD" and src.identifier == "Generated" and not node.from_instancer:
             result = generated()
+        elif (node.type == "TEX_COORD" and src.identifier == "Object"
+              and not node.object and not node.from_instancer):
+            result = new("GeometryNodeInputPosition").outputs[0]
         elif node.type == "UVMAP" or (node.type == "TEX_COORD" and src.identifier == "UV"):
             layer = getattr(node, "uv_map", "") or next((uv.name for uv in ob.data.uv_layers if uv.active_render), "")
             if not layer or node.from_instancer:
@@ -5224,6 +5227,7 @@ def vertex_field(group, ob, socket):
         else:
             settings = {
                 "TEX_NOISE": ("noise_dimensions", "noise_type", "normalize"),
+                "TEX_WAVE": ("wave_type", "bands_direction", "rings_direction", "wave_profile"),
                 "TEX_MAGIC": ("turbulence_depth",), "TEX_GRADIENT": ("gradient_type",),
                 "MATH": ("operation", "use_clamp"), "VECT_MATH": ("operation",),
                 "VALUE": (), "RGB": (), "COMBXYZ": (), "SEPXYZ": (),
@@ -9383,7 +9387,14 @@ def compatibility_report(path, scene_path):
     view = scene.view_settings
     for i, warning in enumerate(dict.fromkeys(EXPORT_WARNINGS)):
         issue("export_warning_%04d" % i, "warning", warning)
-    report = dict(version=1, blender=bpy.app.version_string, scene=scene.name,
+    render, cycles = scene.render, scene.cycles
+    # br counts the initial camera ray in its depth limit.
+    settings = dict(width=max(1, render.resolution_x * render.resolution_percentage // 100),
+                    height=max(1, render.resolution_y * render.resolution_percentage // 100),
+                    spp=cycles.samples, depth=cycles.max_bounces + 1, seed=cycles.seed,
+                    adaptive=cycles.adaptive_threshold if cycles.use_adaptive_sampling else None,
+                    denoise=cycles.use_denoising, transparent=render.film_transparent)
+    report = dict(version=1, blender=bpy.app.version_string, scene=scene.name, render=settings,
                   frame=scene.frame_current_final, warnings=list(dict.fromkeys(EXPORT_WARNINGS)),
                   issues=[issues[k] for k in sorted(issues)],
                   display=dict(device=scene.display_settings.display_device, view=view.view_transform,

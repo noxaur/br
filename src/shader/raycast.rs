@@ -39,7 +39,10 @@ fn build(out: &mut Vec<Frame>, scene: &Scene, faces: &mut [&Triangle], slots: us
             frame(t.a, f32::from_bits(t.object as u32)),
             frame(
                 t.b,
-                f32::from(hidden) + 2. * f32::from(scene.no_shadow[t.material]),
+                f32::from(hidden)
+                    + 2. * f32::from(
+                        scene.no_shadow[t.material] || scene.shadow_hidden.contains(&t.object),
+                    ),
             ),
             frame(t.c, attrs.len() as f32),
         ]);
@@ -99,7 +102,24 @@ pub(crate) fn attach(scene: &mut Scene) -> Result<()> {
     else {
         return Ok(());
     };
-    let mut faces: Vec<_> = scene.triangles.iter().collect();
+    // A self-only bevel or ray query cannot hit geometry belonging to
+    // another object. Keep the full tree if any program can query the scene.
+    let mut local = std::collections::HashSet::new();
+    let mut global = false;
+    for op in scene.shaders.iter().flatten().flat_map(|s| &s.code) {
+        if let super::Instruction::Raycast { object, flags, .. } = op {
+            global |= flags & 1 == 0;
+            local.insert(*object);
+        }
+    }
+    let mut faces: Vec<_> = scene
+        .triangles
+        .iter()
+        .filter(|t| global || local.contains(&t.object))
+        .collect();
+    if faces.is_empty() {
+        faces.extend(&scene.triangles)
+    }
     let mut data = Vec::new();
     build(
         &mut data,

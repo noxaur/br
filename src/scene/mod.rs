@@ -1,4 +1,6 @@
 use crate::{Result, Vec3 as V};
+mod blend;
+pub(crate) use blend::info as blend_info;
 mod field;
 mod geometry;
 pub mod sampling;
@@ -119,6 +121,30 @@ pub struct Triangle {
     pub mr: Option<usize>,
     /// Weight then roughness, each with an independent UV mapping and channel.
     pub coat_maps: [Option<(usize, CoatChannel)>; 2],
+}
+impl Triangle {
+    fn from_vertices(a: V, b: V, c: V, material: usize, object: i32, gpu: bool) -> Self {
+        let edge = |b: V| {
+            if gpu {
+                (b - a).map(|x| x as f32 as f64)
+            } else {
+                b - a
+            }
+        };
+        let (e1, e2) = (edge(b), edge(c));
+        let n = e1.cross(e2);
+        Triangle {
+            a,
+            b,
+            c,
+            e1,
+            e2,
+            normal: if n.dot(n) > 0. { n.unit() } else { V::ZERO },
+            object,
+            material,
+            ..Default::default()
+        }
+    }
 }
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -425,6 +451,7 @@ pub enum PointClamp {
 }
 #[derive(Default, Clone)]
 pub struct Scene {
+    pub glow: Option<crate::FogGlow>,
     /// Direct and indirect mean absolute RGB limits per film contribution.
     pub hit_clamp: Option<[f64; 2]>,
     /// Point light selection for hit_clamp; None when absent or both limits are 0.
@@ -512,6 +539,7 @@ pub struct Scene {
     pub shutter: Option<std::sync::Arc<shutter::Shutter>>,
     pub lights: Vec<Light>,
     pub exclusions: HashMap<i32, u32>,
+    pub shadow_hidden: HashSet<i32>,
     pub visibility: HashMap<i32, [u32; 3]>,
     /// `sun` records in file order; empty without Suns.
     pub suns: Vec<Sun>,
@@ -540,7 +568,7 @@ pub struct Scene {
     /// Number of ordinary scatters guaranteed before roulette is enabled.
     pub roulette: Option<usize>,
     pub roulette_after_emission: bool,
-    pub pixels: Vec<[f32; 3]>,
+    pub pixels: std::sync::Arc<Vec<[f32; 3]>>,
     pub normals: Vec<[V; 3]>,
     pub mappings: Vec<Mapping>,
     pub noise_ramps: Vec<[Frame; 6]>,
@@ -693,26 +721,7 @@ impl<'a> Fields<'a> {
         // Device edges are differences of rounded positions. Rounding an
         // edge after subtraction can change visibility on shared seams.
         let (a, b, c) = (self.vec(), self.vec(), self.vec());
-        let edge = |b: V| {
-            if self.gpu {
-                (b - a).map(|x| x as f32 as f64)
-            } else {
-                b - a
-            }
-        };
-        let (e1, e2) = (edge(b), edge(c));
-        let n = e1.cross(e2);
-        Triangle {
-            a,
-            b,
-            c,
-            e1,
-            e2,
-            normal: if n.dot(n) > 0. { n.unit() } else { V::ZERO },
-            object,
-            material,
-            ..Default::default()
-        }
+        Triangle::from_vertices(a, b, c, material, object, self.gpu)
     }
     fn numbers<const N: usize>(&mut self) -> [f64; N] {
         std::array::from_fn(|_| self.number())
@@ -1209,7 +1218,8 @@ impl Parser {
                     return Err("invalid texture color".into());
                 }
             }
-            self.scene.pixels.extend(std::iter::repeat_n(rgb, count));
+            std::sync::Arc::make_mut(&mut self.scene.pixels)
+                .extend(std::iter::repeat_n(rgb, count));
         }
         if left != 0 {
             return Err("invalid texture row".into());
@@ -2640,6 +2650,7 @@ impl Scene {
                     && l.glossy
                     && (l.radius > 0. || matches!(l.shape, Shape::Rectangle | Shape::Ellipse))
             })
+            && self.shadow_hidden.is_empty()
             && !self.no_shadow.contains(&true)
             && !self.shaders.iter().flatten().any(|s| s.binds_transparent())
             && !self.special.iter().flatten().any(|sp| {
@@ -2662,6 +2673,13 @@ impl Scene {
     }
 
     pub fn load(path: &Path, gpu: bool) -> Result<Self> {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("blend"))
+        {
+            return blend::load(path, gpu)
+                .map_err(|e| format!("cannot import {}: {e}", path.display()));
+        }
         let file = File::open(path).map_err(|_| format!("cannot open scene {}", path.display()))?;
         let large = !gpu
             && file

@@ -11,7 +11,14 @@ include = ["/src/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/LICENSE", "/T
 default-run = "br"
 
 [dependencies]
+earcutr = "0.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.12"
+rustfft = "6.4"
+serde_json = "1"
+zstd = { version = "0.13", default-features = false }
 
 [features]
 trace-black = []

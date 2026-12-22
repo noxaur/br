@@ -101,7 +101,8 @@ impl Dashboard {
             return;
         }
         let o = &self.opt;
-        let rgba = self.frame.rgba(o.width, self.exposure);
+        let encoded = self.frame.done == o.spp && o.film.iter().any(|arg| arg == "--view");
+        let rgba = self.frame.rgba(o.width, self.exposure, encoded);
         match Image::from_rgba(app.session().context(), o.width, o.height, &rgba) {
             Ok(image) => {
                 self.image.image(Some(image));
