@@ -267,8 +267,9 @@ struct ShaderSurface {
     bool translucent, toon, glossyToon, ggxRefraction;
     float size, refraction;
     BR_VEC averageNormal;
+    float dataWeight;
     int hairKind;
-    BR_VEC hairParams;
+    BR_VEC hairParams, hairMajor;
     float hairIor, hairOffset;
     BR_FRAME hairTable;
     BR_VEC etaMetal, kMetal;
@@ -286,6 +287,14 @@ BR_FN Hair surfaceHair(ShaderSurface lobe, BR_VEC albedo, BR_VEC n, BR_VEC ng, B
     if(hair.kind==4) {
         hair.table=lobe.hairTable;
         hair.m0=coverage>1e-6f ? coverage : 1e-6f;
+        BR_VEC major=lobe.hairMajor-hair.tangent*dot(lobe.hairMajor,hair.tangent);
+        if(hair.b!=1 && dot(major,major)>1e-12f) {
+            hair.normal=BR_NORM(major);
+            float ix=dot(hair.normal,view), iz=dot(cross(hair.normal,hair.tangent),view);
+            float radius=sqrt(1-(1-hair.b*hair.b)*ix*ix/higher(ix*ix+iz*iz,1e-20f));
+            hair.m0/=radius;
+            hair.h=hairClamp(hair.h/radius);
+        }
     }
     return hair;
 }
@@ -717,6 +726,8 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         BR_VEC white = {1,1,1};
         weights[count - 1] = white;
         BR_VEC avgN = {};
+        float dataWeight = 0;
+        bool diffuseOnly = true;
         BR_VEC diffuse = {}, tint = {}, le = {}, holdout = {};
         float total = 0, passBoundary = 0;
         for (int i = count - 1; i >= 0; --i) {
@@ -788,7 +799,13 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                 if(kind==1 || kind==2 || kind==5 || kind==12 || kind==13 || kind==14 || kind==17 || kind==18)
                     nw=nw*BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                 BR_VEC n=shaderNormal(arg.w,r);
-                avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*(nw.x+nw.y+nw.z);
+                float normalWeight=nw.x+nw.y+nw.z;
+                bool diffuseLeaf=kind==1 || kind==17;
+                diffuseOnly=diffuseOnly && (diffuseLeaf || kind==2);
+                if(!diffuseLeaf || normalWeight/3>=1e-5f) {
+                    avgN=avgN+(dot(n,n)>0 ? n : ctx.normal)*normalWeight;
+                    dataWeight+=normalWeight/3;
+                }
             }
         }
         result = ShaderSurface{};
@@ -796,6 +813,7 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
         result.emission = {lower(higher(le.x,-1e12f),1e12f),lower(higher(le.y,-1e12f),1e12f),
                            lower(higher(le.z,-1e12f),1e12f)};
         result.transparent = tint;
+        result.dataWeight=diffuseOnly ? dataWeight : 0;
         result.passBoundary = passBoundary;
         result.holdout = holdout;
         result.metallic = -1;
@@ -863,7 +881,11 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     if (int(extra.w)>=2) result.base = BR_VEC{higher(r[int(leaf.y)],0),higher(r[int(leaf.z)],0),higher(r[int(leaf.w)],0)};
                     bool huang = result.hairKind==4;
                     result.hairParams = BR_VEC{r[int(arg.x)],r[int(arg.y)],huang ? 0.f : r[int(arg.z)]};
-                    if(huang) result.hairTable=nodes+3*selected-BR_BITS(arg.z);
+                    if(huang) {
+                        result.hairTable=nodes+3*selected-BR_BITS(arg.z);
+                        result.hairMajor=result.normal;
+                        result.normal=BR_VEC{};
+                    }
                     result.hairIor = r[int(extra.x)];
                     result.hairOffset = r[int(extra.y)];
                     result.tangent = shaderTriple(extra.z,r);

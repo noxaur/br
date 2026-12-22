@@ -1247,12 +1247,21 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
     if((camera.w==2 || filmPass==FILM_NORMAL) && h>=0) {
         path.distance=passedDistance+t;
         path.transparent=crossings;
+        if(crossings>data[job.camera_offset+5].x) {
+            float trial, unused, survival=continuation(T);
+            if(cyclesBoxMode) trial=cyclesDraw(sequence,16+16*crossings).x;
+            else sobol2(key, mask, (unsigned)s, 0x61000000u + (unsigned)crossings, trial, unused);
+            if(trial>=survival) break;
+            T=T*(1.f/survival);
+        }
         float pick, unused;
-        sobol2(key, mask, (unsigned)s, 0x5d000000u + (unsigned)crossings, pick, unused);
-        int action=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
+        if (cyclesBoxMode) pick = cyclesDraw(sequence, 19 + 16 * crossings).z;
+        else sobol2(key, mask, (unsigned)s, 0x5d000000u + (unsigned)crossings, pick, unused);
+        FilmDataHit event=filmDataHit(data,corners,job.ntri,h,uv,o+d*t,d,rayDP+t*rayDD,path,
                                data[job.camera_offset+4].w,crossings,pick);
-        if(action<0 || (action==2 && filmPass==FILM_NORMAL)) break;
-        if(action==1) {
+        if(event.action<0 || (event.action==2 && filmPass==FILM_NORMAL)) break;
+        if(event.action==1) {
+            T=T*event.weight;
             o=o+d*(t+1e-4f);
             passedDistance=path.distance;
             ++crossings;

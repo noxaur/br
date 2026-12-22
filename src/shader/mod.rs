@@ -691,20 +691,26 @@ impl Builder {
                         color(c)?,
                         [scalar(offset)?, scalar(u)?, scalar(v)?, 0, 0],
                         tangent.first().map(|t| color(t)).transpose()?,
+                        None,
                     )
                 }
-                ("hair_huang", [sigma, r, aspect, ior, offset, weights]) => Closure::Hair(
-                    3,
-                    color(sigma)?,
-                    [
-                        scalar(r)?,
-                        scalar(aspect)?,
-                        0,
-                        scalar(ior)?,
-                        scalar(offset)?,
-                    ],
-                    Some(color(weights)?),
-                ),
+                ("hair_huang", [sigma, r, aspect, ior, offset, weights, major @ ..])
+                    if major.len() <= 1 =>
+                {
+                    Closure::Hair(
+                        3,
+                        color(sigma)?,
+                        [
+                            scalar(r)?,
+                            scalar(aspect)?,
+                            0,
+                            scalar(ior)?,
+                            scalar(offset)?,
+                        ],
+                        Some(color(weights)?),
+                        major.first().map(|t| color(t)).transpose()?,
+                    )
+                }
                 ("hair_chiang", [sigma, r, radial, coat, ior, offset]) => Closure::Hair(
                     2,
                     color(sigma)?,
@@ -715,6 +721,7 @@ impl Builder {
                         scalar(ior)?,
                         scalar(offset)?,
                     ],
+                    None,
                     None,
                 ),
                 ("mix", [f, a, b]) => Closure::Mix(self.closure(a)?, self.closure(b)?, scalar(f)?),
@@ -1009,6 +1016,7 @@ pub struct Outputs {
     pub transparent: Vec3,
     pub holdout: Vec3,
     pub average_normal: Vec3,
+    pub data_weight: f32,
     pub base: Option<Vec3>,
     pub metallic: Option<f32>,
     pub roughness: Option<f32>,
@@ -1318,6 +1326,7 @@ impl Program {
         let read = |id: u8| r[id as usize].clamp(0., 1.);
         Outputs {
             average_normal: ctx.normal,
+            data_weight: 0.,
             holdout: Vec3::ZERO,
             scattering: None,
             normal: read_normal(self.normal, r),

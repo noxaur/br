@@ -34,7 +34,7 @@ pub(super) enum Closure {
     // parameters and optional tangent. Legacy: offset, roughness U, roughness V.
     // Chiang: roughness, radial roughness, coat, IOR, offset.
     // Huang (3): roughness, aspect, unused, IOR, offset and R/TT/TRT weights.
-    Hair(u8, [u8; 3], [u8; 5], Normal),
+    Hair(u8, [u8; 3], [u8; 5], Normal, Normal),
     Add(u8, u8),
     Mix(u8, u8, u8),
 }
@@ -185,7 +185,7 @@ impl Closure {
                 extra[0] = ior.unwrap_or_default().into();
                 (if ior.is_some() { 8 } else { 9 }, c, a, r, w)
             }
-            Hair(kind, c, p, tangent) => {
+            Hair(kind, c, p, tangent, major) => {
                 extra = [
                     p[3].into(),
                     p[4].into(),
@@ -195,7 +195,12 @@ impl Closure {
                 if kind == 3 {
                     return [
                         [15, c[0], c[1], c[2]].map(f32::from),
-                        [p[0].into(), p[1].into(), glass_offset, 0.],
+                        [
+                            p[0].into(),
+                            p[1].into(),
+                            glass_offset,
+                            super::pack_normal(major),
+                        ],
                         extra,
                     ];
                 }
@@ -281,6 +286,7 @@ pub struct Scattering {
 /// roughness, coat, IOR, offset). `tangent` is zero without a Tangent link.
 #[derive(Clone, Copy)]
 pub struct HairLobe {
+    pub major: Vec3,
     pub kind: u8,
     pub params: [f32; 5],
     pub tangent: Vec3,
@@ -313,6 +319,8 @@ pub(super) fn interpret(
     weights[nodes.len() - 1] = [1.; 3];
     let mut diffuse = [0.; 3];
     let mut average_normal = Vec3::ZERO;
+    let mut data_weight = 0.;
+    let mut diffuse_only = true;
     let mut holdout = [0.; 3];
     let mut transparent = [0.; 3];
     let mut emission = [0.; 3];
@@ -463,7 +471,14 @@ pub(super) fn interpret(
                 }
             }
             let n = super::read_normal(node.normal(), registers).unwrap_or(ctx.normal);
-            average_normal = average_normal + n * f64::from(weight.iter().sum::<f32>());
+            let sum = weight.iter().sum::<f32>();
+            let diffuse_leaf = matches!(node, Diffuse(..) | OrenNayar(..));
+            diffuse_only &= diffuse_leaf || matches!(node, Transparent(..));
+            // Cycles bsdf_alloc drops negligible diffuse closures.
+            if !diffuse_leaf || sum / 3. >= 1e-5 {
+                average_normal = average_normal + n * f64::from(sum);
+                data_weight += sum / 3.;
+            }
         }
     }
     // Integrate emission and straight-through shadows exactly. Sample one
@@ -564,7 +579,7 @@ pub(super) fn interpret(
                         selected.color = c.map(unit).into();
                     }
                 }
-                Hair(kind, c, p, tangent) => {
+                Hair(kind, c, p, tangent, major) => {
                     // The absorption coefficient is unbounded, unlike a color.
                     selected.color = if kind >= 2 {
                         c.map(|id| read(id).max(0.)).into()
@@ -574,6 +589,7 @@ pub(super) fn interpret(
                     selected.metallic = Some(0.);
                     selected.roughness = 1.;
                     selected.hair = Some(HairLobe {
+                        major: Vec3::from(major.unwrap_or_default().map(read)),
                         kind,
                         params: p.map(read),
                         tangent: Vec3::from(tangent.unwrap_or_default().map(read)),
@@ -663,6 +679,7 @@ pub(super) fn interpret(
         },
         holdout: holdout.into(),
         transparent: transparent.into(),
+        data_weight: if diffuse_only { data_weight } else { 0. },
         emission_color: Some(emission),
         emission_strength: 1.,
         scattering: Some(selected),
