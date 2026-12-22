@@ -752,7 +752,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
             bool huge;
             bool ok=scatterTerm(light,m,x,d,key,mask,s,dim,wl,r,f,q,huge,excluded,receiver>=0);
             dim+=areaStep(light);
-            if(!ok) continue;
+            if(!ok || beyondLightLimit(data,li,path.depth)) continue;
             if(huge) {
                 // Its own shadow ray, out of the pick.
                 float3 tr=transmittance(media,nmOut,x,wl,r);
@@ -833,7 +833,7 @@ float3 scatterLights(constant Job &j,device const float4 *tris,device const floa
         }
         bool ok=scatterTerm(light,m,at,d,key,mask,s,dm,wl,r,f,q,huge,excluded,second ? 2 : int(receiver>=0));
         if(!second) dim+=areaStep(light);
-        if(!ok) continue;
+        if(!ok || beyondLightLimit(data,li,path.depth)) continue;
         float3 tr=transmittance(media,nmOut,at,wl,r);
         float limit=r*(1-1e-4f);
         if(sealed(tr) || (castsShadow(light) && !shadowGroup(light) && HIT(at,wl,limit,true)>=0)) continue;
@@ -1749,7 +1749,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                             float a,b;
                             strata(key,mask,uint(s),(sun ? 0x70000000u+(uint(idx)<<16) : 129u+128u*uint(k))+uint(bounce),a,b);
                             int hidden=(sun ? int(lamp[1].w) : lampFlags(lamp));
-                            if(hidden&excluded) continue;
+                            if((hidden&excluded) || (!sun && beyondLightLimit(data,idx,path.depth))) continue;
                             if((hidden&3)==3 && gf.transmission==1) continue;
                             if(cyclesBoxMode && !sun) {
                                 float3 lightDraw=cyclesDraw(sequence,17+16*(bounce+crossings));
@@ -2212,7 +2212,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                     if(area) cosine*=areaFalloff(light,r*r);
                     if(spot && cosine>0) cosine*=spotAt(light,o,-l);
-                    if(lampFlags(light)&excluded) continue;
+                    if((lampFlags(light)&excluded) || beyondLightLimit(data,k,path.depth)) continue;
                     if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(lampFlags(light),principled,albedo,metallic,a2,n,wo,l,ms);
                     if(cosine>0 && principled && (worldFlags&2048))
                         cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);
@@ -2347,7 +2347,7 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                 } else if(area) cosine*=max(0.f,dot(light[4].xyz,l));
                 if(area) cosine*=areaFalloff(light,r*r);
                 if(spot && cosine>0) cosine*=spotAt(light,o,-l);
-                if(lampFlags(light)&excluded) continue;
+                if((lampFlags(light)&excluded) || beyondLightLimit(data,k,path.depth)) continue;
                 if(cosine>0) cosine*=toonWeight(lobe,n,wo,l)*lampVisibility(lampFlags(light),principled,albedo,metallic,a2,n,wo,l,ms);
                 if(cosine>0 && principled && (worldFlags&2048))
                     cosine*=localLightWeight(light,target.projection,l,r,BR_SURFACE_EVAL(l).pdf);

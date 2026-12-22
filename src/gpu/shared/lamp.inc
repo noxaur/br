@@ -1,6 +1,14 @@
 // Shared local-light proposal for surface, transmission and volume vertices.
 // A point with radius samples the projected disk facing the shading point.
 BR_SHADER(
+// Only the direct sampling proposal is gated. Rays that hit a lamp
+// continue to see its radiance regardless of the sampling limit.
+BR_FN bool beyondLightLimit(BR_FRAME data, int index, int depth) {
+    int header=BR_BITS(data[5].w);
+    if(!header || data[header].w==0) return false;
+    float limit=data[header+1+index].x;
+    return limit>=0 && depth>limit;
+}
 BR_FN bool castsShadow(BR_FRAME light) { return BR_BITS(light[3].w)>=0; }
 BR_FN int lampFlags(BR_FRAME light) { return int(fabs(light[3].w)); }
 BR_FN float areaFalloff(BR_FRAME light, float d2) {

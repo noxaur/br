@@ -578,7 +578,7 @@ static __device__ __noinline__ P3 scatterLights(Scene scene, Job job, const V* l
     if (finiteLight(light)) sobol2(key, mask, (unsigned)s, 0x08000000u + dm, lu, lv);
     LampTarget target = lampTarget(light, x, lu, lv, true);
     P3 tl = target.w;
-    if (lampFlags(light)&excluded) return false;
+    if ((lampFlags(light)&excluded) || beyondLightLimit(data,int((light-lit)/5),path.depth)) return false;
     float d2 = dot(tl, tl);
     dist = sqrtf(d2);
     wl = tl * (1.0f / dist);
@@ -778,7 +778,7 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
     bool passOn = sglass || (inside && nmAll > nmOut);
     for (int n = 0; n < job.nlight && segB > segA; ++n) {
       const V* light = lit + 5 * n;
-      if (!volumeLocalLight(light)) continue;
+      if (!volumeLocalLight(light) || beyondLightLimit(data,n,path.depth)) continue;
       unsigned dm = (unsigned)b + 128u * (unsigned)n;
       float u, v;
       sobol2(key, mask, (unsigned)s, 0x6a000000u + dm, u, v);
@@ -1581,7 +1581,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
             float u, v, ts;
             sobol2(key, mask, s, (sun ? 0x70000000u + (unsigned(idx)<<16) : 129u + 128u*k) + b, u, v);
             int hidden = (sun ? int(lamp[1].w) : lampFlags(lamp));
-            if (hidden&excluded) continue;
+            if ((hidden&excluded) || (!sun && beyondLightLimit(data,idx,path.depth))) continue;
             if ((hidden & 3) == 3 && gf.transmission == 1) continue;
             if (cyclesBoxMode && !sun) {
               P3 lightDraw = cyclesDraw(sequence,17+16*(b+crossings));
@@ -2021,7 +2021,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
         if (spot && c > 0.0f) c *= spotOnce(light, p, wl * -1.0f);
         if (c <= 0.0f || d2 <= 0.0f || ((index || mapped) && dot(ng, wl) <= 0)) continue;
         if (mapped && (c *= glossyOnly ? bumpHemisphere(ns, n, wl) : bumpShadowingOnce(ns, n, wl)) <= 0.0f) continue;
-        if (lampFlags(light)&excluded) continue;
+        if ((lampFlags(light)&excluded) || beyondLightLimit(data,l,path.depth)) continue;
         c *= toonWeight(lobe,n,wo,wl) * lampVisibility(lampFlags(light), principled, alb, metallic, a2, n, wo, wl, ms);
         if (principled && (worldFlags & 2048))
           c *= localLightWeight(light, target.projection, wl, dist, BR_SURFACE_EVAL(wl).pdf);
@@ -2067,7 +2067,7 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           const V* light = lit + 5 * l;
           float d2, c, ts;
           if (!lightGeometry(light, p, n, ng, ns, index, mapped, ms.hair.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
-          if (lampFlags(light)&excluded) continue;
+          if ((lampFlags(light)&excluded) || beyondLightLimit(data,l,path.depth)) continue;
           c *= toonWeight(lobe,n,wo,wl[j]) * lampVisibility(lampFlags(light), principled, alb, metallic, a2, n, wo, wl[j], ms);
           if (principled && (worldFlags & 2048)) {
             P3 center = mk(light[0]) - p;

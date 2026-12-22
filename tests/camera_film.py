@@ -131,6 +131,26 @@ def check(args, folder):
         assert all(map(math.isfinite, pixels))
         return pixels
 
+    # Red and green lights are colocated between parallel diffuse planes.
+    # With depth two, a limit of one must reproduce unrestricted sampling.
+    # A zero limit must remove only red indirect illumination.
+    room = """camera 0 0 1 0 0 0 0 1 0 38
+world 0 0 0
+mat wall .8 .8 .8
+tri wall -12 -12 0 12 -12 0 0 12 0
+tri wall -12 -12 2 0 12 2 12 -12 2
+"""
+    x = random.Random(args.seed).uniform(-.3, .3)
+    for clamp in ("", "hit_clamp 5 5\n"):
+        frames = []
+        for limit in ("", " max_bounces 1", " max_bounces 0"):
+            source = folder / f"bounce-{len(frames)}.br"
+            source.write_text(room + clamp + f"point {x} 0 1 1 0 0{limit}\npoint {x} 0 1 0 1 0\n")
+            frames.append(render(scene=source, spp=64))
+        full, one, direct = frames
+        assert full == one and direct[1::3] == full[1::3]
+        assert sum(direct[::3]) < .95 * sum(full[::3])
+        assert min(direct[::3]) > 0 and full[::3] == full[1::3]
     ortho = "orthographic 4"
     mask = [float(6 <= x < 18 and 6 <= y < 18) for y in range(SIZE) for x in range(SIZE)]
     for name, rgb in (("alpha", (1, 1, 1)), ("normal", (0, 0, 1)), ("depth", (5, 5, 5)),

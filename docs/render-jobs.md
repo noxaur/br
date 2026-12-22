@@ -116,3 +116,13 @@ from the MikkTSpace frame of the requested UV layer in mesh space.
 Run `python3 tests/shutter.py build/br --seed 595210` for the animated
 velocity and disabled-motion pair, and `python3 tests/camera_film.py
 build/br --seed 646415 --blender none` for the cube cross controls.
+
+The CUDA and Metal light samplers honor the public `max_bounces N` point,
+spot and area light option. It limits direct sampling at path vertices.
+An actual ray hitting a lamp can still see its emission. The camera-film
+test exercises a pair of coincident lights with different limits, both
+with and without hit clamping. The live room and blocker controls run with
+
+```sh
+python3 tests/cycles_live.py build/br-metal --only light-max-bounces --only cast-shadow-off --strict
+```

@@ -122,9 +122,6 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     Ok(index)
 }
 fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
-    if scene.lights.iter().any(|l| l.max_bounces != usize::MAX) {
-        return Err("lights with max_bounces need the CPU renderer".into());
-    }
     let has_sun_disk = scene.has_sun_disk();
     let local_mis = scene.local_light_mis();
     let eye = frame(scene.eye);
@@ -869,17 +866,34 @@ fn pack(scene: Scene, job: &mut Job) -> Result<Vec<Frame>> {
         let header = data[5][0].to_bits() as usize - 2;
         data[header][0] = volume;
     }
-    // data[5].w points at the hit limits {direct, indirect, point mode, 0}. Keep the original
+    // data[5].w points at {direct, indirect, point mode, has light limits}. Keep the original
     // layout when both are off. Point mode (scene.rs PointClamp): 0 per contribution, 1 uniform,
     // 2 tree; br_render also clamps each sampled point light at selection probability * limit.
-    if let Some([direct, indirect]) = scene.hit_clamp.filter(|v| *v != [0., 0.]) {
+    let light_limits = scene.lights.iter().any(|l| l.max_bounces != usize::MAX);
+    let [direct, indirect] = scene.hit_clamp.unwrap_or_default();
+    if light_limits || direct != 0. || indirect != 0. {
         data[5][3] = bits(count(data.len())?);
         let mode = match scene.point_clamp {
             None => 0.,
             Some(PointClamp::Uniform) => 1.,
             Some(PointClamp::Tree) => 2.,
         };
-        data.push([direct as f32, indirect as f32, mode, 0.]);
+        data.push([
+            direct as f32,
+            indirect as f32,
+            mode,
+            u8::from(light_limits) as f32,
+        ]);
+        if light_limits {
+            for lamp in &scene.lights {
+                let limit = if lamp.max_bounces == usize::MAX {
+                    -1.
+                } else {
+                    lamp.max_bounces as f32
+                };
+                data.push([limit, 0., 0., 0.]);
+            }
+        }
     }
     // Suns: {count, has powered disk, has a disc profile} then {direction, angle}, {irradiance, glass mask},
     // {volume, camera} each. With a profile, {bottom, horizon}, {top, present} per Sun follow the last Sun.
