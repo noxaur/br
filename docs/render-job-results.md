@@ -6,6 +6,8 @@ jobs and one ingestion error. The current ledger contains the complete
 Linux CPU group only. The four-backend intersection remains unverified.
 Use `--partial` with the Linux CPU reports to reproduce this interim ledger.
 
+See the [first four-backend comparison](render-job-first-run.md) for the earlier 717 shared passes and its separate ledger.
+
 ## Reproducing the integrated run
 
 The [scene ledger](../results/quality/render-jobs-2bc7da9.csv) uses
