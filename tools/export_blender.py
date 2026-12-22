@@ -137,8 +137,8 @@ lattice shape, three output IDs, attribute count, active count and sorted X-fast
 A hidden mask selects camera, diffuse, glossy, transmission, phase and shadow visibility. See docs/medium-fields.md.
 Glass, including Beckmann, and shadow-ray mixes compile to surface closures. Ray Portal
 takes color, position and direction expressions. Linked Principled transmission uses the same closure program.
-A constant smooth Principled boundary uses the joint glass instruction. Thin film, dispersion and anisotropic glass use RGB optical
-approximations. The medium suffix marks glass whose
+A constant smooth Principled boundary uses the joint glass instruction. Principled dispersion samples one wavelength per path.
+Thin film and anisotropic glass use RGB optical approximations. The medium suffix marks glass whose
 material has a Volume: when the object holds only that closed glass and the Volume is supported, its Volume
 exports as "medium ... interior [emission Er Eg Eb]" over the object's world bounds. Only path segments
 inside its named boundary see that volume. The optional camera flag initializes a submerged camera.
@@ -709,8 +709,8 @@ class ShaderGraph:
             dispersive = active("Transmission Dispersion Scale")
             if not (dispersive or active("Thin Film Thickness") or active(amount)):
                 return ()
-            inv_abbe = (self.emit("div", read(inputs["Transmission Dispersion Scale"]),
-                                  read(inputs["Transmission Dispersion Abbe Number"])) if dispersive else self.constant(0))
+            inv_abbe = (self.emit("div", self.saturate(read(inputs["Transmission Dispersion Scale"])),
+                                  self.emit("max", read(inputs["Transmission Dispersion Abbe Number"]), self.constant(0))) if dispersive else self.constant(0))
             direction = tangent_axis() if active(amount) else self.constant((0, 0, 0))
             return ("optics", read(inputs["Thin Film Thickness"]), read(inputs["Thin Film IOR"]), inv_abbe,
                     read(inputs[amount]), read(inputs[rotation]), direction)
@@ -8369,7 +8369,6 @@ def compatibility_report(path, scene_path):
                     tokens = line.split()
                     start = tokens.index("optics", 4) + 1
                     for feature, idx, detail in (("thin_film", 0, "RGB interference model"),
-                                                 ("dispersion", 2, "RGB wavelength sampling"),
                                                  ("anisotropy", 3, "Anisotropic GGX approximation")):
                         if (tokens[1], tokens[start+idx]) not in zero_nodes:
                             issue(feature, "approximated", detail)

@@ -2544,7 +2544,7 @@ impl World<'_> {
         let mut state = transport::Transport::camera(s, o);
         state.path.window = ray.window;
         state.passed_distance = ray.clip;
-        let mut spectral_channel = None;
+        let mut path_wavelength = None;
         let strength = s.filter_glossy.unwrap_or_default() as f64;
         let max_crossings = s.transparent_bounces.unwrap_or(8);
         for step in 0..=depth + max_crossings {
@@ -2869,7 +2869,9 @@ impl World<'_> {
                 && crossings > s.transparent_roulette.unwrap_or(0) + 1
                 && survival > 0.
             {
-                probability = (throughput.largest() / survival).sqrt().min(1.);
+                probability = (throughput.map(f64::abs).largest() / survival)
+                    .sqrt()
+                    .min(1.);
                 survival *= probability;
                 if hit.is_some_and(|h| s.emission[s.triangles[h.index].material].is_some()) {
                     probability = 1.;
@@ -3064,16 +3066,21 @@ impl World<'_> {
                     .filter(|&eta| (eta - 1.).abs() >= 1e-4 && lobe.roughness.powi(4) > 2e-10);
                 if let Some(mut ior) = lobe.ior.or(rough_refraction.map(|eta| eta as f32)) {
                     if lobe.inv_abbe > 0. {
-                        // Sample one RGB band for the entire path, so a parallel
-                        // slab uses the same refractive index at both interfaces.
-                        let channel = *spectral_channel.get_or_insert_with(|| {
-                            let i = (st.light(si, 0x5a00_0000).0 * 3.) as usize;
-                            let mut mask = [0f32; 3];
-                            mask[i] = 3.;
-                            throughput = throughput * V::from(mask);
-                            i
+                        // Both faces of a slab share the same wavelength and one RGB weight.
+                        let wavelength = *path_wavelength.get_or_insert_with(|| {
+                            let u = st.light(si, 0x5a00_0000).0;
+                            let (wave, weight) = if lobe.transmission {
+                                br::spectrum::sample(u)
+                            } else {
+                                // Standalone glass retains the original three-band CLI model.
+                                let i = (u * 3.) as usize;
+                                let mut mask = [0f32; 3];
+                                mask[i] = 3.;
+                                ([0.610, 0.545, 0.450][i], V::from(mask))
+                            };
+                            throughput = throughput * weight;
+                            wave
                         });
-                        let wavelength = [0.610f64, 0.545, 0.450][channel];
                         let shift = (wavelength.powi(-2) - 0.5876f64.powi(-2))
                             / (0.4861f64.powi(-2) - 0.6563f64.powi(-2));
                         ior = (ior + (ior - 1.) * (shift * lobe.inv_abbe) as f32).max(1e-5);
@@ -3431,7 +3438,7 @@ impl World<'_> {
                             break;
                         }
                         throughput = throughput * value * pdf.recip();
-                        if throughput.largest() <= 0. {
+                        if throughput.map(f64::abs).largest() <= 0. {
                             break;
                         }
                         state.min_pdf = state.min_pdf.min(pdf);
@@ -3505,7 +3512,7 @@ impl World<'_> {
                         state.scatter(s, false, reflected);
                         state.path.singular = true;
                         state.analytic = Some(LightRay::delta(reflected, excluded));
-                        if throughput.largest() <= 0. {
+                        if throughput.map(f64::abs).largest() <= 0. {
                             break;
                         }
                         continue;
@@ -3539,7 +3546,7 @@ impl World<'_> {
                     d = d * mirror;
                     throughput = throughput * tint;
                     state.mesh_pdf = None;
-                    if throughput.largest() <= 0. {
+                    if throughput.map(f64::abs).largest() <= 0. {
                         break;
                     }
                     continue;
@@ -4128,7 +4135,7 @@ impl World<'_> {
                         sample_limit,
                     );
             }
-            if throughput.largest() <= 0.
+            if throughput.map(f64::abs).largest() <= 0.
                 || !cfg!(feature = "trace-black")
                     && bounce + 1 == depth
                     && s.world == V::ZERO
@@ -4234,7 +4241,7 @@ impl World<'_> {
                 if sampled_diffuse {
                     throughput = throughput * texture::shadow(ns, n, d);
                 }
-                if throughput.largest() <= 0. {
+                if throughput.map(f64::abs).largest() <= 0. {
                     break;
                 }
             }

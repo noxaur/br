@@ -133,6 +133,16 @@ def public(render, folder, seed):
                geometry=PLANE+edge, cam=cam, lights="")
     if not (band[0] > .7 and band[2] < .02):
         raise AssertionError(f"missing spectral separation {band}")
+    # Principled transmission samples a continuous spectrum. Integrate the
+    # CIE 1931 observer times D65 and (1 - dielectric Fresnel) at 0.05 nm
+    # spacing for wavelengths whose tan(refracted angle) exceeds each edge.
+    # In linear Rec.709, some channel responses are negative.
+    for offset, expected in ((.485, (.907, 1.024, .097)), (.53, (1.306, .519, -.088)),
+                             (.57, (.613, -.041, -.007))):
+        lamp = "mat light 0 0 0 emission 1 1 1\n"+"\n".join(plane("light", -1, offset, 4))+"\n"
+        got = run(f"spectrum-{offset}", "transmission white eta zero optics zero eta r zero zero x",
+                  geometry=PLANE+lamp, cam=cam, lights="", samples=2048)
+        compare(f"D65 edge {offset}", got, expected, .018)
     neutral = run("neutral", "glass white eta zero optics zero eta zero zero zero x",
                   geometry=PLANE+edge, cam=cam, lights="")
     compare("dispersion disabled", neutral, [neutral[0]]*3, .0001)
