@@ -121,7 +121,7 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     }
     Ok(index)
 }
-fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
+fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<Frame>> {
     // The device light record has no room for these flags yet; refuse rather than ignore them.
     if scene.lights.iter().any(|l| !l.shadow) {
         return Err("lights with noshadow need the CPU renderer".into());
@@ -131,6 +131,9 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
     }
     let has_sun_disk = scene.has_sun_disk();
     let local_mis = scene.local_light_mis();
+    // Change radiometric units only after building sampling distributions
+    // from the original inputs. Keep reflectances and geometry unchanged.
+    let radiance = |v: Vec3| frame(v * f64::from(gain));
     let eye = frame(scene.eye);
     let target = frame(scene.target);
     let fw = unit(std::array::from_fn(|i| target[i] - eye[i]))?;
@@ -167,7 +170,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
         center,
         rt,
         up,
-        frame(scene.world),
+        radiance(scene.world),
         // Media directory {offset, count} (filled below); zero without media.
         [0.; 4],
     ];
@@ -209,8 +212,8 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
     let mut ranges = std::collections::HashMap::new();
     // Light-sampled constant emitters: a header {count} then {cdf, triangle, area density} per
     // emitter in ascending triangle order. The device uniforms are multiples of 2^-24.
-    let emitters = br::emitters::Emitters::new(&scene, 24);
-    let volume_emitters = br::emitters::Emitters::volume(&scene, 24);
+    let emitters = br::emitters::Emitters::new(scene, 24);
+    let volume_emitters = br::emitters::Emitters::volume(scene, 24);
     // Portal, image-emission and glass materials: color.w is the negated one-based triplet index
     // of {portal offset, 1} {mirror signs, 0}, {scale, bias, floor, 2} or {ior, principled, 0, 3} (two padding
     // frames), shared per material; c.w = -1 marks noshadow. Ordinary smooth and bump indices
@@ -224,7 +227,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
         .any(|s| matches!(s.kind, Special::ImageEmission { .. }));
     data.reserve(4 * scene.triangles.len() + 5 * scene.lights.len() + 4 * scene.media.len());
     let mut shells: [Vec<Frame>; 32] = std::array::from_fn(|_| Vec::new());
-    for t in scene.triangles {
+    for t in &scene.triangles {
         let role = scene.visibility.get(&t.object).map_or(0, |v| v[2]);
         let hidden_reference = scene.pass == br::Pass::Reference && role & 48 != 16;
         if let Some(&slot) = scene.boundaries.get(&t.material)
@@ -246,7 +249,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
                         }
                         Special::ImageEmission {
                             scale, bias, floor, ..
-                        } => [scale, bias, floor, 2.],
+                        } => [scale * gain, bias * gain, floor * gain, 2.],
                         Special::Glass {
                             ior,
                             transmission,
@@ -466,11 +469,11 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
             emitted.push(match scene.emission[t.material] {
                 None => [0.; 4],
                 Some(e) => match (e.blue, t.mr) {
-                    (None, _) => frame(e.color),
+                    (None, _) => radiance(e.color),
                     (Some(_), None) => [0.; 4],
                     (Some(m), Some(_)) => {
                         // Corner indices count triplets, so the range is padded to three frames.
-                        let mut f = frame(e.color);
+                        let mut f = radiance(e.color);
                         let id = match ranges.get(&t.material) {
                             Some(&id) => id,
                             None => {
@@ -517,11 +520,11 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
     }
     for l in &scene.lights {
         let mut center = frame(l.position);
-        let (mut power, mut u, mut v) = (frame(l.power), frame(l.u), frame(l.v));
+        let (mut power, mut u, mut v) = (radiance(l.power), frame(l.u), frame(l.v));
         let mut back = [0.; 4];
         match l.shape {
             // Point lights have no area-light axes. Reuse the first for camera intensity.
-            Shape::Point => u = frame(l.camera_power),
+            Shape::Point => u = radiance(l.camera_power),
             // Scaled axes in u, v and back; cone cosine in power.w, smoothing in u.w.
             Shape::Spot => {
                 center[3] = 3.;
@@ -599,7 +602,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
     }
     if !scene.pixels.is_empty() {
         data[4][3] = bits(count(data.len())?);
-        data.extend(scene.pixels.into_iter().map(|[x, y, z]| [x, y, z, 0.]));
+        data.extend(scene.pixels.iter().map(|&[x, y, z]| [x, y, z, 0.]));
     }
     let domains = scene.world_program.is_some()
         || !scene.lamp_programs.is_empty()
@@ -678,7 +681,12 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
                 } else {
                     0.
                 };
-                data[start + i] = [bits(offsets[m]), bits(uv), emits as u8 as f32, pass];
+                data[start + i] = [
+                    bits(offsets[m]),
+                    bits(uv),
+                    if emits { gain } else { 0. },
+                    pass,
+                ];
             }
         }
     }
@@ -755,7 +763,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
             ]);
         }
         if volume_emission {
-            data.extend(scene.media.iter().map(|m| frame(m.emission)));
+            data.extend(scene.media.iter().map(|m| radiance(m.emission)));
         }
         // Closed glass shares the oriented shell intersection used by volume
         // fields. Only its containment test applies, not a second extinction.
@@ -814,7 +822,10 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
                 if !grid.coefficients.is_empty() {
                     for (j, samples) in grid.coefficients.iter().enumerate() {
                         let index = grid.indices.get(j).copied().unwrap_or(j as u32);
-                        data.extend(samples.map(|[r, g, b]| [r, g, b, bits(index as i32)]));
+                        data.extend(samples.iter().enumerate().map(|(lane, &[r, g, b])| {
+                            let k = if lane == 2 { gain } else { 1. };
+                            [r * k, g * k, b * k, bits(index as i32)]
+                        }));
                     }
                 } else if !grid.indices.is_empty() {
                     data.extend(
@@ -884,7 +895,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
             Some(PointClamp::Uniform) => 1.,
             Some(PointClamp::Tree) => 2.,
         };
-        data.push([direct as f32, indirect as f32, mode, 0.]);
+        data.push([direct as f32 * gain, indirect as f32 * gain, mode, 0.]);
     }
     // Suns: {count, has powered disk, has a disc profile} then {direction, angle}, {irradiance, glass mask},
     // {volume, camera} each. With a profile, {bottom, horizon}, {top, present} per Sun follow the last Sun.
@@ -901,7 +912,7 @@ fn pack(scene: Scene, job: &mut Job, indices: &[u32]) -> Result<Vec<Frame>> {
         for sun in &scene.suns {
             let mut direction = frame(sun.direction);
             direction[3] = sun.angle as f32;
-            let mut irradiance = frame(sun.irradiance);
+            let mut irradiance = radiance(sun.irradiance);
             irradiance[3] = (u8::from(!sun.glossy)
                 | (2 * u8::from(!sun.transmission))
                 | (4 * u8::from(!sun.diffuse))) as f32
@@ -1021,7 +1032,7 @@ fn use_bvh(n: i32) -> Result<bool> {
 fn run() -> Result<()> {
     let start = Instant::now();
     let opts = Options::parse(false)?;
-    opts.develop(true, |scene, opts| {
+    fn render(scene: &Scene, opts: &Options, gain: f32, start: Instant) -> Result<Vec<[f32; 3]>> {
         let mut job = Job {
             width: opts.width as i32,
             height: opts.height as i32,
@@ -1055,7 +1066,7 @@ fn run() -> Result<()> {
         let grouped_lights = opts.grouped_lights
             && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
             && !scene.lights.iter().any(|l| l.blocker != 0);
-        let mut data = pack(scene, &mut job, &opts.film.adaptive_indices)?;
+        let mut data = pack(scene, &mut job, &opts.film.adaptive_indices, gain)?;
         if !opts.film.adaptive_indices.is_empty() {
             data[job.camera_offset as usize + 5][3] = f32::from_bits(count(data.len())? as u32);
             data.extend(
@@ -1123,6 +1134,28 @@ fn run() -> Result<()> {
             start.elapsed().as_secs_f64() * 1000.
         );
         Ok(pixels.into_iter().map(|[r, g, b, _]| [r, g, b]).collect())
+    }
+    opts.develop(true, |scene, opts| {
+        let render = |gain| render(&scene, opts, gain, start);
+        let mut pixels = render(1.)?;
+        if pixels.iter().flatten().any(|v| !v.is_finite()) {
+            // A single sample or a running sum can overflow even when the
+            // resolved mean fits. Replay the identical sequence on the same
+            // device with a factor of 2^64 of headroom. Restore the units
+            // after division, retaining genuine overflow and all finite lanes.
+            let gain = 2f32.powi(-64);
+            let replay = render(gain)?;
+            for (v, scaled) in pixels
+                .iter_mut()
+                .flatten()
+                .zip(replay.into_iter().flatten())
+            {
+                if !v.is_finite() && scaled.is_finite() {
+                    *v = scaled / gain;
+                }
+            }
+        }
+        Ok(pixels)
     })
 }
 fn main() {

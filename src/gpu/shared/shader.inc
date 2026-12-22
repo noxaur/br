@@ -958,7 +958,7 @@ BR_FN BR_VEC shaderEmission(BR_FRAME data, BR_FRAME corners, int ntri, int h, fl
     return shaderSurface(data + BR_BITS(entry.x), data + BR_BITS(data[4].w), corners,
                          BR_BITS(entry.y), uv, position,
                          shaderContext(tri, corners, BR_BITS(entry.y), uv, d, dp, path),
-                         fallback, 0, 0, fallback).emission;
+                         fallback, 0, 0, fallback).emission * entry.z;
 }
 )
 

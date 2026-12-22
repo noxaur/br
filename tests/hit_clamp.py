@@ -40,6 +40,24 @@ def check_inputs(render):
     bright = "camera 0 0 1 0 0 0 0 1 0 45\nworld 3e38 2e38 1e38\nhit_clamp 1 0\n"
     pixel, = render(bright, 1, 1, 1, 1, SEED)
     assert max(abs(a - b) for a, b in zip(pixel, (1.5, 1., .5))) < 1e-5, pixel
+    # A representable mean can have an overflowing running sum, or
+    # individual point-light samples above float32 range. Compare the
+    # same rays with unit power and check the other channels unchanged.
+    world = "camera 0 0 1 0 0 0 0 1 0 45\nworld 3e38 .5 0\n"
+    (red, green, blue), = render(world, 1, 1, 128, 1, SEED)
+    assert abs(red/3e38-1) < 1e-5 and green == .5 and blue == 0
+    floor = """camera 0 0 1 0 0 0 0 1 0 45
+orthographic 2
+mat floor .8 .8 .8
+tri floor -5 -5 0 5 -5 0 5 5 0
+tri floor -5 -5 0 5 5 0 -5 5 0
+point 0 0 .2 {} 1 0
+"""
+    for seed in (873, 874):
+        unit, = render(floor.format(1), 1, 1, 128, 1, seed)
+        hot, = render(floor.format("3e38"), 1, 1, 128, 1, seed)
+        assert 0 < unit[0] < 1 and abs(hot[0]/3e38-unit[0]) < 1e-5, (unit, hot)
+        assert unit[1:] == hot[1:], (unit, hot)
     for line in ("hit_clamp", "hit_clamp 1", "hit_clamp -1 0", "hit_clamp 0 nan", "hit_clamp inf 1",
                  "hit_clamp 1 2e12", "hit_clamp 1 2 3", "hit_clamp 1 1\nhit_clamp 1 1"):
         render.reject(with_line(line), 8, 8, 1, DEPTH, SEED)

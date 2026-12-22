@@ -25,7 +25,6 @@
 - Extend Raycast and Bevel to shutter-time geometry and curves, with moving-hit and visibility image checks.
 
 - Check grazing Charlie sheen and tint against microfiber.
-- Preserve finite GPU means across float32 sample overflow.
 - Evaluate Ambient Occlusion per hit instead of the vertex bake: `tests/cycles_live.py --only ao-coarse-mesh` gives br 0.915 against Cycles 0.848 on a coarse cube (#27).
 - Validate photometric IES textures against calibrated Cycles lights.
 
