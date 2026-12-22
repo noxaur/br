@@ -825,7 +825,8 @@ BR_NOINLINE void evaluateSurface(BR_LOCAL ShaderSurface &result,
                     result.hairParams = BR_VEC{r[int(arg.x)],r[int(arg.y)],huang ? 0.f : r[int(arg.z)]};
                     if(huang) {
                         result.hairTable=nodes+3*selected-BR_BITS(arg.z);
-                        result.hairMajor=shaderTriple(arg.w,r);
+                        result.hairMajor=result.normal;
+                        result.normal=BR_VEC{};
                     }
                     result.hairIor = r[int(extra.x)];
                     result.hairOffset = r[int(extra.y)];

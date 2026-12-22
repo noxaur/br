@@ -93,7 +93,14 @@ impl Hair {
         } else {
             (-1., 1.)
         };
-        let area = cos_from_sin(i.1) * (hi - lo);
+        // Integrating over h/r introduces the reciprocal projected radius
+        // in d_gamma/d_h. Combine r with the incident cosine here.
+        let projected = if self.b == 1. {
+            cos_from_sin(i.1)
+        } else {
+            (self.b * i.0).hypot(i.2)
+        };
+        let area = projected * (hi - lo);
         let (lo, hi) = (lo.max(-0.999), hi.min(0.999));
         if hi <= lo || area <= 0. {
             return (V::ZERO, 0.);

@@ -79,15 +79,20 @@ BR_FN float huTail(float x,float r) {
     return x*x*x*t/(1-x*(1-t));
 }
 BR_FN BR_VEC huSection(float b,BR_VEC i,float h) {
-    if(b==1) return BR_VEC{-h,0.f,hairCos(h)};
-    return huRadial(atan2(i.z,-b*i.x)-acos(-h));
+    if(b==1 || (i.x==0 && i.z>0)) return BR_VEC{-h,0.f,hairCos(h)};
+    // Subtract acos(-h) from the angle of the scaled view in the XZ plane.
+    BR_VEC v=BR_NORM(BR_VEC{b*i.x,0.f,i.z});
+    float c=hairCos(h);
+    return BR_VEC{v.x*c-v.z*h,0.f,v.x*h+v.z*c};
 }
 BR_FN HairValue huangEval(Hair hair,BR_VEC view,BR_VEC light) {
     BR_VEC i=huLocal(hair,view),o=huLocal(hair,light),weights=hair.weights;
     float a=hair.a,eta=hair.eta;
     float lo=hair.m0<1 ? hairClamp(hair.h-hair.m0) : -1.f;
     float hi=hair.m0<1 ? hairClamp(hair.h+hair.m0) : 1.f;
-    float area=hairCos(i.y)*(hi-lo);
+    // Include the projected radius in the Jacobian, as in cpu/huang.rs.
+    float projected=hair.b==1 ? hairCos(i.y) : sqrt(hair.b*hair.b*i.x*i.x+i.z*i.z);
+    float area=projected*(hi-lo);
     lo=lo<-.999f ? -.999f : lo;
     hi=hi>.999f ? .999f : hi;
     HairValue result={};

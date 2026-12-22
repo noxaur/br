@@ -460,6 +460,22 @@ def create(folder, seed):
             t.value = angle
         curves.update_tag()
         reference("ellipse-" + name, huang)
+    for key in ("R lobe", "TT lobe", "TRT lobe"):
+        huang.inputs[key].default_value = 0
+    reference("ellipse-disabled", huang)
+    huang.inputs["R lobe"].default_value = 1
+    sun.hide_render = False
+    sun.rotation_euler = (0, 0, 0)
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (0, 0, 0, 1)
+    reference("ellipse-highlight", huang)
+    sun.hide_render = True
+    world.node_tree.nodes["Background"].inputs["Color"].default_value = (1, 1, 1, 1)
+    normal_mode = curves.attributes.new("normal_mode", "INT8", "CURVE")
+    for entry in normal_mode.data:
+        entry.value = 2  # Free
+    curves.attributes.new("custom_normal", "FLOAT_VECTOR", "POINT")
+    curves.update_tag()
+    reference("ellipse-free", huang)
 
 
 def live(args, folder, render):
@@ -501,7 +517,7 @@ def live(args, folder, render):
 
 
     coverage = []
-    for label in ("wide", "oblique", "narrow"):
+    for label in ("wide", "oblique", "narrow", "disabled", "highlight", "free"):
         scene = folder / ("ellipse-" + label + ".br")
         code, log, warnings = export(args.blender, exporter, scene.with_suffix(".blend"), scene)
         scene.with_suffix(".log").write_text(log)
@@ -514,8 +530,12 @@ def live(args, folder, render):
         got, expected = opacity(pixels), opacity(ref)
         error = math.sqrt(sum((p[0]-q[0])**2 for p, q in zip(pixels, ref))/len(ref))
         print(f"Huang {label} coverage {got:.5f} Cycles {expected:.5f} RMSE {error:.5f}")
+        if label == "highlight":
+            assert 1-expected > .0001 and abs(got-expected) < .08*(1-expected), (label, got, expected)
+            continue
         assert abs(got-expected) < .01 and error < .045, (label, got, expected, error)
         coverage.append(expected)
+    assert abs(coverage[3]-coverage[0]) < .01, coverage
     assert coverage[0] > coverage[1] + .05 and coverage[1] > coverage[2] + .1 and coverage[2] > .1, coverage
 
 

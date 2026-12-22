@@ -696,6 +696,10 @@ class ShaderGraph:
                                    self.emit("mul", e2, square(dot(view, major))))
                 inside = self.emit("ceil", self.emit("max", margin, self.constant(0)))
                 hair = leaf("hair_huang", *params, major)
+                # With no active lobe Cycles skips Huang setup entirely.
+                active = self.sum_components(self.emit("max", params[5], self.constant(0)))
+                enabled = self.emit("ceil", self.emit("min", active, self.constant(1)))
+                inside = self.emit("mix", enabled, self.constant(1), inside)
                 clear = leaf("transparent", self.constant((1, 1, 1)))
                 return Surface(self.emit("closure_mix", inside, clear.id, hair.id), False)
             return leaf("hair_" + node.model.lower(), *params)
@@ -6349,7 +6353,11 @@ def curve_major_axes(data):
         with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
             evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
             # Cycles reads the stored key normal in object space and projects it off world dPdu.
-            return [p.vector.copy() for p in evaluated.data.attributes["br_normal"].data]
+            # Octahedral encoding maps a zero Free normal to the centre
+            # of the 16-bit grid, just off the positive Z pole.
+            pole = Vector((1, 1, 65533)).normalized()
+            return [p.vector.copy() if p.vector.length_squared else pole
+                    for p in evaluated.data.attributes["br_normal"].data]
     finally:
         bpy.data.objects.remove(obj, do_unlink=True)
         bpy.data.hair_curves.remove(copy)
@@ -6447,7 +6455,16 @@ def hair_geometry(inst, scene, mw, mats, tris, images, graphs, positions):
             elif field == "intercept":
                 channels.append([(v, v, v, 1) for v in intercepts])
             elif field == "major":
-                channels.append([(*major[a].lerp(major[b], t), 1) for a, b, t in samples])
+                values = []
+                for j, (a, b, t) in enumerate(samples):
+                    n = major[a].lerp(major[b], t)
+                    axis = Vector(channels[graph.strand_channels.index("axis")][j][:3])
+                    if axis.cross(n).length_squared < 1e-12:
+                        # Cycles make_orthonormals for missing or parallel Free normals.
+                        n = Vector((-1, 1, 1) if axis.x == axis.y == axis.z else (1, 1, 1))
+                        n = axis.cross(n.cross(axis)).normalized()
+                    values.append((*n, 1))
+                channels.append(values)
             else:
                 channels.append([(*(mw.to_3x3() @ (Vector(points[min(j+1, len(points)-1)][:3]) -
                                                      Vector(points[max(0, j-1)][:3]))).normalized(), 1)
