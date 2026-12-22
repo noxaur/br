@@ -93,3 +93,26 @@ extra include. Failures retain Blender inputs, renderer files, diagnostics
 and the replay command. The veil seed exposed a missing sample on a smooth
 surface behind a transparent edge. The film pass now applies the opacity
 threshold separately from sampling the shader's closure weights.
+
+## Additional camera and mesh replays
+
+The public record `cube_cross SCALE` places the left, front, right and back
+views across the middle row of a four-by-three grid. The top and bottom
+faces sit above and below the front view. Scale multiplies shifted raster
+coordinates before face selection. Unused cells contribute zero. The OSL
+bridge recognizes this layout by matching a closed token sequence with one
+finite scale parameter. It also accepts isotropic GGX and Beckmann
+microfacet adapters with constant alpha and reflection, refraction or glass
+mode. General programmable cameras, dynamic distributions and anisotropic
+OSL microfacets remain outside this subset.
+
+Motion samples interpolate the two surrounding authored keys at each of
+the existing 16 shutter strata. Object transforms use up to 128 intervals.
+For mesh velocity attributes, br keeps the evaluated frame topology and
+moves its points by local velocity times elapsed seconds. When motion is
+disabled it keeps that frame mesh fixed. Tangent and sign attributes come
+from the MikkTSpace frame of the requested UV layer in mesh space.
+
+Run `python3 tests/shutter.py build/br --seed 595210` for the animated
+velocity and disabled-motion pair, and `python3 tests/camera_film.py
+build/br --seed 646415 --blender none` for the cube cross controls.

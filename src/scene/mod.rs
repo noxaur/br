@@ -1337,8 +1337,8 @@ impl Parser {
                 s.stereo = Some([offset, distance, start, end]);
             }
             "mirror_x" if !s.mirror_x => s.mirror_x = true,
-            mode @ ("mirrorball" | "equisolid" | "fisheye_polynomial" | "fisheye"
-            | "equiangular" | "cylindrical")
+            mode @ ("cube_cross" | "mirrorball" | "equisolid" | "fisheye_polynomial"
+            | "fisheye" | "equiangular" | "cylindrical")
                 if s.ortho_height.is_none() && s.panorama.is_none() =>
             {
                 let (kind, bounds) = match mode {
@@ -1348,6 +1348,13 @@ impl Parser {
                             return Err(error("invalid fisheye angle"));
                         }
                         (3, [fov.to_radians(), 0., 0., 0.])
+                    }
+                    "cube_cross" => {
+                        let scale = f.number();
+                        if !(scale > 0. && scale <= 1000.) {
+                            return Err(error("invalid cube cross scale"));
+                        }
+                        (9, [scale, 0., 0., 0.])
                     }
                     "mirrorball" => (6, [std::f64::consts::PI * 2., 2., 2., 0.5]),
                     "equisolid" | "fisheye_polynomial" => {

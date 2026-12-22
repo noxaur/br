@@ -32,7 +32,17 @@ BR_FN CameraRay primaryRay(BR_FRAME data, BR_FRAME lens, float x, float y,
         x+=dot(center-axis,right)/dot(right,right);
         y+=dot(center-axis,up)/dot(up,up);
         BR_VEC a=BR_NORM(right), b=BR_NORM(up);
-        if(projection>=6) {
+        if(projection==9) {
+            float p=(1+x)*2.f*lens[1].x, q=(1+y)*1.5f*lens[1].x;
+            float i=floor(p), j=floor(q), s=p-i-.5f, t=q-j-.5f;
+            if(i==0 && j==1) ray=a*(-.5f)+b*t+axis*s;
+            else if(i==1 && j==1) ray=a*s+b*t+axis*.5f;
+            else if(i==2 && j==1) ray=a*.5f+b*t-axis*s;
+            else if(i==3 && j==1) ray=a*(-s)+b*t-axis*.5f;
+            else if(i==1 && j==2) ray=a*s+b*.5f-axis*t;
+            else if(i==1 && j==0) ray=a*s-b*.5f+axis*t;
+            else {result.dd=-1;result.direction=axis;return result;}
+        } else if(projection>=6) {
             x*=lens[1].y*.5f;
             y*=lens[1].z*.5f;
             float r=sqrt(x*x+y*y), k=lens[1].w, angle;

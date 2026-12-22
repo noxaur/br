@@ -704,6 +704,15 @@ class ShaderGraph:
                 return leaf(kind, white, *normal)
             if kind == "oren_nayar":
                 return leaf(kind, white, read(inputs["Roughness"]), *normal)
+            if kind == "microfacet":
+                # OSL exposes alpha directly. The graph squares perceptual roughness.
+                rough = self.constant(math.sqrt(inputs["AlphaX"].default_value))
+                dist = inputs["Distribution"].default_value
+                mode = inputs["Refract"].default_value
+                if mode == 0:
+                    return leaf("principled", white, self.constant(1), rough, *normal, "glossy", dist)
+                closure = "refraction_" + dist if mode == 1 else ("glass" if dist == "ggx" else "glass_beckmann")
+                return leaf(closure, white, read(inputs["IOR"]), rough, *normal)
             if kind == "reflection":
                 return leaf("principled", white, self.constant(1), self.constant(0), *normal, "glossy", "ggx")
             if kind == "refraction":
@@ -1787,6 +1796,23 @@ class ShaderGraph:
                 raise ValueError("unsupported Attribute source %s" % node.attribute_type)
             name = node.attribute_name
         attr = mesh.attributes.get(name)
+        if not attr and self.ob.type == "MESH" and node.type == "ATTRIBUTE":
+            # Cycles synthesizes the standard tangent and sign from the
+            # render UV map, and exposes layer-specific frames by suffix.
+            prefix, _, semantic = name.rpartition(".")
+            if semantic in {"tangent", "tangent_sign", "undisplaced_tangent", "undisplaced_tangent_sign"}:
+                layers = mesh.uv_layers
+                layer = layers.get(prefix) if prefix else next((v for v in layers if v.active_render), layers.active)
+                if layer:
+                    if semantic.startswith("undisplaced") and self.displaced_normal:
+                        raise ValueError("undisplaced tangent attribute on displaced geometry")
+                    slot = self.attribute_slot((layer.name, "sign" if semantic.endswith("_sign") else "tangent"))
+                    if socket.identifier == "Alpha":
+                        return self.constant(1)
+                    value = self.emit("attribute", slot)
+                    if socket.identifier == "Fac":
+                        return self.emit("div", self.sum_components(value), self.constant(3))
+                    return value
         if not attr:
             warn("%s %s: missing shader attribute %r, using zero" % ("point cloud" if cloud else "mesh", mesh.name, name))
             return self.constant(0 if socket.type == "VALUE" else (0, 0, 0))
@@ -1893,6 +1919,11 @@ class ShaderGraph:
                     per_loop, data = frame
                     for j, loop in enumerate(triangle.loops):
                         t, sign = data[loop if per_loop else 3 * triangle.index + j]
+                        if axis in {"sign", "tangent"}:
+                            # Attribute outputs stay in mesh space. A Normal
+                            # Map instead requires the transformed basis below.
+                            values.extend((*t, 1) if axis == "tangent" else (sign, sign, sign, 1))
+                            continue
                         n = triangle.normal
                         if triangle.use_smooth:
                             n = corners[loop].vector if corners else mesh.loops[loop].normal
@@ -4694,7 +4725,11 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
         r = scene.render
         aspect = r.resolution_x * r.pixel_aspect_x / (r.resolution_y * r.pixel_aspect_y)
         try:
-            _, height, offset = osl_subset.perspective(cam, aspect)
+            model = osl_subset.camera_model(cam, aspect)
+            if isinstance(model, dict):
+                height, offset = 2., 0.
+            else:
+                _, height, offset = model
         except (ValueError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
             raise SystemExit("export_blender: unsupported custom camera (%s)" % exc) from exc
         tv = height / 2
@@ -4715,7 +4750,11 @@ def camera_line(scene, endpoints=True, transform=None, film=None):
             offset = (.5 if STEREO_EYE == "right" else -.5) * stereo.interocular_distance
             poles = (stereo.pole_merge_angle_from, stereo.pole_merge_angle_to) if stereo.use_pole_merge else (2, 2)
         stereo_line = "\nstereo " + f(offset, convergence, *poles)
-    if cam.shift_x or cam.shift_y:
+    if cam.type == "CUSTOM" and isinstance(model, dict):
+        if cam.shift_x or cam.shift_y:
+            line += " shift " + f(cam.shift_x, cam.shift_y)
+        line += "\ncube_cross " + f(model["cross"])
+    elif cam.shift_x or cam.shift_y:
         # view_frame corners (top right, bottom right, bottom left, top left) already apply shift with
         # sensor fit and frame aspect, so the frame center over its full width and height is the br shift.
         width, height = frame[0].x - frame[3].x, frame[0].y - frame[1].y
@@ -7069,8 +7108,29 @@ def collect(dg, poses=None, frozen=None, motion_keys=None):
         if not me.polygons:
             owner.to_mesh_clear()
             continue
-        if frozen is not None and (not getattr(ob.cycles, "use_motion_blur", True)
-                                   or not getattr(ob.cycles, "use_deform_motion", True)):
+        velocity_key = ("velocity_mesh", instance_key(inst))
+        if frozen is not None and motion_keys is None and ob.type == "MESH":
+            velocity = me.attributes.get("velocity")
+            if velocity and velocity.domain == "POINT" and velocity.data_type == "FLOAT_VECTOR":
+                # Velocity describes the frame mesh, even if remeshing changes
+                # topology at every subframe. Keep an owned mesh, never an
+                # evaluated pointer across dependency graph updates.
+                import numpy as np
+                coords = np.empty(3 * len(me.vertices), dtype=np.float32)
+                speeds = np.empty_like(coords)
+                me.vertices.foreach_get("co", coords)
+                velocity.data.foreach_get("vector", speeds)
+                frozen[velocity_key] = me.copy(), coords, speeds
+        if frozen is not None and velocity_key in frozen:
+            if motion_keys is not None:
+                me, coords, speeds = frozen[velocity_key]
+                if ob.cycles.use_motion_blur and ob.cycles.use_deform_motion:
+                    render = dg.scene_eval.render
+                    seconds = (motion_keys.t - .5) * (motion_keys.end - motion_keys.start) * render.fps_base / render.fps
+                    me.vertices.foreach_set("co", coords + speeds * seconds)
+                    me.update()
+        elif frozen is not None and (not getattr(ob.cycles, "use_motion_blur", True)
+                                     or not getattr(ob.cycles, "use_deform_motion", True)):
             # Never retain evaluated RNA references across frame_set. Deformation
             # disabled still allows animated instances to move rigidly.
             mesh_key = ("positions", instance_key(inst))
@@ -8305,11 +8365,14 @@ class MotionKeys:
             ob = inst.object
             key = instance_key(inst)
             if step == 0:
-                intervals = 2 ** getattr(ob.cycles, "motion_steps", 1)
-                if intervals > 16 and getattr(ob.cycles, "use_motion_blur", True):
-                    warn("object %s: limiting %d motion intervals to 16" % (ob.name, intervals))
-                steps[key] = min(16, intervals)
-            if key not in steps or step % (16 // steps[key]):
+                # Cycles Object::MAX_MOTION_STEPS includes both endpoints.
+                exponent = getattr(ob.cycles, "motion_steps", 1)
+                if inst.is_instance and inst.parent:
+                    exponent = max(exponent, getattr(inst.parent.cycles, "motion_steps", 1))
+                steps[key] = 2 ** min(7, max(1, exponent))
+            # All key times are exact binary fractions. Different objects
+            # share evaluations whenever their authored key times coincide.
+            if key not in steps or (step * steps[key]) % 1:
                 continue
             coords = indices = None
             if (ob.type == "MESH" and getattr(ob.cycles, "use_deform_motion", True)
@@ -8334,14 +8397,13 @@ class MotionKeys:
     def load(self, scene, i):
         if i in self.keys:
             return
-        set_time(scene, self.start + (self.end - self.start) * i / 16)
+        set_time(scene, self.start + (self.end - self.start) * i)
         self.cameras[i] = scene.camera.name_full, scene.camera.matrix_world.copy()
         self.keys[i] = evaluate_render(scene, lambda dg: self.capture(dg, i, self.steps))
 
     def bracket(self, steps):
-        stride = 16 // steps
         i = min(steps - 1, int(self.t * steps))
-        return i * stride, (i + 1) * stride, self.t * steps - i
+        return i / steps, (i + 1) / steps, self.t * steps - i
 
     def prepare(self, scene, time):
         self.t = (time - self.start) / (self.end - self.start)
@@ -8380,17 +8442,20 @@ class MotionKeys:
 def write_shutter(fh, scene, sample_clamp):
     global _shutter_layouts
     _shutter_layouts = {}
+    frozen = {}
     try:
-        return write_shutter_samples(fh, scene, sample_clamp)
+        return write_shutter_samples(fh, scene, sample_clamp, frozen)
     finally:
         _shutter_layouts = None
+        for key, value in frozen.items():
+            if isinstance(key, tuple) and key[0] == "velocity_mesh":
+                bpy.data.meshes.remove(value[0])
 
 
-def write_shutter_samples(fh, scene, sample_clamp):
+def write_shutter_samples(fh, scene, sample_clamp, frozen):
     original = scene.frame_current + scene.frame_subframe
     # Each stratum sees the same dependency graph time for geometry, camera,
     # object attributes, shader sockets, light parameters and volume bounds.
-    frozen = {}
     base = io.StringIO()
     counts = write_scene(base, scene, sample_clamp, frozen)
     times = list(shutter_quantiles(scene, 16))

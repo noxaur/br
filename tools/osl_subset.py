@@ -11,6 +11,9 @@ ROUGH = "float Roughness = 0.5"
 IOR = "float IOR = 1.5"
 # The default of a float input is overridden by the actual Blender socket.
 CLOSURES = {
+    "microfacet": (('string Distribution = "ggx"', NORMAL, "normal Tangent = normalize(dPdu)",
+                    "float AlphaX = 0.0", "float AlphaY = 0.0", IOR, "int Refract = 0"),
+                   "microfacet(Distribution, Normal, Tangent, AlphaX, AlphaY, IOR, Refract)"),
     "diffuse": ((NORMAL,), "diffuse(Normal)"),
     "oren_nayar": ((NORMAL, ROUGH), "oren_nayar(Normal, Roughness)"),
     "reflection": ((NORMAL,), "reflection(Normal)"),
@@ -48,10 +51,18 @@ def recognize(node):
     for kind, (params, _) in CLOSURES.items():
         if tokens != signature(definition(kind)):
             continue
-        expected = [(p.split()[1], "VECTOR" if p == NORMAL else "VALUE") for p in params]
+        sockets = {"normal": "VECTOR", "float": "VALUE", "int": "INT", "string": "STRING"}
+        expected = [(p.split()[1], sockets[p.split()[0]]) for p in params]
         output = "Volume" if kind == "isotropic" else "BSDF"
         if (sorted((s.name, s.type) for s in node.inputs) == sorted(expected)
                 and [(s.name, s.type) for s in node.outputs] == [(output, "SHADER")]):
+            if kind == "microfacet":
+                fixed = ("Distribution", "Refract", "AlphaX", "AlphaY")
+                if any(node.inputs[name].is_linked for name in fixed):
+                    raise ValueError("dynamic OSL microfacet parameters")
+                dist, mode, ax, ay = (node.inputs[name].default_value for name in fixed)
+                if dist not in {"ggx", "beckmann"} or mode not in {0, 1, 2} or ax != ay or not 0 <= ax <= 1:
+                    raise ValueError("unsupported OSL microfacet distribution, mode or anisotropy")
             return kind
     raise ValueError("OSL outside the single-closure subset")
 
@@ -76,6 +87,38 @@ def prepare_reference(nodes):
             raise ValueError("reference OSL compiler unavailable")
         node.bytecode, node.bytecode_hash = bytecode, digest
     return [kind for _, kind in adapters]
+
+
+def cube_cross(scale):
+    # A four-by-three horizontal cross. Build the trusted reference from
+    # signed axis permutations, with no source or identifiers from the file.
+    source = """shader br_cross(output point position=0.0, output vector direction=0.0,
+                                 output color throughput=1.0) {
+        vector st = camera_shader_raster_position() * vector(4,3,0) * SCALE;
+        float s = fmod(st.x,1.0)-0.5;
+        float t = fmod(st.y,1.0)-0.5;
+        int s_face = int(floor(st.x));
+        int t_face = int(floor(st.y));
+    """.replace("SCALE", scale)
+    faces = [(0, 1, "-0.5,t,s"), (1, 1, "s,t,0.5"), (2, 1, "0.5,t,-s"),
+             (3, 1, "-s,t,-0.5"), (1, 2, "s,0.5,-t"), (1, 0, "s,-0.5,t")]
+    for x, y, vector in faces:
+        source += (f"if (s_face=={x} && t_face=={y}) {{"
+                   f"direction=normalize(vector({vector})); }} else ")
+    return source + "{ throughput=color(0.0); } }"
+
+
+def camera_model(camera, aspect):
+    if camera.custom_mode == "INTERNAL" and camera.custom_shader and not camera.dof.use_dof:
+        tokens = signature(camera.custom_shader.as_string())
+        pattern = signature(cube_cross("SCALE"))
+        index = pattern.index("SCALE")
+        if len(tokens) == len(pattern) and tokens[:index] == pattern[:index] and tokens[index+1:] == pattern[index+1:]:
+            scale = float(tokens[index])
+            if not 0 < scale <= 1000:
+                raise ValueError("invalid cubemap scale")
+            return {"cross": scale}
+    return perspective(camera, aspect)
 
 
 def perspective(camera, aspect):
@@ -196,9 +239,12 @@ def reference_camera(camera, model):
     import bpy
     from cycles import osl
     from pathlib import Path
-    width, height, offset = model
-    text = bpy.data.texts.new("br_perspective.osl")
-    text.write(f"""#include "stdcycles.h"
+    text = bpy.data.texts.new("br_camera.osl")
+    if isinstance(model, dict):
+        text.write('#include "stdcycles.h"\n' + cube_cross(repr(model["cross"])))
+    else:
+        width, height, offset = model
+        text.write(f"""#include "stdcycles.h"
 shader br_perspective(output point position=0, output vector direction=0, output color throughput=1)
 {{
     point raster = camera_shader_raster_position();

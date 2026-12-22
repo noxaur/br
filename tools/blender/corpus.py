@@ -151,7 +151,7 @@ def inspect_scene(scene, root, meta, cached_particles):
                 if not scene.camera or custom != [scene.camera.data] or render.use_multiview or render.use_motion_blur:
                     raise Unsupported("unsupported custom camera rig")
                 aspect = render.resolution_x * render.pixel_aspect_x / (render.resolution_y * render.pixel_aspect_y)
-                meta["osl_camera"] = osl_subset.perspective(custom[0], aspect)
+                meta["osl_camera"] = osl_subset.camera_model(custom[0], aspect)
             meta["osl_closures"] = [osl_subset.recognize(n) for n in scripts]
         except (ValueError, ImportError, ArithmeticError, LookupError, TypeError, SyntaxError, RecursionError) as exc:
             raise Unsupported(str(exc)) from exc

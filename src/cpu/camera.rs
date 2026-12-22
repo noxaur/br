@@ -145,6 +145,19 @@ impl<'a> Camera<'a> {
                 }
                 4 => fw + right * ((u - 0.5) * PI / 2.).tan() + up * ((v - 0.5) * PI / 2.).tan(),
                 5 => horizontal + up * pitch,
+                9 => {
+                    let (x, y) = (u * 4. * l, v * 3. * l);
+                    let (a, b) = (x.fract() - 0.5, y.fract() - 0.5);
+                    match (x.floor() as i32, y.floor() as i32) {
+                        (0, 1) => right * -0.5 + up * b + fw * a,
+                        (1, 1) => right * a + up * b + fw * 0.5,
+                        (2, 1) => right * 0.5 + up * b - fw * a,
+                        (3, 1) => right * -a + up * b - fw * 0.5,
+                        (1, 2) => right * a + up * 0.5 - fw * b,
+                        (1, 0) => right * a - up * 0.5 + fw * b,
+                        _ => V::ZERO,
+                    }
+                }
                 6..=8 => {
                     let (x, y) = ((u - 0.5) * r, (v - 0.5) * b);
                     let radius = x.hypot(y);

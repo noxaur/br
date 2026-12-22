@@ -170,6 +170,21 @@ def check(args, folder):
         frame = render(projection, "--pass", "alpha", spp=128)[::3]
         assert area[0] < sum(frame) < area[1], (projection, sum(frame))
         assert frame[0] == 0 and frame[12*SIZE+12] == 1
+    # The four equatorial faces and two poles fill exactly half the film.
+    # Only the front face sees the square. Its projected width and height
+    # are one fifth of the face dimensions at any uncropped scale.
+    scales = [1., random.Random(args.seed).uniform(.65, .95)]
+    for scale in scales:
+        cross = f"cube_cross {scale}"
+        alpha = render(cross, "--pass", "alpha", spp=256)[::3]
+        area = SIZE ** 2 / (12 * 25 * scale ** 2)
+        assert abs(sum(alpha) - area) < .25, (scale, sum(alpha), area)
+        assert all(abs((i % SIZE + .5)*scale/SIZE - .375) < .06
+                   for i, a in enumerate(alpha) if a), scale
+    pixels = render("cube_cross 1")[::3]
+    assert sum(v > .05 for v in pixels) == SIZE ** 2 // 2
+    for record in ("cube_cross 0", "cube_cross -1", "cube_cross 1\nmirrorball"):
+        render(record, invalid=True)
     # Equivalent radial laws, including a saved near-edge aperture replay.
     # The polynomial gives theta = pi*r/2 on a two-unit square sensor.
     for lens, equivalent in (("mirrorball", "equisolid 360 2 2 .5"),
