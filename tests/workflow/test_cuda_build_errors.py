@@ -4,8 +4,10 @@
 
 Needs Cargo and a host C++ compiler, but no CUDA toolkit or GPU: each case
 points NVCC at a fake nvcc that fails the way a broken toolchain does. The
-first run builds the dependencies into a temporary target directory.
+first run builds dependencies into target/workflow-cuda-errors. Each suite
+builds br itself from scratch. Concurrent suites use private targets.
 """
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -59,15 +61,31 @@ class CudaBuildErrors(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix='br-cuda-build-errors-')
+        cls.addClassCleanup(cls.tmp.cleanup)
         cls.target = Path(cls.tmp.name) / 'target'
+        # The suite also reads Cargo's diagnostics after the build lock has
+        # been released. Reserve the whole suite, or keep the private target.
+        cache = ROOT / 'target' / 'workflow-cuda-errors'
+        if cache.resolve() == cache:
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                lock = cache.with_suffix('.lock').open('a')
+                cls.addClassCleanup(lock.close)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Cargo creates and marks its own target on first use. On
+                # repeats, force even a previously successful CPU build to run.
+                if cache.exists():
+                    env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(cache),
+                               RUSTC_WRAPPER='', CARGO_BUILD_RUSTC_WRAPPER='')
+                    subprocess.run(['cargo', 'clean', '--locked', '--package', 'br', '--target-dir', str(cache)],
+                                   cwd=ROOT, env=env, check=True, capture_output=True, timeout=120)
+                cls.target = cache
+            except (OSError, subprocess.SubprocessError):
+                pass  # Contended, unmarked or unavailable cache. Use the private target.
         cls.nvcc = Path(cls.tmp.name) / 'bin' / 'nvcc'
         cls.nvcc.parent.mkdir()
         cls.nvcc.write_text(FAKE_NVCC)
         cls.nvcc.chmod(cls.nvcc.stat().st_mode | stat.S_IXUSR)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
 
     def build(self, features=('cuda',), **env):
         clean = {k: v for k, v in os.environ.items()
