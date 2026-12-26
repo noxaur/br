@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 
 from tools import dispatch, test_workers
@@ -84,6 +85,20 @@ def state(folder, summary):
         return "interrupted" if last.get("state") == "running" else last.get("state", "unknown")
     finally:
         os.close(fd)
+
+
+def notify_on_exit(folder, finished):
+    """The runner holds its directory lock until exit, even if it is killed."""
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        finally:
+            os.close(fd)
+    except OSError:
+        # Leave error handling to the next normal report read.
+        return
+    finished.set()
 
 
 def runs():
@@ -280,7 +295,7 @@ def main(argv):
                          help="row statuses, e.g. omission timeout")
         sub.add_argument("--required", action="store_true", help="required scene rows only")
         if name == "watch":
-            sub.add_argument("--interval", type=float, default=5, help="seconds between checks")
+            sub.add_argument("--interval", type=float, default=5, help="seconds between progress updates")
     args = parser.parse_args(argv)
     if getattr(args, "trailing_run", None):
         if args.run:
@@ -307,6 +322,7 @@ def main(argv):
         by_id = Path(args.run).name == args.run and args.run.startswith("run-")
         folder = RUNS / args.run if by_id else Path(args.run).resolve()
         previous = None
+        finished = None
         while True:
             data = snapshot(folder, args)
             if data != previous:
@@ -316,7 +332,10 @@ def main(argv):
                 return 0
             if data["state"] != "running":
                 return int(data["state"] != "pass")
-            time.sleep(args.interval)
+            if finished is None:
+                finished = threading.Event()
+                threading.Thread(target=notify_on_exit, args=(folder, finished), daemon=True).start()
+            finished.wait(args.interval)
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, TypeError, KeyError, OverflowError, dispatch.DispatchError) as exc:
