@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -665,6 +666,19 @@ while not gate.exists() and time.monotonic() < deadline:
             self.assertEqual(view["results"][0]["device"], "lab")
             code, out = self.fleet_cli("runs", "--json")
             self.assertEqual(json.loads(out)[0]["run"], run)
+            # A long progress interval must not delay the terminal result.
+            cmd = [PY, str(ROOT / "br"), "test", "watch", view["folder"], "--interval", "120", "--json"]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as watch:
+                try:
+                    self.assertTrue(select.select([watch.stdout], [], [], 20)[0])
+                    self.assertEqual(json.loads(watch.stdout.readline())["state"], "running")
+                    (self.hosts / "release").touch()
+                    tail, _ = watch.communicate(timeout=30)
+                    self.assertEqual(watch.returncode, 1, tail)
+                    self.assertEqual(json.loads(tail.splitlines()[-1])["state"], "fail")
+                finally:
+                    if watch.poll() is None:
+                        watch.kill()
         finally:
             (self.hosts / "release").touch()
         code, out = self.fleet_cli("watch", run, "--interval", ".05", "--json")
