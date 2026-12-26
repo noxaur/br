@@ -144,3 +144,16 @@ it received writes and the strict Metal fixture completed with the old cache
 still aside. The separate `com.apple.metal.aside-parity100-20261218` directory
 measured 657 MiB and its latest file modification was December 18. It can be
 removed during owner-approved cleanup. Restoring it would replace newer state.
+
+## GitHub Actions
+
+The `check` workflow runs the CPU plan in parallel. `python3 tools/ci.py --list` shows
+where each local check runs. The farm and unit jobs start alongside the scene
+catalog and the Rust build. The render jobs share the executable built from this
+revision. A new CPU check runs in the general job unless assigned elsewhere.
+
+To reproduce a render job locally, run `make build/br` first, then for example
+`python3 tools/ci.py --run glass`. The command uses the existing binary. Rebuild
+after changing Rust code. The scene job runs `python3 tools/test_workers.py --all --verbose`
+and `python3 tools/scene_tests.py --verbose` on a host without workers or Blender.
+Use `./br test` for a full local run, including live checks where available.
