@@ -156,4 +156,9 @@ To reproduce a render job locally, run `make build/br` first, then for example
 `python3 tools/ci.py --run glass`. The command uses the existing binary. Rebuild
 after changing Rust code. The scene job runs `python3 tools/test_workers.py --all --verbose`
 and `python3 tools/scene_tests.py --verbose` on a host without workers or Blender.
+The clamp-path comparisons are spread across the smoke, general and clamp-paths
+jobs. Each line for that check in `--list` includes its shard number. For example,
+`python3 tests/clamp_paths.py build/br --shard 1/3` replays the first group with
+both seeds. Omit `--shard` for all 23 comparisons.
+
 Use `./br test` for a full local run, including live checks where available.

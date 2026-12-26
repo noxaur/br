@@ -1,6 +1,7 @@
 """Cycles sample-clamp parity of `--sample-clamp` exports against frozen Cycles CPU ROI metrics, public CLI only.
 
   python3 tests/clamp_paths.py path/to/renderer            # SUPPORTED cases: silent on parity
+  python3 tests/clamp_paths.py path/to/renderer --shard 1/3 # first of three disjoint groups, both seeds
   python3 tests/clamp_paths.py path/to/renderer --repro    # REPRO cases: one line each
   python3 tests/clamp_paths.py path/to/renderer --all      # every case: one line each
 
@@ -52,7 +53,7 @@ SUPPORTED = {
 REPRO = ("roulette_on", "mesh_nomis")
 
 
-def measure(renderer, only=()):
+def measure(renderer, only=(), shard=(1, 1)):
     metrics = json.loads((HERE / "metrics.json").read_text())
     require_match(metrics["reference"], provenance(HERE / "scene.py", frame=FRAME, camera=CAMERA, width=WIDTH,
                                                    height=HEIGHT, depth=DEPTH, inputs=()))
@@ -62,8 +63,9 @@ def measure(renderer, only=()):
     assert exports.keys() == metrics["cases"].keys(), "exports.tar.xz and metrics.json list different cases"
     w, h = WIDTH, HEIGHT
     with Render(renderer) as render:
-        for case, frozen in metrics["cases"].items():
-            if only and case not in only:
+        index, count = shard
+        for i, (case, frozen) in enumerate(metrics["cases"].items()):
+            if i % count != index - 1 or (only and case not in only):
                 continue
             data = exports[case]
             assert hashlib.sha256(data).hexdigest() == frozen["candidate_sha256"], f"{case}.br changed"
@@ -86,10 +88,10 @@ def measure(renderer, only=()):
                                  f"limit {[round(v, 4) for v in limits]}")
 
 
-def main(renderer, mode):
+def main(renderer, mode, shard=(1, 1)):
     failed = False
     only = SUPPORTED if mode == "supported" else REPRO if mode == "repro" else ()
-    for case, ok, detail in measure(renderer, only):
+    for case, ok, detail in measure(renderer, only, shard):
         failed |= not ok
         if mode == "supported" and ok:
             continue
@@ -99,6 +101,14 @@ def main(renderer, mode):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[2] == "--shard":
+        try:
+            index, count = map(int, sys.argv[3].split("/"))
+        except ValueError:
+            sys.exit("expected --shard INDEX/COUNT")
+        if not 1 <= index <= count <= len(SUPPORTED):
+            sys.exit(f"expected 1 <= INDEX <= COUNT <= {len(SUPPORTED)}")
+        sys.exit(main(sys.argv[1], "supported", (index, count)))
     flags = {"--repro": "repro", "--all": "all"}
     if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in flags):
         sys.exit(__doc__)
