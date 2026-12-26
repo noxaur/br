@@ -11,8 +11,8 @@ import check
 # without it, starting at the same time as the build.
 INDEPENDENT = {
     "build": set(),
-    "farm": {"corpus-farm", "corpus-reverse", "scene-tests", "corpus-catalog", "corpus-cli", "corpus-bias"},
-    "unit": {"unit", "regression-tools", "silhouette"},
+    "offline": {"corpus-farm", "corpus-reverse", "scene-tests", "corpus-catalog", "corpus-cli",
+                "corpus-bias", "unit", "regression-tools", "silhouette"},
 }
 # Isolate the expensive frozen comparisons. New CPU checks automatically
 # join the general shard, including checks with a Blender-free fallback.
@@ -40,6 +40,9 @@ def partition():
     unknown = owners.keys() - {step.name for step in checks}
     if unknown:
         sys.exit(f"unknown CPU checks in CI: {sorted(unknown)}")
+    # Start the two long checks first. The unit suite can use the CPU
+    # during the synthetic farm's 230 seconds of reconnect waits.
+    checks.sort(key=lambda step: step.name not in {"corpus-farm", "unit"})
     result = {group: [] for group in groups}
     for step in checks:
         result[owners.get(step.name, "general")].append(step)
