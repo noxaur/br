@@ -50,6 +50,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      renderer: ${{ steps.digest.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - &python
@@ -76,13 +77,14 @@ jobs:
         run: |
           make build/br-tui
           python tests/tui_smoke.py
-      - uses: actions/upload-artifact@v4
+      # Build cache and artifact storage have separate quotas. Verify the exact
+      # executable in each consumer, even on a cache hit from another run.
+      - id: digest
+        run: echo "sha256=$(sha256sum build/br | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v4
         with:
-          name: renderer
+          key: renderer-${{ runner.os }}-${{ runner.arch }}-${{ steps.digest.outputs.sha256 }}
           path: build/br
-          if-no-files-found: error
-          retention-days: 7
-          overwrite: true
 
   # These jobs need no renderer. Start even a cold catalog download at checkout.
   scenes:
@@ -126,11 +128,17 @@ jobs:
       - uses: actions/checkout@v4
       - *python
       - run: python -m pip install numpy
-      - uses: actions/download-artifact@v4
+      - uses: actions/cache/restore@v4
+        id: renderer
         with:
-          name: renderer
-          path: build
-      - run: chmod +x build/br
+          key: renderer-${{ runner.os }}-${{ runner.arch }}-${{ needs.build.outputs.renderer }}
+          path: build/br
+      - if: steps.renderer.outputs.cache-hit == 'true'
+        env:
+          SHA256: ${{ needs.build.outputs.renderer }}
+        run: echo "$SHA256  build/br" | sha256sum --check
+      - if: steps.renderer.outputs.cache-hit != 'true'
+        run: make build/br
       - run: python tools/ci.py --run "${{ matrix.group }}"
       # Smoke and extended failures both land in build/blackbox-failures/FAMILY-NAME-SEED-INDEX-RANDOM/failure.json;
       # replay one locally with make blackbox-replay REPLAY=PATH/failure.json on the same revision.
