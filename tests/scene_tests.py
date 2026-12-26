@@ -227,6 +227,35 @@ if mode == "late-crash" and "--ingest" in sys.argv:  # every row recorded, then 
             alone = Path(re.search(r"^Scene dashboard: (.+)/index\.html$", verbose, re.M)[1])
             assert f"Scene report: {alone / 'report.json'}" in verbose
             assert alone.parent == runs and alone.name.startswith("matrix-")
+            previous = tree(alone)
+            replay_args = ("--verbose", "--backend", "cpu", "--offline", "--reuse-index", str(alone), *ids)
+            reused = run(root, *replay_args, extra=local)
+            assert "Reused 2/2 verified source indexes" in reused and "scene progress 843" in reused, reused
+            assert tree(alone) == previous
+            # An indexer edit requires a new scan even with unchanged input hashes.
+            decoder = root / "tools/ingest_blend.py"
+            code = decoder.read_bytes()
+            decoder.write_bytes(code + b"\n# changed decoder\n")
+            assert "Reused 0/2" in run(root, *replay_args, extra=local)
+            decoder.write_bytes(code)
+            # Change the decoder during the index CLI invocation.
+            cli = root / "tools/ingest.py"
+            original_cli = cli.read_bytes()
+            cli.write_text("from pathlib import Path\n"
+                           "with Path(__file__).with_name('ingest_blend.py').open('a') as f:\n"
+                           "    f.write('\\n# edit')\n" + original_cli.decode())
+            changed = run(root, "--backend", "cpu", "--offline", ids[0], extra=local, status=2)
+            assert "indexer changed during source scan" in changed, changed
+            cli.write_bytes(original_cli)
+            decoder.write_bytes(code)
+            # A changed cached input must still fail its catalog pin.
+            scene = root / "build/corpus/cache/blender" / source["scenes"][ids[0]]["path"]
+            original = scene.read_bytes()
+            scene.write_bytes(original + b"extra")
+            rejected = run(root, *replay_args, extra=local, status=1)
+            assert "Git blob mismatch" in rejected and "Reused 1/2" in rejected, rejected
+            scene.write_bytes(original)
+            assert tree(alone) == previous
             run(root, "--backend", "cpu", "--offline", "--device", "west", "--device", "east", *ids,
                 extra={"BR_TEST_LOCAL_BACKENDS": "", "BR_TEST_REMOTE_BACKENDS": "cpu"})
         if mode == "unsupported" and strict:
