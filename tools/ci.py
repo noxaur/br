@@ -10,13 +10,14 @@ import check
 # Only the build job compiles the release renderer. These checks can run
 # without it, starting at the same time as the build.
 INDEPENDENT = {
-    "build": {"format", "clippy"},
+    "build": set(),
     "farm": {"corpus-farm", "corpus-reverse", "scene-tests", "corpus-catalog", "corpus-cli", "corpus-bias"},
     "unit": {"unit", "regression-tools", "silhouette"},
 }
 # Isolate the expensive frozen comparisons. New CPU checks automatically
 # join the general shard, including checks with a Blender-free fallback.
 RENDER = {
+    "quality": {"format", "clippy"},
     "glass-paths": {"glass-paths"},
     "glass": {"glass-points", "glass-parity"},
     "clamp-paths": {"clamp-paths"},
