@@ -148,6 +148,10 @@ CHECKS = [
           "compare finite point lights after reflection and transmission with Cycles"),
     Check("hit-clamp", [PY, "tests/hit_clamp.py", "build/br"], [],
           "compare individual ray hits, tint and depth boundaries with the frozen Cycles controls"),
+    # Start the subprocess suite alongside the clamp renders on the two check slots.
+    Check("unit", [PY, "-m", "unittest", "discover", "-q", "-s", "tests", "-p", "test_*.py"], [],
+          "rerun with python3 -m unittest discover -v -s tests -p 'test_*.py' and BR_QUEUE_DIR set to a "
+          "private directory"),
     Check("clamp-paths", [PY, "tests/clamp_paths.py", "build/br"], [],
           "check held-out Fresnel, world and transmission controls against Cycles"),
     Check("clamp-selection", [PY, "tests/clamp_selection.py", "build/br"], [],
@@ -163,9 +167,6 @@ CHECKS = [
     Check("split-sequence", [PY, "tests/split_sequence.py", "build/br"], [],
           "merged --sample-range chunks no longer reproduce the unsplit CPU frame; run the printed replay "
           "commands"),
-    Check("unit", [PY, "-m", "unittest", "discover", "-q", "-s", "tests", "-p", "test_*.py"], [],
-          "rerun with python3 -m unittest discover -v -s tests -p 'test_*.py' and BR_QUEUE_DIR set to a "
-          "private directory"),
     Check("regression-tools", [PY, "-m", "unittest", "discover", "-q", "-s", "tests/regression/tests"], ["numpy"],
           "rerun with python3 -m unittest discover -v -s tests/regression/tests"),
     Check("silhouette", [PY, "-m", "unittest", "discover", "-q", "-s", "tests/silhouette/tests"], ["numpy"],
@@ -523,7 +524,8 @@ def jobs_from_env(env):
     return jobs
 
 
-def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=(), backend=None):
+def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=(), backend=None,
+            steps=None):
     """Run the plan for mode. Return the exit status. runner(check, env) is injectable for tests.
 
     gpus lists make test's GPU backends; None detects them from BR_TEST_GPU and this machine."""
@@ -544,7 +546,7 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
             for line in failures:
                 say(line)
             return 1
-    preflight, builds, checks = backend_plan(backend) if backend else plan(mode, gpus or ())
+    preflight, builds, checks = steps or (backend_plan(backend) if backend else plan(mode, gpus or ()))
     if names:
         checks = [c for c in checks if c.name in names]
         if mode == "test":

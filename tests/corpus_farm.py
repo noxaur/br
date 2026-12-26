@@ -28,7 +28,7 @@ PY = sys.executable
 SECRET = "PRIVATE-SENTINEL-7f3a9c"
 
 FAKE_SSH = r'''#!PYTHON
-import os, subprocess, sys, threading
+import os, subprocess, sys, threading, time
 from pathlib import Path
 argv = sys.argv[1:]
 host, remote = argv[argv.index("--") + 1].rpartition("@")[2], argv[argv.index("--") + 2]
@@ -43,8 +43,19 @@ os.close(fd)
 drop = box / "drop_after"
 if drop.exists() and n >= int(drop.read_text()):
     sys.stdin.buffer.read(1)
+    (box / "dropped").touch()
     sys.stderr.write("Connection reset by peer\n")
     sys.exit(255)
+# A fast survivor must not drain the queue before the simulated loss.
+# Let its probe through, then hold its first job until the other link drops.
+barrier = box / "wait_for_drop"
+if n == 1 and barrier.exists():
+    marker = box.parent / barrier.read_text() / "dropped"
+    deadline = time.monotonic() + 30
+    while not marker.exists():
+        if time.monotonic() >= deadline:
+            sys.exit("expected worker disconnect never happened")
+        time.sleep(0.05)
 env = {k: v for k, v in os.environ.items() if k not in ("FAKE_NODE", "BR_WORKERS", "BR_MAC_HOST", "TMPDIR")}
 env.update(HOME=str(box / "home"), BR_QUEUE_DIR=str(box / "queue"), FAKE_HOST=host, BR_JOB_CACHE="0",
            FAKE_PLATFORM=(box / "platform").read_text().strip(),
@@ -545,7 +556,7 @@ def check_fallback(w):
     # A worker that drops mid-job is retired; its scenes finish on the other one, once each.
     w.reset()
     w.host("flaky", drop_after=2)  # the probe and one job connect, then the line drops
-    w.host("steady")
+    w.host("steady", wait_for_drop="flaky")
     result = w.run("run", *ids, "--farm", "--farm-batch", "1", "--backend", "cpu", "--backend", "cuda", code=1)
     _, report = w.report(result)
     got = rows(report)

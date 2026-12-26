@@ -12,6 +12,14 @@ python3 tools/corpus_catalog.py prepare --offline
 python3 tools/scene_tests.py --backend cpu --offline blender/attributes/attribute_pointcloud_color
 ```
 
+For another matrix run after renderer edits, pass `--reuse-index RUN` to
+`python3 tools/scene_tests.py`. Give it a trusted earlier matrix directory containing
+`report.json`. The runner verifies catalog pins and file bytes again. It can reuse
+the source coverage summary for each unchanged file when the index scripts, Python
+version and saved summaries still match. The report records `reused_indexes`.
+Older reports trigger a fresh scan. Ingestion, export, rendering and scoring still run.
+Omit the flag to exercise the index CLI on every input.
+
 Blender may load linked libraries before path checks.
 Isolate untrusted files at the OS level even with auto-execution disabled.
 Blender records pasted materials’ source files as provenance. Only exclusively weak references and fully embedded library archives bypass external file checks.

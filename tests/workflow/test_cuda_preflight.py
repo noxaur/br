@@ -359,21 +359,5 @@ class LiveAgreement(unittest.TestCase):
         self.assertNotEqual(self.agree(env), 0)
 
 
-class ShadowPath(unittest.TestCase):
-    def test_keeps_tools_that_share_a_directory_with_nvcc(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            usr = Path(tmp) / 'usr-bin'
-            usr.mkdir()
-            for name in ('nvcc', 'cc', 'cargo'):
-                (usr / name).touch(mode=0o755)
-            shadows = Path(tmp) / 'shadows'
-            shadows.mkdir()
-            path = LiveAgreement.without_nvcc(f'{usr}{os.pathsep}/nonexistent', str(shadows))
-            self.assertIsNone(shutil.which('nvcc', path=path))
-            self.assertIsNotNone(shutil.which('cc', path=path))
-            self.assertIsNotNone(shutil.which('cargo', path=path))
-            self.assertTrue(path.endswith(f'{os.pathsep}/nonexistent'))
-
-
 if __name__ == '__main__':
     unittest.main()

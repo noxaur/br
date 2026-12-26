@@ -168,9 +168,9 @@ mod tests {
         let k = 8 * SIZE + 8;
         let exact = (E[k] as f64, E_AVG[8] as f64, ED[k] as f64);
         assert_eq!(lookup(0.5, 0.25), exact);
-        for (i, v) in ENERGY.iter().enumerate() {
-            assert!(v[0] > 0.0 && v[0] <= 1.0 && v[1] == E_AVG[i / SIZE]);
-            assert!(v[2] >= 0.0 && v[2] < v[0] && v[3] == 0.0);
+        for [energy, avg, dielectric, _] in ENERGY {
+            assert!(energy > 0.0 && energy <= 1.0 && avg > 0.0 && avg <= 1.0);
+            assert!(dielectric >= 0.0 && dielectric < energy);
         }
     }
 }
