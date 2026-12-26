@@ -148,8 +148,8 @@ removed during owner-approved cleanup. Restoring it would replace newer state.
 ## GitHub Actions
 
 The `check` workflow runs the CPU plan in parallel. `python3 tools/ci.py --list` shows
-where each local check runs. The farm and unit jobs start alongside the scene
-catalog and the Rust build. The render jobs share the executable built from this
+where each local check runs. The offline job starts the farm and unit checks together
+alongside the scene catalog and Rust build. The render jobs share the executable built from this
 revision. A new CPU check runs in the general job unless assigned elsewhere.
 
 To reproduce a render job locally, run `make build/br` first, then for example
