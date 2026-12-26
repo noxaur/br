@@ -40,17 +40,22 @@ def value(x):
     return x
 
 
-def read_arrays(package, record):
+def read_arrays(package, record, wanted=None):
     if not record.get("blob"):
         return {}
-    data = (Path(package) / "geometry" / (record["blob"] + ".bin")).read_bytes()
+    data = memoryview((Path(package) / "geometry" / (record["blob"] + ".bin")).read_bytes())
     out = {}
     for entry in record["arrays"]:
+        key = (entry["name"], entry["domain"])
+        # Slice even unused attributes so malformed offsets still fail export.
+        raw = data[entry["offset"]:entry["offset"] + entry["nbytes"]]
+        if wanted is not None and key not in wanted:
+            continue
         values = array.array(CODES[entry["dtype"]])
-        values.frombytes(data[entry["offset"]:entry["offset"] + entry["nbytes"]])
+        values.frombytes(raw)
         if sys.byteorder == "big" and entry["dtype"] != "?":
             values.byteswap()
-        out[(entry["name"], entry["domain"])] = values
+        out[key] = values
     return out
 
 
@@ -502,9 +507,10 @@ def lower(package, evaluated, stream, trace):
                       "%s geometry is kept in the snapshot but not lowered here" % kind)
             continue
         if inst["geometry"] not in cache:
-            arrays = read_arrays(package, record)
-            cache[inst["geometry"]] = (arrays.get(("position", "POINT")), arrays.get((".corner_vert", "CORNER")),
-                                       arrays.get(("face_offsets", "FACE")), arrays.get(("material_index", "FACE")))
+            wanted = (("position", "POINT"), (".corner_vert", "CORNER"),
+                      ("face_offsets", "FACE"), ("material_index", "FACE"))
+            arrays = read_arrays(package, record, wanted)
+            cache[inst["geometry"]] = tuple(arrays.get(key) for key in wanted)
         positions, corners, offsets, indices = cache[inst["geometry"]]
         if not positions or not corners or not offsets:
             continue
@@ -524,7 +530,11 @@ def lower(package, evaluated, stream, trace):
     entry("geometry.surfaces", "approximated",
           "Faces are fan-triangulated in world space. Normals, UVs, attributes, displacement and motion are not written",
           records=triangles)
-    stream.write("\n".join(lines + body) + "\n")
+    # Keep material definitions before geometry without joining the whole scene.
+    for records in (lines, body):
+        for start in range(0, len(records), 4096):
+            stream.write("\n".join(records[start:start + 4096]))
+            stream.write("\n")
     return entries
 
 
