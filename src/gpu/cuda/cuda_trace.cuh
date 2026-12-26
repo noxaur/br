@@ -343,8 +343,8 @@ __device__ __forceinline__ float emissionLength(float k, float len) {
 }
 // Sweep box endpoints front to back. Sum all overlapping sources and extinction
 // on each interval independently, as in medium.rs. Used on path rays and rays sampling incident volume emission.
-static __device__ __noinline__ P3 volumeEmission(const V* media, int nm, int offset, P3 o, P3 d, float tend, unsigned inside, int kind) {
-    return fieldEmission(media,nm,offset,o,d,tend,inside,kind);
+static __device__ __noinline__ FieldSegment volumeSegment(const V* media, int nm, int offset, P3 o, P3 d, float tend, unsigned inside, int kind) {
+    return fieldTransport(media,nm,offset,o,d,tend,inside,kind);
 }
 // f attenuated by tr, a channel with tr exactly 0 giving 0: a light sealed off by an opaque medium adds
 // nothing even when its term is infinite (inf * 0 would be NaN).
@@ -502,7 +502,8 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
     if (offset || next || world) {
       int nm = inside ? nmAll : nmOut;
       float end = h < 0 ? limit : t;
-      if (offset) incoming = incoming + tint * volumeEmission(media, nm, offset, o, d, end, inside,16);
+      FieldSegment segment = volumeSegment(media, nm, offset, o, d, end, inside,16);
+      if (offset) incoming = incoming + tint * segment.emission;
       if (next) {
         unsigned dim = next->dim + 0x1000u * (unsigned)k;
         float dist, pdf;
@@ -519,7 +520,7 @@ static __device__ __noinline__ P3 lightPass(Scene scene, int ntri, int crossings
           }
         }
       }
-      tint = tint * transmittance(media, nm, o, d, end, inside,16);
+      tint = tint * segment.tr;
       // tri = data + 6. Only a phase ray that escapes sees the world.
       if (h < 0) return world ? incoming + tint * worldRadiance(tri - 6, d)*skyFactor(tri - 6,d,path) : incoming;
     } else if (inside && nmAll > nmOut)
@@ -903,8 +904,9 @@ static __device__ __noinline__ P3 inScatter(Scene scene, Job job, const V* lit, 
                       if(!(int(data[5].z)&64)) le=worldRadiance(data,wi)*skyFactor(data,wi,arrival);
                   } else if(__float_as_int(data[1].w)!=0) le=emittedAt(data,corners,job.ntri,target,uv,p+wi*end,wi,arrival);
                   int count=inside ? nmAll : nmOut;
-                  P3 light=transmittance(media,count,p,wi,end,inside,4)*le;
-                  if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
+                  FieldSegment segment=volumeSegment(media,count,offset,p,wi,end,inside,4);
+                  P3 light=segment.tr*le;
+                  if(offset) light=light+segment.emission;
                   incoming=incoming+throughput*volumeClamp(light,initialWeight*weight*correction*throughput,indirectCap);
                   float dist,pdf2;
                   int pick2=arrival.depth<job.depth ? scatterDistance(media,count,p,wi,end,key,mask,unsigned(s),0x72000000u+dim,dist,pdf2,inside,4) : -1;
@@ -1105,7 +1107,7 @@ static __device__ __noinline__ void treePmf(const V* lit, int nlight, P3 p, P3 n
 // (n.wl, emitter facing, spot cone, bump shadowing).
 __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng, P3 ns, int index, bool mapped,
                                               bool sphere, unsigned key, unsigned mask, int s, unsigned& dim, P3& wl,
-                                              float& dist, float& d2, float& c) {
+                                              float& dist, float& d2, float& c, float& projection) {
   bool spot = light[0].w == 3, area = light[0].w && !spot;
   float u = 0, v = 0;
   if (finiteLight(light)) {
@@ -1116,7 +1118,8 @@ __device__ __forceinline__ bool lightGeometry(const V* light, P3 p, P3 n, P3 ng,
   P3 tl = target.w;
   d2 = dot(tl, tl), dist = sqrtf(d2);
   wl = tl * (1.0f / dist);
-  c = (sphere ? 1.0f : dot(n, wl)) * target.projection;
+  projection = target.projection;  // MIS needs the same measure, including sphere cones.
+  c = (sphere ? 1.0f : dot(n, wl)) * projection;
   if (area) c *= fmaxf(0.0f, dot(mk(light[4]), wl));
   if (area) c *= areaFalloff(light,d2);
   if (spot && c > 0.0f) c *= spotOnce(light, p, wl * -1.0f);
@@ -1350,8 +1353,9 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
       if (canScatter && (filmPass!=FILM_REFERENCE || catcherHit)) L = L + T * inScatter<Scene, Grouped>(scene, job, lit, media, nm, o, d, tend, key, mask, s, b, pix,
                                                                       nmAll, nmOut, inside, sglass, crossings,path,T,sampleCap,limits ? data[limits].y : 0.f);
       int offset = __float_as_int(media[-1].z);
-      if (offset) L = L + capHit(T * volumeEmission(media, nm, offset, o, d, tend, inside,rayKind),cap);
-      T = T * transmittance(media, nm, o, d, tend, inside,rayKind);
+      FieldSegment segment = volumeSegment(media, nm, offset, o, d, tend, inside,rayKind);
+      if (offset) L = L + capHit(T * segment.emission,cap);
+      T = T * segment.tr;
       if (!(fmaxf(fabsf(T.x), fmaxf(fabsf(T.y), fabsf(T.z))) > 0.0f)) break;  // opaque: nothing further can add light
     }
     if(sheet>0) {
@@ -2135,13 +2139,11 @@ __device__ __forceinline__ void shade(Scene scene, Job job, const V* data, float
           int l = 4 * g + j;
           if (l >= job.nlight) continue;
           const V* light = lit + 5 * l;
-          float d2, c, ts;
-          if (!lightGeometry(light, p, n, ng, ns, index, mapped, ms.hair.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c)) continue;
+          float d2, c, ts, projection;
+          if (!lightGeometry(light, p, n, ng, ns, index, mapped, ms.hair.kind != 0, key, mask, s, dim, wl[j], dist[j], d2, c, projection)) continue;
           if ((lampFlags(light)&excluded) || beyondLightLimit(data,l,path.depth)) continue;
           c *= toonWeight(lobe,n,wo,wl[j]) * lampVisibility(lampFlags(light), principled, alb, metallic, a2, n, wo, wl[j], ms);
           if (principled && (worldFlags & 2048)) {
-            P3 center = mk(light[0]) - p;
-            float projection = sqrtf(dot(center, center)) / dist[j];
             c *= localLightWeight(light, projection, wl[j], dist[j], BR_SURFACE_EVAL(wl[j]).pdf);
           }
           P3 factor=lampFactor(data,light,l,p,wl[j],dist[j],path);

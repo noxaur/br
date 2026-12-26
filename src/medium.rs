@@ -55,7 +55,8 @@ impl Density {
             partitioned: false,
         }
     }
-    fn at(&self, pos: V, lane: usize) -> V {
+    // Resolve sparse corners once for all requested coefficient lanes.
+    fn at<const L: usize>(&self, pos: V, lanes: [usize; L]) -> [V; L] {
         let [nx, ny, _] = self.shape;
         let p = self.lattice(pos.map(|x| x.clamp(0., 1.))).array();
         let [x, y, z] = std::array::from_fn(|i| (p[i] as usize).min(self.shape[i] - 2));
@@ -66,15 +67,15 @@ impl Density {
             } else if let Ok(j) = self.indices.binary_search(&(i as u32)) {
                 j
             } else {
-                return V::ZERO;
+                return [V::ZERO; L];
             };
             if self.coefficients.is_empty() {
-                V::splat(self.values[j] as f64)
+                [V::splat(self.values[j] as f64); L]
             } else {
-                self.coefficients[j][lane].into()
+                lanes.map(|lane| self.coefficients[j][lane].into())
             }
         };
-        let mix = |a: V, b: V, t: f64| a + (b - a) * t;
+        let mix = |a: [V; L], b: [V; L], t: f64| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
         let row = |i: usize| mix(value(i), value(i + 1), p[0] - x as f64);
         let plane = |i| mix(row(i), row(i + nx), p[1] - y as f64);
         mix(plane(base), plane(base + nx * ny), p[2] - z as f64)
@@ -141,8 +142,8 @@ impl Medium {
         let [x, y, z] = rows.map(|[x, y, z, t]| V(x, y, z).dot(v) + t * w);
         V(x, y, z)
     }
-    fn coefficient(&self, x: V, lane: usize) -> V {
-        let scale = [self.scatter, self.extinction(), self.emission][lane];
+    fn coefficients<const L: usize>(&self, x: V, lanes: [usize; L]) -> [V; L] {
+        let scale = lanes.map(|lane| [self.scatter, self.extinction(), self.emission][lane]);
         let Some(grid) = &self.density else {
             return scale;
         };
@@ -150,11 +151,11 @@ impl Medium {
             return scale;
         }
         let p = (self.local(x, 1.) - self.min) * (self.max - self.min).map(f64::recip);
-        let value = grid.at(p, lane);
         if grid.coefficients.is_empty() {
-            scale * value
+            let [density] = grid.at(p, [0]);
+            scale.map(|v| v * density)
         } else {
-            value
+            grid.at(p, lanes)
         }
     }
     pub fn scattering_at(&self, x: V, direction: V) -> V {
@@ -174,7 +175,7 @@ impl Medium {
         {
             return V::ZERO;
         }
-        self.coefficient(x, 0)
+        self.coefficients(x, [0])[0]
     }
     fn steps(&self, d: V, length: f64, rate: f64) -> usize {
         let Some(grid) = &self.density else { return 1 };
@@ -212,8 +213,7 @@ impl Medium {
                     let dt = (stop - start) / n as f64;
                     for i in 0..n {
                         let left = start + i as f64 * dt;
-                        let rate = self
-                            .coefficient(o + d * (left + 0.5 * dt), 1)
+                        let rate = self.coefficients(o + d * (left + 0.5 * dt), [1])[0]
                             .dot(V::splat(1. / 3.));
                         let end = tau + rate * dt;
                         if let Some(u) = draw
@@ -341,7 +341,7 @@ impl Medium {
             && !grid.coefficients.is_empty()
         {
             let p = (self.local(x, 1.) - self.min) * (self.max - self.min).map(f64::recip);
-            let V(g, a, w) = grid.at(p, 3);
+            let [V(g, a, w)] = grid.at(p, [3]);
             if w != 0. {
                 return Phase(g / w.abs(), a / w.abs(), w < 0.);
             }
@@ -360,7 +360,7 @@ impl Phase {
     /// dot(ray direction, direction to the light) for light reaching the eye along the ray.
     pub fn eval(&self, mu: f64) -> f64 {
         if self.2 {
-            return self.fournier(mu).0;
+            return self.fournier()(mu).0;
         }
         let (g, a) = (self.0, self.1);
         let hg = (1. - g * g) / (4. * PI * (1. + g * g - 2. * g * mu).powf(1.5));
@@ -369,10 +369,8 @@ impl Phase {
 
     // Cycles volume_util.h (Blender Foundation, Apache-2.0). Return
     // solid-angle density and the integrated forward cone probability.
-    fn fournier(&self, mu: f64) -> (f64, f64) {
-        if mu.abs() >= 1. {
-            return (0., if mu < 0. { 1. } else { 0. });
-        }
+    fn fournier(&self) -> impl Fn(f64) -> (f64, f64) {
+        // Inversion queries the same phase at 32 different angles.
         let k = 4. / (3. * (self.0 - 1.).powi(2));
         let r = k * 0.5 - 1.;
         let v = if r.abs() < 1e-6 {
@@ -385,33 +383,39 @@ impl Phase {
         } else {
             (-v * k.ln()).exp_m1() / (k - 1.)
         };
-        let s = 0.5 * (1. - mu);
-        let d = k * s;
-        let t = 1. - d;
-        let (pdf, cdf) = if t.abs() < 1e-3 {
+        move |mu| {
+            if mu.abs() >= 1. {
+                return (0., if mu < 0. { 1. } else { 0. });
+            }
+            let s = 0.5 * (1. - mu);
+            let d = k * s;
+            let t = 1. - d;
+            let (pdf, cdf) = if t.abs() < 1e-3 {
+                (
+                    v * ((v - 1.) - (v + 1.) / s) / 2.
+                        + v * (v + 1.) * t * (2. * (v - 1.) - (2. * v + 1.) / s) / 6.,
+                    1. + v * (1. - s) * (1. - 0.5 * (v + 1.) * t),
+                )
+            } else {
+                let p = d.powf(v);
+                (
+                    (v * t - (1. - p) + (d * (1. - p) - v * t) / s) / (t * t * p),
+                    (1. - p * d - (1. - p) * s) / (t * p),
+                )
+            };
             (
-                v * ((v - 1.) - (v + 1.) / s) / 2.
-                    + v * (v + 1.) * t * (2. * (v - 1.) - (2. * v + 1.) / s) / 6.,
-                1. + v * (1. - s) * (1. - 0.5 * (v + 1.) * t),
+                ((pdf + 0.25 * c * (3. * mu * mu - 1.)) / (4. * PI)).max(0.),
+                cdf + c * mu * (1. - mu * mu) / 8.,
             )
-        } else {
-            let p = d.powf(v);
-            (
-                (v * t - (1. - p) + (d * (1. - p) - v * t) / s) / (t * t * p),
-                (1. - p * d - (1. - p) * s) / (t * p),
-            )
-        };
-        (
-            ((pdf + 0.25 * c * (3. * mu * mu - 1.)) / (4. * PI)).max(0.),
-            cdf + c * mu * (1. - mu * mu) / 8.,
-        )
+        }
     }
     pub fn sample(&self, u: f64) -> (f64, f64) {
         if self.2 {
+            let cone = self.fournier();
             let (mut lo, mut hi) = (-1., 1.);
             for _ in 0..32 {
                 let mid = (lo + hi) * 0.5;
-                if self.fournier(mid).1 > u {
+                if cone(mid).1 > u {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -445,7 +449,7 @@ pub fn transmittance(media: &[Medium], o: V, d: V, t1: f64) -> V {
 }
 
 pub fn transmittance_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, t1: f64) -> V {
-    integrate(media, inside.into(), o, d, t1, false)
+    integrate(media, inside.into(), o, d, t1, false).transmittance
 }
 
 /// Integral of transmittance times emission on a unit-direction path segment.
@@ -460,30 +464,50 @@ pub fn emission_active(media: &[Medium], inside: impl Into<Ray>, o: V, d: V, ten
     if !media.iter().any(|m| m.emission != V::ZERO) {
         return V::ZERO;
     }
-    integrate(media, inside, o, d, tend, true)
+    let end = emission_end(media, inside, o, d, tend);
+    integrate(media, inside, o, d, end, true).emission
 }
 
-// Both queries use identical boundaries, abscissae and optical depths.
-// In particular j == sigma_t against unit white remains exactly white.
-fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: bool) -> V {
-    // A volume-only emitter can end a finite segment before world escape.
-    // Keep the sheet active up to the last finite source in that integral.
-    let tend =
-        if emitting && tend.is_infinite() && media.iter().any(|m| m.open_sheet && m.active(inside))
-        {
-            media
-                .iter()
-                .filter(|m| m.emission != V::ZERO && m.active(inside))
-                .filter_map(|m| m.clip_ray(o, d, 0., tend, inside.kind))
-                .map(|(_, end)| end)
-                .fold(0., f64::max)
-        } else {
-            tend
-        };
+pub struct Segment {
+    pub emission: V,
+    pub transmittance: V,
+}
+
+/// Emission and attenuation share all midpoint samples unless an open
+/// sheet attenuates a finite source on a ray that escapes to the world.
+pub fn transport_active(media: &[Medium], ray: Ray, o: V, d: V, tend: f64) -> Segment {
+    let emitting = media.iter().any(|m| m.emission != V::ZERO);
+    let end = if emitting {
+        emission_end(media, ray, o, d, tend)
+    } else {
+        tend
+    };
+    let mut segment = integrate(media, ray, o, d, end, emitting);
+    if end != tend {
+        segment.transmittance = transmittance_active(media, ray, o, d, tend);
+    }
+    segment
+}
+
+fn emission_end(media: &[Medium], inside: Ray, o: V, d: V, tend: f64) -> f64 {
+    if tend.is_infinite() && media.iter().any(|m| m.open_sheet && m.active(inside)) {
+        media
+            .iter()
+            .filter(|m| m.emission != V::ZERO && m.active(inside))
+            .filter_map(|m| m.clip_ray(o, d, 0., tend, inside.kind))
+            .map(|(_, end)| end)
+            .fold(0., f64::max)
+    } else {
+        tend
+    }
+}
+
+fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: bool) -> Segment {
     let (mut t, mut tr, mut sum) = (0., V::splat(1.), V::ZERO);
+    let mut active = Vec::new();
     loop {
         let mut next = f64::INFINITY;
-        let mut active = Vec::new();
+        active.clear();
         for m in media.iter().filter(|m| m.active(inside)) {
             if let Some((a, b)) = m.clip_ray(o, d, t, tend, inside.kind) {
                 if a > t {
@@ -498,7 +522,10 @@ fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: boo
             }
         }
         if !next.is_finite() {
-            return if emitting { sum } else { tr };
+            return Segment {
+                emission: sum,
+                transmittance: tr,
+            };
         }
         let n = active
             .iter()
@@ -511,9 +538,12 @@ fn integrate(media: &[Medium], inside: Ray, o: V, d: V, tend: f64, emitting: boo
             let x = o + d * (a + 0.5 * length);
             let (mut k, mut source) = (V::ZERO, V::ZERO);
             for m in &active {
-                k = k + m.coefficient(x, 1);
                 if emitting {
-                    source = source + m.coefficient(x, 2);
+                    let [extinction, emission] = m.coefficients(x, [1, 2]);
+                    k = k + extinction;
+                    source = source + emission;
+                } else {
+                    k = k + m.coefficients(x, [1])[0];
                 }
             }
             if emitting {

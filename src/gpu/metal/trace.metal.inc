@@ -542,8 +542,8 @@ float emissionLength(float k,float len) {
 }
 // Sweep box endpoints front to back. Sum all overlapping sources and extinction
 // on each interval independently, as in medium.rs. Used on path rays and rays sampling incident volume emission.
-float3 volumeEmission(device const float4 *media,int nm,int offset,float3 o,float3 d,float tend, unsigned inside, int kind) {
-    return fieldEmission(media,nm,offset,o,d,tend,inside,kind);
+FieldSegment volumeSegment(device const float4 *media,int nm,int offset,float3 o,float3 d,float tend, unsigned inside, int kind) {
+    return fieldTransport(media,nm,offset,o,d,tend,inside,kind);
 }
 // Selection weight W_i of medium m on [0,tend] (medium.rs sample) and its clipped interval.
 float scatterWeight(device const float4 *m,float3 o,float3 d,float tend,thread float &a,thread float &b, unsigned inside, int kind) {
@@ -648,7 +648,8 @@ float3 lightPass(constant Job &j,device const float4 *tris,
         if(offset || next || world) {
             int nm=inside ? nmAll : nmOut;
             float end=i<0 ? limit : t;
-            if(offset) incoming+=tint*volumeEmission(media,nm,offset,o,d,end, inside,16);
+            FieldSegment segment=volumeSegment(media,nm,offset,o,d,end,inside,16);
+            if(offset) incoming+=tint*segment.emission;
             if(next) {
                 uint dim=next->dim+0x1000u*uint(k);
                 float dist,pdf;
@@ -665,7 +666,7 @@ float3 lightPass(constant Job &j,device const float4 *tris,
                     }
                 }
             }
-            tint*=transmittance(media,nm,o,d,end, inside,16);
+            tint*=segment.tr;
             // tris = data + 6. Only a phase ray that escapes sees the world.
             if(i<0) return world ? incoming+tint*worldRadiance(tris-6,d)*skyFactor(tris-6,d,path) : incoming;
         } else if(inside && nmAll>nmOut) tint*=transmittance(media+6*nmOut,nmAll-nmOut,o,d,i<0 ? limit : t,inside);
@@ -1061,8 +1062,9 @@ float3 inScatter(constant Job &j,device const float4 *tris,device const float4 *
                                 if(!(int(data[5].z)&64)) le=worldRadiance(data,wi)*skyFactor(data,wi,arrival);
                             } else if(as_type<int>(data[1].w)!=0) le=emittedAt(data,corners,j.ntri,target,uv,p+wi*end,wi,arrival);
                             int count=inside ? nmAll : nmOut;
-                            float3 light=transmittance(media,count,p,wi,end,inside,4)*le;
-                            if(offset) light=light+volumeEmission(media,count,offset,p,wi,end,inside,4);
+                            FieldSegment segment=volumeSegment(media,count,offset,p,wi,end,inside,4);
+                            float3 light=segment.tr*le;
+                            if(offset) light=light+segment.emission;
                             incoming=incoming+throughput*volumeClamp(light,initialWeight*weight*correction*throughput,indirectCap);
                             float dist,pdf2;
                             int pick2=arrival.depth<j.depth ? scatterDistance(media,count,p,wi,end,key,mask,uint(s),0x72000000u+dim,dist,pdf2,inside,4) : -1;
@@ -1519,8 +1521,9 @@ kernel void trace(constant Job &j [[buffer(0)]],device const float4 *data [[buff
                     if(any(as_type<uint3>(scattered)!=0u)) sum+=weight*scattered;
                 }
                 int offset=as_type<int>(media[-1].z);
-                if(offset) sum+=capHit(weight*volumeEmission(media,nm,offset,o,d,tend, inside,rayKind),cap);
-                float3 tr=transmittance(media,nm,o,d,tend, inside,rayKind);
+                FieldSegment segment=volumeSegment(media,nm,offset,o,d,tend,inside,rayKind);
+                if(offset) sum+=capHit(weight*segment.emission,cap);
+                float3 tr=segment.tr;
                 if(!untouched(tr)) {
                     weight*=tr;
                     if(!(max3(abs(weight.x),abs(weight.y),abs(weight.z))>0)) break;  // opaque: nothing further can add light

@@ -38,6 +38,8 @@ pub struct Film {
     /// Absolute sample indices of a Cycles adaptive half-buffer.
     pub adaptive_indices: std::sync::Arc<[u32]>,
     pub converged: std::sync::Arc<[bool]>,
+    /// One table for the full sample sequence, shared by passes and snapshots.
+    pub tabulated: std::sync::Arc<[[f32; 2]]>,
     pub exposure: f32,
     pub multilayer: bool,
     /// OCIO look and display for `--view agx` (Blender's Look and Display Device).
@@ -175,10 +177,30 @@ impl Film {
 
 type Image = Vec<[f32; 3]>;
 impl Options {
+    /// Absolute sequence index, including holes in adaptive half-buffers.
+    pub fn sample_index(&self, index: usize) -> u32 {
+        self.film
+            .adaptive_indices
+            .get(index)
+            .copied()
+            .unwrap_or(self.sample_start + index as u32)
+    }
+
     pub fn develop(
         &self,
         gpu: bool,
         mut render: impl FnMut(Scene, &Self) -> Result<Image>,
+    ) -> Result<()> {
+        self.develop_prepared(gpu, |_| (), |scene, _, opts| render(scene.clone(), opts))
+    }
+
+    /// Prepare acceleration and its triangle order together. A static scene
+    /// keeps both across all callbacks. Moving snapshots own fresh pairs.
+    pub fn develop_prepared<T>(
+        &self,
+        gpu: bool,
+        mut prepare: impl FnMut(&mut [crate::Triangle]) -> T,
+        mut render: impl FnMut(&Scene, &T, &Self) -> Result<Image>,
     ) -> Result<()> {
         let exr = self
             .output
@@ -187,15 +209,13 @@ impl Options {
         if self.film.multilayer && (!exr || self.film.pass != Pass::Combined) {
             return Err("--multilayer requires combined EXR output".into());
         }
-        let scene = Scene::load(&self.scene, gpu)?;
+        let mut scene = Scene::load(&self.scene, gpu)?;
         let moving =
             scene.shutter.is_some() || scene.camera_motion.is_some() || scene.geometry_motion();
         let transparent = self.film.transparent || scene.transparent_film;
         let film_gain = scene.film_exposure.unwrap_or(1.);
         let aspect = scene.pixel_aspect.unwrap_or(1.) as f32;
         // A frame uses one immutable scene revision, including when the input is a FIFO.
-        // Each lowering may reorder triangles or consume textures, so keep the source
-        // until the last requested pass and shutter interval.
         let combined = self.film.pass == Pass::Combined;
         let catchers = scene.visibility.values().any(|v| v[2] & 48 == 16);
         let resolve = catchers
@@ -241,6 +261,24 @@ impl Options {
             };
             offset(i)..offset(i + 1)
         };
+        let catcher_pass = scene.catcher_pass;
+        let glow = scene.glow;
+        let indirect = self.film.adaptive.is_some() && {
+            // Equal black halves give no information about an indirect
+            // emitter which a path has yet to find.
+            scene.shaders.iter().any(Option::is_some)
+                || !scene.media.is_empty()
+                || ((scene.materials.iter().any(|&m| m != Vec3::ZERO)
+                    || scene.special.iter().any(Option::is_some))
+                    && (scene.emission.iter().any(Option::is_some)
+                        || scene.special.iter().flatten().any(|m| {
+                            matches!(m.kind, crate::scene::Special::ImageEmission { .. })
+                        })
+                        || !scene.suns.is_empty()
+                        || !scene.lights.is_empty()))
+        };
+        let fixed = (!moving).then(|| prepare(&mut scene.triangles));
+        let mut table: Option<std::sync::Arc<[[f32; 2]]>> = None;
         let mut integrate = |pass,
                              batch: Option<(u32, u32, &[bool], Option<bool>)>|
          -> Result<Image> {
@@ -301,14 +339,17 @@ impl Options {
                     } else {
                         (k, count)
                     };
-                    let mut scene = if let Some(shutter) = &scene.shutter {
-                        shutter.evaluate(bin, bins, &scene, gpu)?
+                    let mut snapshot;
+                    let prepared;
+                    let (scene, acceleration) = if let Some(fixed) = &fixed {
+                        (&mut scene, fixed)
                     } else {
-                        scene.clone()
-                    };
-                    scene.pass = pass;
-                    scene.transparent_film = transparent;
-                    if moving {
+                        snapshot = if let Some(shutter) = &scene.shutter {
+                            shutter.evaluate(bin, bins, &scene, gpu)?
+                        } else {
+                            scene.clone()
+                        };
+                        let scene = &mut snapshot;
                         let t = if rows.is_some() {
                             (bin as f64 + 0.5) / bins as f64
                         } else {
@@ -328,6 +369,17 @@ impl Options {
                             scene.target = scene.eye - back;
                             scene.up = up;
                         }
+                        prepared = prepare(&mut scene.triangles);
+                        (scene, &prepared)
+                    };
+                    scene.pass = pass;
+                    scene.transparent_film = transparent;
+                    if scene.tabulated_film {
+                        opts.film.tabulated = table
+                            .get_or_insert_with(|| {
+                                std::sync::Arc::from(crate::tabulated::film_table(total))
+                            })
+                            .clone();
                     }
                     // A rolling shutter uses this snapshot only on the selected rows.
                     let previous_mask = opts.film.converged.clone();
@@ -344,7 +396,7 @@ impl Options {
                         }
                         opts.film.converged = mask.into();
                     }
-                    let frame = render(scene, &opts)?;
+                    let frame = render(scene, acceleration, &opts)?;
                     opts.film.converged = previous_mask;
                     if rows.is_none() && (pass == Pass::Depth || count == 1 || opts.spp == self.spp)
                     {
@@ -397,18 +449,6 @@ impl Options {
             let mut draws = 0u32;
             let mut done = vec![false; counts.len()];
             let mut samples = 0;
-            // Equal black halves give no information about an indirect
-            // emitter which a path has yet to find.
-            let indirect = scene.shaders.iter().any(Option::is_some)
-                || !scene.media.is_empty()
-                || ((scene.materials.iter().any(|&m| m != Vec3::ZERO)
-                    || scene.special.iter().any(Option::is_some))
-                    && (scene.emission.iter().any(Option::is_some)
-                        || scene.special.iter().flatten().any(|m| {
-                            matches!(m.kind, crate::scene::Special::ImageEmission { .. })
-                        })
-                        || !scene.suns.is_empty()
-                        || !scene.lights.is_empty()));
             for i in 0..batches {
                 let mut weight = [0u32; 2];
                 for k in 0..count {
@@ -533,7 +573,7 @@ impl Options {
                 &mut rgb,
                 &mut alpha,
                 transparent,
-                scene.catcher_pass,
+                catcher_pass,
                 &mut plane,
             )?;
             if self.film.pass == Pass::Alpha {
@@ -602,7 +642,7 @@ impl Options {
                 }
                 rgb = filtered;
             }
-            if let Some(glow) = scene.glow {
+            if let Some(glow) = glow {
                 if self.spp != self.sample_total {
                     return Err("fog glow requires a complete sample range".into());
                 }

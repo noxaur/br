@@ -1,0 +1,22 @@
+camera 0 0 2 0 0 0 0 1 0 45 pixel_jitter offset -.5 -.5
+orthographic 1
+mat m 0 0 0 emission 1 1 1
+node m bias color 2 2 2
+node m pos position
+node m p add pos bias
+node m s value 2.25
+node m f value 1.5
+node m r value .625
+node m l value 1.75
+node m j value .875
+node m a0 voronoi4 2 p s f r l r l j r
+node m b0 combine a0 a0 a0
+node m a1 voronoi4_color 2 p s f r l r l j r
+node m a2 voronoi4_position 2 p s f r l r l j r
+node m a3 voronoi4_w 2 p s f r l r l j r
+node m b3 combine a3 a3 a3
+node m sum1 add b0 a1
+node m sum2 add a2 b3
+node m total add sum1 sum2
+bind m emission_color total
+tri m -4 -4 0 4 -4 0 0 4 0

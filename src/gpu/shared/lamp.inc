@@ -53,7 +53,7 @@ BR_FN SphereHit sphereLightHit(BR_FRAME light, BR_VEC o, BR_VEC d) {
     SphereHit hit={-1.f,0.f};
     if(!(root>=0)) return hit;
     bool outside=d2>r2;
-    float x=r2/d2;
+    float x=outside ? r2/d2 : 0.f;
     hit.solid=outside ? 6.28318530718f*x/(1+sqrt(1-x)) : 12.5663706144f;
     hit.t=outside ? along-sqrt(root) : along+sqrt(root);
     return hit;
@@ -66,7 +66,7 @@ BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool sol
     float kind=light[0].w;
     if(kind==0 || kind==3) {
         float r=diskRadius(light), d2=dot(sample.w,sample.w);
-        if(sphereLight(light) && d2>0) {
+        if(sphereLight(light)) {
             // Cycles samples the cone a sphere subtends, or every direction from inside it.
             // The projection keeps intensity*projection/t^2 equal to radiance/pdf.
             float r2=r*r, dist=sqrt(d2), cosine, spread;
@@ -84,11 +84,13 @@ BR_FN LampTarget lampTarget(BR_FRAME light, BR_VEC o, float u, float v, bool sol
             root=root>0 ? sqrt(root) : 0.f;
             float t=outside ? dist*cosine-root : dist*cosine+root;
             sample.projection=spread*t*t/r2;
+            // At the center every axis gives the same uniform 4π proposal.
+            BR_VEC axis=d2>0 ? BR_NORM(sample.w) : BR_VEC{0.f,0.f,1.f};
             if(cycles && outside) {
-                BR_VEC axis=BR_NORM(sample.w), a=cyclesTangent(axis);
+                BR_VEC a=cyclesTangent(axis);
                 float scale=sqrt(spread*.5f*(1+cosine));
                 sample.w=(axis*cosine+(a*disk.x+cross(axis,a)*disk.y)*scale)*t;
-            } else sample.w=directionAbout(BR_NORM(sample.w),cosine,v)*t;
+            } else sample.w=directionAbout(axis,cosine,v)*t;
         } else if(r>0 && d2>0) {
             float dist=sqrt(d2+u*r*r);
             sample.projection=sqrt(d2)/dist;

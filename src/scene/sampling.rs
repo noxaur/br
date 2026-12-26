@@ -103,20 +103,33 @@ pub(super) fn sky_distribution(pixels: &[[f32; 3]], im: Image, world: V) -> Vec<
         let rgb = decode(pixels[im.offset + j * w + i].into(), im) * world;
         rgb.dot(V(0.2126, 0.7152, 0.0722)).max(0.)
     };
+    // Decode each source texel once. Longitude wraps while latitude
+    // repeats the nearest row. Preserve the order of both [1, 6, 1] sums.
+    let mut raw = vec![0.; w];
+    let mut rows = std::array::from_fn::<_, 3, _>(|_| vec![0.; w]);
+    let mut horizontal = |j: usize, row: &mut [f64]| {
+        for (i, v) in raw.iter_mut().enumerate() {
+            *v = luminance(i, j);
+        }
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = raw[(i + w - 1) % w] + 6. * raw[i] + raw[(i + 1) % w];
+        }
+    };
     let mut cells = Vec::with_capacity(w * h);
     let mut sum = 0.;
     let edge = |j: usize| -(PI * j as f64 / h as f64).cos() as f32;
+    horizontal(0, &mut rows[0]);
     for j in 0..h {
+        if j + 1 < h {
+            horizontal(j + 1, &mut rows[(j + 1) % 3]);
+        }
+        let above = &rows[j.saturating_sub(1) % 3];
+        let row = &rows[j % 3];
+        let below = &rows[(j + 1).min(h - 1) % 3];
         let (lo, hi) = (edge(j), edge(j + 1));
         let area = TAU * f64::from(hi - lo) / w as f64;
         for i in 0..w {
-            let mut value = 0.;
-            for (y, weight) in [(j.saturating_sub(1), 1.), (j, 6.), ((j + 1).min(h - 1), 1.)] {
-                value += weight
-                    * (luminance((i + w - 1) % w, y)
-                        + 6. * luminance(i, y)
-                        + luminance((i + 1) % w, y));
-            }
+            let value = above[i] + 6. * row[i] + below[i];
             sum += value * area;
             cells.push((sum, lo, hi));
         }

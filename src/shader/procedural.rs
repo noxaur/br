@@ -101,14 +101,36 @@ impl Texture {
         data.extend(frames);
     }
 
-    pub(super) fn evaluate(self, load: impl Fn(u8) -> f32) -> V {
+    pub(super) fn evaluate(self, load: impl Fn(u8) -> f32, last: &mut Option<Voronoi>) -> V {
         let a = self.inputs.map(load);
         let p = [a[0], a[1], a[2]].map(|x| (x * a[3]).clamp(-1e30, 1e30));
         match self.kind {
             1 | 2 | 8 | 9 => noise(p, self.kind == 2 || self.kind == 9, self.mode, &a),
             3 => [wave(p, self.mode, &a); 3],
             4 => gabor(p, self.mode == 1, &a),
-            5..=7 | 10..=16 => voronoi(p, self.kind, self.mode, &a),
+            5..=7 | 10..=16 => {
+                let dimensions = match self.kind {
+                    10..=12 => 1,
+                    13..=16 => 4,
+                    _ if self.mode & 32 != 0 => 3,
+                    _ => 2,
+                };
+                let key = (dimensions, self.mode, self.inputs);
+                let result = match last {
+                    Some(prev) if prev.key == key => prev.result,
+                    _ => {
+                        let result = voronoi(p, dimensions, self.mode, &a);
+                        *last = Some(Voronoi { key, result });
+                        result
+                    }
+                };
+                match self.kind {
+                    6 | 11 | 14 => result.color,
+                    7 | 15 => [result.point[0], result.point[1], result.point[2]],
+                    12 | 16 => [result.point[dimensions - 1]; 3],
+                    _ => [result.distance; 3],
+                }
+            }
             _ => pattern::evaluate(self.kind, self.mode, a),
         }
     }
@@ -571,7 +593,14 @@ fn voronoi_octave(p: Point, dimensions: usize, mode: u16, a: &[f32; 18]) -> Cell
     hit
 }
 
-fn voronoi(p: V, kind: u8, mode: u16, a: &[f32; 18]) -> V {
+// Different output sockets share the same nearest cells. Keep just the
+// latest result, keyed by dimension, exact mode and input registers.
+pub(super) struct Voronoi {
+    key: (usize, u16, [u8; 18]),
+    result: Cell,
+}
+
+fn voronoi(p: V, dimensions: usize, mode: u16, a: &[f32; 18]) -> Cell {
     let feature = mode & 7;
     let rough = a[5].clamp(0., 1.);
     let detail = if feature == 4 || rough == 0. {
@@ -580,28 +609,17 @@ fn voronoi(p: V, kind: u8, mode: u16, a: &[f32; 18]) -> V {
         a[4].clamp(0., 15.)
     };
     let radius = 0.5 + 0.5 * a[9].clamp(0., 1.);
-    let dimensions = match kind {
-        10..=12 => 1,
-        13..=16 => 4,
-        _ if mode & 32 != 0 => 3,
-        _ => 2,
-    };
     let p = [
         p[0],
         p[1],
         if dimensions >= 3 { p[2] } else { 0. },
         (a[10] * a[3]).clamp(-1e30, 1e30),
     ];
-    let mut corner = [0.; 4];
-    corner[..dimensions].fill(radius);
-    let bound = if dimensions == 1 {
-        radius
-    } else {
-        distance(corner, (mode >> 3) & 3, a[8])
+    let mut sum = Cell {
+        distance: if feature == 3 { 8. } else { 0. },
+        point: [0.; 4],
+        color: [0.; 3],
     };
-    let color = matches!(kind, 6 | 11 | 14);
-    let position = matches!(kind, 7 | 12 | 15 | 16);
-    let mut sum = if feature == 3 { [8.; 3] } else { [0.; 3] };
     let mut total = if feature == 3 { radius } else { 0. };
     let (mut scale, mut amp) = (1., 1.);
     for i in 0..=detail.ceil() as i32 {
@@ -613,19 +631,19 @@ fn voronoi(p: V, kind: u8, mode: u16, a: &[f32; 18]) -> V {
                 1.
             };
         if feature == 3 {
-            sum = sum.map(|x| x + w * ((cell.distance / scale).min(x) - x));
+            sum.distance += w * ((cell.distance / scale).min(sum.distance) - sum.distance);
             total += w * (radius / scale - total);
         } else {
             total += w;
-            sum = std::array::from_fn(|j| {
-                sum[j]
-                    + w * match kind {
-                        6 | 11 | 14 => cell.color[j],
-                        7 | 15 => cell.point[j] / scale - sum[j],
-                        12 | 16 => cell.point[dimensions - 1] / scale - sum[j],
-                        _ => cell.distance,
-                    }
-            });
+            sum.distance += w * cell.distance;
+            for j in 0..3 {
+                sum.color[j] += w * cell.color[j];
+            }
+            // Position and W use successive interpolation, not the weighted
+            // sum used by Distance and Color.
+            for j in 0..4 {
+                sum.point[j] += w * (cell.point[j] / scale - sum.point[j]);
+            }
         }
         amp *= rough;
         scale *= a[6];
@@ -633,18 +651,22 @@ fn voronoi(p: V, kind: u8, mode: u16, a: &[f32; 18]) -> V {
             break;
         }
     }
-    if position {
-        sum.map(|x| super::safe_div(x, a[3]))
-    } else if mode & 64 != 0 && feature != 4 {
-        let k = if color || feature == 3 {
-            1.
-        } else if feature == 1 {
-            2. * bound
+    sum.point = sum.point.map(|x| super::safe_div(x, a[3]));
+    if mode & 64 != 0 && feature != 4 {
+        let mut corner = [0.; 4];
+        corner[..dimensions].fill(radius);
+        let bound = if dimensions == 1 {
+            radius
         } else {
-            bound
+            distance(corner, (mode >> 3) & 3, a[8])
         };
-        sum.map(|x| super::safe_div(x, total * k))
-    } else {
-        sum
+        let k = match feature {
+            3 => 1.,
+            1 => 2. * bound,
+            _ => bound,
+        };
+        sum.distance = super::safe_div(sum.distance, total * k);
+        sum.color = sum.color.map(|x| super::safe_div(x, total));
     }
+    sum
 }

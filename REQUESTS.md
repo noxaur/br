@@ -24,6 +24,7 @@
 
 ## Shading and lights
 
+- Measure the [diagonal density replay](docs/renderer-math.md#volume-replays) against live Cycles over a range of volume step sizes before changing the midpoint quadrature.
 - Implement wavelength-dependent transmission and verify the Principled dispersion spectrum against Cycles.
 - Match Cycles bump differentials for glass and displaced tangent-space normal maps.
 - Match the bright paths from `Ray Depth Spot light` with Filter Glossy 1 in `light_path_ray_depth`. The isolated lamp fails at seeds 237 and 1237. See [paired controls](docs/light-pairs.md).

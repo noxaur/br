@@ -508,6 +508,7 @@ impl GlassFilter {
 
 struct World<'a> {
     scene: &'a Scene,
+    eye_media: std::sync::OnceLock<u32>,
     bvh: &'a Bvh,
     emissive: bool,
     emitters: Emitters,
@@ -662,7 +663,7 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool, cycles: bool)
     let mut projection = 1.;
     let mut solid = None;
     match l.shape {
-        Shape::Point | Shape::Spot if l.sphere && w.dot(w) > 0. => {
+        Shape::Point | Shape::Spot if l.sphere => {
             // Cycles samples the cone a sphere subtends, or every direction from inside it.
             // The projection keeps intensity * projection / t^2 equal to radiance / pdf.
             let (r2, d2) = (l.radius * l.radius, w.dot(w));
@@ -684,13 +685,18 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool, cycles: bool)
                 d * cosine + root
             };
             projection = spread * t * t / r2;
+            // At the center every axis gives the same uniform 4π proposal.
+            let axis = if d2 > 0. {
+                w * d.recip()
+            } else {
+                V(0., 0., 1.)
+            };
             w = if let Some((x, y)) = disk {
-                let axis = w * d.recip();
                 let a = crate::cycles_sampling::tangent(axis);
                 let scale = (spread * 0.5 * (1. + cosine)).sqrt();
                 (axis * cosine + (a * x + axis.cross(a) * y) * scale) * t
             } else {
-                direction_about(w * d.recip(), cosine, v) * t
+                direction_about(axis, cosine, v) * t
             };
         }
         Shape::Point | Shape::Spot if l.radius > 0. && w.dot(w) > 0. => {
@@ -1617,7 +1623,13 @@ impl World<'_> {
             |i, a, b, pdf| {
                 interval = (interval.0.min(a), interval.1.max(b));
                 if i == sc.medium {
-                    distance_pdf = pdf(sc.t);
+                    // The field draw already evaluated this joint density,
+                    // including the uniform escape tail and selection weight.
+                    distance_pdf = if m.density.is_some() {
+                        sc.pdf
+                    } else {
+                        pdf(sc.t)
+                    };
                 }
             },
         );
@@ -1687,17 +1699,14 @@ impl World<'_> {
                     phase_visible,
                     |o, t, inside, tint, used| {
                         let media = self.media(inside);
-                        if emission {
-                            incoming = incoming
-                                + tint
-                                    * medium::emission_active(
-                                        media,
-                                        medium::Ray { inside, kind: 16 },
-                                        o,
-                                        dir,
-                                        t,
-                                    );
-                        }
+                        let ray = medium::Ray { inside, kind: 16 };
+                        let attenuation = if emission {
+                            let segment = medium::transport_active(media, ray, o, dir, t);
+                            incoming = incoming + tint * segment.emission;
+                            segment.transmittance
+                        } else {
+                            medium::transmittance_active(media, ray, o, dir, t)
+                        };
                         if order < extra && bounce + order + reflections + 1 < depth {
                             // Shadow glass splits a ray into intervals. Keep one
                             // uniformly among those with scattering, multiplying
@@ -1736,13 +1745,7 @@ impl World<'_> {
                                 }
                             }
                         }
-                        medium::transmittance_active(
-                            media,
-                            medium::Ray { inside, kind: 16 },
-                            o,
-                            dir,
-                            t,
-                        )
+                        attenuation
                     },
                 );
                 // The phase ray has scattered at least once. Its escape term
@@ -1854,13 +1857,11 @@ impl World<'_> {
                                 } else {
                                     V::ZERO
                                 };
+                                let segment = medium::transport_active(media, ray, p, wi, end);
                                 incoming = incoming
                                     + throughput
                                         * clamp(
-                                            medium::emission_active(media, ray, p, wi, end)
-                                                + medium::transmittance_active(
-                                                    media, ray, p, wi, end,
-                                                ) * le,
+                                            segment.emission + segment.transmittance * le,
                                             initial * weight * correction * throughput,
                                             arrival.depth,
                                         );
@@ -2641,7 +2642,7 @@ impl World<'_> {
         // Clip Start moves the origin only. Ray length and the footprint still count from the lens.
         let (mut o, mut d, mut spread) = (ray.origin, ray.direction, ray.dd);
         let mut dp = ray.dp + ray.clip * ray.dd;
-        let mut state = transport::Transport::camera(s, o);
+        let mut state = transport::Transport::camera(s, o, &self.eye_media);
         state.path.window = ray.window;
         state.passed_distance = ray.clip;
         let mut path_wavelength = None;
@@ -2995,32 +2996,18 @@ impl World<'_> {
                             * self.in_scatter(state.path, throughput, seg, st, si, bounce..depth);
                 }
                 // Emission remains visible on the last segment, including inside glass.
-                light = light
-                    + cap_hit(
-                        throughput
-                            * medium::emission_active(
-                                self.media(inside),
-                                medium::Ray {
-                                    inside,
-                                    kind: ray_kind,
-                                },
-                                o,
-                                d,
-                                tend,
-                            ),
-                        limit,
-                    );
-                throughput = throughput
-                    * medium::transmittance_active(
-                        self.media(inside),
-                        medium::Ray {
-                            inside,
-                            kind: ray_kind,
-                        },
-                        o,
-                        d,
-                        tend,
-                    );
+                let segment = medium::transport_active(
+                    self.media(inside),
+                    medium::Ray {
+                        inside,
+                        kind: ray_kind,
+                    },
+                    o,
+                    d,
+                    tend,
+                );
+                light = light + cap_hit(throughput * segment.emission, limit);
+                throughput = throughput * segment.transmittance;
             }
             if let Some((h, slot, ng)) = sheet {
                 state.inside = transport::cross(inside, slot, d.dot(ng) < 0.);
@@ -3415,15 +3402,25 @@ impl World<'_> {
                     } else {
                         [true; 2]
                     };
-                    let dynamic = graph_lobe
-                        .filter(|g| g.multiscatter && alpha > 0.)
-                        .map(|g| br::GlassEnergy::new(g.roughness, ior));
-                    let tint = energy
-                        .map(|i| &s.glass_energy[i])
-                        .or(dynamic.as_ref())
-                        .map_or(tint, |table| {
-                            table.compensate(tint, n.dot(-d), geometric.dot(d) < 0., refract)
-                        });
+                    let tint = if let Some(i) = energy {
+                        s.glass_energy[i].compensate(
+                            tint,
+                            n.dot(-d),
+                            geometric.dot(d) < 0.,
+                            refract,
+                        )
+                    } else if let Some(g) = graph_lobe.filter(|g| g.multiscatter && alpha > 0.) {
+                        br::GlassEnergy::compensate_dynamic(
+                            g.roughness,
+                            ior,
+                            tint,
+                            n.dot(-d),
+                            geometric.dot(d) < 0.,
+                            refract,
+                        )
+                    } else {
+                        tint
+                    };
                     let filter = GlassFilter {
                         base_ior,
                         refraction_only: graph_lobe.is_some_and(|g| g.refraction.is_some()),
@@ -3787,7 +3784,7 @@ impl World<'_> {
             let mut n = glass_diffuse.as_ref().map_or(ns, |g| g.n);
             if let Some(i) = tri.normal_map {
                 let map = &s.normal_maps[i];
-                n = texture::mapped(map, texture::sample(&s.pixels, &map.mapping, h), h, n, ng);
+                n = texture::mapped(map, &s.pixels, h, n, ng);
             }
             if let Some(i) = tri.bump {
                 n = texture::bumped(&s.bumps[i], h, n, ng, dp as f32);
@@ -4516,13 +4513,9 @@ pub fn valid_specular_normal(ng: V, i: V, n: V) -> V {
     x * (1. - nz2).max(0.).sqrt() + ng * nz2.max(0.).sqrt()
 }
 pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
-    let table = if s.tabulated_film {
-        br::tabulated::film_table(opts.sample_total)
-    } else {
-        Vec::new()
-    };
     let world = World {
         scene: s,
+        eye_media: std::sync::OnceLock::new(),
         bvh,
         // The final segment can still see image emitters and volume emission.
         emissive: s.emission.iter().any(Option::is_some)
@@ -4584,18 +4577,13 @@ pub fn render(s: &Scene, bvh: &Bvh, opts: &Options) -> Result<Vec<[f32; 3]>> {
                     opts.sample_total,
                     opts.depth,
                     opts.height - 1 - y,
-                    &table,
+                    &opts.film.tabulated,
                 );
                 let mut color = V::ZERO;
                 // Global sample indices of this range; the mean stays over its own spp samples.
-                for si in opts.sample_start..opts.sample_start + opts.spp {
-                    let si = opts
-                        .film
-                        .adaptive_indices
-                        .get((si - opts.sample_start) as usize)
-                        .copied()
-                        .unwrap_or(si);
-                    let ray = camera.sample(&st, si, x, y);
+                for index in 0..opts.spp as usize {
+                    let si = opts.sample_index(index);
+                    let ray = camera.sample(&st, si, index, x, y);
                     if ray.direction == V::ZERO {
                         continue;
                     }

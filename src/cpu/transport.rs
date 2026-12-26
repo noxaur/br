@@ -21,7 +21,7 @@ pub fn cross(inside: u32, slot: u8, enter: bool) -> u32 {
 }
 
 impl Transport {
-    pub fn camera(s: &Scene, o: Vec3) -> Self {
+    fn camera_inside(s: &Scene, o: Vec3) -> u32 {
         let mut inside = s.camera_media;
         if s.closed_media != 0 {
             let d = Vec3(1., 0.373, 0.511);
@@ -53,6 +53,19 @@ impl Transport {
                 }
             }
         }
+        inside
+    }
+
+    pub fn camera(s: &Scene, o: Vec3, at_eye: &std::sync::OnceLock<u32>) -> Self {
+        // Only identical origins can share containment. Lens, stereo,
+        // orthographic and near-clipped rays may straddle an interface.
+        let inside = if s.closed_media == 0 {
+            s.camera_media
+        } else if o == s.eye {
+            *at_eye.get_or_init(|| Self::camera_inside(s, o))
+        } else {
+            Self::camera_inside(s, o)
+        };
         Self {
             inside,
             min_pdf: f64::INFINITY,

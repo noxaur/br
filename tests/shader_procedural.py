@@ -198,6 +198,32 @@ def controls(args, folder, run, read_pfm):
               for got, ref in zip(pixel, cases[i % 8 + 8 * (i // 32)][2], strict=True)]
     assert all(e < .00025 for e in errors), max(errors)
     print("procedural controls max absolute Cycles error", max(errors))
+    # Compare all four 4D outputs in one graph to four independent searches.
+    # Change the mode and then one input to exercise both kinds of mismatch.
+    source = (ROOT / "tests" / "renderer_math" / "voronoi.br").read_text()
+    for variant, graph in enumerate((
+        source,
+        source.replace("voronoi4_color 2", "voronoi4_color 65")
+              .replace("voronoi4_position 2 p s", "voronoi4_position 2 p l"),
+    )):
+        def view(name, text):
+            path = folder / f"voronoi-{variant}-{name}.br"
+            path.write_text(text)
+            run(path.stem, args.exe, path, dst, "8", "8", "1", "1", str(SEED))
+            return read_pfm(dst, 8, 8)
+
+        combined = view("total", graph)
+        parts = []
+        for output, keep in (("b0", {"a0", "b0"}), ("a1", {"a1"}),
+                             ("a2", {"a2"}), ("b3", {"a3", "b3"})):
+            prefix, rest = graph.split("node m a0 ", 1)
+            nodes, triangles = ("node m a0 " + rest).split("bind m emission_color total\n")
+            nodes = "".join(line for line in nodes.splitlines(True) if line.split()[2] in keep)
+            parts.append(view(output, prefix + nodes + f"bind m emission_color {output}\n" + triangles))
+        error = max(abs(pixel[c] - sum(part[i][c] for part in parts))
+                    for i, pixel in enumerate(combined) for c in range(3))
+        assert error < 2e-6, (variant, SEED, error)
+
     for index, (expr, reason) in enumerate((("integer 2147483648", "invalid integer"),
                                            ("integer -2147483649", "invalid integer"),
                                            ("int_add s", "invalid operation or arity"),

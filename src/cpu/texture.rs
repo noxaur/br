@@ -87,20 +87,22 @@ pub fn noise_ramp(f: &[Frame; 6], h: Hit) -> V {
     xyz(f[1]) * (1. - t) + xyz(f[2]) * t
 }
 
-pub fn mapped(map: &NormalMap, rgb: V, h: Hit, n: V, ng: V) -> V {
+pub fn mapped(map: &NormalMap, pixels: &[[f32; 3]], h: Hit, n: V, ng: V) -> V {
     let t = &map.frame;
     let f = if map.object { &t[..] } else { &t[3..] };
     let world = |v: V| blend(&f[3..], v.array().map(|x| x as f32));
     let [w, u, v] = weights(h);
     let interp = |a: &[Frame]| a[0][3] * w + a[1][3] * u + a[2][3] * v;
     let base = blend(f, [w, u, v]);
+    let rgb = || sample(pixels, &map.mapping, h);
     let r = if map.object {
-        world(rgb * 2. - V::splat(1.))
+        world(rgb() * 2. - V::splat(1.))
     } else {
         let strength = f[0][3];
         if strength == 0. || base.dot(base) <= 1e-20 {
             return n;
         }
+        let rgb = rgb();
         // Cycles keeps the interpolated normal length in the tangent frame.
         let tangent = blend(t, [w, u, v]);
         let q = tangent * ((2. * rgb.0 - 1.) * strength as f64)

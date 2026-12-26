@@ -309,30 +309,9 @@ BR_FN BR_VEC beer(BR_VEC tau) {
 }
 // Split at domain endpoints. Every active source sees the extinction of
 // every other domain on the same subinterval, before advancing throughput.
-BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+struct FieldSegment { BR_VEC emission, tr; };
+BR_NOINLINE FieldSegment fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
     BR_VEC sum={0.f,0.f,0.f}, tr={1.f,1.f,1.f};
-    // Cycles drops unbounded object volumes when the ray escapes.
-    // Clear only open slots, before subdividing at other media's endpoints.
-    if(mask && end>=3.e38f) {
-        for(int i=0;i<nm;++i) {
-            BR_FRAME m=media+6*i;
-            if(!(int(m[5].x)&64) || !mediumActive(m,mask,kind)) continue;
-            if(offset<0) mask=crossBoundary(mask,m[4].x,false);
-            else {
-                // Volume-only emitters can still be reached before escape.
-                float last=0;
-                for(int j=0;j<nm;++j) {
-                    BR_FRAME source=media+6*j;
-                    BR_VEC le=BR_GET(media[offset+j]);
-                    float a,b;
-                    if(!(int(source[5].x)&64) && dot(le,le)>0 && mediumActive(source,mask,kind) && clipMedium(source,o,d,end,a,b,kind))
-                        last=fmaxf(last,b);
-                }
-                end=last;
-                break;
-            }
-        }
-    }
     float t=0;
     while(t<end) {
         unsigned shells=0;
@@ -351,11 +330,14 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
             }
         }
         if(!found || next<=t) break;
+        // Clip once per interval. Empty shell intervals still affect the step count.
+        unsigned members=0;
         int n=1;
         for(int i=0;i<nm;++i) {
             BR_FRAME m=media+6*i;
             float a,b;
             if(mediumActive(m,mask,kind) && clipMedium(m,o,d,next,a,b,kind) && b>t) {
+                if(i<32) members|=1u<<i;
                 int count=fieldSteps(m,d,next-t,4.f);
                 if(count>n) n=count;
             }
@@ -367,9 +349,13 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
             BR_VEC k={0.f,0.f,0.f}, source={0.f,0.f,0.f};
             for(int i=0;i<nm;++i) {
                 BR_FRAME m=media+6*i;
-                float a,b;
-                if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b,kind) || b<=t) continue;
-                if(i<32 ? (shells&(1u<<i))!=0 : fieldInterval(m,o,d,t).y==0) continue;
+                if(i<32) {
+                    if(!(members & ~shells & (1u<<i))) continue;
+                } else {
+                    float a,b;
+                    if(!mediumActive(m,mask,kind) || !clipMedium(m,o,d,next,a,b,kind) || b<=t) continue;
+                    if(fieldInterval(m,o,d,t).y==0) continue;
+                }
                 k=k+coefficient(m,x,1,BR_GET(m[3]));
                 if(offset>=0) source=source+coefficient(m,x,2,BR_GET(media[offset+i]));
             }
@@ -378,12 +364,38 @@ BR_NOINLINE BR_VEC fieldIntegral(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VE
         }
         t=next;
     }
-    return offset<0 ? tr : sum;
+    return FieldSegment{sum,tr};
 }
 BR_FN BR_VEC fieldTransmittance(BR_FRAME media,int nm,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
-    return fieldIntegral(media,nm,-1,o,d,end,mask,kind);
+    // Cycles drops unbounded object volumes when the ray escapes.
+    if(mask && end>=3.e38f) {
+        for(int i=0;i<nm;++i) {
+            BR_FRAME m=media+6*i;
+            if((int(m[5].x)&64) && mediumActive(m,mask,kind)) mask=crossBoundary(mask,m[4].x,false);
+        }
+    }
+    return fieldIntegral(media,nm,-1,o,d,end,mask,kind).tr;
 }
-BR_FN BR_VEC fieldEmission(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+BR_FN FieldSegment fieldTransport(BR_FRAME media,int nm,int offset,BR_VEC o,BR_VEC d,float end,unsigned mask,int kind) {
+    if(!offset) return FieldSegment{BR_VEC{0.f,0.f,0.f},fieldTransmittance(media,nm,o,d,end,mask,kind)};
+    if(mask && end>=3.e38f) {
+        for(int i=0;i<nm;++i) {
+            BR_FRAME m=media+6*i;
+            if(!(int(m[5].x)&64) || !mediumActive(m,mask,kind)) continue;
+            // Open sheets attenuate finite emitters, but drop out on world escape.
+            // These two integrals have different endpoints and cannot share a grid.
+            float last=0;
+            for(int j=0;j<nm;++j) {
+                BR_FRAME source=media+6*j;
+                BR_VEC le=BR_GET(media[offset+j]);
+                float a,b;
+                if(!(int(source[5].x)&64) && dot(le,le)>0 && mediumActive(source,mask,kind) && clipMedium(source,o,d,end,a,b,kind))
+                    last=fmaxf(last,b);
+            }
+            BR_VEC sum=fieldIntegral(media,nm,offset,o,d,last,mask,kind).emission;
+            return FieldSegment{sum,fieldTransmittance(media,nm,o,d,end,mask,kind)};
+        }
+    }
     return fieldIntegral(media,nm,offset,o,d,end,mask,kind);
 }
 )

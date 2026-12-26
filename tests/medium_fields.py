@@ -31,6 +31,28 @@ def checks(args, folder, render):
         path.write_text(text)
         return render.file(path, 4, 4, spp, depth, args.seed)
 
+    # The finite lamp and the escaping world see different midpoint grids.
+    # Blue emission exactly replaces the energy lost to extinction.
+    replays = ROOT / "tests" / "renderer_math"
+    for p in render.file(replays / "ramp.br", 4, 4, 4, 2, 89053):
+        for value, expected in zip(p, (math.exp(-9/32), math.exp(-2), 1)):
+            near(value, expected, 2e-6)
+    # Four midpoints along a trilinear cell diagonal integrate u^3 to 31/128.
+    for p in render.file(replays / "cubic.br", 1, 1, 1, 1, 89053):
+        for value, k in zip(p, (1, 2, 0)):
+            near(value, math.exp(-k * math.sqrt(3) * 31/128), 2e-6)
+
+    # The open sheet attenuates red emission one to two units beyond it.
+    # The green and blue world channels escape without that attenuation.
+    sheet = (CAM.replace("world 1 1 1", "world 0 1 1") +
+             "mat gate 0 0 0\nnode gate w color 1 1 1\nnode gate t closure_transparent w\n"
+             "bind gate surface t\n" + "\n".join(plane("gate", 1)) + "\nboundary gate 1 sheet\n"
+             "medium -2 -2 -1 2 2 0 0 0 0 0 0 0 0 0 emission 1 0 0\n"
+             + interior((-2,-2,-1), (2,2,1), (1,1,1)) + " open\n")
+    for p in image("open-emitter-escape", sheet):
+        for value, expected in zip(p, (math.exp(-1) - math.exp(-2), 1, 1)):
+            near(value, expected, 2e-6)
+
     cloud = "medium -2 -2 -1 2 2 1 0 0 0 1 0 0 0 0 points "
     for bad in ("0", "1 0 0 0 0", "1 0 0 0 -1", "2 0 0 0 1", "1 nan 0 0 1"):
         render.reject(CAM + cloud + bad + "\n", 1, 1, 1, 1, args.seed)
@@ -132,6 +154,20 @@ def checks(args, folder, render):
                    "sparse_density 2 2 3 1 5 -1", "sparse_density 1 2 3 2 1 1 2 1"):
         text = CAM + "medium -2 -2 -2 2 2 2 1 0 0 0 0 0 0 0 " + suffix + "\n"
         render.reject(text, 1, 1, 1, 1, args.seed)
+    # A pinhole inside a closed box has one origin even without a camera
+    # hint. With near clipping, the origins straddle the half-box instead.
+    for clipped in (False, True):
+        lo, hi = (-4,-4,1), (0 if clipped else 4,4,3)
+        camera = CAM.replace("\northographic 2", " pixel_jitter offset -.5 -.5")
+        if clipped:
+            camera += "clip_start .25\n"
+        glass = ["mat a 1 1 1 glass 1 medium", "boundary a 1 closed", interior(lo, hi, (.8,0,0))]
+        pixels = image(f"closed-eye-{clipped}", camera + "\n".join(glass + box("a", lo, hi)) + "\n")
+        for i, p in enumerate(pixels):
+            x, y = (i%4+.5)/4-.5, (i//4+.5)/4-.5
+            depth = (.75 if x < 0 else 0) if clipped else 1
+            near(p[0], math.exp(-.8 * depth * math.hypot(x, y, 1)))
+
     # The orthographic camera straddles the glass edge. Each origin needs its
     # own mask, even if the scene's old static camera hint says inside.
     lo, hi = (-4,-4,1), (0,4,3)

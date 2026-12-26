@@ -270,6 +270,26 @@ def check(args, folder):
         for mode in ("pixel_jitter", "pixel_jitter guided"):
             assert "conflicts" in renderer.reject(CAMERA.replace("45\n", f"45 {mode}\n"), W, H, 1, 2, args.seed)
 
+        # Independent means for the grouped-light replay. Cycles 5.3, GGX
+        # Principled, BOX filter, 2048 spp, seeds 37 and 7519, camera-hidden
+        # 4π W point light with MIS on and Soft Falloff off.
+        source = (Path(__file__).parent / "renderer_math" / "sphere.br").read_text()
+        for z, expected in (("2", .04930311), (".5", .19503411)):
+            path = folder / f"sphere-mis-{z}.br"
+            path.write_text(source.replace("point 0 0 2", "point 0 0 " + z))
+            pixels = renderer.file(path, 16, 16, 64, 2, 37)
+            mean = sum(sum(pixel) for pixel in pixels) / (3 * len(pixels))
+            assert abs(mean - expected) < .005 * expected, (z, mean, expected)
+
+        # A uniform sphere fills the same solid angle everywhere inside it.
+        # Center the pixel and move the light through both backends' replay
+        # positions. At exact coincidence the direct sample must still exist.
+        centered = source.replace("50\n", "50 pixel_jitter offset -.5 -.5\n")
+        for z in ("1e-7", ".0001", ".00011"):
+            scene = centered.replace("point 0 0 2", "point 0 0 " + z)
+            pixel, = renderer(scene, 1, 1, 1024, 2, 37)
+            assert all(abs(c - .19503411) < .001 for c in pixel), (z, pixel)
+
     for name in CASES:
         frozen = render(name, 129, 23, 2, 1)
         for i, expected in zip((0, 19, 48, 76), FROZEN[name], strict=True):
@@ -280,6 +300,15 @@ def check(args, folder):
         peak = max(abs((a*7+b*16)/23-c) for u, v, w in zip(left, right, all_samples)
                    for a, b, c in zip(u, v, w))
         assert peak < 1e-5, (name, peak)
+    # Split across the last few indices at the table-size boundaries.
+    # The table belongs to the global sequence even when a draw wraps it.
+    for total in (255, 257, 8191, 8193):
+        whole = render("tabulated", args.seed, total, total-7, 7)
+        left = render("tabulated", args.seed, total, total-7, 4)
+        right = render("tabulated", args.seed, total, total-3, 3)
+        peak = max(abs((a*4+b*3)/7-c) for u, v, w in zip(left, right, whole)
+                   for a, b, c in zip(u, v, w))
+        assert peak < 1e-5, (total, peak)
     print("Frozen Cycles samples, sample ranges and invalid sampler records passed")
     if args.blender == "none":
         return
