@@ -272,6 +272,7 @@ fn shader_ops() {
 }
 
 fn main() {
+    println!("cargo::rerun-if-changed=src/shader/blackbody.rs");
     shader_ops();
     println!("cargo:rerun-if-changed=src/materials/sheen_ltc.rs");
     #[expect(
@@ -300,9 +301,12 @@ fn main() {
     }
     #[cfg(any(feature = "cuda", feature = "metal"))]
     {
-        println!("cargo::rerun-if-changed=src");
+        // Cargo tracks the Rust modules separately. Only rebuild the native
+        // kernels for their own sources, shared headers or generated inputs.
+        println!("cargo::rerun-if-changed=src/gpu/shared");
         #[cfg(feature = "cuda")]
         {
+            println!("cargo::rerun-if-changed=src/gpu/cuda");
             println!("cargo::rerun-if-env-changed=NVCCFLAGS");
             // Keep separate modules so lazy loading JITs only what a render launches: the
             // linear path skips BVH code, br_render skips the grouped kernels.
@@ -333,6 +337,7 @@ fn main() {
         }
         #[cfg(feature = "metal")]
         {
+            println!("cargo::rerun-if-changed=src/gpu/metal");
             cc::Build::new()
                 .include("src/gpu/shared")
                 .include(std::env::var_os("OUT_DIR").unwrap())
