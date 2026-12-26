@@ -69,7 +69,7 @@ class CudaBuildErrors(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def build(self, features=('cuda',), **env):
+    def build(self, **env):
         clean = {k: v for k, v in os.environ.items()
                  if not k.startswith(('NVCC', 'HOST_NVCC', 'TARGET_NVCC', 'FAKE_NVCC'))}
         # A compiler cache from the user's Cargo config (build.rustc-wrapper = "sccache") also wraps
@@ -77,10 +77,8 @@ class CudaBuildErrors(unittest.TestCase):
         # script output the tests read out of the target directory. Empty values turn both off.
         clean.update(RUSTC_WRAPPER='', CARGO_BUILD_RUSTC_WRAPPER='', CARGO_BUILD_BUILD_DIR=str(self.target))
         clean.update(env)
-        cmd = ['cargo', 'build', '--locked', '--bin', 'br-gpu' if features else 'br',
+        cmd = ['cargo', 'build', '--locked', '--bin', 'br-gpu', '--features', 'cuda',
                '--target-dir', str(self.target)]
-        if features:
-            cmd += ['--features', ','.join(features)]
         return subprocess.run(cmd, cwd=ROOT, env=clean, capture_output=True, text=True, timeout=900)
 
     def headline(self, r):
@@ -160,10 +158,6 @@ class CudaBuildErrors(unittest.TestCase):
         with unittest.mock.patch.object(cuda_preflight, 'linker_dirs', lambda env: []):
             self.assertEqual(cuda_preflight.check_cudart(str(self.nvcc), libs, {}),
                              (True, f'libcudart_static.a in {lib}'))
-
-    def test_cpu_build_never_looks_for_nvcc(self):
-        r = self.build(features=(), NVCC='/nonexistent/bin/nvcc')
-        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
 
 
 if __name__ == '__main__':

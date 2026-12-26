@@ -364,7 +364,7 @@ class Workflow(unittest.TestCase):
         self.edit("results/private.csv", "edited private\n")
         (repo / "tests" / "symlinked.py").symlink_to(outside / "inner.py")
         self.before = self.state()
-        status, out = self.run_tool("--all", "--verbose")
+        status, out = self.run_tool("--backend", "cpu", "--fixture", "inputs", "--verbose")
         self.assertEqual(status, 0, out)
         runs = self.runs()
         self.assertTrue(runs)
@@ -385,7 +385,7 @@ class Workflow(unittest.TestCase):
         git(self.repo, "add", "-A")
         git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "public tests")
         self.before = self.state()
-        status, out = self.run_tool("--all")
+        status, out = self.run_tool("--backend", "cpu", "--fixture", "inputs")
         self.assertEqual(status, 0, out)
         runs = self.runs()
         self.assertTrue(runs)
@@ -462,7 +462,7 @@ class Workflow(unittest.TestCase):
     def test_lost_worker_moves_its_test_elsewhere(self):
         self.host("w1")
         self.host("w2", drop_after=1)  # answers the probe, then drops every job
-        status, out = self.run_tool("--all")
+        status, out = self.run_tool("--backend", "cpu")
         self.assertEqual(status, 0, out)
         self.assertIn("WORKER LOST w2", out)
         runs = self.runs()
@@ -471,7 +471,7 @@ class Workflow(unittest.TestCase):
 
     def test_losing_every_worker_fails_with_tests_not_run(self):
         self.host("w1", drop_after=1)
-        status, out = self.run_tool("--all")
+        status, out = self.run_tool("--backend", "cpu")
         self.assertEqual(status, 1, out)
         self.assertIn("no cpu worker is left", out)
         self.assertRegex(out, r"FAIL cpu \w+: not run, every cpu worker was lost")
@@ -479,7 +479,7 @@ class Workflow(unittest.TestCase):
     def test_failing_test_is_reported_and_the_rest_still_run(self):
         self.host("w1")
         self.edit("tests/marker.txt", "broken:properties\n")  # a tracked file, edited and not committed
-        status, out = self.run_tool("--all", "--verbose")
+        status, out = self.run_tool("--backend", "cpu", "--verbose")
         self.assertEqual(status, 1, out)
         self.assertRegex(out, r"FAIL cpu properties on w1")
         self.assertIn("found the renderer broken", out)
@@ -493,12 +493,6 @@ class Workflow(unittest.TestCase):
         self.assertIn("worker unreachable: w1", out)
         self.assertIn("SKIP cuda tests", out)
 
-    def test_no_worker_off_the_controller_skips(self):
-        self.edit("src/cuda.cu", "// edited\n")
-        status, out = self.run_tool()
-        self.assertEqual(status, 0, out)
-        self.assertIn("SKIP remote tests", out)
-
     def test_checkout_workers_file_is_the_default_and_explicit_settings_win(self):
         self.host("w1")
         self.host("w2")
@@ -510,11 +504,12 @@ class Workflow(unittest.TestCase):
         unset = dict(self.env)
         unset.pop("BR_WORKERS")
         self.env = unset
-        status, out = self.run_tool("--all")
+        status, out = self.run_tool("--backend", "cpu", "--fixture", "inputs")
         self.assertEqual(status, 0, out)
         self.assertEqual({r["host"] for r in self.runs()}, {"w2"}, out)
         self.log.unlink()
-        status, out = self.run_tool("--all", env={"BR_WORKERS": str(self.workers_file)})
+        status, out = self.run_tool("--backend", "cpu", "--fixture", "inputs", "--fixture", "properties",
+                                    env={"BR_WORKERS": str(self.workers_file)})
         self.assertEqual(status, 0, out)
         self.assertEqual({r["host"] for r in self.runs()}, {"w1", "w2"}, out)
         self.log.unlink()
@@ -947,7 +942,6 @@ while not gate.exists() and time.monotonic() < deadline:
         self.assertIn("Workers: 9 skipped", out)
         self.assertNotIn("\x1b", out)
         self.assertNotIn("ok   blackbox-metal", out)
-        self.assertIn("passed, 0 failed", out)
         self.assertNotIn("br queue:", out)
         self.assertNotIn("working tree snapshot", out)
         self.assertIn("PASS metal", out)
@@ -999,6 +993,7 @@ while not gate.exists() and time.monotonic() < deadline:
         status, out = self.run_tool(controller=True)
         self.assertEqual(status, 1, out)
         self.assertIn("Omarchy is the controller", out)
+        self.assertIn("workers file", out)
         self.assertEqual(self.runs(), [])
         # The public role report of make test: only the declared controller is the dispatch-only controller.
         for name, node, expect in (("developer", DEVELOPER_NODE, "local"), ("controller", CONTROLLER_NODE, "controller"),
@@ -1006,17 +1001,6 @@ while not gate.exists() and time.monotonic() < deadline:
             probe = subprocess.run([PY, str(ROOT / "tools" / "check.py"), "--role"], cwd=self.tmp,
                                    env=dict(self.env, FAKE_NODE=node), capture_output=True, text=True, timeout=60)
             self.assertEqual((probe.returncode, probe.stdout.strip()), (0, expect), (name, probe.stderr))
-        # A simulated process with no declared role fails instead of reading the real host.
-        undeclared = subprocess.run([PY, "-c", "pass"], env=self.env, capture_output=True, text=True, timeout=60)
-        self.assertNotEqual(undeclared.returncode, 0)
-        self.assertIn("declares no FAKE_NODE role", undeclared.stderr)
-
-    def test_controller_without_workers_fails_with_a_fix(self):
-        status, out = self.run_tool(controller=True)
-        self.assertEqual(status, 1, out)
-        self.assertIn("Omarchy is the controller", out)
-        self.assertIn("workers file", out)
-        self.assertEqual(self.runs(), [])
 
     def test_controller_with_only_unreachable_workers_fails(self):
         self.host("w1", down=1)

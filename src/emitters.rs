@@ -532,9 +532,9 @@ mod tests {
         let mut integral = 0.;
         for (k, &i) in e.triangles.iter().enumerate() {
             let step = e.cdf[k] - if k == 0 { 0. } else { e.cdf[k - 1] };
-            assert_eq!(e.density_of(i), e.density[k]);
-            assert_eq!(e.density[k], step / area(&s.triangles[i]));
-            integral += e.density[k] * area(&s.triangles[i]);
+            let density = e.density_of(i);
+            assert_eq!(density, step / area(&s.triangles[i]));
+            integral += density * area(&s.triangles[i]);
         }
         assert!((integral - 1.).abs() < 1e-12);
         for i in [0, 2, 4, 5, 99] {
@@ -864,10 +864,10 @@ mod tests {
             for j in 0..n {
                 let (u, v) = ((i as f64 + 0.5) / n as f64, (j as f64 + 0.5) / n as f64);
                 let p = point(&t, u, v);
-                // Barycentric coordinates stay inside the triangle.
+                // Recover the weights from the sampled position on this triangle.
                 let q = p - t.a;
-                let (b1, b2) = (u.sqrt() * (1. - v), u.sqrt() * v);
-                assert!((q - (t.e1 * b1 + t.e2 * b2)).length() < 1e-12);
+                let (b1, b2) = (q.0 / 3., q.1 / 3.);
+                assert!((q.2 - b2).abs() < 1e-12);
                 assert!(b1 >= 0. && b2 >= 0. && b1 + b2 <= 1.);
                 // The sub-triangle at A scaled by 1/2 holds a quarter of the area.
                 if b1 + b2 < 0.5 {

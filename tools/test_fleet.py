@@ -17,6 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import check, hrid, test_status, test_workers  # noqa: E402
 
+# These frozen renders dominate the CPU suite. Everything else, including new
+# checks and the scene catalog, belongs to the main CI job automatically.
+CI_GROUPS = {
+    "glass": {"glass-parity", "glass-paths", "glass-points"},
+    "clamp": {"clamp-paths", "clamp-selection"},
+}
+
 
 def say(line):
     print(line, flush=True)
@@ -47,14 +54,18 @@ def local_backends(args, failures):
 def run_local(backend, args, built, results, folder, save):
     if args.plan or args.verbose:
         say(f"Local {backend}")
+    _, builds, checks = check.backend_plan(backend)
+    if args.ci_group:
+        groups = {name: group for group, names in CI_GROUPS.items() for name in names}
+        checks = [step for step in checks if groups.get(step.name, "main") == args.ci_group]
+        if not checks:
+            raise ValueError(f"empty CI group: {args.ci_group}")
     if args.plan:
-        _, builds, checks = check.backend_plan(backend)
         for step in builds + checks:
             say(f"  {step.name}: {' '.join(step.cmd)}")
         built.append(backend)
         return 0
 
-    _, builds, checks = check.backend_plan(backend)
     results[backend] = {step.name: "not run" for step in builds + checks}
 
     logs = folder / backend
@@ -85,7 +96,9 @@ def run_local(backend, args, built, results, folder, save):
         return Counter(results[backend].values())
 
     with check.progress(lambda: f"Local {backend}: {counts()['pass']} passed, {counts()['fail']} failed"):
-        status = check.execute("test", backend=backend, strict=args.strict, verbose=args.verbose, runner=run, env=env)
+        names = [step.name for step in checks] if args.ci_group else ()
+        status = check.execute("test", names, backend=backend, strict=args.strict, verbose=args.verbose,
+                               runner=run, env=env)
     totals = counts()
     summary = f"{totals['pass']} passed, {totals['fail']} failed"
     if status and not totals["fail"]:
@@ -136,6 +149,13 @@ def run(args, folder):
         if args.verbose:
             say(f"Test reports: {folder}")
         workers.extend(["--report", str(report)])
+    if args.ci_group in CI_GROUPS:
+        status = run_local("cpu", args, built, local_results, folder, save)
+        if status:
+            failures.append("local cpu")
+        save("excluded", "fail" if status else "pass")
+        return status
+
     # The JSON report supplies the totals. Keep the worker transcript on disk
     # and let errors and long-running progress through immediately on stderr.
     transcript = nullcontext() if args.plan or args.verbose else (folder / "workers.log").open("w")
@@ -222,7 +242,12 @@ def main():
     parser.add_argument("--plan", "--list", action="store_true", help="list potential checks without probing or rendering")
     parser.add_argument("-v", "--verbose", action="store_true", help="show individual checks, worker diagnostics and scene batches")
     parser.add_argument("--strict", action="store_true", help="fail on missing local test prerequisites")
+    parser.add_argument("--ci-group", choices=["main", *CI_GROUPS],
+                        help="run one CPU CI group (only main includes workers and public scenes)")
     args = parser.parse_args(sys.argv[2:] if start else sys.argv[1:])
+    if args.ci_group and (args.backend != "cpu" or args.fixture or args.scene or args.device
+                          or check.role() == "controller"):
+        parser.error("--ci-group requires a local --backend cpu run without other selectors")
     if args.scene:
         try:
             ids = (ROOT / "corpus/broad.txt").read_text().splitlines()
