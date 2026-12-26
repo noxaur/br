@@ -350,6 +350,8 @@ class Farm:
                                                         str(meta.get("build"))))
             row["folder"] = case.name
             row["farm_replay"] = row.get("replay", "") + " --farm --device " + device
+            if self.args.farm_only:
+                row["farm_replay"] += " --farm-only"
             if self.args.farm_metal:
                 row["farm_replay"] += " --farm-metal"
             if problem:

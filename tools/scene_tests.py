@@ -348,6 +348,7 @@ def matrix(args, ids, groups, core, out, report, blends, log):
                                            for f in files)):
                             problems.append(f"{key} {row['backend']}: missing exact replay")
                     missing_runner = status == "skipped" and (row.get("stage") == "render"
+                                                               or (args.farm_only and row.get("stage") == "route")
                                                                or row.get("detail") == "Blender unavailable")
                     if missing_runner or status in ("timeout", "error") or ((strict or key in required) and status != "pass"):
                         problems.append(f"{key} {row['backend']}: {status} {row.get('detail', '')}")
