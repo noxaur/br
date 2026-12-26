@@ -47,10 +47,12 @@ def read_arrays(package, record, wanted=None):
     out = {}
     for entry in record["arrays"]:
         key = (entry["name"], entry["domain"])
+        # Slice even unused attributes so malformed offsets still fail export.
+        raw = data[entry["offset"]:entry["offset"] + entry["nbytes"]]
         if wanted is not None and key not in wanted:
             continue
         values = array.array(CODES[entry["dtype"]])
-        values.frombytes(data[entry["offset"]:entry["offset"] + entry["nbytes"]])
+        values.frombytes(raw)
         if sys.byteorder == "big" and entry["dtype"] != "?":
             values.byteswap()
         out[key] = values
