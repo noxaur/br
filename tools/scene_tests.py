@@ -54,19 +54,49 @@ def routes(backends):
         yield here, []
 
 
-def index(key):
+def indexer_digest():
+    digest = hashlib.sha256(sys.version.encode())
+    for script in ("ingest.py", "ingest_blend.py", "scene_tests.py"):
+        digest.update((ROOT / "tools" / script).read_bytes())
+    return digest.hexdigest()
+
+
+def index_signature(indexer, sources):
+    """Bind the saved summaries to the indexer that produced them."""
+    return hashlib.sha256(indexer.encode() + json.dumps(sources, sort_keys=True).encode()).hexdigest()
+
+
+def previous_sources(folder, indexer):
+    if not folder:
+        return {}
+    report = json.loads((folder / "report.json").read_bytes())
+    if not isinstance(report, dict) or not isinstance(report.get("sources"), dict):
+        raise ValueError("expected a matrix report for --reuse-index")
+    sources = report["sources"]
+    if report.get("index_sha256") != index_signature(indexer, sources):
+        print("Previous index unavailable or changed, indexing all sources", file=sys.stderr)
+        return {}
+    return sources
+
+
+def index(key, previous):
     """Account for source bytes even when the scene has no usable camera or references."""
     try:
         path = catalog.fetch(key, offline=True)
+        # Always recheck the catalog pin and actual bytes. Never reuse a failed scan.
+        with path.open("rb") as stream:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        saved = previous.get(key)
+        if (isinstance(saved, dict) and "error" not in saved and saved.get("path") == path.name
+                and saved.get("sha256") == digest.hexdigest() and saved.get("size") == path.stat().st_size):
+            return saved
         proc = subprocess.run([sys.executable, ROOT / "tools/ingest.py", "index", path],
                               capture_output=True, text=True, timeout=180)
         if proc.returncode:
             return dict(error=proc.stderr[-500:] or f"index exited {proc.returncode}")
         file, = json.loads(proc.stdout)["files"]
-        with path.open("rb") as stream:
-            digest = hashlib.sha256()
-            for chunk in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(chunk)
         if (file["sha256"] != digest.hexdigest() or file["size"] != path.stat().st_size
                 or file["covered_bytes"] != file["decoded_bytes"] or file["decoded_bytes"] <= 0):
             return dict(error="incomplete source byte coverage")
@@ -285,15 +315,26 @@ def matrix(args, ids, groups, core, out, report, blends, log):
     required, strict = set(report["required"]), report["strict"]
     backends = report["settings"]["backend"]
     problems = report["problems"]
+    indexer = indexer_digest()
+    previous = previous_sources(args.reuse_index, indexer)
     unavailable = catalog.prepare(ids, offline=args.offline)
     report["unavailable"] = unavailable
     for key, why in unavailable.items():
         problems.append(f"{key}: {why}")
+    reused = 0
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for key, info in zip(blends, pool.map(index, blends)):
+        for key, info in zip(blends, pool.map(lambda key: index(key, previous), blends)):
+            if info is previous.get(key):
+                reused += 1
             report["sources"][key] = info
             if "error" in info:
                 problems.append(f"{key}: {info['error']}")
+    if indexer_digest() != indexer:
+        raise ValueError("indexer changed during source scan, rerun the matrix")
+    report["index_sha256"] = index_signature(indexer, report["sources"])
+    report["reused_indexes"] = reused
+    if args.verbose and args.reuse_index:
+        print(f"Reused {reused}/{len(blends)} verified source indexes", flush=True)
     valid = [v for v in report["sources"].values() if "error" not in v]
     if args.verbose:
         print(f"Indexed {len(valid)}/{len(blends)} Blender sources, "
@@ -425,6 +466,8 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=BACKENDS)
     parser.add_argument("-v", "--verbose", action="store_true", help="stream batch and scene details")
     parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--reuse-index", type=Path, metavar="RUN",
+                        help="reuse verified source indexes from a trusted matrix directory")
     parser.add_argument("--offline", action="store_true", help="verify only cached inputs")
     parser.add_argument("ids", nargs="*")
     try:
