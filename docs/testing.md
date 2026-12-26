@@ -35,18 +35,6 @@ Scenes run in batches through `tools/corpus.py`, and each scene's folder moves i
 - [Workflow tests](../tests/workflow/) cover job dispatch and recovery.
 - `make ingestion` runs the seeded preservation, replay and corruption tests.
 
-## Reproduce a CPU CI job
-
-On a local rendering host, run `./br test --backend cpu --ci-group main --verbose`.
-Substitute `glass` for the glass and transmission renders and the offline corpus farm test.
-Each group builds the CPU renderer. The `main` job runs all other checks, including new ones,
-and handles workers and public scenes. CI follows it with `make build/br-tui` and
-`python3 tests/tui_smoke.py`. CI sets `BR_TEST_RETRY_DOWNLOADS=1` to retry unavailable
-scene inputs once with two connections. Offline runs never fetch inputs.
-
-Omit `--ci-group` for the full local run. Use `--plan` to inspect the assignment.
-See the [test audit](test-audit.md) for regressions to preserve when consolidating cases.
-
 ## Start and follow a run
 
 ```sh
@@ -156,3 +144,20 @@ it received writes and the strict Metal fixture completed with the old cache
 still aside. The separate `com.apple.metal.aside-parity100-20261218` directory
 measured 657 MiB and its latest file modification was December 18. It can be
 removed during owner-approved cleanup. Restoring it would replace newer state.
+
+## GitHub Actions
+
+The `check` workflow runs the CPU plan in parallel. `python3 tools/ci.py --list` shows
+where each local check runs. The farm and unit jobs start alongside the scene
+catalog and the Rust build. The render jobs share the executable built from this
+revision. A new CPU check runs in the general job unless assigned elsewhere.
+
+To reproduce a render job locally, run `make build/br` first, then for example
+`python3 tools/ci.py --run glass`. The command uses the existing binary. Rebuild
+after changing Rust code. The scene job runs `python3 tools/test_workers.py --all --verbose`
+and `python3 tools/scene_tests.py --verbose` on a host without workers or Blender.
+Use `./br test` for a full local run, including live checks where available.
+
+CI sets `BR_TEST_RETRY_DOWNLOADS=1` for the scene job to retry unavailable inputs
+once with two connections. Offline runs never fetch inputs. See the
+[test audit](test-audit.md) for regressions to preserve when combining cases.

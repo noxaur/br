@@ -524,7 +524,8 @@ def jobs_from_env(env):
     return jobs
 
 
-def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=(), backend=None):
+def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, out=sys.stderr, gpus=(), backend=None,
+            steps=None):
     """Run the plan for mode. Return the exit status. runner(check, env) is injectable for tests.
 
     gpus lists make test's GPU backends; None detects them from BR_TEST_GPU and this machine."""
@@ -545,7 +546,7 @@ def execute(mode, names=(), strict=False, verbose=False, env=None, runner=run, o
             for line in failures:
                 say(line)
             return 1
-    preflight, builds, checks = backend_plan(backend) if backend else plan(mode, gpus or ())
+    preflight, builds, checks = steps or (backend_plan(backend) if backend else plan(mode, gpus or ()))
     if names:
         checks = [c for c in checks if c.name in names]
         if mode == "test":

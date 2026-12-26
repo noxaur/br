@@ -1,9 +1,6 @@
-# Fast CPU-only regression checks. Blender exporter checks are skipped here because runners lack Blender 5.3;
-# run make check locally for those and the Cycles comparisons. No job needs CUDA or a GPU.
-# make test includes the public black-box smoke tests (tests/blackbox.py and tests/camera_shift.py on build/br)
-# and the Sun, Sun visibility and water gates; without Blender, Sun runs its frozen Cycles controls, Sun
-# visibility its renderer properties, and water is skipped, each listed by --verbose. Seeds are fixed, so
-# every failure replays from its log line; only the extended cases draw a seed, which the log prints.
+# GPU-free checks. Each CPU check from br test runs in one job (python tools/ci.py --list).
+# Blender 5.3 is absent on these runners. The verbose logs distinguish frozen
+# controls from skipped live comparisons. Run make check locally for both.
 # Run this workflow by hand with "extended" to add the longer generated and fuzz cases for one seed. A weekly
 # scheduled run on the default branch does the same with a seed drawn from the date, printed in the log, and
 # uploads any failure records for replay.
@@ -45,53 +42,120 @@ jobs:
             build/corpus/cache
             build/corpus/pointers
           key: scenes-v1-${{ runner.os }}-${{ hashFiles('corpus/sources.json', 'corpus/broad.txt') }}
-      # Resume a partial cold download once with fewer connections. Both passes
-      # verify the pins, and no failed test or comparison is retried.
       - if: steps.scenes.outputs.cache-hit != 'true'
         run: python3 tools/corpus_catalog.py prepare || python3 tools/corpus_catalog.py prepare --jobs 2
-  cpu:
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [main, glass]
-    if: github.event_name != 'push' || github.ref_name == 'main'
+  build:
+    if: &run-tests github.event_name != 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      renderer: ${{ steps.digest.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: ${{ matrix.group == 'main' && 'pip' || '' }}
-          cache-dependency-path: .github/workflows/check.yml
-      - if: matrix.group == 'main'
-        run: python -m pip install numpy pyte==0.8.2
-      # rustup installs the toolchain, rustfmt and clippy pinned in rust-toolchain.toml.
+      - id: plan
+        run: |
+          matrix=$(python tools/ci.py --matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - run: rustup toolchain install
-      # Only main builds the TUI. Let it publish the complete cache on a cold run.
       - uses: actions/cache@v4
-        if: matrix.group == 'main'
-        with: &cargo-cache
+        with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tui/Cargo.lock') }}
-      - uses: actions/cache/restore@v4
-        if: matrix.group != 'main'
-        with: *cargo-cache
-      # The catalog verifies restored inputs against their pins on every run.
-      - uses: actions/cache@v4
-        if: matrix.group == 'main'
-        with: *scene-cache
-      # --verbose lists the skipped Blender checks so the log shows what CI did not cover.
-      # Exercise the CPU build with a broken CUDA override as part of the required build.
-      - run: make test BACKEND=cpu TEST_FLAGS="--ci-group ${{ matrix.group }} --verbose"
+      # A CPU build must work even when a configured CUDA compiler is unavailable.
+      - run: python tools/ci.py --run build
         env:
           NVCC: /nonexistent/bin/nvcc
+      # Build cache and artifact storage have separate quotas. Verify the exact
+      # executable in each consumer, even on a cache hit from another run.
+      - id: digest
+        run: echo "sha256=$(sha256sum build/br | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v4
+        with:
+          key: renderer-${{ runner.os }}-${{ runner.arch }}-${{ steps.digest.outputs.sha256 }}
+          path: build/br
+
+  # These jobs need no renderer. Start even a cold catalog download at checkout.
+  scenes:
+    if: *run-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - &python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/check.yml
+      - run: python -m pip install numpy
+      - uses: actions/cache@v4
+        with: *scene-cache
+      - run: python tools/test_workers.py --all --verbose
+      - run: python tools/scene_tests.py --verbose
+        env:
           BR_TEST_RETRY_DOWNLOADS: "1"
+
+  offline:
+    if: *run-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [farm, unit]
+    steps:
+      - uses: actions/checkout@v4
+      - *python
+      - run: python -m pip install numpy pyte==0.8.2
+      - if: matrix.group == 'unit'
+        run: rustup toolchain install
+      - run: python tools/ci.py --run "${{ matrix.group }}"
+
+  cpu:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - *python
+      - run: python -m pip install numpy
+      - uses: actions/cache/restore@v4
+        id: renderer
+        with:
+          key: renderer-${{ runner.os }}-${{ runner.arch }}-${{ needs.build.outputs.renderer }}
+          path: build/br
+      - if: steps.renderer.outputs.cache-hit == 'true'
+        env:
+          SHA256: ${{ needs.build.outputs.renderer }}
+        run: echo "$SHA256  build/br" | sha256sum --check
+      - if: steps.renderer.outputs.cache-hit != 'true'
+        run: make build/br
+      - if: matrix.group == 'quality'
+        run: |
+          rustup toolchain install
+          python -m pip install pyte==0.8.2
+      - if: matrix.group == 'quality'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: quality-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tui/Cargo.lock') }}
+      - run: python tools/ci.py --run "${{ matrix.group }}"
       - name: Check the interactive CPU preview in a pseudo-terminal
-        if: matrix.group == 'main'
+        if: matrix.group == 'quality'
         run: |
           make build/br-tui
           python tests/tui_smoke.py
@@ -100,7 +164,7 @@ jobs:
       # The seed input is untrusted: accept only digits, then pass it to make through the environment.
       - name: Validate extended seed
         id: seed
-        if: matrix.group == 'main' && (github.event_name == 'schedule' || inputs.extended)
+        if: matrix.group == 'smoke' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended))
         env:
           SEED_INPUT: ${{ inputs.seed }}
         run: |
@@ -115,22 +179,26 @@ jobs:
           echo "extended black-box seed $seed"
           echo "value=$seed" >> "$GITHUB_OUTPUT"
       - name: Extended black-box cases
-        if: matrix.group == 'main' && (github.event_name == 'schedule' || inputs.extended)
+        if: matrix.group == 'smoke' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended))
         env:
           SEED: ${{ steps.seed.outputs.value }}
-        run: make blackbox-extended ARTIFACTS=build/blackbox-failures
+        run: make blackbox-extended BR=./build/br ARTIFACTS=build/blackbox-failures
       - name: Upload black-box failures
-        if: failure()
+        if: ${{ failure() }}
         uses: actions/upload-artifact@v4
         with:
-          name: blackbox-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
+          name: blackbox-failures-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/blackbox-failures
           if-no-files-found: ignore
 
-  # Keep the single required check green only when every group passed.
+  # Keep one stable status for consumers. A skipped dependency is not a pass.
   test:
-    needs: cpu
-    if: ${{ !cancelled() && needs.cpu.result != 'skipped' }}
+    if: always() && (github.event_name != 'push' || github.ref_name == 'main')
+    needs: [build, scenes, offline, cpu]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - run: test "${{ needs.cpu.result }}" = success
+      - name: Require every suite
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'all(. == "success")' <<< "$RESULTS"

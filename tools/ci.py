@@ -1,0 +1,73 @@
+"""Partition the br test CPU plan across GitHub Actions runners."""
+import argparse
+import json
+import os
+import sys
+
+import check
+
+
+# Only the build job compiles the release renderer. These checks can run
+# without it, starting at the same time as the build.
+INDEPENDENT = {
+    "build": set(),
+    "farm": {"corpus-farm", "corpus-reverse", "scene-tests", "corpus-catalog", "corpus-cli", "corpus-bias"},
+    "unit": {"unit", "regression-tools", "silhouette"},
+}
+# Isolate the expensive frozen comparisons. New CPU checks automatically
+# join the general shard, including checks with a Blender-free fallback.
+RENDER = {
+    "quality": {"format", "clippy"},
+    "glass-paths": {"glass-paths"},
+    "glass": {"glass-points", "glass-parity"},
+    "clamp-paths": {"clamp-paths"},
+    "clamp-selection": {"clamp-selection"},
+    "materials": {"transmission", "coat", "hair", "portal-mirror", "portal-mix", "portal-emission"},
+    "smoke": {"cli-args", "blackbox", "camera-shift", "dense", "cycles-correctness", "water-paths"},
+    "general": set(),
+}
+
+
+def partition():
+    _, builds, checks = check.backend_plan("cpu")
+    groups = INDEPENDENT | RENDER
+    owners = {}
+    for group, names in groups.items():
+        for name in names:
+            if name in owners:
+                sys.exit(f"duplicate CI assignment for {name}")
+            owners[name] = group
+    unknown = owners.keys() - {step.name for step in checks}
+    if unknown:
+        sys.exit(f"unknown CPU checks in CI: {sorted(unknown)}")
+    result = {group: [] for group in groups}
+    for step in checks:
+        result[owners.get(step.name, "general")].append(step)
+    return builds, result
+
+
+def main():
+    builds, groups = partition()
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--matrix", action="store_true", help="print the render job names as JSON")
+    mode.add_argument("--list", action="store_true", help="print each job and its CPU checks")
+    mode.add_argument("--run", choices=groups, metavar="JOB", help="run one job, using build/br for render jobs")
+    args = parser.parse_args()
+    if args.matrix:
+        print(json.dumps(list(RENDER)))
+        return 0
+    if args.list:
+        for group, steps in groups.items():
+            for step in (builds if group == "build" else []) + steps:
+                print(group, step.name)
+        return 0
+    if args.run in RENDER and not os.access("build/br", os.X_OK):
+        parser.error("build/br is missing or not executable; run make build/br first")
+    steps = ([], builds if args.run == "build" else [], groups[args.run])
+    with check.progress(lambda: f"Running {args.run}"):
+        return check.execute("test", steps=steps, verbose=True, env=dict(os.environ, BR_CHECK_JOBS="2"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
