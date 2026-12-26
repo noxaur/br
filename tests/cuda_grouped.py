@@ -177,6 +177,8 @@ def test_sphere(exe, tmp, out, render_frame):
     for name, text in (
         ("outside", source),
         ("inside", source.replace("point 0 0 2", "point 0 0 .5")),
+        ("center", source.replace("50\n", "50 pixel_jitter offset 0 0\n")
+                         .replace("point 0 0 2", "point 0 0 .0001")),
         ("disk", source.replace(" sphere", "")),
         ("nomis", source.replace(" sphere", " sphere nomis")),
         ("diffuse", source.replace(" principled 0 .5", "")),
@@ -190,6 +192,13 @@ def test_sphere(exe, tmp, out, render_frame):
             if not any(pixels(ref)) or err > 1e-4:
                 raise AssertionError(f"{scene.name} seed={seed} {accel}: expected nonblack "
                                      f"exhaustive and matching grouped, relative L2 {err:.4g}")
+            if name == "center":
+                # Both modes used to drop the direct sample at the central
+                # pixel. The entire floor sees uniform radiance in this case.
+                rgb = pixels(frame)
+                mean = sum(rgb) / len(rgb)
+                if min(rgb) < .9 * mean:
+                    raise AssertionError(f"{scene.name} seed={seed} {accel}: min {min(rgb)}, mean {mean}")
         print(f"PASS grouped sphere {name} (linear and bvh)")
 
 

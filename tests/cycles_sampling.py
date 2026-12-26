@@ -281,6 +281,15 @@ def check(args, folder):
             mean = sum(sum(pixel) for pixel in pixels) / (3 * len(pixels))
             assert abs(mean - expected) < .005 * expected, (z, mean, expected)
 
+        # A uniform sphere fills the same solid angle everywhere inside it.
+        # Center the pixel and move the light through both backends' replay
+        # positions. At exact coincidence the direct sample must still exist.
+        centered = source.replace("50\n", "50 pixel_jitter offset -.5 -.5\n")
+        for z in ("1e-7", ".0001", ".00011"):
+            scene = centered.replace("point 0 0 2", "point 0 0 " + z)
+            pixel, = renderer(scene, 1, 1, 1024, 2, 37)
+            assert all(abs(c - .19503411) < .001 for c in pixel), (z, pixel)
+
     for name in CASES:
         frozen = render(name, 129, 23, 2, 1)
         for i, expected in zip((0, 19, 48, 76), FROZEN[name], strict=True):

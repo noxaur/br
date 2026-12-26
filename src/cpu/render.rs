@@ -663,7 +663,7 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool, cycles: bool)
     let mut projection = 1.;
     let mut solid = None;
     match l.shape {
-        Shape::Point | Shape::Spot if l.sphere && w.dot(w) > 0. => {
+        Shape::Point | Shape::Spot if l.sphere => {
             // Cycles samples the cone a sphere subtends, or every direction from inside it.
             // The projection keeps intensity * projection / t^2 equal to radiance / pdf.
             let (r2, d2) = (l.radius * l.radius, w.dot(w));
@@ -685,13 +685,18 @@ fn lamp_target(l: &Light, o: V, u: f64, v: f64, solid_angle: bool, cycles: bool)
                 d * cosine + root
             };
             projection = spread * t * t / r2;
+            // At the center every axis gives the same uniform 4π proposal.
+            let axis = if d2 > 0. {
+                w * d.recip()
+            } else {
+                V(0., 0., 1.)
+            };
             w = if let Some((x, y)) = disk {
-                let axis = w * d.recip();
                 let a = crate::cycles_sampling::tangent(axis);
                 let scale = (spread * 0.5 * (1. + cosine)).sqrt();
                 (axis * cosine + (a * x + axis.cross(a) * y) * scale) * t
             } else {
-                direction_about(w * d.recip(), cosine, v) * t
+                direction_about(axis, cosine, v) * t
             };
         }
         Shape::Point | Shape::Spot if l.radius > 0. && w.dot(w) > 0. => {
