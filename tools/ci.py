@@ -19,8 +19,8 @@ INDEPENDENT = {
 RENDER = {
     "quality": {"format", "clippy"},
     "glass-paths": {"glass-paths"},
-    "glass": {"glass-points", "glass-parity"},
-    "clamp-paths": {"clamp-paths"},
+    "glass": {"glass-points"},
+    "clamp-paths": {"clamp-paths", "glass-parity"},
     "clamp-selection": {"clamp-selection"},
     "materials": {"transmission", "coat", "hair", "portal-mirror", "portal-mix", "portal-emission"},
     "smoke": {"cli-args", "blackbox", "camera-shift", "dense", "cycles-correctness", "water-paths"},
@@ -46,6 +46,14 @@ def partition():
     result = {group: [] for group in groups}
     for step in checks:
         result[owners.get(step.name, "general")].append(step)
+    # Share the 23 comparisons with two shorter jobs. Keep each pair of
+    # seeds together and spread adjacent roulette cases across the jobs.
+    clamp = next(step for step in result["clamp-paths"] if step.name == "clamp-paths")
+    result["clamp-paths"].remove(clamp)
+    destinations = ("smoke", "general", "clamp-paths")
+    for index, group in enumerate(destinations, 1):
+        shard = f"{index}/{len(destinations)}"
+        result[group].append(clamp._replace(cmd=[*clamp.cmd, "--shard", shard]))
     return builds, result
 
 
@@ -63,7 +71,8 @@ def main():
     if args.list:
         for group, steps in groups.items():
             for step in (builds if group == "build" else []) + steps:
-                print(group, step.name)
+                detail = step.cmd[-1:] if step.name == "clamp-paths" else []
+                print(group, step.name, *detail)
         return 0
     if args.run in RENDER and not os.access("build/br", os.X_OK):
         parser.error("build/br is missing or not executable; run make build/br first")
