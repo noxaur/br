@@ -40,12 +40,12 @@ def partition():
     unknown = owners.keys() - {step.name for step in checks}
     if unknown:
         sys.exit(f"unknown CPU checks in CI: {sorted(unknown)}")
+    # Start the two long checks first. The unit suite can use the CPU
+    # during the synthetic farm's 230 seconds of reconnect waits.
+    checks.sort(key=lambda step: step.name not in {"corpus-farm", "unit"})
     result = {group: [] for group in groups}
     for step in checks:
         result[owners.get(step.name, "general")].append(step)
-    # Start the two long checks first. The unit suite can use the CPU
-    # during the synthetic farm's 230 seconds of reconnect waits.
-    result["offline"].sort(key=lambda step: step.name not in {"corpus-farm", "unit"})
     return builds, result
 
 
