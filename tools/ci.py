@@ -19,8 +19,8 @@ INDEPENDENT = {
 RENDER = {
     "quality": {"format", "clippy"},
     "glass-paths": {"glass-paths"},
-    "glass": {"glass-points", "glass-parity"},
-    "clamp-paths": {"clamp-paths"},
+    "glass": {"glass-points"},
+    "clamp-paths": {"clamp-paths", "glass-parity"},
     "clamp-selection": {"clamp-selection"},
     "materials": {"transmission", "coat", "hair", "portal-mirror", "portal-mix", "portal-emission"},
     "smoke": {"cli-args", "blackbox", "camera-shift", "dense", "cycles-correctness", "water-paths"},
@@ -45,8 +45,8 @@ def partition():
         result[owners.get(step.name, "general")].append(step)
     # Share the 23 comparisons with two shorter jobs. Keep each pair of
     # seeds together and spread adjacent roulette cases across the jobs.
-    clamp, = result["clamp-paths"]
-    result["clamp-paths"] = []
+    clamp = next(step for step in result["clamp-paths"] if step.name == "clamp-paths")
+    result["clamp-paths"].remove(clamp)
     destinations = ("smoke", "general", "clamp-paths")
     for index, group in enumerate(destinations, 1):
         shard = f"{index}/{len(destinations)}"
