@@ -48,7 +48,7 @@ jobs:
       # Resume a partial cold download once with fewer connections. Both passes
       # verify the pins, and no failed test or comparison is retried.
       - if: steps.scenes.outputs.cache-hit != 'true'
-        run: &prepare-scenes python3 tools/corpus_catalog.py prepare || python3 tools/corpus_catalog.py prepare --jobs 2
+        run: python3 tools/corpus_catalog.py prepare || python3 tools/corpus_catalog.py prepare --jobs 2
   cpu:
     strategy:
       fail-fast: false
@@ -68,25 +68,28 @@ jobs:
         run: python -m pip install numpy pyte==0.8.2
       # rustup installs the toolchain, rustfmt and clippy pinned in rust-toolchain.toml.
       - run: rustup toolchain install
+      # Only main builds the TUI. Let it publish the complete cache on a cold run.
       - uses: actions/cache@v4
-        with:
+        if: matrix.group == 'main'
+        with: &cargo-cache
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tui/Cargo.lock') }}
+      - uses: actions/cache/restore@v4
+        if: matrix.group != 'main'
+        with: *cargo-cache
       # The catalog verifies restored inputs against their pins on every run.
       - uses: actions/cache@v4
-        id: scenes
         if: matrix.group == 'main'
         with: *scene-cache
-      - if: matrix.group == 'main' && steps.scenes.outputs.cache-hit != 'true'
-        run: *prepare-scenes
       # --verbose lists the skipped Blender checks so the log shows what CI did not cover.
       # Exercise the CPU build with a broken CUDA override as part of the required build.
       - run: make test BACKEND=cpu TEST_FLAGS="--ci-group ${{ matrix.group }} --verbose"
         env:
           NVCC: /nonexistent/bin/nvcc
+          BR_TEST_RETRY_DOWNLOADS: "1"
       - name: Check the interactive CPU preview in a pseudo-terminal
         if: matrix.group == 'main'
         run: |

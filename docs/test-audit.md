@@ -43,6 +43,10 @@ The inventory counted 475 named Python methods, 41 Rust tests and 190 Python scr
 or helper families. A family can generate many cases. Of those 706 entries, 36 were
 flagged above, 651 kept, 11 trimmed and eight named methods removed or consolidated.
 
+Two of the 651 kept tests also caught a problem during this change. In
+`workflow/test_job_worker.py`, grouped lights and stopped CUDA renders both picked up the
+CPU build's deliberately invalid `NVCC`. The simulated CUDA workers now use their own tools.
+
 - Two no-worker cases now share the declared-role check. The required CPU build uses
   an invalid `NVCC` instead of compiling another binary just for that assertion.
 - Dropped a test of a fake PATH builder, a live host result-shape check, two checks of
