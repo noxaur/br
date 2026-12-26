@@ -3,6 +3,7 @@
 """Live Blender scenes for Cycles parity: build, render with Cycles, export, render with br, compare.
 
   python3 tests/cycles_live.py build/br [--blender blender] [--only TEXT] [--keep DIR] [--seed N] [--list]
+  python3 tests/cycles_live.py build/br --replay DIR [--only TEXT]
 
 Each case builds a small public scene in Blender 5.3 (factory settings), renders it with Cycles on the CPU,
 exports it with tools/export_blender.py and renders the export through the br CLI. Only observable outputs are
@@ -13,6 +14,7 @@ a block passes when |br - Cycles| <= abs + rel |Cycles|, with the tolerances of 
 Run as `blender -b --factory-startup -P tests/cycles_live.py -- DIR CASE` to build one case.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -1700,14 +1702,76 @@ def compare(spec, cycles, br):
     return worst, mean(br), mean(cycles)
 
 
+def prepare(args, root, name, spec):
+    subprocess.run([args.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", __file__,
+                    "--", str(root), name, str(args.seed)], check=True, stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=1800)
+    scene = root / f"{name}.br"
+    log = subprocess.run([args.blender, "-b", str(root / f"{name}.blend"), "--python-exit-code", "1",
+                          "-P", args.exporter, "--", str(scene)], check=True, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=1800).stderr
+    warnings = [line for line in log.splitlines() if "export_blender: warning:" in line]
+    records = scene.read_text().splitlines()
+    if spec["warn"] and not any(spec["warn"] in w for w in warnings):
+        raise AssertionError("expected a warning containing %r, got %s" % (spec["warn"], warnings))
+    if not spec["warn"] and warnings:
+        raise AssertionError("unexpected warnings: %s" % warnings)
+    for prefix in spec["records"]:
+        if not any(r.startswith(prefix) for r in records):
+            raise AssertionError("no %r record exported" % prefix)
+    if name.startswith("ellipse-"):
+        lights = [r.split() for r in records if r.startswith("ellipse ")]
+        if len(lights) != 1 or ("nomis" in lights[0]) != name.endswith("-no-mis"):
+            raise AssertionError(f"wrong ellipse MIS setting for {name}: {lights}")
+    for prefix in spec["absent"]:
+        if any(r.startswith(prefix) for r in records):
+            raise AssertionError("unexpected %r record exported" % prefix)
+
+
+def fingerprints(root, name):
+    return [hashlib.sha256((root / f"{name}.{suffix}").read_bytes()).hexdigest()
+            for suffix in ("br", "cycles.json")]
+
+
+def restore(args, root, names, suite):
+    """Only replay pairs that passed the live exporter checks. Never write into the original run."""
+    data = json.loads((args.replay / "cycles-live.json").read_text())
+    if not isinstance(data, dict) or data.get("suite") != suite or type(data.get("seed")) is not int:
+        raise ValueError("different or invalid Cycles suite, run live again")
+    if args.seed is not None and args.seed != data["seed"]:
+        raise ValueError(f"saved seed is {data['seed']}")
+    args.seed = data["seed"]
+    pairs = data.get("pairs")
+    if not isinstance(pairs, dict) or not pairs or pairs.keys() - CASES.keys():
+        raise ValueError("invalid or empty replay set")
+    if not args.only:
+        names = [name for name in names if pairs.get(name)]
+        if not names:
+            raise ValueError("no saved pairs passed export checks")
+        missing = [name for name in pairs if not pairs[name]]
+        if missing:
+            print("No saved pair after export checks for " + ", ".join(missing), file=sys.stderr)
+    for name in names:
+        if not pairs.get(name):
+            raise ValueError(f"no saved pair for {name}")
+        for suffix in ("br", "cycles.json"):
+            path = args.replay / f"{name}.{suffix}"
+            shutil.copyfile(path, root / path.name)
+        if fingerprints(root, name) != pairs[name]:
+            raise ValueError(f"changed scene or reference for {name}")
+    return names
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("exe", nargs="?")
     p.add_argument("--blender", default="blender")
     p.add_argument("--exporter", default=str(ROOT / "tools/export_blender.py"))
     p.add_argument("--only", action="append", default=[])
-    p.add_argument("--keep", type=Path)
-    p.add_argument("--seed", type=int, default=361)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--keep", type=Path)
+    mode.add_argument("--replay", type=Path, help="rerender saved pairs from --keep without running Blender")
+    p.add_argument("--seed", type=int, help="default 361, or the saved seed on replay")
     p.add_argument("--list", action="store_true")
     p.add_argument("--strict", action="store_true", help="also fail while an open difference remains")
     p.add_argument("--artifacts", type=Path, default=ROOT / "build/blackbox-failures")
@@ -1720,34 +1784,27 @@ def main():
         p.error("give a renderer and at least one matching case")
     root = args.keep or Path(tempfile.mkdtemp(prefix="br-cycles-live-"))
     root.mkdir(parents=True, exist_ok=True)
+    saved = dict.fromkeys(names)
+    suite = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if args.replay:
+        try:
+            names = restore(args, root, names, suite)
+        except (OSError, ValueError) as exc:
+            shutil.rmtree(root, ignore_errors=True)
+            p.error(f"cannot replay: {exc}")
+        print(f"Renderer replay, saved Cycles references at seed {args.seed}", flush=True)
+    elif args.seed is None:
+        args.seed = 361
     failed = []
     for name in names:
         spec = CASES[name]
         detail = ""
         try:
-            subprocess.run([args.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", __file__,
-                            "--", str(root), name, str(args.seed)], check=True, stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=1800)
             scene = root / f"{name}.br"
-            log = subprocess.run([args.blender, "-b", str(root / f"{name}.blend"), "--python-exit-code", "1",
-                                  "-P", args.exporter, "--", str(scene)], check=True, stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=1800).stderr
-            warnings = [line for line in log.splitlines() if "export_blender: warning:" in line]
-            records = scene.read_text().splitlines()
-            if spec["warn"] and not any(spec["warn"] in w for w in warnings):
-                raise AssertionError("expected a warning containing %r, got %s" % (spec["warn"], warnings))
-            if not spec["warn"] and warnings:
-                raise AssertionError("unexpected warnings: %s" % warnings)
-            for prefix in spec["records"]:
-                if not any(r.startswith(prefix) for r in records):
-                    raise AssertionError("no %r record exported" % prefix)
-            if name.startswith("ellipse-"):
-                lights = [r.split() for r in records if r.startswith("ellipse ")]
-                if len(lights) != 1 or ("nomis" in lights[0]) != name.endswith("-no-mis"):
-                    raise AssertionError(f"wrong ellipse MIS setting for {name}: {lights}")
-            for prefix in spec["absent"]:
-                if any(r.startswith(prefix) for r in records):
-                    raise AssertionError("unexpected %r record exported" % prefix)
+            if not args.replay:
+                prepare(args, root, name, spec)
+                if args.keep:
+                    saved[name] = fingerprints(root, name)
             frame = root / f"{name}.pfm"
             proc = subprocess.run([args.exe, str(scene), str(frame), str(spec["size"]), str(spec["size"]),
                                    str(spec["spp"]), str(spec["depth"]), str(args.seed)], stdin=subprocess.DEVNULL,
@@ -1769,7 +1826,12 @@ def main():
         print("%-5s %-28s %s%s" % (status, name, "[%s] " % known if known else "", detail), flush=True)
         if not ok and (not known or args.strict):
             failed.append(name)
+    if args.keep:
+        manifest = dict(suite=suite, seed=args.seed, pairs=saved)
+        (root / "cycles-live.json").write_text(json.dumps(manifest, indent=2) + "\n")
     replay = shlex.join(["python3", "tests/cycles_live.py", str(args.exe), "--seed", str(args.seed)]
+                        + (["--replay", str(args.replay)] if args.replay else [])
+                        + (["--strict"] if args.strict else [])
                         + [x for n in failed for x in ("--only", n)])
     if failed and not args.keep:
         args.artifacts.mkdir(parents=True, exist_ok=True)
