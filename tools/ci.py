@@ -40,23 +40,19 @@ def partition():
     unknown = owners.keys() - {step.name for step in checks}
     if unknown:
         sys.exit(f"unknown CPU checks in CI: {sorted(unknown)}")
-    # Start the two long checks first. The unit suite can use the CPU
-    # during the synthetic farm's 230 seconds of reconnect waits.
+    # Start the farm and both unittest groups first so the unit tests
+    # overlap the simulated worker reconnect waits.
     checks.sort(key=lambda step: step.name not in {"corpus-farm", "unit"})
     result = {group: [] for group in groups}
     for step in checks:
         group = result[owners.get(step.name, "general")]
         if step.name == "unit":
-            # The existing two slots can run separate unittest processes.
             # Reuse the local discovery arguments, including the file pattern.
             if step.cmd[1:4] != ["-m", "unittest", "discover"]:
                 sys.exit("expected unittest discovery for unit")
             for part in ("jobs", "other"):
                 cmd = [step.cmd[0], "tools/ci_unit.py", part, *step.cmd[3:]]
                 group.append(step._replace(name="unit-" + part, cmd=cmd))
-        elif step.name == "corpus-farm":
-            # Start the longest reconnect wait before the shorter checks.
-            group.insert(0, step)
         else:
             group.append(step)
     # Share the 23 comparisons with two shorter jobs. Keep each pair of
@@ -90,8 +86,9 @@ def main():
     if args.run in RENDER and not os.access("build/br", os.X_OK):
         parser.error("build/br is missing or not executable; run make build/br first")
     steps = ([], builds if args.run == "build" else [], groups[args.run])
+    jobs = "3" if args.run == "offline" else "2"
     with check.progress(lambda: f"Running {args.run}"):
-        return check.execute("test", steps=steps, verbose=True, env=dict(os.environ, BR_CHECK_JOBS="2"))
+        return check.execute("test", steps=steps, verbose=True, env=dict(os.environ, BR_CHECK_JOBS=jobs))
 
 
 if __name__ == "__main__":
