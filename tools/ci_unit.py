@@ -3,19 +3,25 @@ import sys
 import unittest
 
 
+def cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from cases(test)
+        else:
+            yield test
+
+
 class Loader(unittest.TestLoader):
     def __init__(self, jobs):
         super().__init__()
         self.jobs = jobs
 
-    def loadTestsFromModule(self, module, *, pattern=None):
-        # Keep module and class fixtures together. Let discovery traverse
-        # packages in both processes, including any new test modules.
-        if not hasattr(module, "__path__"):
-            is_job_test = module.__name__.startswith("workflow.test_job_")
-            if is_job_test != self.jobs:
-                return self.suiteClass()
-        return super().loadTestsFromModule(module, pattern=pattern)
+    def discover(self, *args, **kwargs):
+        # Partition after discovery so package tests and load_tests hooks
+        # participate. Keep each module's classes and fixtures together.
+        suite = super().discover(*args, **kwargs)
+        return self.suiteClass(test for test in cases(suite)
+                               if test.id().startswith("workflow.test_job_") == self.jobs)
 
 
 if __name__ == "__main__":
