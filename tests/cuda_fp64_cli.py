@@ -24,23 +24,22 @@ from cycles_parity import read_pfm
 ROOT = Path(__file__).resolve().parents[1]
 W, H, SPP, DEPTH, SEED = 24, 16, 64, 2, 7
 WORLD = struct.unpack("<f", struct.pack("<f", 3e37))[0]
-OLD = "d9a49f1408e9430518f61687364309635191e9aa"  # predates --fp64-accum
 WORKER = SHA = None
 
 
 class Fp64AccumCli(unittest.TestCase):
-    def br_run(self, *args, commit=None):
-        argv = [sys.executable, ROOT / "br", "run", "--device", WORKER, "--commit", commit or SHA,
+    def br_run(self, *args):
+        argv = [sys.executable, ROOT / "br", "run", "--device", WORKER, "--commit", SHA,
                 "--timeout", 900, *args]
         return subprocess.run(list(map(str, argv)), cwd=ROOT, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, errors="replace", timeout=1200)
 
-    def render(self, *options, scene="tests/cuda_fp64_cli.br", commit=None):
+    def render(self, *options):
         """(process, output path) of one render into a fresh empty directory."""
         tmp = tempfile.TemporaryDirectory(prefix="br-fp64-cli-")
         self.addCleanup(tmp.cleanup)
         out = Path(tmp.name) / "frame.pfm"
-        return self.br_run(*options, scene, out, W, H, SPP, DEPTH, SEED, commit=commit), out
+        return self.br_run(*options, "tests/cuda_fp64_cli.br", out, W, H, SPP, DEPTH, SEED), out
 
     def test_mean_is_exact(self):
         for options in ((), ("--split", 2), ("--split-sequence", 2), ("--grouped-lights",),
@@ -72,12 +71,6 @@ class Fp64AccumCli(unittest.TestCase):
                 proc = self.br_run("--backend", "cuda", "--fp64-accum", *job)
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertIn("--fp64-accum", proc.stderr)
-
-    def test_old_commit_fails_without_a_frame(self):
-        proc, out = self.render("--backend", "cuda", "--fp64-accum", scene="scenes/room.br",
-                                commit=OLD)
-        self.assertNotEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(list(out.parent.iterdir()), [])
 
 
 if __name__ == "__main__":

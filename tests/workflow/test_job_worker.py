@@ -219,17 +219,12 @@ class RunTests(Checkout):
                          [str(self.tmp / "scene.br"), str(self.tmp / "out/frame.pfm"), "4", "3", "2", "1", "7"])
 
     def test_grouped_lights_renders_with_the_cuda_renderer(self):
-        fake = self.tmp / "fakebin"
-        fake.mkdir()
-        for name, body in (("nvidia-smi", "echo 'GPU 0: Fake'"), ("nvcc", "exit 0")):
-            (fake / name).write_text("#!/bin/sh\n%s\n" % body)
-            (fake / name).chmod(0o755)
+        self.use_fake_cuda()
         self.grouped_sources("cuda")
         (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
         (self.tmp / "out").mkdir()
-        path = "%s%s%s" % (fake, os.pathsep, self.env["PATH"])
         result = self.worker("run", "cuda", "30", "--grouped-lights", "scene.br", "out/frame.pfm",
-                             "4", "3", "2", "1", "7", PATH=path)
+                             "4", "3", "2", "1", "7")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertEqual((self.tmp / "log").read_text().split(),
                          ["--grouped-lights", str(self.tmp / "scene.br"), str(self.tmp / "out/frame.pfm"),
@@ -416,13 +411,17 @@ class RunTests(Checkout):
         self.assertIn("stopped by SIGTERM", err)
         self.assertTrue(gone(int(pidfile.read_text())))
 
-    def cuda_path(self):
+    def use_fake_cuda(self):
+        # Compiler overrides take precedence over the simulated worker's PATH.
+        for key in list(self.env):
+            if key in ("NVCC", "HOST_NVCC") or key.startswith("NVCC_"):
+                del self.env[key]
         fake = self.tmp / "fakebin"
         fake.mkdir(exist_ok=True)
         for name, body in (("nvidia-smi", "echo 'GPU 0: Fake'"), ("nvcc", "exit 0")):
             (fake / name).write_text("#!/bin/sh\n%s\n" % body)
             (fake / name).chmod(0o755)
-        return "%s%s%s" % (fake, os.pathsep, self.env["PATH"])
+        self.env["PATH"] = str(fake) + os.pathsep + self.env["PATH"]
 
     def test_a_stopped_cuda_render_names_its_last_device_stage(self):
         """A CUDA render runs with BR_CUDA_DIAGNOSTICS, and a deadline, a signal or a queue cancellation that stops
@@ -430,8 +429,8 @@ class RunTests(Checkout):
         (self.tmp / "out").mkdir()
         (self.tmp / "scene.br").write_text("camera 0 0 1 0 0 0 0 1 0 45\n")
         args = ["scene.br", "out/frame.pfm", "4", "3", "2", "1", "7"]
-        path = self.cuda_path()
-        result = self.worker("run", "cuda", "3", *args, PATH=path, BEHAVIOR="stage")
+        self.use_fake_cuda()
+        result = self.worker("run", "cuda", "3", *args, BEHAVIOR="stage")
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertIn("timed out after 3 s while render", result.stderr)
         self.assertIn("(last device stage render-kernel)", result.stderr)
@@ -442,7 +441,7 @@ class RunTests(Checkout):
             with self.subTest(how=how):
                 pidfile.unlink()
                 proc = subprocess.Popen([sys.executable, str(self.root / "tools/job_worker.py"), "run", "cuda", "60",
-                                         *args], cwd=self.tmp, env=dict(self.env, PATH=path, BEHAVIOR="stage"),
+                                         *args], cwd=self.tmp, env=dict(self.env, BEHAVIOR="stage"),
                                         stderr=subprocess.PIPE, text=True)
                 end = time.monotonic() + 20
                 while not (pidfile.exists() and pidfile.read_text().strip()):

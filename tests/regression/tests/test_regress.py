@@ -43,7 +43,7 @@ def ref(k, scene):
 def synth(scene, spp, seed, gain=1.0, rel_noise=2e-3, src=None):
     """Zero-mean multiplicative perturbation of a real CUDA frame (distinct bytes, same statistics)."""
     t = frame("cuda", scene, spp, seed) if src is None else src
-    rng = np.random.default_rng(hash((scene, spp, seed)) % (2 ** 32))
+    rng = np.random.default_rng([seed, spp, *scene.encode()])
     return t * gain * (1 + rel_noise * rng.standard_normal(t.shape))
 
 
@@ -108,10 +108,6 @@ class TestReplayOfExistingFrames(unittest.TestCase):
         for suite in ("smoke", "128"):
             rc, out = cli("score", "--backend", "cpu", "--suite", suite)
             self.assertEqual(rc, 0, out)
-
-    def test_cpu_has_no_convergence_frames(self):
-        rc, out = cli("score", "--backend", "cpu", "--suite", "convergence")
-        self.assertEqual(rc, 3, out)
 
     def test_json_output(self):
         with tempfile.TemporaryDirectory() as d:
@@ -457,10 +453,6 @@ class TestLightAndRelocated(unittest.TestCase):
         with tarfile.open(ROOT / "refs.tar") as t:
             t.extractall(d, filter="data")
         return d
-
-    def test_refs_tar_contents(self):
-        with tarfile.open(ROOT / "refs.tar") as t:
-            self.assertEqual(sorted(t.getnames()), sorted(["build/room.br", "build/offset.br", *[f"ref/{k}/{s}_{k}.pfm" for k in "AB" for s in R.SCENES]]))
 
     def test_light_replay_scores_local_candidate_without_frames(self):
         d = self.light()

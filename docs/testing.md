@@ -49,7 +49,7 @@ Scenes run in batches through `tools/corpus.py`, and each scene's folder moves i
 
 `start` prints the run ID once the report folder is ready and continues in a separate session. Its console output goes to `runner.log` in that folder. A successful start means the runner launched. Use `watch` for the result. Foreground runs publish the same progress.
 
-`status`, `watch` and `failures` accept a run ID or report directory after the command. By default they select the newest run in this checkout. A watch stays on its original run even if another starts. It prints changes every five seconds at most, adjustable with `--interval SECONDS`. Stopping a watch leaves the runner alone. It exits 0 for a pass and 1 for a failed, interrupted or unknown run. A report query exits 0 when it can read the run, including one that failed. Invalid queries exit 2.
+`status`, `watch` and `failures` accept a run ID or report directory after the command. By default they select the newest run in this checkout. A watch stays on its original run even if another starts. It checks progress every five seconds, adjustable with `--interval SECONDS`. It wakes immediately when the runner exits, even during a long interval. Stopping a watch leaves the runner alone. It exits 0 for a pass and 1 for a failed, interrupted or unknown run. A report query exits 0 when it can read the run, including one that failed. Invalid queries exit 2.
 
 - `status` shows the last report update, counts by backend, local queue waits, active worker fixtures and scene assignments. Assigned scenes can share one remote job. A provisional result is still awaiting batch validation. Accepted scene totals exclude these rows.
 - Filter rows with `--backend`, `--device`, `--fixture` (also matches local step names), `--scene`, `--required` or `--outcome omission`. Put a run ID before the filters, as in `./br test status RUN -s area_light light_falloff`. Run state, blocking problems and accepted totals always refer to the whole run.
@@ -144,3 +144,29 @@ it received writes and the strict Metal fixture completed with the old cache
 still aside. The separate `com.apple.metal.aside-parity100-20261218` directory
 measured 657 MiB and its latest file modification was December 18. It can be
 removed during owner-approved cleanup. Restoring it would replace newer state.
+
+## GitHub Actions
+
+The `check` workflow runs the CPU plan in parallel. `python3 tools/ci.py --list` shows
+where each local check runs. The offline job starts the farm and unit checks together
+alongside the scene catalog and Rust build. The render jobs share the executable built from this
+revision. A new CPU check runs in the general job unless assigned elsewhere.
+
+To reproduce a render job locally, run `make build/br` first, then for example
+`python3 tools/ci.py --run glass`. The command uses the existing binary. Rebuild
+after changing Rust code. The scene job runs `python3 tools/test_workers.py --all --verbose`
+and `python3 tools/scene_tests.py --verbose` on a host without workers or Blender.
+The clamp-path comparisons are spread across the smoke, general and clamp-paths
+jobs. Each line for that check in `--list` includes its shard number. For example,
+`python3 tests/clamp_paths.py build/br --shard 1/3` replays the first group with
+both seeds. Omit `--shard` for all 23 comparisons.
+
+The offline job starts two unittest processes alongside the farm check. Modules
+named `workflow.test_job_*` run in one process and the remaining modules run in
+the other. Run `python3 tools/ci.py --run offline` to reproduce the job locally.
+
+Use `./br test` for a full local run, including live checks where available.
+
+CI sets `BR_TEST_RETRY_DOWNLOADS=1` for the scene job to retry unavailable inputs
+once with two connections. Offline runs never fetch inputs. See the
+[test audit](test-audit.md) for regressions to preserve when combining cases.

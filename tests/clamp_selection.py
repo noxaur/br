@@ -25,7 +25,8 @@ The renderer sees only the frozen exports in exports.tar.xz, stored once per dis
 SHA-256; metrics.json maps each case to its export and the two Cycles seeds' ROI means.
 tests/clamp_selection/regenerate.py rebuilds them.
 
-Each render case runs at two seeds. A channel of an ROI mean matches when
+Each distinct export runs at two seeds. Cases sharing the same bytes still compare against their own
+Cycles measurements. A channel of an ROI mean matches when
 |Cycles - renderer| <= 0.001 + 0.01 |Cycles| + 3 (Cycles seed spread + renderer seed spread),
 the rule of the original live comparison. Every case is judged by that rule alone.
 """
@@ -177,17 +178,21 @@ def main(renderer, show_all, globs):
     selected = [c for c, g in names.items()
                 if (any(fnmatchcase(c, p) for p in globs) if globs else show_all or g != "diagnostic")]
     failed = 0
+    # The export digest identifies the entire input. Dimensions, depth and seeds are fixed for this run.
+    rendered = {}
     with Render(renderer) as render:
         for case in selected:
             if names[case] == "input":
                 ok, detail = input_case(render, case)
             else:
                 entry = metrics["cases"][case]
-                path = render.root / f"{case}.br"
-                path.write_bytes(exports[entry["export"]])
+                digest = entry["export"]
                 try:
-                    frames = [render.file(path, WIDTH, HEIGHT, SPP, DEPTH, seed) for seed in SEEDS]
-                    ok, detail = judge(entry["cycles"], frames, metrics["rois"])
+                    if digest not in rendered:
+                        path = render.root / f"{case}.br"
+                        path.write_bytes(exports[digest])
+                        rendered[digest] = [render.file(path, WIDTH, HEIGHT, SPP, DEPTH, seed) for seed in SEEDS]
+                    ok, detail = judge(entry["cycles"], rendered[digest], metrics["rois"])
                 except AssertionError as error:  # cycles_parity.Render: the renderer failed
                     ok, detail = None, str(error)
             failed += not ok

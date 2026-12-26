@@ -81,6 +81,22 @@ strands and spheres. The geometry suite checks moving hit distances, object-loca
 and hidden targets, and a moving bevel against two static poses. Run
 `python3 tests/geometry_assets.py build/br --seed 8261 --blender none`.
 
+### Rerun the renderer against saved Cycles images
+
+For renderer edits, keep a live comparison and then replay the exported scenes.
+The second command uses the saved seed and compares new frames in a temporary directory.
+
+```sh
+python3 tests/cycles_live.py build/br --only ao- --seed 237 --keep build/ao-live
+python3 tests/cycles_live.py build/br --replay build/ao-live --strict
+```
+
+Replay checks the suite, exported scene and reference hashes. It lists any cases
+that failed export checks and runs the valid pairs. Use `--only` to narrow the selection.
+Explicitly selecting a case without a saved pair is an error.
+Run live again to check Blender or exporter changes. Only the live command runs those programs
+and checks exporter warnings. Use a separate keep directory for each set of comparisons.
+
 ### Where each difference lives
 
 | | Cycles | br |
