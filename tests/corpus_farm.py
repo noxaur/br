@@ -420,6 +420,7 @@ def check_fidelity_and_routing(w):
                        "--reference-seed", "0", "--reference-spp", "2048", code=0)
     diag_folder, diag = w.report(diagnostic)
     assert "diagnostic" in diag["reference"] and len(diag["results"]) == 2
+    assert "--farm-only" in rows(diag)[ids[0], "cpu"]["farm_replay"]
     for row in diag["results"]:
         assert row["metadata"]["seed"] == 0 and row["metadata"]["spp"] == 2048
         assert "--reference-seed 0 --reference-spp 2048" in row["replay"]

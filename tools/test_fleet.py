@@ -118,7 +118,7 @@ def run(args, folder):
         if args.plan:
             return
         summary = dict(schema=1, run=folder.name, state=state, started=started, updated=time.time(),
-                       fixtures=args.fixture, scene_ids=args.scene, devices=args.device,
+                       farm_scenes_only=args.farm_scenes_only, fixtures=args.fixture, scene_ids=args.scene, devices=args.device,
                        requested=args.backend or "all", snapshot=evidence.get("snapshot"),
                        local=local_results, local_counts={b: dict(Counter(rows.values())) for b, rows in local_results.items()},
                        worker_counts=evidence.get("counts", {}), workers=evidence.get("workers", {}),
@@ -136,26 +136,31 @@ def run(args, folder):
         if args.verbose:
             say(f"Test reports: {folder}")
         workers.extend(["--report", str(report)])
-    # The JSON report supplies the totals. Keep the worker transcript on disk
-    # and let errors and long-running progress through immediately on stderr.
-    transcript = nullcontext() if args.plan or args.verbose else (folder / "workers.log").open("w")
-    with transcript as log, subprocess.Popen(workers, cwd=ROOT, stdout=log) as proc:
-        try:
-            for backend in ([] if args.fixture else local_backends(args, failures)):
-                if run_local(backend, args, built, local_results, folder, save):
-                    failures.append(f"local {backend}")
-            worker_status = proc.wait()
-            if worker_status:
-                failures.append("worker fixtures")
-        except BaseException:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-            raise
-    if args.plan:
-        remote.update([args.backend] if args.backend else test_workers.BACKENDS)
-    elif report.is_file():
-        evidence = json.loads(report.read_text())
-        remote.update(r["backend"] for r in evidence["results"] if r["status"] == "pass")
+    if args.farm_scenes_only:
+        remote.add(args.backend)
+        flags.append("--farm-only")
+        say("Farm scenes only, skipping local checks and worker fixtures")
+    else:
+        # The JSON report supplies the totals. Keep the worker transcript on disk
+        # and let errors and long-running progress through immediately on stderr.
+        transcript = nullcontext() if args.plan or args.verbose else (folder / "workers.log").open("w")
+        with transcript as log, subprocess.Popen(workers, cwd=ROOT, stdout=log) as proc:
+            try:
+                for backend in ([] if args.fixture else local_backends(args, failures)):
+                    if run_local(backend, args, built, local_results, folder, save):
+                        failures.append(f"local {backend}")
+                worker_status = proc.wait()
+                if worker_status:
+                    failures.append("worker fixtures")
+            except BaseException:
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGINT)
+                raise
+        if args.plan:
+            remote.update([args.backend] if args.backend else test_workers.BACKENDS)
+        elif report.is_file():
+            evidence = json.loads(report.read_text())
+            remote.update(r["backend"] for r in evidence["results"] if r["status"] == "pass")
 
     available = remote.union(built)
     if not available and not args.fixture:
@@ -219,10 +224,14 @@ def main():
         epilog="Commands: start, runs, status, watch, failures, workers, workflow. See br test COMMAND --help.")
     parser.add_argument("--detach", action="store_true", help=argparse.SUPPRESS)
     test_status.add_selectors(parser)
+    parser.add_argument("--farm-scenes-only", action="store_true",
+                        help="run selected scenes on the farm without fixture checks (requires -b and -s)")
     parser.add_argument("--plan", "--list", action="store_true", help="list potential checks without probing or rendering")
     parser.add_argument("-v", "--verbose", action="store_true", help="show individual checks, worker diagnostics and scene batches")
     parser.add_argument("--strict", action="store_true", help="fail on missing local test prerequisites")
     args = parser.parse_args(sys.argv[2:] if start else sys.argv[1:])
+    if args.farm_scenes_only and not (args.backend and args.scene):
+        parser.error("--farm-scenes-only requires --backend and --scene")
     if args.scene:
         try:
             ids = (ROOT / "corpus/broad.txt").read_text().splitlines()

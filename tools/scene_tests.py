@@ -248,6 +248,10 @@ def run(args):
     backends = [args.backend] if args.backend else [b for b in BACKENDS if b in available("", ["cpu"])]
     groups = list(routes(backends))
     for _, flags in groups:
+        if args.farm_only:
+            if "--farm" not in flags:
+                raise ValueError("--farm-only requires a remote route for every backend")
+            flags.append("--farm-only")
         if "--farm" in flags:
             for device in args.device:
                 flags.extend(["--device", device])
@@ -390,6 +394,7 @@ def matrix(args, ids, groups, core, out, report, blends, log):
                                            for f in files)):
                             problems.append(f"{key} {row['backend']}: missing exact replay")
                     missing_runner = status == "skipped" and (row.get("stage") == "render"
+                                                               or (args.farm_only and row.get("stage") == "route")
                                                                or row.get("detail") == "Blender unavailable")
                     if missing_runner or status in ("timeout", "error") or ((strict or key in required) and status != "pass"):
                         problems.append(f"{key} {row['backend']}: {status} {row.get('detail', '')}")
@@ -471,6 +476,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=BACKENDS)
     parser.add_argument("-v", "--verbose", action="store_true", help="stream batch and scene details")
     parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--farm-only", action="store_true", help="forbid local rendering fallback")
     parser.add_argument("--reuse-index", type=Path, metavar="RUN",
                         help="reuse verified source indexes from a trusted matrix directory")
     parser.add_argument("--offline", action="store_true", help="verify only cached inputs")

@@ -57,6 +57,14 @@ Scenes run in batches through `tools/corpus.py`, and each scene's folder moves i
 - Add `--json` to any of these queries, including `runs` and `workers`. A watch writes one JSON object per change. A standalone matrix directory supports row queries but lacks the fleet run state.
 - Only `workers` contacts the configured machines. It reports backend availability and current CPU and GPU job totals, including the number waiting across all checkouts. Use `--device NAME` to select a worker. It exits 1 if no workers are configured or a selected worker is unreachable or offers no backend. Use `./br queue` for local tickets.
 
+## Replay selected scenes on workers
+
+Use `./br test start --farm-scenes-only -b cuda -s area_light` for a focused retry.
+This skips local checks and all worker fixtures. It still verifies and indexes inputs,
+runs the scene comparisons and writes the usual reports. Select workers with `-d`.
+A missing worker fails the run without falling back to a local render.
+Both a backend and at least one scene are required. Use the full suite for parity evidence.
+
 ## Focus a test
 
 ```sh

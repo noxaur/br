@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """br - render and benchmark linear RGB frames.
 
-  br test [start] [--backend cpu|metal|cuda] [-f NAME ... | -s ID ...] [--plan] [--verbose] [--strict]
+  br test [start] [--backend cpu|metal|cuda] [-f NAME ... | -s ID ...] [--farm-scenes-only] [--plan] [--verbose] [--strict]
   br test status|watch|failures [RUN] [-b BACKEND] [-f NAME ... | -s ID ...] [--json]
   br test runs|workers [--json]
   br test workflow [-k PATTERN]
