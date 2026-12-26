@@ -638,17 +638,6 @@ def inspect_safety(scene, diagnostics, frame, times):
                         "Blender is using its fallback OpenColorIO configuration")
 
 
-def blob(arrays):
-    """Concatenate little-endian arrays. Returns (bytes, layout)."""
-    layout, parts, offset = [], [], 0
-    for entry, array in arrays:
-        data = np.ascontiguousarray(array).tobytes()
-        layout.append(dict(entry, offset=offset, nbytes=len(data)))
-        parts.append(data)
-        offset += len(data)
-    return b"".join(parts), layout
-
-
 def fetch(collection, prop, dtype, components):
     count = len(collection) * components
     array = np.empty(count, dtype=np.dtype(dtype))
@@ -855,15 +844,23 @@ class Geometry:
     def store(self, record, arrays):
         if self.order_edges and record["kind"] == "mesh":
             order_mesh_edges(record, arrays)
-        data, layout = blob(arrays)
+        # Hash and write the same C-order buffers without assembling a second mesh.
+        layout, parts, offset = [], [], 0
+        checksum = hashlib.sha256()
+        for entry, array in arrays:
+            part = memoryview(np.ascontiguousarray(array).reshape(-1)).cast("B")
+            layout.append(dict(entry, offset=offset, nbytes=len(part)))
+            offset += len(part)
+            checksum.update(part)
+            parts.append(part)
         record["arrays"] = layout
-        record["blob"] = hashlib.sha256(data).hexdigest() if arrays else None
+        record["blob"] = checksum.hexdigest() if arrays else None
         if arrays:
             os.makedirs(self.folder, exist_ok=True)
             path = os.path.join(self.folder, record["blob"] + ".bin")
             if not os.path.exists(path):
                 with open(path, "wb") as stream:
-                    stream.write(data)
+                    stream.writelines(parts)
         key = digest(record)
         self.records[key] = record
         return key
