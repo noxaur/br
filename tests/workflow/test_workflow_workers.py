@@ -761,6 +761,28 @@ while not gate.exists() and time.monotonic() < deadline:
         self.assertEqual(code, 2, out)
         self.assertNotIn("Traceback", out)
 
+    def test_agent_farm_scenes_only(self):
+        ids = self.scene_corpus()
+        for missing in [("-b", "cuda"), ("-s", "diffuse"), ("-b", "cuda", "-f", "dense")]:
+            code, out = self.fleet_cli("--farm-scenes-only", *missing, scenes=True)
+            self.assertEqual(code, 2, out)
+        for backend in ("cpu", "cuda", "metal"):
+            code, out = self.fleet_cli("--farm-scenes-only", "-b", backend, "-s", "diffuse",
+                                       "-d", "lab", scenes=True, controller=False)
+            self.assertEqual(code, 0, out)
+            folder = next(p for p in (self.repo / "build/test-runs").iterdir()
+                          if json.loads((p / "summary.json").read_text())["requested"] == backend)
+            log = (folder / "batches.log").read_text()
+            self.assertIn("--farm ", log)
+            self.assertIn("--farm-only", log)
+            self.assertEqual("--farm-metal" in log, backend == "metal")
+            self.assertIn("--device lab", log)
+            self.assertIn(ids[0], log)
+            self.assertNotIn(ids[1], log)
+            self.assertFalse((folder / "workers.json").exists())
+        self.assertFalse(self.ssh_hosts())
+        self.assertFalse(self.runs())
+
     def test_agent_scene_subset_and_report_queries(self):
         self.host("lab")
         ids = self.scene_corpus()
