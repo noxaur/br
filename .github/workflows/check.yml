@@ -99,8 +99,10 @@ jobs:
 
   offline:
     if: *run-tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The synthetic farm mostly waits for worker retries. Only the unit
+    # suite needs Rust and the larger runner's extra CPU.
+    runs-on: ${{ matrix.group == 'farm' && 'ubuntu-slim' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ matrix.group == 'farm' && 15 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -190,7 +192,7 @@ jobs:
   test:
     if: always() && (github.event_name != 'push' || github.ref_name == 'main')
     needs: [build, scenes, offline, cpu]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - name: Require every suite
