@@ -161,4 +161,8 @@ jobs. Each line for that check in `--list` includes its shard number. For exampl
 `python3 tests/clamp_paths.py build/br --shard 1/3` replays the first group with
 both seeds. Omit `--shard` for all 23 comparisons.
 
+The unit job runs two unittest processes on one runner. Modules named
+`workflow.test_job_*` run in one process and the remaining modules run in the
+other. Run `python3 tools/ci.py --run unit` to reproduce both groups locally.
+
 Use `./br test` for a full local run, including live checks where available.

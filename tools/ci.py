@@ -45,7 +45,20 @@ def partition():
     checks.sort(key=lambda step: step.name not in {"corpus-farm", "unit"})
     result = {group: [] for group in groups}
     for step in checks:
-        result[owners.get(step.name, "general")].append(step)
+        group = result[owners.get(step.name, "general")]
+        if step.name == "unit":
+            # The existing two slots can run separate unittest processes.
+            # Reuse the local discovery arguments, including the file pattern.
+            if step.cmd[1:4] != ["-m", "unittest", "discover"]:
+                sys.exit("expected unittest discovery for unit")
+            for part in ("jobs", "other"):
+                cmd = [step.cmd[0], "tools/ci_unit.py", part, *step.cmd[3:]]
+                group.append(step._replace(name="unit-" + part, cmd=cmd))
+        elif step.name == "corpus-farm":
+            # Start the longest reconnect wait before the shorter checks.
+            group.insert(0, step)
+        else:
+            group.append(step)
     # Share the 23 comparisons with two shorter jobs. Keep each pair of
     # seeds together and spread adjacent roulette cases across the jobs.
     clamp = next(step for step in result["clamp-paths"] if step.name == "clamp-paths")
