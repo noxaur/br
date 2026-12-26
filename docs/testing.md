@@ -35,6 +35,17 @@ Scenes run in batches through `tools/corpus.py`, and each scene's folder moves i
 - [Workflow tests](../tests/workflow/) cover job dispatch and recovery.
 - `make ingestion` runs the seeded preservation, replay and corruption tests.
 
+## Reproduce a CPU CI job
+
+On a local rendering host, run `./br test --backend cpu --ci-group main --verbose`.
+Substitute `glass` or `clamp` to reproduce either set of frozen renders. Each group builds
+the CPU renderer. Only `main` runs the worker and public scene stages. It also picks up new
+checks unless they are assigned to another group. CI follows it with `make build/br-tui`
+and `python3 tests/tui_smoke.py`.
+
+Omit `--ci-group` for the full local run. Use `--plan` to inspect the assignment.
+See the [test audit](test-audit.md) for regressions to preserve when consolidating cases.
+
 ## Start and follow a run
 
 ```sh
