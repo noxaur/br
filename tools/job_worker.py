@@ -63,7 +63,7 @@ and cuda backends to render and the run settings. The scenes' input files arrive
 corpus-inputs/ and are moved to build/corpus of the job's private checkout, where tools/corpus_catalog.py
 verifies every one against the commit's corpus/sources.json before Blender opens it. The job needs
 Blender 5.3 (tools/corpus_host.py finds it; inside WSL2 the Windows install is used) and refuses any other
-version. It builds each backend, runs the scenes through the cpu queue, and writes the run folder's
+version. It builds each backend, queues Blender on CPU and GPU renders on GPU, and writes the run folder's
 reports, logs, images and exported scenes to OUTPUT as one gzip tar with host.json naming this machine.
 A scene that fails is a row in that report, not a failed job.
 
@@ -794,13 +794,15 @@ class Job:
         def started():
             self.phase = "running corpus scenes"
 
-        # A Metal job may wait behind a long GPU fixture. Queue Blender separately
-        # so that wait doesn't occupy the Mac's CPU slot. Older snapshots still
-        # need the outer ticket because they can't queue preparation themselves.
-        if spec["backends"] == ["metal"] and b"--queue-prepare" in (ROOT / "tools/corpus.py").read_bytes():
+        # GPU-only jobs queue Blender separately so waiting for a GPU does
+        # not occupy a CPU slot. CPU renders and older snapshots still rely
+        # on the outer ticket for CPU admission.
+        # Only opt CUDA into snapshots that observe cancellation during preparation.
+        flag = "--queue-prepare-cuda" if spec["backends"] == ["cuda"] else "--queue-prepare"
+        if spec["backends"] in (["metal"], ["cuda"]) and flag.encode() in (ROOT / "tools/corpus.py").read_bytes():
             started()
             start = time.monotonic()
-            result = subprocess.run([*cmd, "--queue-prepare"], **options)
+            result = subprocess.run([*cmd, flag], **options)
             seconds = time.monotonic() - start
         else:
             self.phase = "waiting in the cpu queue for the corpus scenes"

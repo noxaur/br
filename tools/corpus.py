@@ -74,7 +74,13 @@ def limits():
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 
 
-def execute(cmd, folder, log, timeout):
+def check_cancelled(ticket):
+    if ticket and ticket[1].exists():
+        raise SystemExit(130)
+
+
+def execute(cmd, folder, log, timeout, ticket=None):
+    check_cancelled(ticket)
     env = {k: os.environ[k] for k in ("PATH", "LANG", "SYSTEMROOT", "CUDA_VISIBLE_DEVICES", "WSL_INTEROP",
                                       "WSL_DISTRO_NAME") if k in os.environ}
     env.update(HOME=str(folder), TMPDIR=str(folder), PYTHONNOUSERSITE="1", BLENDER_USER_CONFIG=str(folder / "config"))
@@ -90,7 +96,9 @@ def execute(cmd, folder, log, timeout):
             try:
                 while True:
                     try:
+                        check_cancelled(ticket)
                         code = p.wait(timeout=.5)
+                        check_cancelled(ticket)
                         return ("error", f"exit {code}, see {log}") if code else ("ok", "")
                     except subprocess.TimeoutExpired:
                         now = time.monotonic()
@@ -201,7 +209,7 @@ def omission_groups(issues):
     return sorted(groups)
 
 
-def prepare(args, item, folder, mutation):
+def prepare(args, item, folder, mutation, ticket=None):
     row = base_row(item, folder.name, mutation)
     row["provenance"] = dict(route="local", stages={"cache": here()})
     try:
@@ -238,7 +246,7 @@ def prepare(args, item, folder, mutation):
             evaluator = os.environ.get("BR_INGEST_BLENDER") or blender
             status, detail = execute([sys.executable, ROOT / "tools/ingest.py", "capture", path, package,
                                       "--root", root, "--blender", evaluator, "--timeout", args.timeout],
-                                     folder, "ingestion.log", args.timeout)
+                                     folder, "ingestion.log", args.timeout, ticket)
             measured(row, "ingestion")
             if status != "ok":
                 return dict(row, status=status, detail=detail)
@@ -282,7 +290,7 @@ def prepare(args, item, folder, mutation):
                 row["baseline"] = dict(status="skipped", detail=str(exc))
         row["stage"] = "blender"
         row["provenance"]["stages"]["blender"] = here()
-        status, detail = execute(cmd, folder, "blender.log", args.timeout)
+        status, detail = execute(cmd, folder, "blender.log", args.timeout, ticket)
         measured(row, "blender")
         row.update(status=status, detail=detail)
         meta = folder / "metadata.json"
@@ -389,7 +397,7 @@ def render(args, folder, base, backend):
         channels = ["combined"] + (["alpha", "depth", "normal"] if args.aux else [])
         outputs = meta.get("outputs", [{}])
         row["outputs"] = []
-        with (check.queued("gpu") if backend != "cpu" else nullcontext()):
+        with (check.queued("gpu") if backend != "cpu" else nullcontext()) as ticket:
             for i, target in enumerate(outputs):
                 directory = folder / f"output-{i}" if i else folder
                 metrics = {}
@@ -402,7 +410,7 @@ def render(args, folder, base, backend):
                         cmd.append("--transparent")
                     cmd.extend(["scene.br", output.name, meta["width"], meta["height"], args.spp, args.depth, args.seed])
                     row["stage"] = "render/" + channel
-                    status, detail = execute(cmd, directory, backend + suffix + ".log", args.timeout)
+                    status, detail = execute(cmd, directory, backend + suffix + ".log", args.timeout, ticket)
                     measured(row, backend + suffix)
                     if status != "ok":
                         return dict(row, status=status, detail=detail)
@@ -410,13 +418,14 @@ def render(args, folder, base, backend):
                         coverage = directory / (backend + "-coverage.pfm")
                         mask_cmd = [exe, "--pass", "alpha", "--transparent", "scene.br", coverage.name,
                                     meta["width"], meta["height"], args.spp, args.depth, args.seed]
-                        status, detail = execute(mask_cmd, directory, backend + "-coverage.log", args.timeout)
+                        status, detail = execute(mask_cmd, directory, backend + "-coverage.log", args.timeout, ticket)
                         if status != "ok":
                             return dict(row, status=status, detail=detail)
                         shutil.copyfile(output, directory / (backend + "-unextended.pfm"))
                         bake_margin(output, coverage, meta["bake"])
                     row["stage"] = "compare/" + channel
                     metrics[channel] = compare(directory / ("cycles" + suffix + ".pfm"), output, not suffix)
+                    check_cancelled(ticket)
         # Keep the original single-output interface. The least successful
         # Combined comparison represents the job, with every result retained.
         row["metrics"] = max((o["metrics"] for o in row["outputs"]),
@@ -513,7 +522,7 @@ def main():
         selection.add_argument("--broad", action="store_true", help="all public compatibility scenes including the original 104")
         p.add_argument("-v", "--verbose", action="store_true", help="show every scene result")
         p.add_argument("--compact", action="store_true", help="keep images, logs, hashes and replays, discard temporary scene copies")
-        p.add_argument("--queue-prepare", action="store_true", help=argparse.SUPPRESS)
+        p.add_argument("--queue-prepare", "--queue-prepare-cuda", action="store_true", help=argparse.SUPPRESS)
         p.add_argument("--farm-metal", action="store_true", help="dispatch a Metal-only scene run to trusted Mac workers")
         p.add_argument("--backend", choices=BACKENDS, action="append")
         p.add_argument("--seed", type=int, default=237)
@@ -634,8 +643,9 @@ def main():
         case.mkdir()
         if shutil.disk_usage(case).free < GUARD["disk"]:
             raise SystemExit("stopped before exhausting the disk reserve (--disk-reserve-mib)")
-        with (check.queued("cpu") if args.queue_prepare else nullcontext()):
-            base = prepare(args, items[key], case, mutation)
+        with (check.queued("cpu") if args.queue_prepare else nullcontext()) as ticket:
+            base = prepare(args, items[key], case, mutation, ticket)
+            check_cancelled(ticket)
         return [render(args, case, base, device) for device in devices]
 
     def local(i, key, devices=None):
