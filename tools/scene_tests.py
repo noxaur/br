@@ -286,6 +286,11 @@ def matrix(args, ids, groups, core, out, report, blends, log):
     backends = report["settings"]["backend"]
     problems = report["problems"]
     unavailable = catalog.prepare(ids, offline=args.offline)
+    # A cold CI cache can hit a temporary HTTP limit. Retry only unavailable
+    # inputs with fewer connections, before scoring any scene.
+    if unavailable and not args.offline and os.getenv("BR_TEST_RETRY_DOWNLOADS") == "1":
+        print(f"Retrying downloads for {len(unavailable)} unavailable scenes", flush=True)
+        unavailable = catalog.prepare(list(unavailable), jobs=2)
     report["unavailable"] = unavailable
     for key, why in unavailable.items():
         problems.append(f"{key}: {why}")

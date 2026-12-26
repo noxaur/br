@@ -43,7 +43,7 @@ jobs:
             build/corpus/pointers
           key: scenes-v1-${{ runner.os }}-${{ hashFiles('corpus/sources.json', 'corpus/broad.txt') }}
       - if: steps.scenes.outputs.cache-hit != 'true'
-        run: python3 tools/corpus_catalog.py prepare
+        run: python3 tools/corpus_catalog.py prepare || python3 tools/corpus_catalog.py prepare --jobs 2
   build:
     if: &run-tests github.event_name != 'push' || github.ref_name == 'main'
     runs-on: ubuntu-latest
@@ -68,7 +68,10 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'tui/Cargo.lock') }}
+      # A CPU build must work even when a configured CUDA compiler is unavailable.
       - run: python tools/ci.py --run build
+        env:
+          NVCC: /nonexistent/bin/nvcc
       # Build cache and artifact storage have separate quotas. Verify the exact
       # executable in each consumer, even on a cache hit from another run.
       - id: digest
@@ -96,6 +99,8 @@ jobs:
         with: *scene-cache
       - run: python tools/test_workers.py --all --verbose
       - run: python tools/scene_tests.py --verbose
+        env:
+          BR_TEST_RETRY_DOWNLOADS: "1"
 
   offline:
     if: *run-tests

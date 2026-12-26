@@ -166,3 +166,7 @@ named `workflow.test_job_*` run in one process and the remaining modules run in
 the other. Run `python3 tools/ci.py --run offline` to reproduce the job locally.
 
 Use `./br test` for a full local run, including live checks where available.
+
+CI sets `BR_TEST_RETRY_DOWNLOADS=1` for the scene job to retry unavailable inputs
+once with two connections. Offline runs never fetch inputs. See the
+[test audit](test-audit.md) for regressions to preserve when combining cases.

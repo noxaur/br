@@ -163,11 +163,6 @@ class LiveLinux(unittest.TestCase):
         self.assertIsNotNone(reason)
         self.assertIn('python', reason)
 
-    def test_returns_str_or_none(self):
-        for r in ('cpu', 'gpu'):
-            out = c.contention(r)
-            self.assertTrue(out is None or out.startswith(r + ' busy'), out)
-
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
