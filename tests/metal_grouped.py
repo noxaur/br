@@ -25,7 +25,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from cuda_grouped import W, H, SPP, SEED, SCENES, SAME, WALL, floor, write, pixels, energy, rel_l2, check_point
+from cuda_grouped import W, H, SPP, SEED, SCENES, SAME, WALL, floor, write, pixels, energy, rel_l2, check_point, test_sphere
 
 FLOORS = {1: 1, 7: 7, 8: 31, 9: 65}  # grid side -> samples per pixel
 
@@ -86,6 +86,7 @@ def main(argv=None):
         test_floor(exe, tmp, out, args.floor)
         if args.floor:
             return
+        test_sphere(exe, tmp, out, render)
         for name, (records, depth) in SCENES.items():
             scene = tmp / f"{name}.br"
             write(scene, records)

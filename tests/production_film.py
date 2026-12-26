@@ -191,6 +191,15 @@ def check(args, folder):
     for i, (c, _, _) in enumerate(counts):
         assert c == (32 if i % N == N//2 else 16), (i,c)
     assert rmse(render(EDGE, "--adaptive", ".001"), render(EDGE)) < 1e-5
+    # Split a tabulated sequence into adaptive half-buffers on a tessellated
+    # edge. Below the stopping threshold, every pixel must get every sample.
+    patch = CAM + """sampler tabulated_film
+mat e 0 0 0 emission 1 .75 .125
+patch e 4 -2 -2 0 .037 -2 0 .037 2 0 -2 2 0
+"""
+    reference = render(patch, spp=13)
+    assert any(0 < p[0] < 1 for p in reference)
+    assert rmse(render(patch, "--adaptive", ".001", spp=13), reference) < 1e-6
     flat = """camera 0 0 1 0 0 0 0 1 0 45
 world 1 1 1
 """

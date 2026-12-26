@@ -87,22 +87,31 @@ impl FogGlow {
         // Spencer et al., Physically-Based Glare Effects for Digital Images
         // (SIGGRAPH 1995), equation 5. Angle is in degrees per pixel.
         let angle = (180. - 170. * self.size.cbrt()) / radius as f32;
-        let energy: f64 = kernel
+        // The radial kernel is even in both axes, including on odd grids.
+        let (top, bottom) = kernel.split_at_mut((h / 2 + 1) * w);
+        top.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let y = y as f32;
+            for (x, k) in row[..=w / 2].iter_mut().enumerate() {
+                let x = x as f32;
+                let theta = angle * (x * x + y * y).sqrt();
+                let inv = (theta + 0.02).recip();
+                k.re = 0.384 * 2.61e6 * (-(theta / 0.02).powi(2)).exp()
+                    + inv * inv * (0.478 * 20.91 * inv + 0.138 * 72.37);
+            }
+            for x in w / 2 + 1..w {
+                row[x] = row[w - x];
+            }
+        });
+        bottom
             .par_chunks_mut(w)
+            .rev()
             .enumerate()
-            .map(|(y, row)| {
-                let y = y.min(h - y) as f32;
-                let mut sum = 0.;
-                for (x, k) in row.iter_mut().enumerate() {
-                    let x = x.min(w - x) as f32;
-                    let theta = angle * (x * x + y * y).sqrt();
-                    let inv = (theta + 0.02).recip();
-                    k.re = 0.384 * 2.61e6 * (-(theta / 0.02).powi(2)).exp()
-                        + inv * inv * (0.478 * 20.91 * inv + 0.138 * 72.37);
-                    sum += f64::from(k.re);
-                }
-                sum
-            })
+            .for_each(|(i, row)| {
+                row.copy_from_slice(&top[(i + 1) * w..(i + 2) * w]);
+            });
+        let energy: f64 = kernel
+            .par_chunks(w)
+            .map(|row| row.iter().map(|k| f64::from(k.re)).sum::<f64>())
             .sum();
         transform(&mut kernel, w, &mut temp, &mut planner, false);
         let scale = self.strength / (energy * n as f64) as f32;

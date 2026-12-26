@@ -138,7 +138,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub(super) fn value(self, field: Field, lane: u8) -> f32 {
+    pub(super) fn value(self, field: Field, lane: u8, splat: &mut Option<V>) -> f32 {
         let path = self.path;
         let i = lane as usize;
         let surface = path.depth > 0 && !path.shadow && !path.sampled && !path.volume;
@@ -152,10 +152,10 @@ impl<'a> Context<'a> {
                 self.normal * (2. * self.normal.dot(self.incoming)) - self.incoming
             }
             Field::Window => path.window,
-            Field::SplatColor => {
+            Field::SplatColor => *splat.get_or_insert_with(|| {
                 // Object-space real spherical harmonics, degree 0 through 3.
                 if self.attributes.len() < 7 {
-                    return 0.;
+                    return V::ZERO;
                 }
                 let vector = |j: usize| {
                     let [x, y, z, _] = self.attributes[j / 3][j % 3];
@@ -185,7 +185,7 @@ impl<'a> Context<'a> {
                     .into_iter()
                     .enumerate()
                     .fold(V::splat(0.5), |sum, (j, b)| sum + vector(3 + j) * b)
-            }
+            }),
             Field::PixelWidth => {
                 let projected = |v: V| (v - self.incoming * v.dot(self.incoming)).length();
                 return ((projected(self.dpdx) + projected(self.dpdy)) * 0.5) as f32;

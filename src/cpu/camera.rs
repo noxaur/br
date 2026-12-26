@@ -28,6 +28,8 @@ pub struct Camera<'a> {
     sx: f64,
     sy: f64,
     has_bumps: bool,
+    jitter: Vec<[f32; 2]>,
+    sectors: Vec<[f64; 4]>,
 }
 
 impl<'a> Camera<'a> {
@@ -62,7 +64,30 @@ impl<'a> Camera<'a> {
                 )
             });
 
+        let mut jitter = Vec::new();
+        if !s.cycles_box
+            && !s.tabulated_film
+            && let Some(guided) = s.pixel_jitter
+        {
+            jitter
+                .extend((0..opts.spp as usize).map(|i| {
+                    br::pixel_offset(opts.sample_index(i), guided, s.pixel_jitter_offset)
+                }));
+        }
+        // Construct both endpoints with the original sector arithmetic.
+        let mut sectors = Vec::new();
+        if let Some([blades, rotation, _]) = s.aperture
+            && blades >= 3.
+        {
+            for sector in 0..blades as usize {
+                let a = rotation + PI * (2. * sector as f64 - 1.) / blades;
+                let b = a + 2. * PI / blades;
+                sectors.push([a.cos(), a.sin(), b.cos(), b.sin()]);
+            }
+        }
         Ok(Self {
+            jitter,
+            sectors,
             s,
             fw,
             right,
@@ -77,7 +102,7 @@ impl<'a> Camera<'a> {
         })
     }
 
-    pub fn sample(&self, st: &Sampler, si: u32, x: usize, y: usize) -> PrimaryRay {
+    pub fn sample(&self, st: &Sampler, si: u32, index: usize, x: usize, y: usize) -> PrimaryRay {
         let Self {
             s,
             fw,
@@ -90,6 +115,7 @@ impl<'a> Camera<'a> {
             sx,
             sy,
             has_bumps,
+            ..
         } = *self;
         // kernel/camera/camera.h camera_sample: the filter table maps each draw to a raster offset.
         let filtered = |u: f64| f64::from(br::filter_offset(&s.filter_table, u as f32));
@@ -110,8 +136,7 @@ impl<'a> Camera<'a> {
             } else {
                 (filtered(u), 1. - filtered(v))
             }
-        } else if let Some(guided) = s.pixel_jitter {
-            let [u, v] = br::pixel_offset(si, guided, s.pixel_jitter_offset);
+        } else if let Some(&[u, v]) = self.jitter.get(index) {
             // CPU rows count down from the top, raster offsets count up.
             (u as f64, 1. - v as f64)
         } else if !s.filter_table.is_empty() {
@@ -202,17 +227,13 @@ impl<'a> Camera<'a> {
             } else {
                 st.light(si, 0x5300_0000)
             };
-            let [blades, rotation, ratio] = s.aperture.unwrap_or([0., 0., 1.]);
+            let [blades, _, ratio] = s.aperture.unwrap_or([0., 0., 1.]);
             let (dx, dy) = if blades >= 3. {
                 let sector = (u * blades).floor();
                 let t = u * blades - sector;
                 // kernel/sample/mapping.h regular_polygon_sample: corners at rotation +- pi/n.
-                let a = rotation + PI * (2. * sector - 1.) / blades;
-                let b = a + 2. * PI / blades;
-                (
-                    (1. - t) * a.cos() + t * b.cos(),
-                    (1. - t) * a.sin() + t * b.sin(),
-                )
+                let [ax, ay, bx, by] = self.sectors[sector as usize];
+                ((1. - t) * ax + t * bx, (1. - t) * ay + t * by)
             } else if s.cycles_box {
                 let xy = crate::cycles_sampling::disk(u, v);
                 v = 1.;

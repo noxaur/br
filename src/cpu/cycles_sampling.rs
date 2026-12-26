@@ -38,7 +38,8 @@ pub fn pixel_base(x: usize, y: usize, seed: u32, total: u32) -> u32 {
 
 // Width is part of the sequence identity. Only the pixel filter uses a pair.
 pub fn draw(index: u32, set: u32) -> [f64; 3] {
-    let salts = if set == 28 || (set.is_multiple_of(16) && set != 0) {
+    let scalar = set == 28 || (set.is_multiple_of(16) && set != 0);
+    let salts = if scalar {
         [0xbff9_5bfe, 0x635c_77bd, 0, 0]
     } else if set == 0 {
         [0xf8ad_e99a, 0xe0aa_af76, 0x9496_4d4e, 0]
@@ -49,6 +50,13 @@ pub fn draw(index: u32, set: u32) -> [f64; 3] {
     let h = (h ^ (h >> 15)).wrapping_mul(0xd35a_2d97);
     let family = h ^ (h >> 15) ^ 0xe6fe_3beb;
     let mut bits = permute(index.reverse_bits(), family ^ salts[0], false).reverse_bits();
+    let lane = |bits, salt| {
+        let word = permute(bits, family ^ salt, false).reverse_bits();
+        f64::from(word as f32 * (1.0 / 4_294_967_808.0))
+    };
+    if scalar {
+        return [lane(bits, salts[1]), 0., 0.];
+    }
     // Polynomials x+1 and x²+x+1, reversed direction numbers.
     let (mut v, mut w, mut next) = (1, 1, 3);
     let mut lanes = [bits, 0, 0];
@@ -61,10 +69,7 @@ pub fn draw(index: u32, set: u32) -> [f64; 3] {
         (w, next) = (next, next ^ w ^ (w << 2));
         bits >>= 1;
     }
-    std::array::from_fn(|k| {
-        let word = permute(lanes[k], family ^ salts[k + 1], false).reverse_bits();
-        f64::from(word as f32 * (1.0 / 4_294_967_808.0))
-    })
+    std::array::from_fn(|k| lane(lanes[k], salts[k + 1]))
 }
 
 // Blender interpolates a 1024-entry inverse CDF with a zero guard at the upper end.

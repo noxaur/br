@@ -701,6 +701,10 @@ fn strand(
         }
         return Ok(());
     }
+    // The seam has two UVs, but both use angle zero.
+    let circle: Vec<_> = (0..sides)
+        .map(|j| (TAU * j as f64 / sides as f64).sin_cos())
+        .collect();
     let mut axis = V::ZERO;
     let mut prev = Vec::new();
     for (i, &(p, r)) in points.iter().enumerate() {
@@ -721,7 +725,7 @@ fn strand(
         let side = tangent.cross(axis);
         let ring: Vec<_> = (0..=sides)
             .map(|j| {
-                let (sn, cs) = (TAU * (j % sides) as f64 / sides as f64).sin_cos();
+                let (sn, cs) = circle[j % sides];
                 let n = axis * cs + side * sn;
                 (
                     p + n * r,
@@ -773,23 +777,35 @@ fn patch(f: &mut Fields, emit: &mut impl FnMut([Corner; 3]) -> Result<()>) -> Re
         let pos = (a * (1. - u) + b * u) * (1. - v) + (d * (1. - u) + c * u) * v + normal * height;
         (pos, [u as f32, v as f32])
     };
-    let corner = |i: usize, j: usize| {
-        let (p, uv) = point(i, j);
-        let du = point((i + 1).min(n), j).0 - point(i.saturating_sub(1), j).0;
-        let dv = point(i, (j + 1).min(n)).0 - point(i, j.saturating_sub(1)).0;
-        (p, du.cross(dv).unit(), uv)
-    };
-    for j in 0..n {
-        for i in 0..n {
-            let (a, b, c, d) = (
-                corner(i, j),
-                corner(i + 1, j),
-                corner(i + 1, j + 1),
-                corner(i, j + 1),
-            );
-            emit([a, b, c])?;
-            emit([a, c, d])?;
+    // Three displaced rows suffice for centered differences. Keep the
+    // previous row of completed corners for the next strip of triangles.
+    let mut rows = [Vec::new(), Vec::new(), Vec::new()];
+    let mut previous = Vec::with_capacity(n + 1);
+    let mut current = Vec::with_capacity(n + 1);
+    rows[0].extend((0..=n).map(|i| point(i, 0)));
+    for j in 0..=n {
+        if j < n {
+            let next = &mut rows[(j + 1) % 3];
+            next.clear();
+            next.extend((0..=n).map(|i| point(i, j + 1)));
         }
+        let row = &rows[j % 3];
+        let above = &rows[j.saturating_sub(1) % 3];
+        let below = &rows[(j + 1).min(n) % 3];
+        current.clear();
+        for i in 0..=n {
+            let (p, uv) = row[i];
+            let du = row[(i + 1).min(n)].0 - row[i.saturating_sub(1)].0;
+            let dv = below[i].0 - above[i].0;
+            current.push((p, du.cross(dv).unit(), uv));
+        }
+        if j > 0 {
+            for i in 0..n {
+                emit([previous[i], previous[i + 1], current[i + 1]])?;
+                emit([previous[i], current[i + 1], current[i]])?;
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
     }
     Ok(())
 }

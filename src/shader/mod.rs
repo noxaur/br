@@ -1372,6 +1372,10 @@ impl Program {
         sample: &impl Fn(&Mapping, f32, f32) -> Vec3,
     ) -> usize {
         let finite = |v: f32| if v.is_finite() { v } else { 0. };
+        // Registers are single-assignment within this evaluation. A shifted
+        // bump context starts a new evaluation with its own values.
+        let mut splat = None;
+        let mut voronoi = None;
         for &instruction in code {
             let load = |i: u8| r[i as usize];
             match instruction {
@@ -1434,10 +1438,12 @@ impl Program {
                     r[dst..dst + 3].copy_from_slice(&n.array().map(|x| finite(x as f32)));
                 }
                 Instruction::Texture(t) => {
-                    let rgb = t.evaluate(load).map(finite);
+                    let rgb = t.evaluate(load, &mut voronoi).map(finite);
                     r[dst..dst + 3].copy_from_slice(&rgb);
                 }
-                Instruction::Context(field, lane) => r[dst] = finite(ctx.value(field, lane)),
+                Instruction::Context(field, lane) => {
+                    r[dst] = finite(ctx.value(field, lane, &mut splat))
+                }
                 Instruction::Integer(_) | Instruction::IntegerMath(..) => {
                     let value = match instruction {
                         Instruction::Integer(v) => v,

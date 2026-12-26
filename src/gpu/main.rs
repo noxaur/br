@@ -106,7 +106,7 @@ fn pack_emitters(data: &mut Vec<Frame>, emitters: &br::emitters::Emitters) -> Re
     }
     Ok(index)
 }
-fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<Frame>> {
+fn pack(scene: &Scene, job: &mut Job, opts: &Options, gain: f32) -> Result<Vec<Frame>> {
     let has_sun_disk = scene.has_sun_disk();
     let local_mis = scene.local_light_mis();
     // Change radiometric units only after building sampling distributions
@@ -1043,7 +1043,7 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
     } else if scene.tabulated_film {
         // Values below -1 encode the base of the two-coordinate film table.
         job.jitter_offset = -count(data.len())?;
-        let film = br::tabulated::film_table(job.sample_total as u32);
+        let film = &opts.film.tabulated;
         data.extend(
             film.as_chunks::<2>()
                 .0
@@ -1052,11 +1052,8 @@ fn pack(scene: &Scene, job: &mut Job, indices: &[u32], gain: f32) -> Result<Vec<
         );
     } else if let Some(guided) = scene.pixel_jitter {
         job.jitter_offset = count(data.len())?;
-        for s in job.sample_start..job.sample_start + job.spp {
-            let sample = indices
-                .get((s - job.sample_start) as usize)
-                .copied()
-                .unwrap_or(s as u32);
+        for index in 0..opts.spp as usize {
+            let sample = opts.sample_index(index);
             let [x, y] = br::pixel_offset(sample, guided, scene.pixel_jitter_offset);
             data.push([x, y, 0., 0.]);
         }
@@ -1118,7 +1115,7 @@ fn run() -> Result<()> {
         let grouped_lights = opts.grouped_lights
             && !scene.hit_clamp.is_some_and(|v| v != [0., 0.])
             && !scene.lights.iter().any(|l| l.blocker != 0 || !l.shadow);
-        let mut data = pack(scene, &mut job, &opts.film.adaptive_indices, gain)?;
+        let mut data = pack(scene, &mut job, opts, gain)?;
         if !opts.film.adaptive_indices.is_empty() {
             data[job.camera_offset as usize + 5][3] = f32::from_bits(count(data.len())? as u32);
             data.extend(
@@ -1187,30 +1184,34 @@ fn run() -> Result<()> {
         );
         Ok(pixels.into_iter().map(|[r, g, b, _]| [r, g, b]).collect())
     }
-    opts.develop(true, |scene, opts| {
-        let render = |gain| render(&scene, opts, gain, start);
-        let mut pixels = render(1.)?;
-        if pixels.iter().flatten().any(|v| !v.is_finite()) {
-            // A single sample or a running sum can overflow even when the
-            // resolved mean fits. Replay the identical sequence on the same
-            // device with a factor of 2^64 of headroom. Restore the units
-            // after division, retaining genuine overflow and independent finite lanes.
-            let gain = 2f32.powi(-64);
-            let replay = render(gain)?;
-            // The RGB clamp shares a scale across channels. A single
-            // overflowing channel can drive its finite neighbors to zero.
-            let coupled = scene.hit_clamp.is_some_and(|v| v != [0., 0.]);
-            for (pixel, scaled) in pixels.iter_mut().zip(replay) {
-                let replace_all = coupled && pixel.iter().any(|v| !v.is_finite());
-                for (v, s) in pixel.iter_mut().zip(scaled) {
-                    if (replace_all || !v.is_finite()) && s.is_finite() {
-                        *v = s / gain;
+    opts.develop_prepared(
+        true,
+        |_| (),
+        |scene, _, opts| {
+            let render = |gain| render(scene, opts, gain, start);
+            let mut pixels = render(1.)?;
+            if pixels.iter().flatten().any(|v| !v.is_finite()) {
+                // A single sample or a running sum can overflow even when the
+                // resolved mean fits. Replay the identical sequence on the same
+                // device with a factor of 2^64 of headroom. Restore the units
+                // after division, retaining genuine overflow and independent finite lanes.
+                let gain = 2f32.powi(-64);
+                let replay = render(gain)?;
+                // The RGB clamp shares a scale across channels. A single
+                // overflowing channel can drive its finite neighbors to zero.
+                let coupled = scene.hit_clamp.is_some_and(|v| v != [0., 0.]);
+                for (pixel, scaled) in pixels.iter_mut().zip(replay) {
+                    let replace_all = coupled && pixel.iter().any(|v| !v.is_finite());
+                    for (v, s) in pixel.iter_mut().zip(scaled) {
+                        if (replace_all || !v.is_finite()) && s.is_finite() {
+                            *v = s / gain;
+                        }
                     }
                 }
             }
-        }
-        Ok(pixels)
-    })
+            Ok(pixels)
+        },
+    )
 }
 fn main() {
     if let Err(e) = run() {

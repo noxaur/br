@@ -1,0 +1,7 @@
+camera 0 0 4 0 0 0 0 1 0 50
+orthographic 1
+world 0 0 0
+mat floor .6 .6 .6 principled 0 .5
+tri floor -3 -3 0 3 -3 0 3 3 0
+tri floor -3 -3 0 3 3 0 -3 3 0
+point 0 0 2 1 1 1 radius 1 sphere

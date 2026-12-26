@@ -170,6 +170,29 @@ def test_split(exe, tmp, out, only=None):
         print(f"PASS grouped split {n} (point falloff at all {W * H} pixels)")
 
 
+def test_sphere(exe, tmp, out, render_frame):
+    # A single contributor has selection probability one. Its MIS weight
+    # must use the sampled solid angle both outside and inside the sphere.
+    source = (Path(__file__).parent / "renderer_math" / "sphere.br").read_text()
+    for name, text in (
+        ("outside", source),
+        ("inside", source.replace("point 0 0 2", "point 0 0 .5")),
+        ("disk", source.replace(" sphere", "")),
+        ("nomis", source.replace(" sphere", " sphere nomis")),
+        ("diffuse", source.replace(" principled 0 .5", "")),
+    ):
+        scene = tmp / f"sphere-{name}.br"
+        scene.write_text(text)
+        for seed, accel in ((SEED, "linear"), (7519, "bvh")):
+            ref, frame = (render_frame(exe, scene, out, grouped, 2, seed=seed, accel=accel, spp=64)
+                          for grouped in (False, True))
+            err = rel_l2(frame, ref)
+            if not any(pixels(ref)) or err > 1e-4:
+                raise AssertionError(f"{scene.name} seed={seed} {accel}: expected nonblack "
+                                     f"exhaustive and matching grouped, relative L2 {err:.4g}")
+        print(f"PASS grouped sphere {name} (linear and bvh)")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", nargs="?", default="build/br-cuda")
@@ -181,6 +204,7 @@ def main(argv=None):
         test_split(exe, tmp, out, args.split)
         if args.split:
             return
+        test_sphere(exe, tmp, out, render)
         for name, (records, depth) in SCENES.items():
             scene = tmp / f"{name}.br"
             write(scene, records)

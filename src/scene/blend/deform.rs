@@ -226,12 +226,34 @@ impl Deformation {
         }
         let mut normals = vec![DVec3::ZERO; p.len()];
         let tris = &mut scene.triangles[self.start..self.start + self.indices.len()];
-        let (lo, hi) = p.iter().fold(
-            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
-            |(a, b), &v| (a.min(v), b.max(v)),
-        );
+        // Generated and Local refer to the deformed object-space positions.
+        if !self.attrs.is_empty() {
+            let (lo, hi) = p.iter().fold(
+                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                |(a, b), &v| (a.min(v), b.max(v)),
+            );
+            for (t, ids) in tris.iter_mut().zip(&self.indices) {
+                if let Some(attrs) = self.attrs.get(&t.material) {
+                    for (slot, key) in t.graph_attrs.iter_mut().zip(attrs) {
+                        use super::graph::Attribute;
+                        if matches!(key, Attribute::Generated | Attribute::Local) {
+                            *slot = ids.map(|i| {
+                                let mut v = p[i];
+                                if *key == Attribute::Generated {
+                                    v = (v - lo) / (hi - lo).max(DVec3::splat(1e-30))
+                                }
+                                v.as_vec3().extend(1.).to_array()
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        for v in &mut p {
+            *v = self.matrix.transform_point3(*v);
+        }
         for (t, ids) in tris.iter_mut().zip(&self.indices) {
-            let vertices = ids.map(|i| self.matrix.transform_point3(p[i]));
+            let vertices = ids.map(|i| p[i]);
             let [a, b, c] = vertices;
             if t.smooth.is_some() {
                 let normal = (b - a).cross(c - a).normalize_or_zero();
@@ -240,25 +262,14 @@ impl Deformation {
                 }
             }
             super::super::geometry::vertices(t, vertices.map(|v| V(v.x, v.y, v.z)), gpu)?;
-            if let Some(attrs) = self.attrs.get(&t.material) {
-                for (slot, key) in t.graph_attrs.iter_mut().zip(attrs) {
-                    use super::graph::Attribute;
-                    if matches!(key, Attribute::Generated | Attribute::Local) {
-                        *slot = ids.map(|i| {
-                            let mut v = p[i];
-                            if *key == Attribute::Generated {
-                                v = (v - lo) / (hi - lo).max(DVec3::splat(1e-30))
-                            }
-                            v.as_vec3().extend(1.).to_array()
-                        })
-                    }
-                }
-            }
+        }
+        for normal in &mut normals {
+            *normal = normal.normalize_or_zero();
         }
         for (t, ids) in tris.iter().zip(&self.indices) {
             if let Some(j) = t.smooth {
                 scene.normals[j] = ids.map(|i| {
-                    let v = normals[i].normalize_or_zero();
+                    let v = normals[i];
                     V(v.x, v.y, v.z)
                 })
             }

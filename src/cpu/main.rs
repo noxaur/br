@@ -7,7 +7,7 @@ mod principled;
 mod render;
 mod sampling;
 mod texture;
-use br::{Options, Result, Scene};
+use br::{Options, Result};
 use std::time::{Duration, Instant};
 fn run() -> Result<()> {
     let opts = Options::parse(true)?;
@@ -22,20 +22,27 @@ fn run() -> Result<()> {
     let mut last = start;
     let mut counts = (0, 0, 0);
     pool.install(|| {
-        opts.develop(false, |mut s: Scene, opts| {
-            let parsed = Instant::now();
-            let tree = bvh::Bvh::new(&mut s.triangles);
-            let built = Instant::now();
-            let pixels = render::render(&s, &tree, opts)?;
-            let rendered = Instant::now();
-            setup += parsed - last;
-            bvh_time += built - parsed;
-            tracing += rendered - built;
-            last = rendered;
-            counts = (s.triangles.len(), s.lights.len() + s.suns.len(), tree.len());
-            Ok(pixels)
-        })
+        opts.develop_prepared(
+            false,
+            |triangles| {
+                let parsed = Instant::now();
+                let tree = bvh::Bvh::new(triangles);
+                bvh_time += parsed.elapsed();
+                tree
+            },
+            |s, tree, opts| {
+                let built = Instant::now();
+                let pixels = render::render(s, tree, opts)?;
+                let rendered = Instant::now();
+                setup += built - last;
+                tracing += rendered - built;
+                last = rendered;
+                counts = (s.triangles.len(), s.lights.len() + s.suns.len(), tree.len());
+                Ok(pixels)
+            },
+        )
     })?;
+    setup = setup.saturating_sub(bvh_time);
     let end = Instant::now();
     let ms = |t: Duration| t.as_secs_f64() * 1000.;
     eprintln!(
