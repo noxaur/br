@@ -17,12 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools import check, hrid, test_status, test_workers  # noqa: E402
 
-# These frozen renders dominate the CPU suite. Everything else, including new
-# checks and the scene catalog, belongs to the main CI job automatically.
-CI_GROUPS = {
-    "glass": {"glass-parity", "glass-paths", "glass-points"},
-    "clamp": {"clamp-paths", "clamp-selection"},
-}
+# Pair each group of CPU-heavy renders with a subprocess-heavy workflow check.
+# All other checks, including new ones, run in main alongside the public catalog.
+GLASS_GROUP = {"corpus-farm", "glass-parity", "glass-paths", "glass-points", "transmission"}
 
 
 def say(line):
@@ -56,8 +53,8 @@ def run_local(backend, args, built, results, folder, save):
         say(f"Local {backend}")
     _, builds, checks = check.backend_plan(backend)
     if args.ci_group:
-        groups = {name: group for group, names in CI_GROUPS.items() for name in names}
-        checks = [step for step in checks if groups.get(step.name, "main") == args.ci_group]
+        glass = args.ci_group == "glass"
+        checks = [step for step in checks if (step.name in GLASS_GROUP) == glass]
         if not checks:
             raise ValueError(f"empty CI group: {args.ci_group}")
     if args.plan:
@@ -149,7 +146,7 @@ def run(args, folder):
         if args.verbose:
             say(f"Test reports: {folder}")
         workers.extend(["--report", str(report)])
-    if args.ci_group in CI_GROUPS:
+    if args.ci_group == "glass":
         status = run_local("cpu", args, built, local_results, folder, save)
         if status:
             failures.append("local cpu")
@@ -242,7 +239,7 @@ def main():
     parser.add_argument("--plan", "--list", action="store_true", help="list potential checks without probing or rendering")
     parser.add_argument("-v", "--verbose", action="store_true", help="show individual checks, worker diagnostics and scene batches")
     parser.add_argument("--strict", action="store_true", help="fail on missing local test prerequisites")
-    parser.add_argument("--ci-group", choices=["main", *CI_GROUPS],
+    parser.add_argument("--ci-group", choices=["main", "glass"],
                         help="run one CPU CI group (only main includes workers and public scenes)")
     args = parser.parse_args(sys.argv[2:] if start else sys.argv[1:])
     if args.ci_group and (args.backend != "cpu" or args.fixture or args.scene or args.device

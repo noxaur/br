@@ -38,10 +38,11 @@ Scenes run in batches through `tools/corpus.py`, and each scene's folder moves i
 ## Reproduce a CPU CI job
 
 On a local rendering host, run `./br test --backend cpu --ci-group main --verbose`.
-Substitute `glass` or `clamp` to reproduce either set of frozen renders. Each group builds
-the CPU renderer. Only `main` runs the worker and public scene stages. It also picks up new
-checks unless they are assigned to another group. CI follows it with `make build/br-tui`
-and `python3 tests/tui_smoke.py`.
+Substitute `glass` for the glass and transmission renders and the offline corpus farm test.
+Each group builds the CPU renderer. The `main` job runs all other checks, including new ones,
+and handles workers and public scenes. CI follows it with `make build/br-tui` and
+`python3 tests/tui_smoke.py`. CI sets `BR_TEST_RETRY_DOWNLOADS=1` to retry unavailable
+scene inputs once with two connections. Offline runs never fetch inputs.
 
 Omit `--ci-group` for the full local run. Use `--plan` to inspect the assignment.
 See the [test audit](test-audit.md) for regressions to preserve when consolidating cases.
