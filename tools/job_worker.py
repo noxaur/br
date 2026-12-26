@@ -797,10 +797,12 @@ class Job:
         # GPU-only jobs queue Blender separately so waiting for a GPU does
         # not occupy a CPU slot. CPU renders and older snapshots still rely
         # on the outer ticket for CPU admission.
-        if spec["backends"] in (["metal"], ["cuda"]) and b"--queue-prepare" in (ROOT / "tools/corpus.py").read_bytes():
+        # Only opt CUDA into snapshots that observe cancellation during preparation.
+        flag = "--queue-prepare-cuda" if spec["backends"] == ["cuda"] else "--queue-prepare"
+        if spec["backends"] in (["metal"], ["cuda"]) and flag.encode() in (ROOT / "tools/corpus.py").read_bytes():
             started()
             start = time.monotonic()
-            result = subprocess.run([*cmd, "--queue-prepare"], **options)
+            result = subprocess.run([*cmd, flag], **options)
             seconds = time.monotonic() - start
         else:
             self.phase = "waiting in the cpu queue for the corpus scenes"

@@ -683,6 +683,20 @@ subprocess.run([sys.executable, {str(ROOT / "br")!r}, "queue"], check=True,
         assert row["status"] == "pass", row
         log = (folder / row["folder"] / "cuda.log").read_text()
         assert re.search(r"(?m)^\S+ +gpu +", log) and not re.search(r"(?m)^\S+ +cpu +", log), log
+
+        # Cancel from Blender itself so the CPU ticket is running, never just waiting.
+        cancel = f"""
+import os, subprocess
+env = dict(os.environ, BR_QUEUE_DIR={str(w.hosts / "w1/queue")!r})
+cmd = [sys.executable, {str(ROOT / "br")!r}, "queue"]
+line, = subprocess.check_output(cmd, env=env, text=True).splitlines()[1:]
+assert line.split()[1] == "cpu" and line.split()[-1] == "running"
+subprocess.run(cmd + ["cancel", line.split()[0]], check=True, env=env)
+Path({str(w.tmp / "cancelled")!r}).touch()
+"""
+        executable(w.hosts / "w1/bin/blender", FAKE_BLENDER + cancel, VERSION="5.3.0", REPORTED="5.3.0")
+        w.run("run", key, "--farm", "--farm-only", "--backend", "cuda", code=1)
+        assert (w.tmp / "cancelled").exists()
     finally:
         make.write_text(original)
 
